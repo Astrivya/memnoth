@@ -2,11 +2,12 @@
 """Statically prove that the CI test matrix covers every workspace member and
 every integration test exactly once.
 
-Stdlib only, no network, no PyYAML. A focused YAML reader handles the block
-style used by .github/workflows/ci.yml; cargo/fuzz semantics are inferred from
-the archive argument tokens. Paths default relative to the CLI repository root
-(the parent of scripts/), so this works from CLI/, from the workspace root, or
-from any other cwd.
+The workflow has one `test` matrix; each entry builds and runs its own scope
+(no archive/execution split). Stdlib only, no network, no PyYAML. A focused
+YAML reader handles the block style used by .github/workflows/ci.yml; cargo
+semantics are inferred from the argument tokens. Paths default relative to the
+CLI repository root (the parent of scripts/), so this works from CLI/, from the
+workspace root, or from any other cwd.
 
 Usage:
     python3 scripts/check-ci-coverage.py [--ci PATH] [--cargo PATH] [--tests DIR]
@@ -226,7 +227,7 @@ def resolve_package_names(
 class Scope:
     name: str
     os: str
-    archive_args: str
+    args: str
     explicit: set[str] = field(default_factory=set)
     excluded: set[str] = field(default_factory=set)
     workspace: bool = False
@@ -245,7 +246,7 @@ class Scope:
 
 
 def parse_scope(entry: dict) -> Scope:
-    args = str(entry.get("archive_args", ""))
+    args = str(entry.get("args", ""))
     scope = Scope(str(entry.get("scope", "")), str(entry.get("os", "")), args)
     try:
         tokens = shlex.split(args)
@@ -351,9 +352,9 @@ def analyze(
 
     data = parse_yaml(ci_text)
     jobs = data.get("jobs", {})
-    archive_entries = _dig(jobs, "test-archive", "strategy", "matrix", "include") or []
-    test_entries = _dig(jobs, "test", "strategy", "matrix", "include") or []
-    scopes = [parse_scope(e) for e in archive_entries if isinstance(e, dict)]
+    # Each entry both builds and executes its scope, so there is one list.
+    matrix_entries = _dig(jobs, "test", "strategy", "matrix", "include") or []
+    scopes = [parse_scope(e) for e in matrix_entries if isinstance(e, dict)]
     windows = [s for s in scopes if WINDOWS_MARKER in s.os.lower()]
 
     # C1 -- authoritative member set.
@@ -368,17 +369,15 @@ def analyze(
 
     # C2 -- CI matrix parse.
     c2_rows = []
-    if not archive_entries:
-        c2_rows.append(
-            row("test-archive matrix", "FAIL", "no jobs.test-archive.strategy.matrix.include")
-        )
-    for entry in archive_entries:
+    if not matrix_entries:
+        c2_rows.append(row("test matrix", "FAIL", "no jobs.test.strategy.matrix.include"))
+    for entry in matrix_entries:
         key = f"{entry.get('os', '?')}/{entry.get('scope', '?')}" if isinstance(entry, dict) else "?"
-        if not isinstance(entry, dict) or not entry.get("scope") or not entry.get("archive_args"):
-            c2_rows.append(row(key, "FAIL", "include entry missing scope or archive_args"))
+        if not isinstance(entry, dict) or not entry.get("scope") or not entry.get("args"):
+            c2_rows.append(row(key, "FAIL", "include entry missing scope or args"))
         else:
-            c2_rows.append(row(key, "PASS", str(entry["archive_args"]).replace("\n", " ")))
-    checks.append(Check("C2 CI test-archive matrix parsed", c2_rows))
+            c2_rows.append(row(key, "PASS", str(entry["args"]).replace("\n", " ")))
+    checks.append(Check("C2 CI test matrix parsed", c2_rows))
 
     # C3 -- each authoritative member covered exactly once by a Windows scope.
     cover = {pkg: {kind: [] for kind in ALL_KINDS} for pkg in authoritative}
@@ -457,7 +456,7 @@ def analyze(
             )
     checks.append(Check("C4 every integration test covered exactly once", c4_rows))
 
-    # C5 -- unique scopes and a matching execution entry for every archive.
+    # C5 -- unique scopes, and proof the matrix is what executes the tests.
     c5_rows: list[dict] = []
     seen: dict[tuple[str, str], str] = {}
     for scope in scopes:
@@ -468,89 +467,32 @@ def analyze(
             )
         else:
             seen[key] = scope.name
+        if not scope.name or not scope.os:
+            c5_rows.append(
+                row(f"{scope.os or '?'}/{scope.name or '?'}", "FAIL", "entry missing os or scope")
+            )
     windows_names = [s.name for s in windows]
     for name in sorted({n for n in windows_names if windows_names.count(n) > 1}):
         c5_rows.append(row("windows/" + name, "FAIL", "duplicate Windows scope name"))
 
-    # Two supported execution layouts: one shard fans out over an archives=(...)
-    # list, or one dedicated test-job matrix row names each Windows scope.
-    test_scope_entries: dict[str, list[str]] = {}
-    for entry in test_entries:
-        if isinstance(entry, dict) and entry.get("scope"):
-            test_scope_entries.setdefault(str(entry["scope"]), []).append(str(entry.get("os", "")))
-    match = re.search(r"archives=\(([^)]*)\)", ci_text)
-    archive_tokens = (
-        set(re.findall(r"nextest-[^\s\]]+\.tar\.zst", match.group(1))) if match else set()
-    )
-    per_scope = bool(test_scope_entries)
-    fanout = match is not None
-    if not per_scope and not fanout:
-        c5_rows.append(
-            row("execution structure", "WARN", "cannot locate per-scope test entries or archives=(...); structure unproven")
-        )
-    if per_scope and not re.search(
-        r"nextest-windows-\$\{\{\s*matrix\.scope\s*\}\}\.tar\.zst", ci_text
-    ):
-        c5_rows.append(
-            row("archive filename template", "WARN", "cannot prove nextest-windows-<scope>.tar.zst from the test job run step")
-        )
-
-    for scope in scopes:
-        if per_scope:
-            if WINDOWS_MARKER not in scope.os.lower():
-                os_hits = sum(
-                    1
-                    for entry in test_entries
-                    if isinstance(entry, dict)
-                    and str(entry.get("os", "")).lower() == scope.os.lower()
-                    and not entry.get("scope")
-                )
-                if os_hits:
-                    c5_rows.append(
-                        row(f"nextest-{scope.name}.tar.zst [{scope.os}]", "PASS", f"{os_hits} non-Windows shard entries")
-                    )
-                else:
-                    c5_rows.append(row(scope.os, "FAIL", "no execution entry in the test job matrix"))
-                continue
-            hits = test_scope_entries.get(scope.name, [])
-            matching = [os_name for os_name in hits if WINDOWS_MARKER in os_name.lower()]
-            if len(matching) == 1:
-                c5_rows.append(
-                    row(f"nextest-windows-{scope.name}.tar.zst", "PASS", f"per-scope execution entry for {scope.os}/{scope.name}")
-                )
-            elif not matching:
-                c5_rows.append(row(scope.name, "FAIL", "no execution entry in the test job matrix"))
-            else:
-                c5_rows.append(row(scope.name, "FAIL", f"duplicate execution entries: {hits}"))
-        elif fanout:
-            filename = f"nextest-{scope.name}.tar.zst"
-            if filename in archive_tokens:
-                c5_rows.append(
-                    row(filename, "PASS", f"fan-out execution entry for {scope.os}/{scope.name}")
-                )
-            else:
-                c5_rows.append(
-                    row(filename, "FAIL", f"no execution entry in archives=(...) for {scope.os}/{scope.name}")
-                )
-        else:
-            c5_rows.append(row(scope.name, "WARN", "cannot prove an execution entry for this scope"))
-
-    if not test_entries:
-        c5_rows.append(row("test job matrix", "WARN", "cannot locate jobs.test.strategy.matrix.include"))
+    if not matrix_entries:
+        c5_rows.append(row("test matrix", "FAIL", "no execution matrix entries"))
     else:
-        c5_rows.append(row("test job matrix", "PASS", f"{len(test_entries)} execution entries"))
-    if fanout and not per_scope:
-        expected_archives = {f"nextest-{s.name}.tar.zst" for s in scopes}
-        for extra in sorted(archive_tokens - expected_archives):
-            c5_rows.append(row(extra, "WARN", "archive execution entry with no matching test-archive scope"))
-    checks.append(Check("C5 unique scopes and matching execution entries", c5_rows))
+        c5_rows.append(row("test matrix", "PASS", f"{len(matrix_entries)} matrix entries"))
+        # The entry that names a scope also runs it. If the run step does not
+        # interpolate matrix.args, a scope can be listed and never executed.
+        if re.search(r"matrix\.args", ci_text):
+            c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.args"))
+        else:
+            c5_rows.append(row("execution wiring", "FAIL", "no step interpolates matrix.args"))
+    checks.append(Check("C5 unique scopes and execution wiring", c5_rows))
 
     totals = {
         "members": len(authoritative),
         "integration_tests": len(test_names),
-        "archive_scopes": len(scopes),
+        "scopes": len(scopes),
         "windows_scopes": len(windows),
-        "test_job_entries": len(test_entries),
+        "test_job_entries": len(matrix_entries),
     }
     checks.append(
         Check(
@@ -558,8 +500,8 @@ def analyze(
             [
                 row("workspace members", "PASS", str(totals["members"])),
                 row("integration tests", "PASS", str(totals["integration_tests"])),
-                row("archive scopes", "PASS", str(totals["archive_scopes"])),
-                row("windows archive scopes", "PASS", str(totals["windows_scopes"])),
+                row("test scopes", "PASS", str(totals["scopes"])),
+                row("windows scopes", "PASS", str(totals["windows_scopes"])),
                 row("test-job entries", "PASS", str(totals["test_job_entries"])),
             ],
         )
@@ -583,7 +525,7 @@ def print_report(report: Report, ci_label: str, cargo_label: str, tests_label: s
     print()
     print(
         "Totals: members={members}, integration_tests={integration_tests}, "
-        "archive_scopes={archive_scopes} (windows={windows_scopes}), "
+        "test_scopes={scopes} (windows={windows_scopes}), "
         "test_job_entries={test_job_entries}".format(**t)
     )
     print()
@@ -606,32 +548,25 @@ def run_self_test() -> int:
     overrides = {"crates/a": "demo-a"}
     ci = (
         "jobs:\n"
-        "  test-archive:\n"
-        "    strategy:\n"
-        "      matrix:\n"
-        "        include:\n"
-        "          - os: windows-latest\n"
-        "            scope: main\n"
-        "            archive_args: -p demo --lib\n"
-        "            doctests: false\n"
-        "          - os: windows-latest\n"
-        "            scope: extra\n"
-        "            archive_args: -p demo --bins --test one --test two\n"
-        "            doctests: false\n"
-        "          - os: windows-latest\n"
-        "            scope: rest\n"
-        "            archive_args: --workspace --exclude demo\n"
-        "            doctests: false\n"
         "  test:\n"
         "    strategy:\n"
         "      matrix:\n"
         "        include:\n"
+        "          - os: ubuntu-latest\n"
+        "            scope: linux\n"
+        "            args: --workspace\n"
         "          - os: windows-latest\n"
-        "            shard: 1\n"
-        "            shards: 1\n"
+        "            scope: main\n"
+        "            args: -p demo --lib\n"
+        "          - os: windows-latest\n"
+        "            scope: extra\n"
+        "            args: -p demo --bins --test one --test two\n"
+        "          - os: windows-latest\n"
+        "            scope: rest\n"
+        "            args: --workspace --exclude demo\n"
         "    steps:\n"
         "      - run: |\n"
-        "          archives=(nextest-main.tar.zst nextest-extra.tar.zst nextest-rest.tar.zst)\n"
+        "          cargo nextest run --locked ${{ matrix.args }}\n"
     )
     tests = ["one", "two"]
 
@@ -653,8 +588,8 @@ def run_self_test() -> int:
     overrides_missing = dict(overrides)
     overrides_missing["crates/ghost"] = "demo-ghost"
     ci_missing = ci.replace(
-        "archive_args: --workspace --exclude demo\n",
-        "archive_args: --workspace --exclude demo --exclude demo-ghost\n",
+        "args: --workspace --exclude demo\n",
+        "args: --workspace --exclude demo --exclude demo-ghost\n",
     )
     missing = analyze(cargo_missing, ci_missing, tests, member_overrides=overrides_missing)
     ok = any(
@@ -665,15 +600,15 @@ def run_self_test() -> int:
 
     # (b) a package selected by two whole-package Windows scopes.
     ci_duplicate = ci.replace(
-        "            archive_args: --workspace --exclude demo\n            doctests: false\n",
-        "            archive_args: --workspace --exclude demo\n            doctests: false\n"
+        "          - os: windows-latest\n"
+        "            scope: rest\n"
+        "            args: --workspace --exclude demo\n",
+        "          - os: windows-latest\n"
+        "            scope: rest\n"
+        "            args: --workspace --exclude demo\n"
         "          - os: windows-latest\n"
         "            scope: dup\n"
-        "            archive_args: -p demo-a\n"
-        "            doctests: false\n",
-    ).replace(
-        "nextest-rest.tar.zst)",
-        "nextest-rest.tar.zst nextest-dup.tar.zst)",
+        "            args: -p demo-a\n",
     )
     duplicate = analyze(cargo, ci_duplicate, tests, member_overrides=overrides)
     ok = any(
@@ -693,6 +628,10 @@ def run_self_test() -> int:
     print("SELF TEST (inline sample data)")
     for label, passed, expectation in cases:
         print(f"  [{'PASS' if passed else 'FAIL'}] {label:<40} {expectation}")
+    if failures(positive):
+        print("\nPositive-control failures:")
+        for check_name, item in failures(positive):
+            print(f"  {check_name}: {item['key']}: {item['detail']}")
     result = all(passed for _, passed, _ in cases)
     print("SELF TEST RESULT: " + ("PASS" if result else "FAIL"))
     return 0 if result else 1

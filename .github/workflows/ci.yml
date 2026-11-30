@@ -3,6 +3,16 @@ name: CI
 # This repository is the product: the `memnoth` binary and its library crates.
 # The site and the control plane live elsewhere with their own pipelines, so
 # every gate here is about this workspace and nothing else.
+#
+# Shape: 15 checks in five domains. The previous pipeline split test builds
+# from test execution (39 archive legs + 43 execution legs) because that made
+# every per-package Windows scope small. It also made one push report 101
+# checks, raced 39 runners to restore and save the same cache, and turned an
+# empty archive into a green job. Here one matrix entry builds and runs its own
+# scope: a scope that selects nothing fails (`--no-tests=fail`), dependencies
+# compile once per group instead of once per package, and no test artifact is
+# uploaded or downloaded. Static coverage is still proved by
+# scripts/check-ci-coverage.py, which reads this file's `test` matrix.
 on:
   push:
     branches: ["**"]
@@ -21,23 +31,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  format:
-    name: cargo fmt
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: rustfmt
-
-      # The whole workspace, not just the binary: every crate is formatted, so a
-      # new member cannot arrive unformatted.
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    name: cargo clippy
+  # ======================================================================= #
+  # Domain 1 — static analysis and generated contracts
+  # ======================================================================= #
+  lint:
+    name: lint (fmt + clippy)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -45,7 +43,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -53,12 +51,18 @@ jobs:
           # unchanged local crates; Cargo fingerprints still invalidate edits.
           cache-workspace-crates: "true"
 
+      # Formatting first: it is seconds, and it keeps the expensive clippy
+      # compile out of a run that is going to fail on whitespace anyway.
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
       # `-D warnings` across the workspace and all targets: a new warning fails
       # review here instead of accumulating in a library nobody reads.
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   generated:
-    name: generated surfaces
+    name: generated (surfaces, contracts, policy)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -85,15 +89,15 @@ jobs:
       - name: Standalone MCP package surface
         run: python3 scripts/check_surface.py
       - name: Long-running surface smoke
-        # The old root workflow ran this; the live CI lost it in the split.
         run: bash scripts/smoke-surfaces.sh target/debug/memnoth
       - name: npm stable-tag monotonicity
         run: node scripts/npm-dist-tag.mjs --self-test
 
-      # The Windows test split enumerates scopes by hand. This checker proves
-      # no workspace member or tests/*.rs file fell out of the matrix. It used
-      # to exist but was never invoked, so 50+ tests silently stopped running
-      # on Windows. Keep it in CI so a new test file fails fast.
+      # The test matrix names packages and integration-test groups by hand.
+      # This checker proves no workspace member or tests/*.rs file fell out of
+      # it, and that the run step actually consumes matrix.args. It used to
+      # exist but was never invoked, so 50+ tests silently stopped running on
+      # Windows. Keep it in CI so a new test file fails fast.
       - name: CI matrix coverage
         run: python3 scripts/check-ci-coverage.py --self-test && python3 scripts/check-ci-coverage.py
 
@@ -111,296 +115,74 @@ jobs:
       - name: Command crate registry schema
         run: cargo run --quiet -p memnoth-command -- schema --check
 
-  # The tree-sitter grammars are C/C++ sources compiled by each crate's
-  # build.rs; a plain `cargo check` of the workspace only exercises the host C
-  # compiler. Check the eight tree-sitter crates (runtime + seven grammars used
-  # by memnoth-codegraph) against every release target so a grammar that only
-  # builds on one toolchain fails here, not in a release build. `cargo check`
-  # still runs the build scripts (so the cross C compiler is exercised) while
-  # skipping linking and the release optimiser, which keeps the gate cheap.
-  # The target list mirrors .github/workflows/release.yml; the crate list lives
-  # in scripts/check-tree-sitter-targets.sh so there is one place to update.
-  tree-sitter-targets:
-    name: tree-sitter grammars (${{ matrix.target }})
+  # ======================================================================= #
+  # Domain 2 — correctness on every shipped platform
+  # ======================================================================= #
+  #
+  # One entry builds and runs its own scope; there is no archive/execute split
+  # and no artifact transfer. `--no-tests=fail` makes a scope that selects
+  # nothing red instead of quietly green. Windows is partitioned by dependency
+  # weight, not by package count, because a cold runner compiles the shared
+  # tree once per group: four groups compile it four times, not thirty-two.
+  test:
+    name: test (${{ matrix.scope }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            cross: false
-          # No hosted aarch64 Linux runner; cross's image also pins the glibc
-          # version, matching how the release binary for this target is built.
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            cross: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            cross: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            cross: false
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            cross: false
-    steps:
-      - uses: actions/checkout@v4
-
-      # Non-cross legs need the target's std for `cargo check --target`. The
-      # cross leg uses cross's Docker images and does not need a host target.
-      - uses: dtolnay/rust-toolchain@1.98.0
-        if: ${{ !matrix.cross }}
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # One cache per target: a C grammar is rebuilt per target anyway, and
-          # a shared key would only thrash. The target name keeps cells separate.
-          key: tree-sitter-targets-${{ matrix.target }}
-
-      - name: install cross
-        if: ${{ matrix.cross }}
-        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
-        with:
-          # Same pin as release.yml; `tool: cross` resolves to a fixed version.
-          tool: cross
-
-      - name: Check tree-sitter grammars for ${{ matrix.target }}
-        shell: bash
-        env:
-          TS_USE_CROSS: ${{ matrix.cross && '1' || '0' }}
-        run: bash scripts/check-tree-sitter-targets.sh "${{ matrix.target }}"
-
-  # Build each platform's test binaries once, then execute the inventory
-  # without recompiling. Non-Windows uses one workspace archive fanned out to
-  # three shards; Windows gives every workspace member its own `-p <pkg>`
-  # archive and splits the root CLI package into small lib/bin/integration-test
-  # groups, each executed by a single dedicated job. Doctests stay explicit
-  # Cargo runs because nextest archives do not include them.
-  test-archive:
-    name: test archive (${{ matrix.os }}, ${{ matrix.scope }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 75
     env:
+      # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            scope: workspace
-            archive_args: --workspace
+            scope: linux
+            args: --workspace
             doctests: true
           - os: macos-latest
-            scope: workspace
-            archive_args: --workspace
-            doctests: true
-
-          # One Windows archive per workspace member. A single `-p` scope keeps
-          # each job small and stops a slow dependency tree from delaying an
-          # unrelated crate. Every package is archived in exactly one scope.
-          # `memnoth-session` is an implicit member (a path dependency of the
-          # root package) and is listed here so its tests keep running.
-          - os: windows-latest
-            scope: memnoth-agent
-            archive_args: "-p memnoth-agent"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-auth
-            archive_args: "-p memnoth-auth"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-capability
-            archive_args: "-p memnoth-capability"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-cloud-client
-            archive_args: "-p memnoth-cloud-client"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-codegraph
-            archive_args: "-p memnoth-codegraph"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-command
-            archive_args: "-p memnoth-command"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-command-macros
-            archive_args: "-p memnoth-command-macros"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-context
-            archive_args: "-p memnoth-context"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-coord
-            archive_args: "-p memnoth-coord"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-embedding
-            archive_args: "-p memnoth-embedding"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-embedding-wasm
-            archive_args: "-p memnoth-embedding-wasm"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-engine
-            archive_args: "-p memnoth-engine"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-ext
-            archive_args: "-p memnoth-ext"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-fuzz
-            archive_args: "-p memnoth-fuzz"
-            doctests: false
-            # No tests by design; the test job uses empty_ok for this scope.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-harness-api
-            archive_args: "-p memnoth-harness-api"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-ingest
-            archive_args: "-p memnoth-ingest"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-lsp
-            archive_args: "-p memnoth-lsp"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-mcp
-            archive_args: "-p memnoth-mcp"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-mcp-auth
-            archive_args: "-p memnoth-mcp-auth"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-mcp-client
-            archive_args: "-p memnoth-mcp-client"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-protocol-v2
-            archive_args: "-p memnoth-protocol-v2"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-provider-config
-            archive_args: "-p memnoth-provider-config"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-provider-registry
-            archive_args: "-p memnoth-provider-registry"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-sandbox
-            archive_args: "-p memnoth-sandbox"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-search
-            archive_args: "-p memnoth-search"
-            doctests: false
-            # No tests by design; the test job uses empty_ok for this scope.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-session
-            archive_args: "-p memnoth-session"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-skills
-            archive_args: "-p memnoth-skills"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-transport
-            archive_args: "-p memnoth-transport"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-ui
-            archive_args: "-p memnoth-ui"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-update
-            archive_args: "-p memnoth-update"
-            doctests: false
-          - os: windows-latest
-            scope: memnoth-worktree
-            archive_args: "-p memnoth-worktree"
+            scope: macos
+            args: --workspace
             doctests: false
 
-          # The root `memnoth` package: library, binaries, then its integration
-          # tests in four small explicit-target groups. Every tests/*.rs file
-          # is in exactly one group. The installer parser check rides with
-          # cli-tests-2, which owns tests/install_scripts.rs.
+          # Foundation: auth, capability, config, command registry, session,
+          # transport. Mostly small crates, but they are the dependency floor
+          # every other group links, so they compile first and stay together.
           - os: windows-latest
-            scope: cli-lib
-            archive_args: "-p memnoth --lib"
-            doctests: false
+            scope: windows-core
+            args: >-
+              -p memnoth-auth -p memnoth-capability -p memnoth-cloud-client
+              -p memnoth-command -p memnoth-command-macros -p memnoth-context
+              -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config
+              -p memnoth-provider-registry -p memnoth-protocol-v2
+              -p memnoth-session -p memnoth-transport
+
+          # Knowledge: graph, embeddings, retrieval, skills, worktree and the
+          # sandbox corpus. This is the data-plane half of the product.
           - os: windows-latest
-            scope: cli-bins
-            archive_args: "-p memnoth --bins"
-            doctests: false
-            # Binaries only, no tests; the test job uses empty_ok for this scope.
-            empty_ok: true
+            scope: windows-knowledge
+            args: >-
+              -p memnoth-codegraph -p memnoth-embedding
+              -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext
+              -p memnoth-ingest -p memnoth-search -p memnoth-skills
+              -p memnoth-sandbox -p memnoth-worktree
+
+          # Runtime: agent loop, MCP server and clients, LSP, TUI, updater.
+          # The heaviest group, kept on its own runner so a slow server suite
+          # cannot delay graph or config tests.
           - os: windows-latest
-            scope: cli-tests-1
-            archive_args: >-
-              -p memnoth
-              --test ask_verb --test belief_events --test bench_kg_verify
-              --test bench_mts --test bench_stats --test cli
-              --test completion_check --test confidence_calibration
-              --test config_explain --test demo_verb --test destructive_no_tty
-              --test docs_check --test error_envelope_wire --test evidence_verb
-              --test harness_compat_matrix --test lsp_diag_integration
-              --test mcp_onboarding_lifecycle --test policy_engine
-              --test symbol_conformance --test tui_acceptance_plan
-              --test verify_release_signature
-            doctests: false
+            scope: windows-runtime
+            args: >-
+              -p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api
+              -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client
+              -p memnoth-ui -p memnoth-update
+
+          # The root package: library, binaries, benches and all 82 integration
+          # test files. `--all-targets` is deliberately whole-package so the
+          # coverage checker can prove every tests/*.rs file runs exactly once.
           - os: windows-latest
-            scope: cli-tests-2
-            archive_args: >-
-              -p memnoth
-              --test bench_baseline_observation --test bench_lme
-              --test bench_official --test bench_trs_verify --test context_verify
-              --test docs_man --test event_sync --test exit_code_table
-              --test exit_codes --test first_run_ux --test help_verb
-              --test incremental_index --test install_scripts
-              --test m1_cold_timing_observation --test motion_policy
-              --test provider --test receipt_beliefs --test registry_parity
-              --test sync_conflicts --test vault_asof_known
-            doctests: false
-          - os: windows-latest
-            scope: cli-tests-3
-            archive_args: >-
-              -p memnoth
-              --test bench_display --test bench_locomo_artifact --test bench_proof
-              --test cache_purge --test doctor_fix --test evidence_chain_e2e
-              --test graph_compression --test kg_lsp_acceptance --test mcp_add
-              --test mcp_evidence_tools --test outcome_learning
-              --test release_docs_drift --test release_manifest --test schema_verb
-              --test security --test serve_auth --test slash_hierarchy
-              --test surfaces --test sync_crypto --test sync_epochs
-              --test vault_invariants_cli
-            doctests: false
-          - os: windows-latest
-            scope: cli-tests-4
-            archive_args: >-
-              -p memnoth
-              --test bench_handoff_verify --test bench_mcp --test bench_repoqa
-              --test clean_install_acceptance --test error_envelope
-              --test evidence_links --test handoff_reconcile
-              --test kg_precision_truth --test mcp_local_sidecar_observation
-              --test perf_budget_observation --test retrieval_experiments
-              --test setup_end_to_end --test team_local_surface --test tui_pty
-              --test update_local_release --test update_signed_release
-              --test vault_invariants --test vault_schema_v5
-              --test version_surfaces --test version_verb
-            doctests: false
+            scope: windows-cli
+            args: -p memnoth --all-targets
+            cli: true
     steps:
       - uses: actions/checkout@v4
 
@@ -409,35 +191,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
-          # 39 matrix legs start together. A shared key makes them race to
-          # save the same entry (see release.yml's note on the same rule).
-          key: test-archive-${{ matrix.os }}-${{ matrix.scope }}
+          # One cache per scope: six runners share no target directory, and a
+          # shared key would make them race to save the same entry.
+          key: test-${{ matrix.scope }}
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:
           tool: nextest@0.9.150
 
-      # Each matrix row is a disjoint, self-contained scope. The Windows name
-      # omits `-latest` so the artifact and archive are exactly
-      # `nextest-windows-<scope>[.tar.zst]`; every scope is executed by its own
-      # single-slice test job rather than by every shard.
-      - name: Build and archive ${{ matrix.scope }} tests
-        shell: bash
-        run: |
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            archive="nextest-windows-${{ matrix.scope }}.tar.zst"
-          else
-            archive="nextest-workspace.tar.zst"
-          fi
-          cargo nextest archive ${{ matrix.archive_args }} --locked --archive-file "$archive"
+      # tests/bench_mcp.rs spawns the real server. A workspace build produces
+      # it, but the root-only scope does not, so build it explicitly here.
+      - name: Build memnoth-mcp for live MCP tests
+        if: matrix.cli
+        run: cargo build --locked -p memnoth-mcp
 
-      # The Windows installer is shipped and run as PowerShell 5.1, but no
-      # Rust test executes it. Parse it on Windows so script syntax stays a
-      # required cross-platform CI check. The old `scope == 'cli'` condition
-      # never matched a real scope; cli-tests-2 owns install_scripts.rs.
+      - name: Point live MCP tests at the built server
+        if: matrix.cli
+        shell: bash
+        run: echo "MEMNOTH_MCP_BIN=${{ github.workspace }}/target/debug/memnoth-mcp.exe" >> "$GITHUB_ENV"
+
+      # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
+      # test executes it. Parse it on Windows so syntax stays a required check.
       - name: Windows installer parses
-        if: runner.os == 'Windows' && matrix.scope == 'cli-tests-2'
+        if: matrix.cli
         shell: pwsh
         run: |
           $errors = $null
@@ -448,340 +225,99 @@ jobs:
             exit 1
           }
 
-      - name: Upload test archive
-        if: matrix.os != 'windows-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: nextest-${{ matrix.os }}-${{ matrix.scope }}
-          path: nextest-workspace.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+      - name: Run tests
+        shell: bash
+        run: cargo nextest run --locked ${{ matrix.args }} --no-tests=fail
 
-      - name: Upload Windows scope archive
-        if: matrix.os == 'windows-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: nextest-windows-${{ matrix.scope }}
-          path: nextest-windows-${{ matrix.scope }}.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
-      # After upload on purpose: a doctest failure is reported directly by this
-      # step. Running it before upload used to skip the artifact entirely and
-      # turn a doctest failure into a misleading "artifact not found" downstream.
+      # Doctests are not nextest's job. One platform is enough: they exercise
+      # the library API, not a platform binding.
       - name: Run workspace doctests
         if: matrix.doctests
         run: cargo test --workspace --doc --locked
 
-  test:
-    name: test (${{ matrix.os }}, ${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    needs: test-archive
-    # A single failing archive leg must not skip all 43 execution jobs. Each
-    # leg downloads only its own archive; the legs whose producer failed fail
-    # at download with a clear message, and the rest still report real results.
-    if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            shard: 1
-            shards: 3
-            label: 1/3
-          - os: ubuntu-latest
-            shard: 2
-            shards: 3
-            label: 2/3
-          - os: ubuntu-latest
-            shard: 3
-            shards: 3
-            label: 3/3
-          - os: macos-latest
-            shard: 1
-            shards: 3
-            label: 1/3
-          - os: macos-latest
-            shard: 2
-            shards: 3
-            label: 2/3
-          - os: macos-latest
-            shard: 3
-            shards: 3
-            label: 3/3
-
-          # One execution job per Windows archive. Each downloads only its own
-          # artifact and runs the single slice 1/1, so no shard downloads or
-          # extracts the other archives and no tests are skipped by partitioning.
-          - os: windows-latest
-            scope: memnoth-agent
-            label: memnoth-agent
-          - os: windows-latest
-            scope: memnoth-auth
-            label: memnoth-auth
-          - os: windows-latest
-            scope: memnoth-capability
-            label: memnoth-capability
-          - os: windows-latest
-            scope: memnoth-cloud-client
-            label: memnoth-cloud-client
-          - os: windows-latest
-            scope: memnoth-codegraph
-            label: memnoth-codegraph
-          - os: windows-latest
-            scope: memnoth-command
-            label: memnoth-command
-          - os: windows-latest
-            scope: memnoth-command-macros
-            label: memnoth-command-macros
-            # Proc-macro crate: no tests by design. Every other scope must
-            # contain at least one test, so an empty archive now fails.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-context
-            label: memnoth-context
-          - os: windows-latest
-            scope: memnoth-coord
-            label: memnoth-coord
-          - os: windows-latest
-            scope: memnoth-embedding
-            label: memnoth-embedding
-          - os: windows-latest
-            scope: memnoth-embedding-wasm
-            label: memnoth-embedding-wasm
-            # WASM shim: no tests by design; see memnoth-command-macros above.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-engine
-            label: memnoth-engine
-          - os: windows-latest
-            scope: memnoth-ext
-            label: memnoth-ext
-          - os: windows-latest
-            scope: memnoth-fuzz
-            label: memnoth-fuzz
-            # cargo-fuzz targets are binaries built by the fuzz job, not tests.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-harness-api
-            label: memnoth-harness-api
-          - os: windows-latest
-            scope: memnoth-ingest
-            label: memnoth-ingest
-          - os: windows-latest
-            scope: memnoth-lsp
-            label: memnoth-lsp
-          - os: windows-latest
-            scope: memnoth-mcp
-            label: memnoth-mcp
-          - os: windows-latest
-            scope: memnoth-mcp-auth
-            label: memnoth-mcp-auth
-          - os: windows-latest
-            scope: memnoth-mcp-client
-            label: memnoth-mcp-client
-          - os: windows-latest
-            scope: memnoth-protocol-v2
-            label: memnoth-protocol-v2
-          - os: windows-latest
-            scope: memnoth-provider-config
-            label: memnoth-provider-config
-          - os: windows-latest
-            scope: memnoth-provider-registry
-            label: memnoth-provider-registry
-          - os: windows-latest
-            scope: memnoth-sandbox
-            label: memnoth-sandbox
-          - os: windows-latest
-            scope: memnoth-search
-            label: memnoth-search
-            # No #[test] targets in this crate; see the matching archive scope.
-            empty_ok: true
-          - os: windows-latest
-            scope: memnoth-session
-            label: memnoth-session
-          - os: windows-latest
-            scope: memnoth-skills
-            label: memnoth-skills
-          - os: windows-latest
-            scope: memnoth-transport
-            label: memnoth-transport
-          - os: windows-latest
-            scope: memnoth-ui
-            label: memnoth-ui
-          - os: windows-latest
-            scope: memnoth-update
-            label: memnoth-update
-          - os: windows-latest
-            scope: memnoth-worktree
-            label: memnoth-worktree
-          - os: windows-latest
-            scope: cli-lib
-            label: cli-lib
-          - os: windows-latest
-            scope: cli-bins
-            label: cli-bins
-            # `-p memnoth --bins` has no test harness to archive.
-            empty_ok: true
-          - os: windows-latest
-            scope: cli-tests-1
-            label: cli-tests-1
-          - os: windows-latest
-            scope: cli-tests-2
-            label: cli-tests-2
-          - os: windows-latest
-            scope: cli-tests-3
-            label: cli-tests-3
-          - os: windows-latest
-            scope: cli-tests-4
-            label: cli-tests-4
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install nextest
-        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
-        with:
-          tool: nextest@0.9.150
-
-      - name: Download workspace test archive
-        if: matrix.os != 'windows-latest'
-        uses: actions/download-artifact@v4
-        with:
-          name: nextest-${{ matrix.os }}-workspace
-
-      # Exactly one artifact per job: the archive named by this job's scope.
-      # No wildcard, no merge-multiple, and no six-archive fan-out.
-      - name: Download Windows scope archive
-        if: matrix.os == 'windows-latest'
-        uses: actions/download-artifact@v4
-        with:
-          name: nextest-windows-${{ matrix.scope }}
-
-      # cli-tests-4 owns tests/bench_mcp.rs, which spawns the real server.
-      # Its own `-p memnoth --test ...` archive has no memnoth-mcp binary, so
-      # the tests cannot discover one even though this job checks out the
-      # whole repo. The memnoth-mcp scope's archive does contain
-      # target/debug/memnoth-mcp.exe; reuse that built binary rather than
-      # compiling a second copy in every Windows job.
-      - name: Download memnoth-mcp server archive
-        if: matrix.os == 'windows-latest' && matrix.scope == 'cli-tests-4'
-        uses: actions/download-artifact@v4
-        with:
-          name: nextest-windows-memnoth-mcp
-          path: mcp-server-archive
-
-      # nextest extracts archives itself (tar.zst needs no runner tool). Running
-      # it with a filter that matches nothing only extracts; --no-tests=pass
-      # keeps an intentionally empty selection green. --workspace-remap keeps
-      # the archive's original workspace path from having to exist here.
-      - name: Extract memnoth-mcp server for bench_mcp
-        if: matrix.os == 'windows-latest' && matrix.scope == 'cli-tests-4'
-        shell: bash
-        env:
-          MCP_SERVER: ${{ github.workspace }}/mcp-server/target/debug/memnoth-mcp.exe
-        run: |
-          set -o pipefail
-          mkdir -p mcp-server
-          cargo-nextest nextest run \
-            --archive-file mcp-server-archive/nextest-windows-memnoth-mcp.tar.zst \
-            --extract-to ./mcp-server --extract-overwrite \
-            --no-tests=pass --workspace-remap . -E 'none()'
-          test -f "$MCP_SERVER" || { echo "no memnoth-mcp.exe in the server archive" >&2; exit 1; }
-          echo "MEMNOTH_MCP_BIN=$MCP_SERVER" >> "$GITHUB_ENV"
-
-      # Non-Windows shards split the workspace archive; each Windows scope runs
-      # its own archive as slice 1/1 without invoking Cargo or recompiling test
-      # harnesses. Failure detail from either path goes to the step summary.
-      - name: Run archived nextest partition
-        shell: bash
-        run: |
-          set -o pipefail
-          # Integration tests bake in CARGO_BIN_EXE_* paths at build time.
-          # Extract into the workspace root so the archive's target/debug
-          # binaries land at the exact paths Cargo recorded during the archive
-          # build. --extract-overwrite keeps a pre-existing target/ from
-          # blocking extraction; only this job's archive is ever extracted.
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            archive="nextest-windows-${{ matrix.scope }}.tar.zst"
-            # An empty Windows archive used to report green, hiding a dropped
-            # test target. Only the two crates with no tests by design may pass.
-            if [[ "${{ matrix.empty_ok }}" == "true" ]]; then
-              no_tests=pass
-            else
-              no_tests=fail
-            fi
-            partition="slice:1/1"
-          else
-            archive="nextest-workspace.tar.zst"
-            no_tests=fail
-            partition="slice:${{ matrix.shard }}/${{ matrix.shards }}"
-          fi
-          log="test-output-${archive}.log"
-          cargo-nextest nextest run --archive-file "$archive" --extract-to . --extract-overwrite --no-tests="$no_tests" --partition "$partition" 2>&1 | tee "$log"
-          { grep -E "FAILED|panicked at" "$log" | head -40; } >> "$GITHUB_STEP_SUMMARY" || true
-
-  pinned-model-ci:
-    name: pinned model CI (N=3 paired, 95% bootstrap CI)
+  # ======================================================================= #
+  # Domain 3 — native compilation, supply chain and abuse
+  # ======================================================================= #
+  #
+  # The tree-sitter grammars are C/C++ sources compiled by each crate's
+  # build.rs. The test matrix above compiles them with the host C compiler on
+  # Linux x86_64, macOS arm64 and Windows MSVC. The one release target whose C
+  # toolchain differs from every test host is aarch64 Linux, so that is what
+  # this gate owns; the remaining target (x86_64 macOS) is built natively in
+  # release.yml before anything is published. Eight crates, one cross image,
+  # instead of five runners per push.
+  tree-sitter:
+    name: tree-sitter (aarch64-linux cross)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # Check out the ref under test (not a pinned ref): this job measures the
-      # change being proposed. `fetch-depth: 0` keeps history for any future
-      # commit-relative gating.
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          fetch-depth: 0
+          key: tree-sitter-aarch64-linux
+
+      - name: install cross
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: cross
+
+      - name: Check tree-sitter grammars for aarch64-unknown-linux-gnu
+        shell: bash
+        env:
+          TS_USE_CROSS: "1"
+        run: bash scripts/check-tree-sitter-targets.sh aarch64-unknown-linux-gnu
+
+  security:
+    name: security (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+      # cargo-deny needs installing and a policy file; both are here now. One
+      # tool replaces the old `cargo audit` half of this job: its advisories
+      # check reads the same RustSec database. The npm half of this job used
+      # to point at `../web` — a second repository that cannot exist in this
+      # checkout — so it never ran; the web repo audits its own tree.
+      #
+      # The cargo-deny-action met rust-toolchain.toml's 1.98.0 pin inside a
+      # docker image without it, so cargo-deny runs as a host binary here, on
+      # the stable toolchain the step above already put in place.
+      # Pinned: the deny.toml schema turned over between 0.18 (the docker
+      # action's image) and 0.20 (the registry's latest), and an install
+      # that silently follows `latest` would re-break the policy without a
+      # line of ours changing.
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.20.2
 
-      # The evaluation measures a real model behind a real key. Without a key
-      # every task scores zero and the job would be red for a reason that has
-      # nothing to do with the change under test, so the run is gated on the
-      # key's presence: set KILO_API_KEY (or a provider key) as a repository
-      # secret and the same steps run in full. The key check comes first: the
-      # job used to compile the whole workspace and then evaluate nothing.
-      - name: Provider key present?
-        id: providerkeys
-        env:
-          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
-          MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # cargo-deny 0.20 takes common flags before `check`; the check names are
+      # positional after it (`cargo deny --help`). Passing them after `check`
+      # exits 2 before any licence is examined.
+      - name: cargo deny check (licenses — hard gate)
+        shell: bash
         run: |
-          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
-            echo "have=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "have=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No provider key configured: pinned-model evaluation is skipped."
-          fi
+          set -o pipefail
+          cargo deny --all-features --workspace check licenses 2>&1 | tee deny-licenses.log
 
-      # Build once; every repetition reuses the same binary so measured
-      # differences come from the model/effort, not from a rebuild.
-      - name: Build memnoth
-        if: steps.providerkeys.outputs.have == 'true'
-        run: cargo build --locked --bin memnoth
+      # Advisories, bans and sources are report-only until the advisory
+      # baseline is clean (`deny.toml` records the reason). They are printed
+      # in full, but must not change this step's exit status.
+      - name: cargo deny check (advisories/bans/sources — report only)
+        shell: bash
+        run: |
+          # GitHub's bash shell already runs with -e -o pipefail. Turn pipefail
+          # back off here so a finding in a report-only check cannot fail CI.
+          set +o pipefail
+          cargo deny --all-features --workspace check advisories bans sources 2>&1 | tee deny-report.log
+          echo "::notice::cargo-deny advisories/bans/sources are report-only by policy; see deny-report.log"
 
-      # N=3 paired repetitions: every (model, effort) pair runs the same
-      # tasks under the same seeds. The percentile bootstrap yields a 95%
-      # CI on each configuration's mean score; the cost per 1k turns is
-      # gated against the pinned price table in ci/manifest.json, which also
-      # pins commit, dataset and seed.
-      - name: Run pinned model evaluation
-        if: steps.providerkeys.outputs.have == 'true'
-        # Without this the bootstrap re-runs `cargo run` for every task/seed,
-        # so the "build once" step above is wasted and timings measure rebuilds.
-        env:
-          MEMNOTH_BIN: ./target/debug/memnoth
-        run: python ci/eval_bootstrap.py ci/manifest.json
   # Compiling the fuzz targets is the per-push gate: it catches a target that
   # no longer builds against the crates it fuzzes, under nightly with the
   # sanitizer. Running them is a hunt with its own budget, and lives in
@@ -813,6 +349,9 @@ jobs:
       - name: Build fuzz targets
         run: cargo fuzz build
 
+  # ======================================================================= #
+  # Domain 4 — performance
+  # ======================================================================= #
   perf:
     name: release binary budget
     runs-on: ubuntu-latest
@@ -854,73 +393,58 @@ jobs:
       - name: Run the recall benchmark
         run: cargo bench --locked -p memnoth-engine --bench recall -- --quick
 
-  security:
-    name: security suite
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@1.98.0
-
-      - uses: Swatinem/rust-cache@v2
-
-      # cargo-deny needs installing and a policy file; both are here now. One
-      # tool replaces the old `cargo audit` half of this job: its advisories
-      # check reads the same RustSec database. The npm half of this job used
-      # to point at `../web` — a second repository that cannot exist in this
-      # checkout — so it never ran; the web repo audits its own tree.
-      #
-      # The cargo-deny-action met rust-toolchain.toml's 1.98.0 pin inside a
-      # docker image without it (it demands a musl toolchain it never
-      # installed), so cargo-deny runs as a host binary here, on the stable
-      # toolchain the step above already put in place.
-      # Pinned: the deny.toml schema turned over between 0.18 (the docker
-      # action's image) and 0.20 (the registry's latest), and an install
-      # that silently follows `latest` would re-break the policy without a
-      # line of ours changing.
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --locked --version 0.20.2
-
-      - name: cargo deny check (licenses — hard gate)
-        shell: bash
-        run: |
-          set -o pipefail
-          # cargo-deny 0.20 puts common flags before `check`; the check names
-          # are positional after it (`cargo deny --help`).
-          cargo deny --all-features --workspace check licenses 2>&1 | tee deny-licenses.log
-
-      # Advisories, bans and sources are report-only until the advisory
-      # baseline is clean (`deny.toml` records the reason). They are printed
-      # in full, but must not change this step's exit status. The previous
-      # single `| tee` without pipefail swallowed even the license gate.
-      - name: cargo deny check (advisories/bans/sources — report only)
-        shell: bash
-        run: |
-          # GitHub's bash shell already runs with -e -o pipefail. Turn pipefail
-          # back off here so a finding in a report-only check cannot fail CI.
-          set +o pipefail
-          cargo deny --all-features --workspace check advisories bans sources 2>&1 | tee deny-report.log
-          echo "::notice::cargo-deny advisories/bans/sources are report-only by policy; see deny-report.log"
-
+  # ======================================================================= #
+  # Domain 5 — evaluation
+  # ======================================================================= #
+  #
+  # Deterministic lanes run on every push: no model, no provider key, no
+  # network, no 100k-file index probe. They are DERIVED DIAGNOSTICS, not
+  # official benchmark scores. Model-backed MTS/TRS lanes are gated on a
+  # provider key; KG is local and always runs. The old separate `bench-smoke`
+  # job built a second debug binary for the same lanes, so it now shares this
+  # runner and binary.
   bench:
-    name: bench regression gate (MTS-60 / TRS / KG)
+    name: benchmarks (model-free + provider-gated)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
 
+      # Build the CLI once; every lane reuses this single binary.
       - name: Build memnoth
         run: cargo build --locked --bin memnoth
 
-      # MTS and TRS measure a model; without a provider key every task
-      # scores zero and the gate fails for want of a credential, not a
-      # regression. KG is local and always runs. See the pinned-model job
-      # for the same gate.
+      # One wrapper runs all four deterministic lanes with `--json`, captures
+      # each stdout as an artifact, and fails on non-zero exit, malformed JSON,
+      # ok != true, gate != pass, or any failed case/regression. Nothing is
+      # swallowed: a red lane is a red job. `kg-verify` is invoked with no
+      # index-budget-root option, so the 100k-file index probe stays out of
+      # scope.
+      - name: Run model-free bench lanes
+        env:
+          MN_BIN: ./target/debug/memnoth
+          BENCH_SMOKE_OUT: bench-smoke-results
+        run: bash scripts/bench-smoke.sh
+
+      # Upload even when a lane fails so the captured JSON is available for
+      # debugging; the run step above still fails the job.
+      - name: Upload bench-smoke outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke-results
+          path: bench-smoke-results/
+          if-no-files-found: error
+          retention-days: 7
+
+      # MTS and TRS measure a model; without a provider key every task scores
+      # zero and the gate fails for want of a credential, not a regression.
       - name: Provider key present?
         id: providerkeys
         env:
@@ -938,8 +462,7 @@ jobs:
 
       # The bench spawns `memnoth ask` for every task (bench.rs reads
       # MEMNOTH_BIN, defaulting to a PATH lookup): the built binary is not on
-      # PATH in a fresh checkout, so this died with "spawn memnoth ask: No
-      # such file or directory" before any task ran.
+      # PATH in a fresh checkout.
       - name: Run MTS-60 bench
         if: steps.providerkeys.outputs.have == 'true'
         env:
@@ -957,52 +480,61 @@ jobs:
           MEMNOTH_BIN: ./target/debug/memnoth
         run: ./target/debug/memnoth bench run --suite kg --n 3 --fail-below 0.0 --json -o ci/kg-result.json
 
-  # Fast, model-free benchmark smoke gate. These four lanes are DERIVED
-  # DIAGNOSTICS, not official benchmark scores: they run the deterministic
-  # verifiers against committed fixtures with no model, no provider key, no
-  # network and no 100k-file index probe. This job inherits the workflow's
-  # push / PR / workflow_dispatch triggers (it adds no trigger gate), so it runs
-  # on every push and pull request. The provider-keyed lanes (MTS-60, the
-  # model-backed TRS runs, pinned-model CI) remain separately gated in `bench`
-  # and `pinned-model-ci` above. Every lane must exit 0 and report a passing
-  # gate, or this job fails.
-  bench-smoke:
-    name: bench smoke (model-free verifier lanes)
+  # The evaluation measures a real model behind a real key. Without a key
+  # every task scores zero and the job would be red for a reason that has
+  # nothing to do with the change under test, so the run is gated on the key's
+  # presence: set KILO_API_KEY (or a provider key) as a repository secret and
+  # the same steps run in full.
+  pinned-model-ci:
+    name: pinned model CI (N=3 paired, 95% bootstrap CI)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
+      # Check out the ref under test (not a pinned ref): this job measures the
+      # change being proposed. `fetch-depth: 0` keeps history for any future
+      # commit-relative gating.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # rust-toolchain.toml pins the workspace toolchain to 1.98.0; @stable
-      # honours that pin, matching the existing `bench` job above.
       - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          cache-workspace-crates: "true"
 
-      # Build the CLI once; every lane reuses this single binary.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Provider key present?
+        id: providerkeys
+        env:
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No provider key configured: pinned-model evaluation is skipped."
+          fi
+
+      # Build once; every repetition reuses the same binary so measured
+      # differences come from the model/effort, not from a rebuild.
       - name: Build memnoth
+        if: steps.providerkeys.outputs.have == 'true'
         run: cargo build --locked --bin memnoth
 
-      # One wrapper runs all four lanes with `--json`, captures each stdout as
-      # an artifact, and fails on non-zero exit, malformed JSON, ok != true,
-      # gate != pass, or any failed case/regression. Nothing is swallowed: a red
-      # lane is a red job. `kg-verify` is invoked with no index-budget-root
-      # option, so the 100k-file index probe stays out of scope.
-      - name: Run model-free bench lanes
+      # N=3 paired repetitions: every (model, effort) pair runs the same
+      # tasks under the same seeds. The percentile bootstrap yields a 95%
+      # CI on each configuration's mean score; the cost per 1k turns is
+      # gated against the pinned price table in ci/manifest.json, which also
+      # pins commit, dataset and seed.
+      - name: Run pinned model evaluation
+        if: steps.providerkeys.outputs.have == 'true'
+        # Without this the bootstrap re-runs `cargo run` for every task/seed,
+        # so the "build once" step above is wasted and timings measure rebuilds.
         env:
-          MN_BIN: ./target/debug/memnoth
-          BENCH_SMOKE_OUT: bench-smoke-results
-        run: bash scripts/bench-smoke.sh
-
-      # Upload even when a lane fails so the captured JSON is available for
-      # debugging; the run step above still fails the job.
-      - name: Upload bench-smoke outputs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-smoke-results
-          path: bench-smoke-results/
-          if-no-files-found: error
-          retention-days: 7
+          MEMNOTH_BIN: ./target/debug/memnoth
+        run: python ci/eval_bootstrap.py ci/manifest.json
