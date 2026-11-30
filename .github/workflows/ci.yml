@@ -24,10 +24,11 @@ jobs:
   format:
     name: cargo fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt
 
@@ -38,10 +39,11 @@ jobs:
   clippy:
     name: cargo clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: clippy
 
@@ -58,10 +60,11 @@ jobs:
   generated:
     name: generated surfaces
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -77,12 +80,22 @@ jobs:
       - name: Bash completion
         run: cargo run --quiet -- completion show --shell bash --output completions/memnoth.bash --check
       - name: Standalone MCP package surface
-        run: python3 scripts/check_surface.py
+        run: python3 scripts/check_surface.py --binary target/debug/memnoth
+      - name: Long-running surface smoke
+        # The old root workflow ran this; the live CI lost it in the split.
+        run: bash scripts/smoke-surfaces.sh target/debug/memnoth
       - name: npm stable-tag monotonicity
         run: node scripts/npm-dist-tag.mjs --self-test
 
+      # The Windows test split enumerates scopes by hand. This checker proves
+      # no workspace member or tests/*.rs file fell out of the matrix. It used
+      # to exist but was never invoked, so 50+ tests silently stopped running
+      # on Windows. Keep it in CI so a new test file fails fast.
+      - name: CI matrix coverage
+        run: python3 scripts/check-ci-coverage.py --self-test && python3 scripts/check-ci-coverage.py
+
       - name: Release notes consistency
-        run: python3 scripts/check-release-notes.py --root ..
+        run: python3 scripts/check-release-notes.py --root .. --strict
 
       # Also exercise the command crate's direct entry point without paying for
       # another runner and another cache restore.
@@ -103,6 +116,7 @@ jobs:
   tree-sitter-targets:
     name: tree-sitter grammars (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -129,7 +143,7 @@ jobs:
 
       # Non-cross legs need the target's std for `cargo check --target`. The
       # cross leg uses cross's Docker images and does not need a host target.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
         if: ${{ !matrix.cross }}
         with:
           targets: ${{ matrix.target }}
@@ -162,6 +176,7 @@ jobs:
   test-archive:
     name: test archive (${{ matrix.os }}, ${{ matrix.scope }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
@@ -323,32 +338,54 @@ jobs:
             scope: cli-tests-1
             archive_args: >-
               -p memnoth
-              --test ask_verb --test cli --test completion_check
+              --test ask_verb --test belief_events --test bench_kg_verify
+              --test bench_mts --test bench_stats --test cli
+              --test completion_check --test confidence_calibration
               --test config_explain --test demo_verb --test destructive_no_tty
-              --test docs_check
+              --test docs_check --test error_envelope_wire --test evidence_verb
+              --test harness_compat_matrix --test lsp_diag_integration
+              --test mcp_onboarding_lifecycle --test policy_engine
+              --test symbol_conformance --test tui_acceptance_plan
+              --test verify_release_signature
             doctests: false
           - os: windows-latest
             scope: cli-tests-2
             archive_args: >-
               -p memnoth
-              --test docs_man --test exit_code_table --test exit_codes
-              --test help_verb --test install_scripts --test provider
-              --test registry_parity
+              --test bench_baseline_observation --test bench_lme
+              --test bench_official --test bench_trs_verify --test context_verify
+              --test docs_man --test event_sync --test exit_code_table
+              --test exit_codes --test first_run_ux --test help_verb
+              --test incremental_index --test install_scripts
+              --test m1_cold_timing_observation --test motion_policy
+              --test provider --test receipt_beliefs --test registry_parity
+              --test sync_conflicts --test vault_asof_known
             doctests: false
           - os: windows-latest
             scope: cli-tests-3
             archive_args: >-
               -p memnoth
-              --test mcp_add --test release_manifest --test schema_verb
+              --test bench_display --test bench_locomo_artifact --test bench_proof
+              --test cache_purge --test doctor_fix --test evidence_chain_e2e
+              --test graph_compression --test kg_lsp_acceptance --test mcp_add
+              --test mcp_evidence_tools --test outcome_learning
+              --test release_docs_drift --test release_manifest --test schema_verb
               --test security --test serve_auth --test slash_hierarchy
-              --test surfaces --test sync_crypto
+              --test surfaces --test sync_crypto --test sync_epochs
+              --test vault_invariants_cli
             doctests: false
           - os: windows-latest
             scope: cli-tests-4
             archive_args: >-
               -p memnoth
-              --test setup_end_to_end --test tui_pty --test update_local_release
-              --test update_signed_release --test vault_invariants
+              --test bench_handoff_verify --test bench_mcp --test bench_repoqa
+              --test clean_install_acceptance --test error_envelope
+              --test evidence_links --test handoff_reconcile
+              --test kg_precision_truth --test mcp_local_sidecar_observation
+              --test perf_budget_observation --test retrieval_experiments
+              --test setup_end_to_end --test team_local_surface --test tui_pty
+              --test update_local_release --test update_signed_release
+              --test vault_invariants --test vault_schema_v5
               --test version_surfaces --test version_verb
             doctests: false
     steps:
@@ -359,6 +396,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
+          # 39 matrix legs start together. A shared key makes them race to
+          # save the same entry (see release.yml's note on the same rule).
+          key: test-archive-${{ matrix.os }}-${{ matrix.scope }}
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
@@ -395,10 +435,6 @@ jobs:
             exit 1
           }
 
-      - name: Run workspace doctests
-        if: matrix.doctests
-        run: cargo test --workspace --doc --locked
-
       - name: Upload test archive
         if: matrix.os != 'windows-latest'
         uses: actions/upload-artifact@v4
@@ -419,10 +455,22 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      # After upload on purpose: a doctest failure is reported directly by this
+      # step. Running it before upload used to skip the artifact entirely and
+      # turn a doctest failure into a misleading "artifact not found" downstream.
+      - name: Run workspace doctests
+        if: matrix.doctests
+        run: cargo test --workspace --doc --locked
+
   test:
     name: test (${{ matrix.os }}, ${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     needs: test-archive
+    # A single failing archive leg must not skip all 43 execution jobs. Each
+    # leg downloads only its own archive; the legs whose producer failed fail
+    # at download with a clear message, and the rest still report real results.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -476,6 +524,9 @@ jobs:
           - os: windows-latest
             scope: memnoth-command-macros
             label: memnoth-command-macros
+            # Proc-macro crate: no tests by design. Every other scope must
+            # contain at least one test, so an empty archive now fails.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-context
             label: memnoth-context
@@ -488,6 +539,8 @@ jobs:
           - os: windows-latest
             scope: memnoth-embedding-wasm
             label: memnoth-embedding-wasm
+            # WASM shim: no tests by design; see memnoth-command-macros above.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-engine
             label: memnoth-engine
@@ -602,7 +655,13 @@ jobs:
           # blocking extraction; only this job's archive is ever extracted.
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
             archive="nextest-windows-${{ matrix.scope }}.tar.zst"
-            no_tests=pass
+            # An empty Windows archive used to report green, hiding a dropped
+            # test target. Only the two crates with no tests by design may pass.
+            if [[ "${{ matrix.empty_ok }}" == "true" ]]; then
+              no_tests=pass
+            else
+              no_tests=fail
+            fi
             partition="slice:1/1"
           else
             archive="nextest-workspace.tar.zst"
@@ -625,7 +684,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -667,6 +726,10 @@ jobs:
       # pins commit, dataset and seed.
       - name: Run pinned model evaluation
         if: steps.providerkeys.outputs.have == 'true'
+        # Without this the bootstrap re-runs `cargo run` for every task/seed,
+        # so the "build once" step above is wasted and timings measure rebuilds.
+        env:
+          MEMNOTH_BIN: ./target/debug/memnoth
         run: python ci/eval_bootstrap.py ci/manifest.json
   # Compiling the fuzz targets is the per-push gate: it catches a target that
   # no longer builds against the crates it fuzzes, under nightly with the
@@ -706,7 +769,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -729,7 +792,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -747,7 +810,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -768,11 +831,21 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked --version 0.20.2
 
-      - name: cargo deny check
-        run: cargo deny check --all-features --workspace 2>&1 | tee deny-output.log
+      - name: cargo deny check (licenses — hard gate)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo deny check licenses --all-features --workspace 2>&1 | tee deny-licenses.log
 
-      # Everything but licenses is report-only until the advisory baseline
-      # is clean: `deny.toml` records the allow-list and the reason.
+      # Advisories, bans and sources are report-only until the advisory
+      # baseline is clean (`deny.toml` records the reason). They are printed
+      # in full, but must not change this step's exit status. The previous
+      # single `| tee` without pipefail swallowed even the license gate.
+      - name: cargo deny check (advisories/bans/sources — report only)
+        shell: bash
+        run: |
+          cargo deny check advisories bans sources --all-features --workspace 2>&1 | tee deny-report.log
+          echo "::notice::cargo-deny advisories/bans/sources are report-only by policy; see deny-report.log"
 
   bench:
     name: bench regression gate (MTS-60 / TRS / KG)
@@ -781,7 +854,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
 
@@ -846,7 +919,7 @@ jobs:
 
       # rust-toolchain.toml pins the workspace toolchain to 1.98.0; @stable
       # honours that pin, matching the existing `bench` job above.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
         with:

@@ -155,90 +155,63 @@ jobs:
 
   # A tag push does not run the branch CI, so the release gates on the same
   # checks itself. A release that has not passed them is not a release.
-  # The four checks are separate jobs so they run in parallel instead of one
-  # long serial chain. Each job saves to its own rust-cache key suffix: sharing
-  # one key would make parallel jobs race to save the same cache entry.
-  verify-fmt:
-    name: verify fmt
+  #
+  # These used to be four parallel jobs, each recompiling the workspace with a
+  # different cache key because "sharing one key would make parallel jobs race
+  # to save the same cache entry". That workaround cost four full compiles and
+  # let the release gate drift from branch CI. One job, one cache key, all the
+  # checks branch CI runs (including the two the split dropped).
+  verify:
+    name: verify (fmt, clippy, test, generated surfaces)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
         with:
-          toolchain: stable
+          toolchain: 1.98.0
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: verify-fmt
 
-      - run: cargo fmt --all -- --check
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
 
-  verify-generated:
-    name: verify generated
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: cargo test
+        run: cargo test --workspace --locked
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: verify-generated
-
-      - name: verify generated command surfaces
+      - name: Generated command surfaces
         run: |
-          cargo run --quiet -- docs --output contract/command-surface.md --check
-          cargo run --quiet -- docs --man --output contract/memnoth.1 --check
-          cargo run --quiet -- schema --output contract/commands.json --check
-          cargo run --quiet -- completion show --shell bash --output completions/memnoth.bash --check
-          python scripts/check_surface.py
+          cargo run --quiet --locked -- docs --output contract/command-surface.md --check
+          cargo run --quiet --locked -- docs --man --output contract/memnoth.1 --check
+          cargo run --quiet --locked -- schema --output contract/commands.json --check
+          cargo run --quiet --locked -- completion show --shell bash --output completions/memnoth.bash --check
+          python scripts/check_surface.py --binary target/debug/memnoth
+          bash scripts/smoke-surfaces.sh target/debug/memnoth
           node scripts/npm-dist-tag.mjs --self-test
 
-  verify-clippy:
-    name: verify clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: CI matrix coverage
+        run: python scripts/check-ci-coverage.py --self-test && python scripts/check-ci-coverage.py
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Release notes consistency
+        run: python scripts/check-release-notes.py --root .. --strict
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: verify-clippy
+      - name: Command crate docs reference
+        run: cargo run --quiet --locked -p memnoth-command -- docs --check
 
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-  verify-test:
-    name: verify test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: verify-test
-
-      - run: cargo test --workspace --locked
+      - name: Command crate registry schema
+        run: cargo run --quiet --locked -p memnoth-command -- schema --check
 
   build:
     name: build (${{ matrix.target }})
     # signing-preflight is a gate, not just another check: no archive is built
     # (and therefore no release can be published) when a required signing
     # secret is absent.
-    needs: [verify-fmt, verify-generated, verify-clippy, verify-test, signing-preflight]
+    needs: [verify, signing-preflight]
     runs-on: ${{ matrix.os }}
     env:
       # Compiled into every shipped binary by option_env! in memnoth-update, so
@@ -270,10 +243,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
         if: ${{ !matrix.cross }}
         with:
-          toolchain: stable
+          toolchain: 1.98.0
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -522,12 +495,23 @@ jobs:
     name: artifact smoke
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Name the five build artifacts explicitly. Downloading everything used
+      # to pick up the previous `memnoth-dist-<tag>` bundle on a re-run, so the
+      # "exactly five directories" assertion and dist.sh's recursive find saw
+      # stale archives beside the real ones.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
+          pattern: |
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
 
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1.
       # Disable setup-node's package-manager cache in this publishing job so
@@ -589,6 +573,7 @@ jobs:
     name: dist bundle
     needs: [build, artifact-test]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       tag: ${{ steps.layout.outputs.tag }}
       # npm-publish needs the channel to choose a non-regressing npm dist-tag.
@@ -624,6 +609,12 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
+          pattern: |
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
 
       # dist.sh treats MEMNOTH_MINISIGN_SECRET_KEY as a PATH to a key file
       # (`minisign -S -s "$MEMNOTH_MINISIGN_SECRET_KEY"`). The GitHub secret holds
@@ -898,6 +889,7 @@ jobs:
   npm-publish:
     name: npm publish
     needs: dist
+    timeout-minutes: 35
     concurrency:
       group: memnoth-npm-publish
       cancel-in-progress: false
@@ -953,9 +945,14 @@ jobs:
             echo 'mode=token' >> "$GITHUB_OUTPUT"
           elif [ "$NPM_TRUSTED_PUBLISHING" = 'true' ]; then
             echo 'mode=oidc' >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = 'push' ]; then
+            # A tag push is a real release: a tarball that never reaches npm is
+            # an incomplete release, not a successful job with a skip notice.
+            echo '::error::npm publishing is not configured on a tag push; refusing to complete an incomplete release' >&2
+            exit 1
           else
             echo 'mode=skip' >> "$GITHUB_OUTPUT"
-            echo 'npm publishing is not configured; the verified tarball will ship as a GitHub release asset.'
+            echo '::warning::npm publishing is not configured; this workflow_dispatch release will ship without an npm package.'
           fi
 
       # A release is resumable: if this exact version already reached npm (for
@@ -1088,6 +1085,7 @@ jobs:
     name: provenance
     needs: [dist, npm-publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -1132,6 +1130,7 @@ jobs:
     name: install surface check
     needs: [dist, npm-publish]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -1180,4 +1179,29 @@ jobs:
             echo "The web \`/download\` page check (\`--web-root\`) is not run here:"
             echo "that page lives in the web repository. Run the script with"
             echo "\`--web-root\` from a checkout that has both repositories."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only hand-off signal a human should use. `dist` creates a draft early
+  # so assets can be reviewed, but provenance and the install-surface check
+  # finish later; publishing the draft as soon as `dist` is green used to make
+  # a public release whose attestations did not exist yet. Because `needs:`
+  # defaults to success-only, this job cannot report ready if any gate failed.
+  release-ready:
+    name: release ready to publish
+    needs: [verify, signing-preflight, build, artifact-test, dist, npm-publish, provenance, install-surface]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: publish hand-off
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Release verified — publish the draft"
+            echo
+            echo "All gates passed: fmt, clippy, tests, generated surfaces,"
+            echo "signing preflight, five target builds, artifact smoke, dist,"
+            echo "npm publish, provenance and install-surface check."
+            echo
+            echo "Publish the draft created by \`dist\` **only after this job is green**."
           } >> "$GITHUB_STEP_SUMMARY"

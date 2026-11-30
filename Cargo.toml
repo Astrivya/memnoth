@@ -148,6 +148,10 @@ members = [
     "crates/memnoth-provider-config",
     "crates/memnoth-skills",
     "crates/memnoth-provider-registry",
+    # Explicit even though it is auto-enrolled as a path dependency: the CI
+    # coverage checker uses this list as the authoritative member set, and an
+    # implicit member would otherwise read as a scope that selects a stranger.
+    "crates/memnoth-session",
     "fuzz",
 ]
 # The server is part of the product, not an optional extra: a plain `cargo build`
