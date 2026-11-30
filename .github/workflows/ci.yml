@@ -79,8 +79,11 @@ jobs:
         run: cargo run --quiet -- schema --output contract/commands.json --check
       - name: Bash completion
         run: cargo run --quiet -- completion show --shell bash --output completions/memnoth.bash --check
+      # check_surface.py verifies the npm README's per-profile tool counts
+      # against crates/memnoth-mcp/server.json. It takes no --binary: the
+      # counts belong to the standalone server package, not to the CLI binary.
       - name: Standalone MCP package surface
-        run: python3 scripts/check_surface.py --binary target/debug/memnoth
+        run: python3 scripts/check_surface.py
       - name: Long-running surface smoke
         # The old root workflow ran this; the live CI lost it in the split.
         run: bash scripts/smoke-surfaces.sh target/debug/memnoth
@@ -253,6 +256,8 @@ jobs:
             scope: memnoth-fuzz
             archive_args: "-p memnoth-fuzz"
             doctests: false
+            # No tests by design; the test job uses empty_ok for this scope.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-harness-api
             archive_args: "-p memnoth-harness-api"
@@ -297,6 +302,8 @@ jobs:
             scope: memnoth-search
             archive_args: "-p memnoth-search"
             doctests: false
+            # No tests by design; the test job uses empty_ok for this scope.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-session
             archive_args: "-p memnoth-session"
@@ -334,6 +341,8 @@ jobs:
             scope: cli-bins
             archive_args: "-p memnoth --bins"
             doctests: false
+            # Binaries only, no tests; the test job uses empty_ok for this scope.
+            empty_ok: true
           - os: windows-latest
             scope: cli-tests-1
             archive_args: >-
@@ -550,6 +559,8 @@ jobs:
           - os: windows-latest
             scope: memnoth-fuzz
             label: memnoth-fuzz
+            # cargo-fuzz targets are binaries built by the fuzz job, not tests.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-harness-api
             label: memnoth-harness-api
@@ -583,6 +594,8 @@ jobs:
           - os: windows-latest
             scope: memnoth-search
             label: memnoth-search
+            # No #[test] targets in this crate; see the matching archive scope.
+            empty_ok: true
           - os: windows-latest
             scope: memnoth-session
             label: memnoth-session
@@ -607,6 +620,8 @@ jobs:
           - os: windows-latest
             scope: cli-bins
             label: cli-bins
+            # `-p memnoth --bins` has no test harness to archive.
+            empty_ok: true
           - os: windows-latest
             scope: cli-tests-1
             label: cli-tests-1
@@ -640,6 +655,38 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: nextest-windows-${{ matrix.scope }}
+
+      # cli-tests-4 owns tests/bench_mcp.rs, which spawns the real server.
+      # Its own `-p memnoth --test ...` archive has no memnoth-mcp binary, so
+      # the tests cannot discover one even though this job checks out the
+      # whole repo. The memnoth-mcp scope's archive does contain
+      # target/debug/memnoth-mcp.exe; reuse that built binary rather than
+      # compiling a second copy in every Windows job.
+      - name: Download memnoth-mcp server archive
+        if: matrix.os == 'windows-latest' && matrix.scope == 'cli-tests-4'
+        uses: actions/download-artifact@v4
+        with:
+          name: nextest-windows-memnoth-mcp
+          path: mcp-server-archive
+
+      # nextest extracts archives itself (tar.zst needs no runner tool). Running
+      # it with a filter that matches nothing only extracts; --no-tests=pass
+      # keeps an intentionally empty selection green. --workspace-remap keeps
+      # the archive's original workspace path from having to exist here.
+      - name: Extract memnoth-mcp server for bench_mcp
+        if: matrix.os == 'windows-latest' && matrix.scope == 'cli-tests-4'
+        shell: bash
+        env:
+          MCP_SERVER: ${{ github.workspace }}/mcp-server/target/debug/memnoth-mcp.exe
+        run: |
+          set -o pipefail
+          mkdir -p mcp-server
+          cargo-nextest nextest run \
+            --archive-file mcp-server-archive/nextest-windows-memnoth-mcp.tar.zst \
+            --extract-to ./mcp-server --extract-overwrite \
+            --no-tests=pass --workspace-remap . -E 'none()'
+          test -f "$MCP_SERVER" || { echo "no memnoth-mcp.exe in the server archive" >&2; exit 1; }
+          echo "MEMNOTH_MCP_BIN=$MCP_SERVER" >> "$GITHUB_ENV"
 
       # Non-Windows shards split the workspace archive; each Windows scope runs
       # its own archive as slice 1/1 without invoking Cargo or recompiling test
@@ -835,7 +882,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo deny check licenses --all-features --workspace 2>&1 | tee deny-licenses.log
+          # cargo-deny 0.20 puts common flags before `check`; the check names
+          # are positional after it (`cargo deny --help`).
+          cargo deny --all-features --workspace check licenses 2>&1 | tee deny-licenses.log
 
       # Advisories, bans and sources are report-only until the advisory
       # baseline is clean (`deny.toml` records the reason). They are printed
@@ -844,7 +893,7 @@ jobs:
       - name: cargo deny check (advisories/bans/sources — report only)
         shell: bash
         run: |
-          cargo deny check advisories bans sources --all-features --workspace 2>&1 | tee deny-report.log
+          cargo deny --all-features --workspace check advisories bans sources 2>&1 | tee deny-report.log
           echo "::notice::cargo-deny advisories/bans/sources are report-only by policy; see deny-report.log"
 
   bench:

@@ -41,6 +41,9 @@ allow = [
   "OpenSSL",
   "CC0-1.0",
   "Unlicense",
+  # libfuzzer-sys, used only by the fuzz crate: (MIT OR Apache-2.0) AND NCSA.
+  # NCSA is the University of Illinois BSD-style license, FSF/OSI approved.
+  "NCSA",
   # bzip2 (via zip 9's bzip2 feature): a permissive BSD-style license,
   # in the same class as Zlib; only a redistribution disclaimer.
   "bzip2-1.0.6",

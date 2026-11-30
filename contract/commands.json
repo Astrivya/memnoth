@@ -4553,7 +4553,7 @@
         "long_description": null,
         "name": "whoami",
         "overlay": "none",
-        "palette": null,
+        "palette": "whoami",
         "params": [],
         "profile": null
       },

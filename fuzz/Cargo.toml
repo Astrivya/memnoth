@@ -3,6 +3,9 @@ name = "memnoth-fuzz"
 version = "0.1.2"
 edition = "2024"
 publish = false
+# The workspace is Apache-2.0; inheriting the license keeps this member from
+# failing the cargo-deny licenses gate as an unlicensed crate.
+license.workspace = true
 description = "cargo-fuzz targets for memnoth hardening (Phase 8 / W12-04)"
 
 # cargo-fuzz refuses a manifest without this marker when the fuzz crate is
