@@ -19,10 +19,12 @@ use std::sync::mpsc::{self, Receiver};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Alignment, Constraint, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+
+use crate::tui::theme::tokens;
 
 /// What the worker thread answers: the team list, and whether more pages exist.
 type TeamsReply = Result<(Vec<Team>, bool), String>;
@@ -67,8 +69,6 @@ pub struct TeamsOverlay {
     filter: String,
     /// Index into the *filtered* list, never into the loaded one.
     selected: usize,
-    /// First drawn line on screen, in a two-line-per-team coordinate system.
-    scroll: usize,
     detail: Option<DetailLoaded>,
     detail_rx: Option<Receiver<TeamDetailReply>>,
     detail_scroll: u16,
@@ -84,7 +84,6 @@ impl TeamsOverlay {
             demo: false,
             filter: String::new(),
             selected: 0,
-            scroll: 0,
             detail: None,
             detail_rx: None,
             detail_scroll: 0,
@@ -104,7 +103,6 @@ impl TeamsOverlay {
         self.rx = Some(rx);
         self.loaded = Loaded::Loading;
         self.selected = 0;
-        self.scroll = 0;
         std::thread::spawn(move || {
             let answer = match crate::cloud::signed_in_client(&ctx) {
                 Ok(client) => client
@@ -195,49 +193,6 @@ impl TeamsOverlay {
     ///
     /// The selection is a glyph as well as a colour: a screen reader, and a
     /// terminal with colour turned off, still say which row Enter will take.
-    fn row_lines(team: &Team, selected: bool) -> Vec<Line<'static>> {
-        let mut markers = Vec::new();
-        if team.is_member {
-            markers.push("yours");
-        }
-        if team.can_manage {
-            markers.push("can manage");
-        }
-        let suffix = if markers.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", markers.join(" · "))
-        };
-
-        let name_style = if selected {
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Green)
-        };
-        let glyph = if selected { "› " } else { "  " };
-
-        vec![
-            Line::from(vec![
-                Span::styled(
-                    glyph,
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{}{suffix}", team.name), name_style),
-            ]),
-            Line::from(Span::styled(
-                format!(
-                    "    id {} · {} member(s) · {} project(s)",
-                    team.id, team.member_count, team.project_count
-                ),
-                Style::default().fg(Color::DarkGray),
-            )),
-        ]
-    }
-
     /// A line explaining a screen that has no rows, and therefore needs words.
     ///
     /// `None` when there is a list to draw.
@@ -335,7 +290,6 @@ impl Overlay for TeamsOverlay {
         self.visible = true;
         self.filter.clear();
         self.selected = 0;
-        self.scroll = 0;
         self.detail = None;
         self.detail_rx = None;
         self.detail_scroll = 0;
@@ -461,14 +415,12 @@ impl Overlay for TeamsOverlay {
             KeyCode::Backspace => {
                 if self.filter.pop().is_some() {
                     self.selected = 0;
-                    self.scroll = 0;
                 }
                 OverlayAction::None
             }
             KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                 self.filter.push(ch);
                 self.selected = 0;
-                self.scroll = 0;
                 OverlayAction::None
             }
             _ => OverlayAction::None,
@@ -479,6 +431,7 @@ impl Overlay for TeamsOverlay {
         if !self.visible || area.width < 24 || area.height < 8 {
             return;
         }
+        let t = tokens();
         // Use the full content area: browsing teams is a page in the TUI, not a
         // small dialog that hides the list and leaves an unusable prompt behind.
         let popup = area;
@@ -488,11 +441,11 @@ impl Overlay for TeamsOverlay {
             .title(" teams — pick one ")
             .title_style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(tokens().accent)
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::NONE)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(tokens().muted));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         if inner.height < 4 || inner.width < 8 {
@@ -539,7 +492,7 @@ impl Overlay for TeamsOverlay {
                 Span::styled(
                     " > ",
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(tokens().accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -549,14 +502,14 @@ impl Overlay for TeamsOverlay {
                         self.filter.clone()
                     },
                     if self.filter.is_empty() {
-                        Style::default().fg(Color::DarkGray)
+                        Style::default().fg(tokens().muted)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(tokens().text)
                     },
                 ),
                 Span::styled(
                     format!("{count}{demo}"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(tokens().muted),
                 ),
             ])),
             filter_area,
@@ -573,35 +526,79 @@ impl Overlay for TeamsOverlay {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!(" no team matches \"{}\"", self.filter),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(tokens().warning),
                 ))),
                 body_area,
             );
         } else {
-            // Two drawn lines per team, so the window is moved in rows and the
-            // scroll is kept in lines: one number would drift every other row.
-            let pages = (body_area.height as usize).max(2);
-            let first = self.selected * 2;
-            if first < self.scroll {
-                self.scroll = first;
-            } else if first + 1 >= self.scroll + pages {
-                self.scroll = (first + 2).saturating_sub(pages);
-            }
+            let header = Row::new(vec![
+                Cell::from("team"),
+                Cell::from("access"),
+                Cell::from(format!("{:>7}", "members")),
+                Cell::from(format!("{:>8}", "projects")),
+                Cell::from("id"),
+            ])
+            .style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
 
-            let mut lines: Vec<Line<'static>> = Vec::new();
-            for (index, team) in self.matches().iter().enumerate() {
-                lines.extend(Self::row_lines(team, index == self.selected));
-            }
-            frame.render_widget(
-                Paragraph::new(lines).scroll((self.scroll as u16, 0)),
-                body_area,
-            );
+            let rows: Vec<Row> = self
+                .matches()
+                .iter()
+                .enumerate()
+                .map(|(index, team)| {
+                    let selected = index == self.selected;
+                    let mut markers = Vec::new();
+                    if team.is_member {
+                        markers.push("yours");
+                    }
+                    if team.can_manage {
+                        markers.push("can manage");
+                    }
+                    let access = if markers.is_empty() {
+                        "—".to_string()
+                    } else {
+                        markers.join(" · ")
+                    };
+                    let style = if selected {
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.text)
+                    };
+                    Row::new(vec![
+                        Cell::from(team.name.clone()),
+                        Cell::from(access).style(Style::default().fg(t.muted)),
+                        Cell::from(format!("{:>7}", team.member_count)),
+                        Cell::from(format!("{:>8}", team.project_count)),
+                        Cell::from(team.id.clone()).style(Style::default().fg(t.muted)),
+                    ])
+                    .style(style)
+                })
+                .collect();
+
+            let mut state = TableState::default();
+            state.select(if rows.is_empty() {
+                None
+            } else {
+                Some(self.selected)
+            });
+            let table = Table::new(
+                rows,
+                [
+                    Constraint::Min(14),
+                    Constraint::Length(18),
+                    Constraint::Length(7),
+                    Constraint::Length(8),
+                    Constraint::Min(12),
+                ],
+            )
+            .header(header)
+            .column_spacing(2);
+            frame.render_stateful_widget(table, body_area, &mut state);
         }
 
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "↑/↓ scroll  ·  PgUp/PgDn page  ·  Ctrl+O org  ·  Esc back",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             ))),
             hint_area,
         );
@@ -647,16 +644,17 @@ mod tests {
         overlay
     }
 
-    fn drawn(overlay: &TeamsOverlay) -> String {
-        overlay
-            .matches()
-            .iter()
-            .enumerate()
-            .flat_map(|(index, team)| TeamsOverlay::row_lines(team, index == overlay.selected))
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.to_string())
+    fn drawn(overlay: &mut TeamsOverlay) -> String {
+        let backend = TestBackend::new(120, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .expect("draw teams");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             })
             .collect::<Vec<_>>()
@@ -693,17 +691,19 @@ mod tests {
         let mut mine = team("platform", "4f2a9c10-0000-4000-8000-000000000003", 3, 2);
         mine.is_member = true;
         mine.can_manage = true;
-        let overlay = ready(vec![
+        let mut overlay = ready(vec![
             mine,
             team("design", "4f2a9c10-0000-4000-8000-000000000004", 1, 0),
         ]);
 
-        let text = drawn(&overlay);
-        assert!(text.contains("platform · yours · can manage"), "{text}");
+        let text = drawn(&mut overlay);
+        assert!(text.contains("yours · can manage"), "{text}");
         assert!(
-            text.contains("id 4f2a9c10-0000-4000-8000-000000000003 · 3 member(s) · 2 project(s)"),
+            text.contains("4f2a9c10-0000-4000-8000-000000000003"),
             "the id is what the next command takes: {text}"
         );
+        assert!(text.contains("members"), "{text}");
+        assert!(text.contains("projects"), "{text}");
 
         // The team the caller is not in must not borrow the markers.
         let design = text.find("design").expect("design row");

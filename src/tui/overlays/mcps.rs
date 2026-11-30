@@ -1,93 +1,283 @@
-//! `/mcps` — where Memnoth's server is wired in, what is detected on this
-//! machine, and a browse-only catalog. Memnoth does not install arbitrary
-//! third-party MCP servers; the labels below say exactly what it can do.
-
-use std::collections::BTreeSet;
+//! `/mcps` — the MCP catalog, Memnoth's host registrations, and the hosts
+//! detected on this machine.
+//!
+//! Three rules hold the screen to what it can actually do:
+//!
+//! * **Catalog entries are browse-only.** Memnoth does not install a
+//!   third-party server. The row says so, and `Enter` copies a setup command or
+//!   the vendor's documentation URL; it never runs one.
+//! * **Wired rows are read from the host's config.** The state comes from
+//!   `mcp::list`, not from a toggle this process cannot honour. A host-owned
+//!   server cannot be started or stopped from here.
+//! * **No metadata is invented.** Every entry carries the source it was
+//!   verified against; the detail says the entry has not been scanned. A setup
+//!   that is not known is shown as unknown rather than guessed.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
 use crate::context::AppContext;
 use crate::mcp::clients::ClientKind;
-use crate::tui::app::App;
+use crate::tui::app::{App, ScreenReaderMode};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Stdio,
+    Http,
+}
+
+impl Transport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    None,
+    OAuth,
+    ApiKey,
+    /// Either OAuth or an API key is accepted.
+    Both,
+}
+
+impl Access {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "no key",
+            Self::OAuth => "OAuth",
+            Self::ApiKey => "API key",
+            Self::Both => "OAuth/key",
+        }
+    }
+
+    /// The same fact spelled out for the detail block, where the table's
+    /// abbreviation would be ambiguous.
+    fn detail_label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OAuth => "OAuth",
+            Self::ApiKey => "API key",
+            Self::Both => "OAuth or API key",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CatalogEntry {
     name: &'static str,
     category: &'static str,
     summary: &'static str,
+    transport: Transport,
+    auth: Access,
+    /// The vendor page the metadata below was read from.
+    docs: &'static str,
+    /// A copy-only setup command or endpoint, when one is verified.
+    setup: Option<&'static str>,
+    /// The caveat that would otherwise be a false promise.
+    note: &'static str,
 }
 
-// Every field here is a claim about a real service. No ranking field exists in
-// the data, so none is shown — "in catalog" is the honest status.
+// Metadata verified 2026-11-26 against the vendor documentation named in each
+// entry. Endpoints and installer names change; re-check the source before
+// editing a row, and do not add a setup command without one.
 const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         name: "Context7",
         category: "docs",
         summary: "Current, version-pinned library docs and examples.",
+        transport: Transport::Http,
+        auth: Access::Both,
+        docs: "https://context7.com/docs/installation",
+        setup: Some("npx ctx7@latest setup"),
+        note: "Detects installed agents, then signs in with OAuth. Hosted endpoint: https://mcp.context7.com/mcp.",
     },
     CatalogEntry {
         name: "GitHub",
         category: "code",
         summary: "Repositories, issues, pull requests and Actions.",
+        transport: Transport::Http,
+        auth: Access::Both,
+        docs: "https://github.com/github/github-mcp-server",
+        setup: Some("https://api.githubcopilot.com/mcp/"),
+        note: "Hosted endpoint; auth is PAT or OAuth depending on the host. Add /readonly to a toolset URL to restrict it.",
     },
     CatalogEntry {
         name: "Playwright",
         category: "browser",
         summary: "Browser control through accessibility snapshots.",
+        transport: Transport::Stdio,
+        auth: Access::None,
+        docs: "https://playwright.dev/docs/getting-started-mcp",
+        setup: Some("npx @playwright/mcp@latest"),
+        note: "Local stdio; the browser is downloaded on first use. The client starts the process.",
     },
     CatalogEntry {
         name: "Chrome DevTools",
         category: "browser",
         summary: "Inspect, debug and profile a live Chrome session.",
+        transport: Transport::Stdio,
+        auth: Access::None,
+        docs: "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+        setup: Some("npx -y chrome-devtools-mcp@latest"),
+        note: "Local stdio; needs Node LTS and Chrome stable. The browser starts when a tool needs it.",
     },
     CatalogEntry {
         name: "Serena",
         category: "code",
         summary: "Symbol-level semantic code retrieval and edits.",
+        transport: Transport::Stdio,
+        auth: Access::None,
+        docs: "https://oraios.github.io/serena/02-usage/020_running.html",
+        setup: Some("uvx --from git+https://github.com/oraios/serena serena start-mcp-server"),
+        note: "Local stdio; requires uv. The client starts the process and activates the project.",
     },
     CatalogEntry {
         name: "Linear",
         category: "work",
         summary: "Issues, projects and cycles.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://linear.app/docs/mcp",
+        setup: Some("https://mcp.linear.app/mcp"),
+        note: "OAuth 2.1; /mcp/readonly restricts the grant to reads. Legacy /sse is deprecated.",
     },
     CatalogEntry {
         name: "Notion",
         category: "work",
         summary: "Pages, databases and workspace search.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://developers.notion.com/docs/mcp",
+        setup: Some("https://mcp.notion.com/mcp"),
+        note: "Hosted OAuth endpoint; the legacy SSE endpoint retires 2027-02-23.",
     },
     CatalogEntry {
         name: "Figma",
         category: "design",
         summary: "Design files, variables and components.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://developers.figma.com/docs/figma-mcp-server/",
+        setup: Some("https://mcp.figma.com/mcp"),
+        note: "Hosted OAuth; the desktop server runs at 127.0.0.1:3845/mcp and needs a Dev or Full seat.",
     },
     CatalogEntry {
         name: "Sentry",
         category: "observability",
         summary: "Errors, traces and root-cause triage.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://docs.sentry.io/ai/agent-setup/get-started/",
+        setup: Some("https://mcp.sentry.dev/mcp/{organization}/{project}"),
+        note: "OAuth; scope the endpoint to one org and project so discovery tools stay out.",
     },
     CatalogEntry {
         name: "Grafana",
         category: "observability",
         summary: "Dashboards, metrics, logs and alerts.",
+        transport: Transport::Stdio,
+        auth: Access::ApiKey,
+        docs: "https://grafana.com/docs/grafana/latest/ai-tools/mcp/",
+        setup: Some("uvx mcp-grafana"),
+        note: "Local stdio; needs GRAFANA_URL and GRAFANA_SERVICE_ACCOUNT_TOKEN in the client env.",
     },
     CatalogEntry {
         name: "Supabase",
         category: "data",
         summary: "Postgres, auth, storage and migrations.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://supabase.com/docs/guides/getting-started/mcp",
+        setup: Some("https://mcp.supabase.com/mcp"),
+        note: "OAuth/DCR; scope with ?project_ref= and ?read_only=true. CI can use a scoped PAT instead.",
     },
     CatalogEntry {
         name: "Exa",
         category: "search",
         summary: "Neural web search and crawling tuned for agents.",
+        transport: Transport::Http,
+        auth: Access::Both,
+        docs: "https://exa.ai/docs/get-started/exa-mcp",
+        setup: Some("https://mcp.exa.ai/mcp"),
+        note: "Keyless at a free rate limit; OAuth or x-api-key for higher limits and Exa Agent.",
+    },
+    CatalogEntry {
+        name: "Firecrawl",
+        category: "search",
+        summary: "Search, scrape and parse pages for an agent.",
+        transport: Transport::Http,
+        auth: Access::Both,
+        docs: "https://docs.firecrawl.dev/mcp-server",
+        setup: Some("https://mcp.firecrawl.dev/v2/mcp"),
+        note: "Keyless endpoint has daily limits; /v2/mcp-oauth is the OAuth variant.",
+    },
+    CatalogEntry {
+        name: "Vercel",
+        category: "deploy",
+        summary: "Projects, deployments and logs.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://vercel.com/docs/agent-resources/vercel-mcp",
+        setup: Some("npx -y add-mcp https://mcp.vercel.com -g"),
+        note: "The installer detects supported clients. Connecting grants the agent your Vercel account access.",
+    },
+    CatalogEntry {
+        name: "Neon",
+        category: "data",
+        summary: "Postgres projects, queries and branches.",
+        transport: Transport::Http,
+        auth: Access::Both,
+        docs: "https://neon.com/docs/ai/neon-mcp-server",
+        setup: Some("npx neon@latest mcp"),
+        note: "Prompts for config location and auth. The vendor recommends dev/test use, not production.",
+    },
+    CatalogEntry {
+        name: "Stripe",
+        category: "payments",
+        summary: "Customers, payments and Stripe documentation.",
+        transport: Transport::Http,
+        auth: Access::OAuth,
+        docs: "https://docs.stripe.com/mcp",
+        setup: Some("stripe agent setup"),
+        note: "Needs the Stripe CLI. OAuth sessions are revocable and full-access keys are being retired for MCP.",
     },
 ];
+
+/// Search words for one catalog entry.
+///
+/// Per-entry, not one shared alias list: a word every row matches is not a
+/// filter. The list stays small and task-shaped on purpose.
+fn catalog_keywords(name: &str) -> &'static [&'static str] {
+    match name {
+        "Context7" => &["docs", "documentation", "library", "version"],
+        "GitHub" => &["repo", "repository", "issues", "pull", "actions"],
+        "Playwright" => &["browser", "testing", "automation", "accessibility"],
+        "Chrome DevTools" => &["browser", "debug", "profile", "devtools"],
+        "Serena" => &["code", "symbol", "semantic", "edit"],
+        "Linear" => &["issues", "project", "cycle", "work"],
+        "Notion" => &["pages", "database", "workspace", "docs"],
+        "Figma" => &["design", "component", "variable"],
+        "Sentry" => &["errors", "traces", "monitoring", "triage"],
+        "Grafana" => &["dashboards", "metrics", "logs", "alerts"],
+        "Supabase" => &["postgres", "database", "auth", "storage"],
+        "Exa" => &["search", "web", "crawl"],
+        "Firecrawl" => &["search", "scrape", "crawl", "web"],
+        "Vercel" => &["deploy", "hosting", "logs", "projects"],
+        "Neon" => &["postgres", "database", "branch", "serverless"],
+        "Stripe" => &["payments", "billing", "customers", "checkout"],
+        _ => &[],
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -114,6 +304,33 @@ impl Tab {
     }
 }
 
+/// The selected row, split into the pieces the screen renders. Both the
+/// styled block and the plain `detail()` text are built from this, so a test
+/// and a reader see the same facts.
+struct DetailView {
+    title: String,
+    subtitle: String,
+    summary: String,
+    fields: Vec<(&'static str, String)>,
+    note: String,
+}
+
+/// One supported host, as read from its config.
+#[derive(Debug, Clone)]
+struct HostRow {
+    client: String,
+    registered: bool,
+    ok: bool,
+    detail: String,
+    path: String,
+    /// `stdio` or `http` for a registered entry; `—` when the config does not
+    /// say. Derived from the same detail `mcp list` prints.
+    transport: &'static str,
+    /// `project` when the config sits under the workspace root, `user`
+    /// otherwise. This is the precedence question users hit first.
+    scope: &'static str,
+}
+
 #[derive(Debug, Default)]
 pub struct McpsOverlay {
     visible: bool,
@@ -122,10 +339,11 @@ pub struct McpsOverlay {
     query: String,
     searching: bool,
     ctx: Option<AppContext>,
-    /// (host name, registered, detail) from `mcp::list`.
-    hosts: Vec<(String, bool, String)>,
-    /// Hosts turned off for this session only — never written to host configs.
-    off: BTreeSet<String>,
+    /// One row per supported host, read from `mcp::list`.
+    hosts: Vec<HostRow>,
+    /// Hosts detected on this machine. `None` means detection was unavailable
+    /// (no home directory), not "none installed".
+    detected: Option<Vec<String>>,
     note: Option<String>,
     show_help: bool,
 }
@@ -135,127 +353,483 @@ impl McpsOverlay {
         Self::default()
     }
 
-    fn rows(&self) -> Vec<String> {
+    fn rows_for(&self, tab: Tab) -> Vec<String> {
         let q = self.query.trim().to_ascii_lowercase();
         let hit = |fields: &[&str]| {
             q.is_empty() || fields.iter().any(|f| f.to_ascii_lowercase().contains(&q))
         };
-        match self.tab {
+        match tab {
             Tab::Catalog => CATALOG
                 .iter()
                 .filter(|e| {
-                    hit(&[
-                        e.name,
-                        e.category,
-                        e.summary,
-                        "mcp server tool extension plugin",
-                    ])
+                    hit(&[e.name, e.category, e.summary])
+                        || catalog_keywords(e.name)
+                            .iter()
+                            .any(|keyword| keyword.contains(&q))
                 })
                 .map(|e| e.name.to_string())
                 .collect(),
-            Tab::Wired => self
-                .hosts
-                .iter()
-                .filter(|(name, registered, detail)| {
-                    *registered && hit(&[name, "wired linked registered", detail])
-                })
-                .map(|(name, _, _)| name.clone())
-                .collect(),
+            Tab::Wired => {
+                let mut rows: Vec<String> = self
+                    .hosts
+                    .iter()
+                    .filter(|row| {
+                        // An unreadable config is not "not wired in": it is a
+                        // state the reader could not confirm, and dropping it
+                        // would make the empty state claim a clean machine.
+                        (row.registered || Self::unreadable(row))
+                            && hit(&[
+                                row.client.as_str(),
+                                row.detail.as_str(),
+                                "wired",
+                                "linked",
+                                "registered",
+                            ])
+                    })
+                    .map(|row| row.client.clone())
+                    .collect();
+                // Linked first, then the configs this build could not
+                // confirm. The registry order is stable within each group, so
+                // the list does not reshuffle between reloads.
+                rows.sort_by_key(|client| match self.host_state(client) {
+                    "linked" => 0,
+                    "unreadable" => 1,
+                    _ => 2,
+                });
+                rows
+            }
             Tab::Hosts => ClientKind::ALL
                 .iter()
-                .filter(|k| hit(&[k.name(), "host application", "connect local mcp server"]))
-                .map(|k| k.name().to_string())
+                .filter(|kind| {
+                    let name = kind.name();
+                    if let Some(detected) = &self.detected
+                        && !detected.iter().any(|candidate| candidate == name)
+                    {
+                        return false;
+                    }
+                    hit(&[name])
+                })
+                .map(|kind| kind.name().to_string())
                 .collect(),
         }
     }
 
-    fn reload(&mut self) {
-        let Some(ctx) = &self.ctx else {
-            self.hosts.clear();
-            return;
-        };
-        self.hosts = match crate::mcp::list(ctx) {
-            Ok(report) => report
-                .clients
-                .into_iter()
-                .map(|row| (row.client, row.registered, row.detail))
-                .collect(),
-            Err(error) => {
-                self.note = Some(format!("could not read host configs: {error:#}"));
-                Vec::new()
-            }
-        };
-        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+    fn rows(&self) -> Vec<String> {
+        self.rows_for(self.tab)
     }
 
-    fn detail(&self) -> String {
-        let Some(name) = self.rows().get(self.selected).cloned() else {
-            return match self.tab {
-                Tab::Catalog => "No catalog entries match. Try a name or a task word.".into(),
-                Tab::Wired => "No hosts are wired in yet. Connect host to link one.".into(),
-                Tab::Hosts => "No host applications match.".into(),
-            };
+    /// Re-read host configs and detection. Returns whether the read succeeded;
+    /// the error note is set here so every caller reports the same sentence.
+    fn reload(&mut self) -> bool {
+        let Some(ctx) = &self.ctx else {
+            self.hosts.clear();
+            self.detected = None;
+            return false;
         };
+        self.note = None;
+        match crate::mcp::list(ctx) {
+            Ok(report) => {
+                self.hosts = report
+                    .clients
+                    .into_iter()
+                    .map(|row| {
+                        let transport = if row.detail.contains("local stdio") {
+                            "stdio"
+                        } else if row.registered {
+                            "http"
+                        } else {
+                            "—"
+                        };
+                        let scope = if !row.path.is_empty()
+                            && std::path::Path::new(&row.path).starts_with(&ctx.root)
+                        {
+                            "project"
+                        } else {
+                            "user"
+                        };
+                        HostRow {
+                            client: row.client,
+                            registered: row.registered,
+                            ok: row.ok,
+                            detail: row.detail,
+                            path: row.path,
+                            transport,
+                            scope,
+                        }
+                    })
+                    .collect();
+            }
+            Err(error) => {
+                self.note = Some(format!("could not read host configs: {error:#}"));
+                self.hosts.clear();
+            }
+        }
+        self.detected = crate::mcp::clients::home_dir().map(|home| {
+            crate::mcp::clients::detect(&home)
+                .into_iter()
+                .map(|kind| kind.name().to_string())
+                .collect()
+        });
+        self.selected = self.selected.min(self.rows().len().saturating_sub(1));
+        self.note.is_none()
+    }
+
+    fn host_row(&self, client: &str) -> Option<&HostRow> {
+        self.hosts.iter().find(|row| row.client == client)
+    }
+
+    /// A config this build could not confirm. `ok` is false for a parse
+    /// failure; a read error is reported in `detail` and leaves `ok` true, so
+    /// both forms must count.
+    fn unreadable(row: &HostRow) -> bool {
+        !row.ok || row.detail.starts_with("unreadable")
+    }
+
+    /// The state as a word, so a screen reader and a test can assert it
+    /// without relying on a glyph.
+    fn host_state(&self, client: &str) -> &'static str {
+        match self.host_row(client) {
+            Some(row) if Self::unreadable(row) => "unreadable",
+            Some(row) if row.registered => "linked",
+            Some(_) => "not linked",
+            None => "unknown",
+        }
+    }
+
+    fn host_glyph(&self, client: &str) -> &'static str {
+        match self.host_row(client) {
+            Some(row) if !row.ok => "!",
+            Some(row) if row.registered => "●",
+            Some(_) => "○",
+            None => "·",
+        }
+    }
+
+    fn host_path(&self, client: &str) -> Option<&str> {
+        self.host_row(client).map(|row| row.path.as_str())
+    }
+
+    fn host_transport(&self, client: &str) -> &'static str {
+        self.host_row(client)
+            .map(|row| row.transport)
+            .unwrap_or("—")
+    }
+
+    fn host_scope(&self, client: &str) -> &'static str {
+        self.host_row(client).map(|row| row.scope).unwrap_or("user")
+    }
+
+    /// The sentence an empty Hosts tab earns. "None detected" and "could not
+    /// detect" are different facts and must not share a line.
+    fn hosts_empty_line(&self) -> &'static str {
+        if !self.query.trim().is_empty() {
+            return "No host applications match.";
+        }
+        match &self.detected {
+            Some(detected) if detected.is_empty() => {
+                "No host applications detected on this machine."
+            }
+            None => "Host detection is unavailable on this machine.",
+            Some(_) => "No host applications detected on this machine.",
+        }
+    }
+
+    fn detail_view(&self) -> Option<DetailView> {
+        let name = self.rows().get(self.selected)?.clone();
         match self.tab {
             Tab::Catalog => CATALOG
                 .iter()
-                .find(|e| e.name == name)
-                .map(|e| {
-                    format!(
-                        "{name} · {}\n{}\nCatalog entry — browse only. Third-party MCP servers are not installed by Memnoth.",
-                        e.category, e.summary
-                    )
-                })
-                .unwrap_or_default(),
+                .find(|entry| entry.name == name)
+                .map(|entry| DetailView {
+                    title: entry.name.to_string(),
+                    subtitle: format!("{} · {}", entry.category, entry.transport.label()),
+                    summary: entry.summary.to_string(),
+                    fields: vec![
+                        ("Transport", entry.transport.label().to_string()),
+                        ("Auth", entry.auth.detail_label().to_string()),
+                        (
+                            "Setup",
+                            entry
+                                .setup
+                                .unwrap_or("no verified setup in this build")
+                                .to_string(),
+                        ),
+                        ("Docs", entry.docs.to_string()),
+                    ],
+                    note: entry.note.to_string(),
+                }),
             Tab::Wired => {
-                let enabled = !self.off.contains(&name);
-                let detail = self
-                    .hosts
-                    .iter()
-                    .find(|row| row.0 == name)
-                    .map(|row| row.2.as_str())
-                    .unwrap_or("");
-                format!(
-                    "Memnoth server · {name}\n{}\nState: {} (this session only)\nHost config is unchanged by this toggle.",
-                    detail,
-                    if enabled { "on" } else { "off" }
-                )
+                let row = self.host_row(&name)?;
+                Some(DetailView {
+                    title: name.clone(),
+                    subtitle: format!("{} · {}", row.transport, row.scope),
+                    summary: row.detail.clone(),
+                    fields: vec![
+                        ("Transport", row.transport.to_string()),
+                        ("Scope", row.scope.to_string()),
+                        ("State", self.host_state(&name).to_string()),
+                        (
+                            "Config",
+                            if row.path.is_empty() {
+                                "—".to_string()
+                            } else {
+                                row.path.clone()
+                            },
+                        ),
+                    ],
+                    note: "Memnoth's server in the host's config; this screen cannot start or stop it."
+                        .to_string(),
+                })
             }
-            Tab::Hosts => format!(
-                "Wire Memnoth into {name}.\nLocal-only command — no account, no key, nothing uploaded.\nRun in a terminal:  memnoth mcp add --local --clients {name}"
-            ),
+            Tab::Hosts => {
+                let state = self.host_state(&name);
+                let summary = match state {
+                    "linked" => "Memnoth's server is registered in this host's config.",
+                    "unreadable" => "The host config exists but could not be read.",
+                    "not linked" => "No Memnoth entry in this host's config yet.",
+                    _ => "No host config was found on this machine.",
+                };
+                let scope = self.host_scope(&name);
+                let mut fields = vec![("Scope", scope.to_string()), ("State", state.to_string())];
+                if let Some(path) = self.host_path(&name).filter(|path| !path.is_empty()) {
+                    fields.push(("Config", path.to_string()));
+                }
+                fields.push(("Command", format!("mn mcp add --local --clients {name}")));
+                Some(DetailView {
+                    title: name,
+                    subtitle: format!("host app · {scope}"),
+                    summary: summary.to_string(),
+                    fields,
+                    note: "Local-only command — no account, no key, nothing uploaded.".to_string(),
+                })
+            }
         }
     }
 
-    /// `Space` is a three-state, session-only control where Memnoth owns the
-    /// operation. It never edits a host config and never claims to install a
-    /// third-party server.
-    fn toggle(&mut self, app: &mut App) {
+    /// Plain text for the selected row, used by the tests that assert the
+    /// facts without reading a styled buffer.
+    #[cfg(test)]
+    fn detail(&self) -> String {
+        let Some(view) = self.detail_view() else {
+            return match self.tab {
+                Tab::Catalog => "No catalog entries match. Try a name or a task word.".into(),
+                Tab::Wired => "No hosts are wired in yet. Connect host to link one.".into(),
+                Tab::Hosts => self.hosts_empty_line().into(),
+            };
+        };
+        let mut out = format!("{} · {}\n{}", view.title, view.subtitle, view.summary);
+        for (label, value) in &view.fields {
+            out.push_str(&format!("\n{label}: {value}"));
+        }
+        if !view.note.is_empty() {
+            out.push('\n');
+            out.push_str(&view.note);
+        }
         match self.tab {
-            Tab::Wired => {
-                let Some(name) = self.rows().get(self.selected).cloned() else {
-                    return;
-                };
-                if self.off.remove(&name) {
-                    self.note = Some(format!(
-                        "{name}: Memnoth server on for this session. Host config untouched."
-                    ));
-                } else {
-                    self.off.insert(name.clone());
-                    self.note = Some(format!(
-                        "{name}: Memnoth server off for this session. Host config untouched."
-                    ));
-                }
-                let _ = app;
-            }
+            Tab::Catalog => out.push_str("\nbrowse only · not scanned by this build."),
+            Tab::Wired => out.push_str("\nEnter copies the config path."),
+            Tab::Hosts => {}
+        }
+        out
+    }
+
+    /// The four cells of one visible row, with the state word or its glyph
+    /// chosen for the current screen-reader mode.
+    fn table_cells(&self, name: &str, plain: bool) -> Vec<String> {
+        match self.tab {
             Tab::Catalog => {
-                self.note =
-                    Some("Catalog entries are browse-only — Memnoth cannot enable them.".into());
+                let entry = CATALOG.iter().find(|entry| entry.name == name);
+                vec![
+                    name.to_string(),
+                    entry.map(|entry| entry.category).unwrap_or("—").to_string(),
+                    entry
+                        .map(|entry| entry.transport.label())
+                        .unwrap_or("—")
+                        .to_string(),
+                    entry
+                        .map(|entry| entry.auth.label())
+                        .unwrap_or("—")
+                        .to_string(),
+                ]
             }
-            Tab::Hosts => {
-                self.note =
-                    Some("Press Enter to copy the local-only command that wires a host.".into());
+            Tab::Wired => vec![
+                name.to_string(),
+                self.host_transport(name).to_string(),
+                self.host_scope(name).to_string(),
+                self.state_cell(name, plain),
+            ],
+            Tab::Hosts => vec![
+                name.to_string(),
+                self.host_scope(name).to_string(),
+                self.state_cell(name, plain),
+                self.host_path(name)
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or("—")
+                    .to_string(),
+            ],
+        }
+    }
+
+    fn state_cell(&self, name: &str, plain: bool) -> String {
+        let state = self.host_state(name);
+        if plain {
+            state.to_string()
+        } else {
+            format!("{} {state}", self.host_glyph(name))
+        }
+    }
+
+    /// The selected row as styled lines: name and kind, one sentence, then a
+    /// label column and its values. Long values truncate; `u`/`p`/`enter`
+    /// still copy the whole thing.
+    fn detail_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let t = tokens();
+        if self.show_help {
+            return self
+                .help_text()
+                .into_iter()
+                .flat_map(|(key, action)| wrap_text(&format!("{key:<10}  {action}"), width))
+                .map(|line| Line::from(Span::styled(line, Style::default().fg(t.text))))
+                .collect();
+        }
+        if let Some(note) = &self.note {
+            return note
+                .lines()
+                .flat_map(|line| wrap_text(line, width))
+                .map(|line| Line::from(Span::styled(line, Style::default().fg(t.warning))))
+                .collect();
+        }
+        let Some(view) = self.detail_view() else {
+            let message = match self.tab {
+                Tab::Catalog => "No catalog entries match. Try a name or a task word.",
+                Tab::Wired => "No hosts are wired in yet. Connect host to link one.",
+                Tab::Hosts => self.hosts_empty_line(),
+            };
+            return vec![Line::from(Span::styled(
+                message,
+                Style::default().fg(t.muted),
+            ))];
+        };
+        let mut lines = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled(
+                view.title,
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   {}", view.subtitle),
+                Style::default().fg(t.muted),
+            ),
+        ]));
+        for line in wrap_text(&view.summary, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(t.text))));
+        }
+        let label_width = view
+            .fields
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(8);
+        for (label, value) in &view.fields {
+            let value_width = width.saturating_sub(label_width + 2);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{label:<label_width$}"),
+                    Style::default().fg(t.muted),
+                ),
+                Span::raw("  "),
+                Span::styled(truncate(value, value_width), Style::default().fg(t.text)),
+            ]));
+        }
+        for line in wrap_text(&view.note, width) {
+            lines.push(Line::from(Span::styled(line, Style::default().fg(t.muted))));
+        }
+        let footer = match self.tab {
+            Tab::Catalog => "browse only · not scanned by this build",
+            Tab::Wired => "enter copies the config path",
+            Tab::Hosts => "enter copies the command",
+        };
+        lines.push(Line::from(Span::styled(
+            footer,
+            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+        )));
+        lines
+    }
+
+    /// The text `Enter` copies, with the sentence that says what happened.
+    fn copy_target(&self) -> Option<(String, String)> {
+        let name = self.rows().get(self.selected)?.clone();
+        match self.tab {
+            Tab::Catalog => {
+                let entry = CATALOG.iter().find(|e| e.name == name)?;
+                match entry.setup {
+                    Some(setup) => Some((
+                        setup.to_string(),
+                        format!(
+                            "Setup copied for {name} — run it yourself; Memnoth does not install third-party servers."
+                        ),
+                    )),
+                    None => Some((
+                        entry.docs.to_string(),
+                        format!("Docs URL copied for {name}."),
+                    )),
+                }
             }
+            Tab::Wired => self
+                .host_path(&name)
+                .filter(|path| !path.is_empty())
+                .map(|path| {
+                    (
+                        path.to_string(),
+                        "Config path copied — open it in your host to change the entry".to_string(),
+                    )
+                }),
+            Tab::Hosts => Some((
+                format!("mn mcp add --local --clients {name}"),
+                format!("Command copied — run it in a terminal to finish linking {name}"),
+            )),
+        }
+    }
+
+    /// `u`: the vendor page for the selected catalog entry.
+    fn docs_target(&self) -> Option<String> {
+        let name = self.rows().get(self.selected)?.clone();
+        CATALOG
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.docs.to_string())
+    }
+
+    /// `p`: the config file the selected host row was read from.
+    fn path_target(&self) -> Option<String> {
+        let name = self.rows().get(self.selected)?.clone();
+        self.host_path(&name)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+    }
+
+    /// `Space` explains what the selected section can do. It never edits a
+    /// host config and never claims to start or stop a server the host owns.
+    fn space(&mut self) {
+        self.note = Some(match self.tab {
+            Tab::Catalog => {
+                "Catalog entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into()
+            }
+            Tab::Wired => {
+                "This screen cannot start or stop a host-owned server. Enter copies its config path.".into()
+            }
+            Tab::Hosts => "Press Enter to copy the local-only command that wires a host.".into(),
+        });
+    }
+
+    fn copy(&mut self, app: &mut App) {
+        let Some((text, message)) = self.copy_target() else {
+            return;
+        };
+        match crate::auth::copy_to_clipboard(&text) {
+            Ok(()) => app.notify(message, std::time::Duration::from_secs(4)),
+            Err(error) => self.note = Some(format!("{text}\nClipboard unavailable: {error}")),
         }
     }
 }
@@ -294,7 +868,7 @@ impl Overlay for McpsOverlay {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('?') if !ctrl => {
+            KeyCode::Char('?') if !ctrl && !self.searching => {
                 self.show_help = !self.show_help;
                 OverlayAction::None
             }
@@ -310,20 +884,20 @@ impl Overlay for McpsOverlay {
                 }
                 OverlayAction::None
             }
-            KeyCode::Tab | KeyCode::Right => {
+            KeyCode::Tab | KeyCode::Right if !self.searching => {
                 self.tab = self.tab.next(1);
                 self.selected = 0;
                 self.note = None;
                 OverlayAction::None
             }
-            KeyCode::BackTab | KeyCode::Left => {
+            KeyCode::BackTab | KeyCode::Left if !self.searching => {
                 self.tab = self.tab.next(-1);
                 self.selected = 0;
                 self.note = None;
                 OverlayAction::None
             }
             KeyCode::Char(' ') if !ctrl && !self.searching => {
-                self.toggle(app);
+                self.space();
                 OverlayAction::None
             }
             KeyCode::Char('/') if !ctrl && !self.searching => {
@@ -346,20 +920,39 @@ impl Overlay for McpsOverlay {
                 self.searching = false;
                 OverlayAction::None
             }
-            KeyCode::Enter if self.tab == Tab::Hosts => {
-                if let Some(host) = self.rows().get(self.selected).cloned() {
-                    let command = format!("mn mcp add --local --clients {host}");
-                    match crate::auth::copy_to_clipboard(&command) {
+            KeyCode::Enter => {
+                self.copy(app);
+                OverlayAction::None
+            }
+            KeyCode::Char('u') if !ctrl && !self.searching => {
+                if let Some(url) = self.docs_target() {
+                    match crate::auth::copy_to_clipboard(&url) {
                         Ok(()) => app.notify(
-                            format!(
-                                "Command copied — run it in a terminal to finish linking {host}"
-                            ),
+                            format!("Documentation URL copied: {url}"),
                             std::time::Duration::from_secs(4),
                         ),
                         Err(error) => {
-                            self.note = Some(format!("{command}\nClipboard unavailable: {error}"))
+                            self.note = Some(format!("{url}\nClipboard unavailable: {error}"))
                         }
                     }
+                } else {
+                    self.note = Some("The selected row has no documentation URL.".into());
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('p') if !ctrl && !self.searching => {
+                if let Some(path) = self.path_target() {
+                    match crate::auth::copy_to_clipboard(&path) {
+                        Ok(()) => app.notify(
+                            format!("Config path copied: {path}"),
+                            std::time::Duration::from_secs(4),
+                        ),
+                        Err(error) => {
+                            self.note = Some(format!("{path}\nClipboard unavailable: {error}"))
+                        }
+                    }
+                } else {
+                    self.note = Some("The selected row has no config path.".into());
                 }
                 OverlayAction::None
             }
@@ -382,22 +975,38 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Char('r') if !ctrl && !self.searching => {
-                self.note = None;
-                self.reload();
-                self.note = Some("Re-read host configs on this machine.".into());
+                if self.reload() {
+                    self.note = Some("Re-read host configs on this machine.".into());
+                }
                 OverlayAction::None
             }
             _ => OverlayAction::None,
         }
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
-        if !self.visible || area.width < 48 || area.height < 14 {
+    fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
+        if !self.visible {
+            return;
+        }
+        if area.width < 60 || area.height < 20 {
+            let message = vec![
+                Line::from("Terminal too small for /mcps."),
+                Line::from("Resize to at least 60×20; esc closes."),
+            ];
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(message)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true })
+                    .style(Style::default().fg(tokens().muted)),
+                area,
+            );
             return;
         }
         let t = tokens();
+        let plain = !matches!(app.screen_reader, ScreenReaderMode::Off);
         let width = (area.width * 88 / 100).clamp(48, area.width);
-        let height = (area.height * 84 / 100).clamp(14, area.height);
+        let height = (area.height * 84 / 100).clamp(20, area.height);
         let popup = Rect::new(
             area.x + area.width.saturating_sub(width) / 2,
             area.y + area.height.saturating_sub(height) / 2,
@@ -410,7 +1019,14 @@ impl Overlay for McpsOverlay {
                 .style(Style::default().bg(t.surface))
                 .borders(ratatui::widgets::Borders::ALL)
                 .border_type(ratatui::widgets::BorderType::Rounded)
-                .border_style(Style::default().fg(t.border)),
+                .border_style(Style::default().fg(t.border))
+                .title(Line::from(vec![
+                    Span::styled(
+                        " MCP ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("servers & hosts ", Style::default().fg(t.muted)),
+                ])),
             popup,
         );
         let inner = Rect::new(
@@ -419,132 +1035,248 @@ impl Overlay for McpsOverlay {
             popup.width.saturating_sub(4),
             popup.height.saturating_sub(2),
         );
-        if inner.height < 8 {
+        if inner.height < 12 {
             return;
         }
         let chunks = Layout::vertical([
             Constraint::Length(1), // tabs
-            Constraint::Length(1), // filter
-            Constraint::Min(3),    // list
-            Constraint::Length(4), // detail
+            Constraint::Length(1), // context, filter or position
+            Constraint::Length(1), // column headings
+            Constraint::Min(4),    // rows
+            Constraint::Length(1), // rule
+            Constraint::Length(9), // selected entry
             Constraint::Length(1), // footer
         ])
         .split(inner);
 
-        let tabs = Tab::ALL
-            .into_iter()
-            .flat_map(|tab| {
-                let active = tab == self.tab;
-                let style = if active {
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(t.muted)
-                };
-                [
-                    Span::styled(format!(" {} ", tab.label()), style),
-                    Span::raw("  "),
-                ]
-            })
-            .collect::<Vec<_>>();
+        // The active tab is bold, underlined, and carries its count. In plain
+        // mode it also gets an ASCII marker, because colour is not a signal a
+        // screen reader can use.
+        let mut tabs = Vec::new();
+        for (index, tab) in Tab::ALL.into_iter().enumerate() {
+            let active = tab == self.tab;
+            let style = if active {
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            let count_style = if active {
+                Style::default().fg(t.accent)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            if index > 0 {
+                tabs.push(Span::raw("   "));
+            }
+            if active && plain {
+                tabs.push(Span::styled("> ", count_style));
+            }
+            tabs.push(Span::styled(tab.label(), style));
+            tabs.push(Span::styled(
+                format!(" {}", self.rows_for(tab).len()),
+                count_style,
+            ));
+        }
         frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
 
-        let filter = if self.searching {
-            format!(" / {}▏", self.query)
-        } else if self.query.is_empty() {
-            " /  filter by name or task".to_string()
+        // One line answers "what am I looking at?" — the section's boundary,
+        // the live filter, or the query — with the row position on the right.
+        let [context_area, count_area] =
+            Layout::horizontal([Constraint::Min(24), Constraint::Length(9)]).areas(chunks[1]);
+        let filtering = self.searching || !self.query.is_empty();
+        let context = if self.searching {
+            format!("/ {}▏", self.query)
+        } else if !self.query.is_empty() {
+            format!("/  {}", self.query)
         } else {
-            format!(" /  {}", self.query)
+            match self.tab {
+                Tab::Catalog => "browse-only · entries are not scanned".to_string(),
+                Tab::Wired => "read from host configs · r re-reads".to_string(),
+                Tab::Hosts => "hosts detected on this machine".to_string(),
+            }
         };
         frame.render_widget(
-            Paragraph::new(filter).style(Style::default().fg(t.muted)),
-            chunks[1],
+            Paragraph::new(context).style(Style::default().fg(if filtering {
+                t.text
+            } else {
+                t.muted
+            })),
+            context_area,
+        );
+        let rows = self.rows();
+        let position = if rows.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.selected + 1, rows.len())
+        };
+        frame.render_widget(
+            Paragraph::new(position)
+                .style(Style::default().fg(t.muted))
+                .alignment(Alignment::Right),
+            count_area,
         );
 
-        let rows = self.rows();
+        // Column headings and widths. The first column sizes to the longest
+        // visible name; the rest keep a fixed width so the eye can scan a
+        // single column instead of re-reading a sentence per row.
+        let headers: &[&str] = match self.tab {
+            Tab::Catalog => &["Name", "Kind", "Transport", "Auth"],
+            Tab::Wired => &["Host", "Transport", "Scope", "State"],
+            Tab::Hosts => &["Host", "Scope", "State", "Config"],
+        };
+        let longest_name = rows
+            .iter()
+            .map(|name| name.chars().count())
+            .chain(std::iter::once(headers[0].chars().count()))
+            .max()
+            .unwrap_or(8);
+        // Leave a one-column gutter on the right for the scrollbar, whether
+        // or not it is drawn, so filtering a list never changes the column
+        // widths under the reader.
+        let list_area = Rect::new(
+            chunks[3].x,
+            chunks[3].y,
+            chunks[3].width.saturating_sub(1),
+            chunks[3].height,
+        );
+        let scroll_area = Rect::new(
+            chunks[3].x + chunks[3].width.saturating_sub(1),
+            chunks[3].y,
+            1,
+            chunks[3].height,
+        );
+        let fixed = match self.tab {
+            Tab::Catalog => 13 + 9 + 12 + 6,
+            Tab::Wired => 9 + 8 + 12 + 6,
+            Tab::Hosts => 8 + 12 + 6,
+        };
+        let name_width = longest_name
+            .clamp(8, 18)
+            .min((list_area.width as usize).saturating_sub(fixed).max(8));
+        let widths = match self.tab {
+            Tab::Catalog => vec![name_width, 13, 9, 12],
+            Tab::Wired => vec![name_width, 9, 8, 12],
+            Tab::Hosts => {
+                let used = name_width + 2 + 8 + 2 + 12 + 2;
+                vec![
+                    name_width,
+                    8,
+                    12,
+                    (list_area.width as usize).saturating_sub(used).max(6),
+                ]
+            }
+        };
+        let mut headings = vec![Span::raw("  ")];
+        for (column, header) in headers.iter().enumerate() {
+            if column > 0 {
+                headings.push(Span::raw("  "));
+            }
+            headings.push(Span::styled(
+                fit(header, widths[column]),
+                Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(headings)), chunks[2]);
+
         let mut lines = Vec::new();
         for (index, name) in rows.iter().enumerate() {
             let selected = index == self.selected;
-            let (meta, state) = match self.tab {
-                Tab::Catalog => {
-                    let e = CATALOG.iter().find(|e| e.name == name).unwrap();
-                    (e.category.to_string(), "catalog · browse only".to_string())
-                }
-                Tab::Wired => {
-                    let on = !self.off.contains(name);
-                    (
-                        "local server".to_string(),
-                        if on {
-                            "● on · space off"
-                        } else {
-                            "○ off · space on"
-                        }
-                        .to_string(),
-                    )
-                }
-                Tab::Hosts => ("host app".to_string(), "○ not linked".to_string()),
-            };
-            let base = if selected {
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
+            let mut spans = vec![Span::styled(
+                if selected {
+                    if plain { "> " } else { "▸ " }
+                } else {
+                    "  "
+                },
                 Style::default()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if selected { "› " } else { "  " },
-                    base.add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(name.clone(), base.add_modifier(Modifier::BOLD)),
-                Span::styled(format!("  ·  {meta}  ·  {state}"), base.fg(t.muted)),
-            ]));
+                    .fg(if selected { t.accent } else { t.muted })
+                    .add_modifier(Modifier::BOLD),
+            )];
+            for (column, cell) in self.table_cells(name, plain).iter().enumerate() {
+                if column > 0 {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    fit(cell, widths[column]),
+                    if column == 0 {
+                        if selected {
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(t.text)
+                        }
+                    } else {
+                        Style::default().fg(t.muted)
+                    },
+                ));
+            }
+            lines.push(Line::from(spans));
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
-                match self.tab {
-                    Tab::Catalog => "No catalog entries match.",
-                    Tab::Wired => "No hosts are wired in yet.",
-                    Tab::Hosts => "No host applications match.",
-                },
+                format!(
+                    "  {}",
+                    match self.tab {
+                        Tab::Catalog => "No catalog entries match.",
+                        Tab::Wired => "No hosts are wired in yet.",
+                        Tab::Hosts => self.hosts_empty_line(),
+                    }
+                ),
                 Style::default().fg(t.muted),
             )));
         }
-        frame.render_widget(
-            Paragraph::new(lines).scroll((
-                self.selected.saturating_sub(chunks[2].height as usize / 2) as u16,
-                0,
-            )),
-            chunks[2],
-        );
-
-        let detail = if self.show_help {
-            "space on/off (this session)  ·  enter copy command  ·  / filter  ·  r re-read  ·  ? hide  ·  esc back".to_string()
+        let view_height = list_area.height as usize;
+        let offset = if rows.len() <= view_height {
+            0
         } else {
-            self.note.clone().unwrap_or_else(|| self.detail())
+            self.selected
+                .saturating_sub(view_height.saturating_sub(1))
+                .min(rows.len() - view_height)
         };
+        frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), list_area);
+        if view_height > 0 && rows.len() > view_height {
+            let mut state = ScrollbarState::new(rows.len())
+                .position(offset)
+                .viewport_content_length(view_height);
+            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(Some("▲"))
+                .end_symbol(Some("▼"))
+                .track_symbol(Some("│"))
+                .thumb_symbol("█")
+                .thumb_style(Style::default().fg(t.accent))
+                .track_style(Style::default().fg(t.border))
+                .begin_style(Style::default().fg(t.muted))
+                .end_style(Style::default().fg(t.muted));
+            frame.render_stateful_widget(scrollbar, scroll_area, &mut state);
+        }
+
         frame.render_widget(
-            Paragraph::new(detail)
-                .style(Style::default().fg(if self.note.is_some() {
-                    t.warning
-                } else {
-                    t.muted
-                }))
-                .wrap(Wrap { trim: true }),
-            chunks[3],
+            Paragraph::new(Line::from(Span::styled(
+                "─".repeat(inner.width as usize),
+                Style::default().fg(t.border),
+            ))),
+            chunks[4],
+        );
+        frame.render_widget(
+            Paragraph::new(self.detail_lines(inner.width as usize)),
+            chunks[5],
         );
 
-        let footer = match self.tab {
-            Tab::Catalog => {
-                "↑↓ choose · space (browse only) · tab section · / filter · ? help · esc back"
-            }
-            Tab::Wired => "↑↓ choose · space on/off · tab section · / filter · ? help · esc back",
-            Tab::Hosts => {
-                "↑↓ choose · enter copy command · tab section · / filter · ? help · esc back"
-            }
+        let footer = if plain {
+            "up/down move   enter copy   / filter   ? all keys"
+        } else {
+            "↑↓ move   enter copy   / filter   ? all keys"
+        };
+        let footer = if inner.width >= 62 && !plain {
+            "↑↓ move   enter copy   / filter   ? all keys   esc close"
+        } else {
+            footer
         };
         frame.render_widget(
             Paragraph::new(footer)
                 .style(Style::default().fg(t.muted))
                 .alignment(Alignment::Center),
-            chunks[4],
+            chunks[6],
         );
     }
 
@@ -552,9 +1284,11 @@ impl Overlay for McpsOverlay {
         vec![
             ("↑/↓", "choose entry"),
             ("tab/←→", "switch section"),
-            ("space", "on/off (this session)"),
-            ("/", "filter by name or task"),
-            ("enter", "copy local-only command"),
+            ("space", "explain what this screen can do"),
+            ("/", "filter by name, task or source"),
+            ("enter", "copy setup, config path or command"),
+            ("u", "copy the vendor documentation URL"),
+            ("p", "copy the host config path"),
             ("r", "re-read host configs"),
             ("?", "toggle this help"),
             ("esc", "back"),
@@ -562,12 +1296,101 @@ impl Overlay for McpsOverlay {
     }
 }
 
+/// Truncate to `width` characters, marking the cut with an ellipsis.
+fn truncate(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+/// A table cell: truncated if needed, then padded so the next column starts
+/// where the heading says it does.
+fn fit(text: &str, width: usize) -> String {
+    let cell = truncate(text, width);
+    let used = cell.chars().count();
+    format!("{cell}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+/// Word wrap with a hard split for a token longer than the line. Manual, so
+/// the detail block can put its own labels beside the first line.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if line.is_empty() {
+            push_word(&mut lines, &mut line, word, width);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut line));
+            push_word(&mut lines, &mut line, word, width);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn push_word(lines: &mut Vec<String>, line: &mut String, word: &str, width: usize) {
+    let mut chars: Vec<char> = word.chars().collect();
+    while chars.len() > width {
+        lines.push(chars.drain(..width).collect());
+    }
+    *line = chars.into_iter().collect();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn host(client: &str, registered: bool, ok: bool) -> HostRow {
+        HostRow {
+            client: client.into(),
+            registered,
+            ok,
+            detail: if registered {
+                "registered (local stdio)".into()
+            } else {
+                "no `memnoth` entry".into()
+            },
+            path: format!("/home/u/{client}.json"),
+            transport: if registered { "stdio" } else { "—" },
+            scope: "user",
+        }
+    }
+
+    fn frame_text(overlay: &mut McpsOverlay, app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
-    fn tab_labels_are_truthful_about_what_memncoth_can_do() {
+    fn tab_labels_are_truthful_about_what_memnoth_can_do() {
         // No "Installed"/"Recommended"/"Add custom" — each mispredicts its
         // destination. Catalog is browse-only, Wired is the real state.
         assert_eq!(Tab::Catalog.label(), "Catalog");
@@ -577,42 +1400,159 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_carry_no_ranking_or_install_claim() {
+    fn every_catalog_entry_is_sourced_and_has_a_transport() {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in CATALOG {
+            assert!(names.insert(entry.name), "duplicate {}", entry.name);
+            assert!(
+                entry.docs.starts_with("https://"),
+                "{} has no source URL",
+                entry.name
+            );
+            if let Some(setup) = entry.setup {
+                assert!(
+                    !setup.trim().is_empty(),
+                    "{} has an empty setup",
+                    entry.name
+                );
+            }
+            assert!(
+                !entry.note.trim().is_empty(),
+                "{} has no caveat",
+                entry.name
+            );
+        }
+        assert!(CATALOG.len() >= 12, "the catalog lost entries");
+    }
+
+    #[test]
+    fn catalog_detail_names_its_source_and_says_it_is_unscanned() {
         let overlay = McpsOverlay {
             tab: Tab::Catalog,
             ..Default::default()
         };
-        let rows = overlay.rows();
-        assert_eq!(rows.len(), CATALOG.len());
-        assert!(rows.iter().any(|r| r == "Context7"));
         let detail = overlay.detail();
-        assert!(
-            detail.contains("browse only"),
-            "must not promise installation: {detail}"
-        );
+        assert!(detail.contains("Docs: https://"), "{detail}");
+        assert!(detail.contains("not scanned"), "{detail}");
+        assert!(detail.contains("browse"), "{detail}");
     }
 
     #[test]
-    fn space_toggle_is_session_only_and_never_edits_host_config() {
+    fn wired_rows_report_registration_without_a_placebo_toggle() {
         let mut overlay = McpsOverlay {
             tab: Tab::Wired,
-            hosts: vec![("claude".into(), true, "config at ~/.claude.json".into())],
+            hosts: vec![host("claude", true, true)],
             ..Default::default()
         };
-        let mut app = App::new("s", false);
-        overlay.toggle(&mut app);
-        assert!(overlay.off.contains("claude"));
-        assert!(overlay.detail().contains("off"));
-        overlay.toggle(&mut app);
-        assert!(overlay.off.is_empty());
-        assert!(overlay.detail().contains("on"));
+        assert_eq!(overlay.rows(), vec!["claude"]);
+        assert_eq!(overlay.host_state("claude"), "linked");
+        assert_eq!(overlay.host_glyph("claude"), "●");
+        let detail = overlay.detail();
+        assert!(
+            detail.contains("cannot start or stop"),
+            "the screen must not claim a lifecycle it does not own: {detail}"
+        );
+        assert!(
+            !detail.contains("off for this session"),
+            "a fake toggle is not allowed: {detail}"
+        );
+        overlay.space();
         assert!(
             overlay
                 .note
                 .as_deref()
-                .is_some_and(|n| n.contains("Host config untouched")),
-            "the toggle must state that host config is unchanged"
+                .is_some_and(|note| note.contains("cannot start or stop")),
+            "space must explain the boundary"
         );
+    }
+
+    #[test]
+    fn hosts_tab_reports_linked_and_offers_only_detected_hosts() {
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![host("claude", true, true)],
+            detected: Some(vec!["claude".into(), "cursor".into()]),
+            ..Default::default()
+        };
+        assert_eq!(overlay.rows(), vec!["claude", "cursor"]);
+        assert_eq!(overlay.host_state("claude"), "linked");
+        assert_eq!(overlay.host_state("cursor"), "unknown");
+        let detail = overlay.detail();
+        assert!(detail.contains("State: linked"), "{detail}");
+        assert!(
+            detail.contains("mn mcp add --local --clients claude"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn hosts_without_detection_say_so_instead_of_none_installed() {
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            detected: None,
+            query: "zzz".into(),
+            ..Default::default()
+        };
+        assert_eq!(overlay.detail(), "No host applications match.");
+        let empty = McpsOverlay {
+            tab: Tab::Hosts,
+            detected: None,
+            ..Default::default()
+        };
+        assert!(empty.hosts_empty_line().contains("unavailable"));
+    }
+
+    #[test]
+    fn a_project_config_is_labelled_project_scope() {
+        let overlay = McpsOverlay {
+            tab: Tab::Wired,
+            hosts: vec![HostRow {
+                client: "opencode".into(),
+                registered: true,
+                ok: true,
+                detail: "registered (local stdio)".into(),
+                path: "/work/memnoth/opencode.json".into(),
+                transport: "stdio",
+                scope: "project",
+            }],
+            ..Default::default()
+        };
+        let detail = overlay.detail();
+        assert!(detail.contains("opencode · stdio · project"), "{detail}");
+    }
+
+    #[test]
+    fn hosts_tab_hides_hosts_that_are_not_on_this_machine() {
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![host("claude", true, true), host("cursor", false, true)],
+            detected: Some(vec!["cursor".into()]),
+            ..Default::default()
+        };
+        assert_eq!(overlay.rows(), vec!["cursor"]);
+    }
+
+    #[test]
+    fn an_unreadable_config_is_shown_as_unreadable_not_as_missing() {
+        let overlay = McpsOverlay {
+            tab: Tab::Wired,
+            hosts: vec![HostRow {
+                client: "zed".into(),
+                registered: false,
+                ok: false,
+                detail: "cannot parse: trailing comma".into(),
+                path: "/home/u/zed/settings.json".into(),
+                transport: "—",
+                scope: "user",
+            }],
+            ..Default::default()
+        };
+        assert_eq!(overlay.rows(), vec!["zed"]);
+        assert_eq!(overlay.host_state("zed"), "unreadable");
+        assert_eq!(overlay.host_glyph("zed"), "!");
+        let detail = overlay.detail();
+        assert!(detail.contains("cannot parse"), "{detail}");
+        assert!(detail.contains("State: unreadable"), "{detail}");
     }
 
     #[test]
@@ -625,5 +1565,198 @@ mod tests {
         let rows = overlay.rows();
         assert!(rows.iter().any(|r| r == "Playwright"));
         assert!(!rows.iter().any(|r| r == "Context7"));
+    }
+
+    #[test]
+    fn a_generic_word_does_not_match_every_catalog_row() {
+        let overlay = McpsOverlay {
+            tab: Tab::Catalog,
+            query: "server".into(),
+            ..Default::default()
+        };
+        let rows = overlay.rows();
+        assert!(
+            rows.len() < CATALOG.len(),
+            "a word every row matches is not a filter"
+        );
+        assert!(!rows.iter().any(|r| r == "Context7"), "{rows:?}");
+    }
+
+    #[test]
+    fn question_mark_while_filtering_is_text_not_help() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Catalog,
+            searching: true,
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        let action = overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert!(matches!(action, OverlayAction::None));
+        assert_eq!(overlay.query, "?");
+        assert!(!overlay.show_help);
+    }
+
+    #[test]
+    fn enter_on_a_catalog_row_copies_its_setup_not_an_install() {
+        let overlay = McpsOverlay {
+            tab: Tab::Catalog,
+            ..Default::default()
+        };
+        let (text, message) = overlay.copy_target().expect("a copy target");
+        assert_eq!(text, "npx ctx7@latest setup");
+        assert!(message.contains("does not install"), "{message}");
+    }
+
+    #[test]
+    fn enter_on_a_host_row_copies_the_local_command() {
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![host("cursor", false, true)],
+            detected: Some(vec!["cursor".into()]),
+            ..Default::default()
+        };
+        let (text, _) = overlay.copy_target().expect("a copy target");
+        assert_eq!(text, "mn mcp add --local --clients cursor");
+    }
+
+    #[test]
+    fn a_small_terminal_says_so_instead_of_rendering_nothing() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 40, 10);
+        assert!(text.contains("too small"), "{text}");
+        assert!(text.contains("60×20"), "{text}");
+    }
+
+    #[test]
+    fn the_full_screen_shows_counts_and_the_three_sections() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("Catalog"), "{text}");
+        assert!(text.contains("Wired in"), "{text}");
+        assert!(text.contains("Connect host"), "{text}");
+        assert!(text.contains("Context7"), "{text}");
+    }
+
+    #[test]
+    fn catalog_rows_are_a_table_not_a_dot_run() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(
+            !text.contains("· ·"),
+            "empty fields must not emit separators: {text}"
+        );
+        assert_eq!(
+            text.matches("browse only").count(),
+            1,
+            "browse-only is a screen fact, not a word on every row: {text}"
+        );
+        for heading in ["Name", "Kind", "Transport", "Auth"] {
+            assert!(text.contains(heading), "missing {heading}: {text}");
+        }
+    }
+
+    #[test]
+    fn wired_rows_put_linked_hosts_before_unreadable_ones() {
+        let overlay = McpsOverlay {
+            tab: Tab::Wired,
+            hosts: vec![
+                HostRow {
+                    client: "zed".into(),
+                    registered: false,
+                    ok: false,
+                    detail: "cannot parse: trailing comma".into(),
+                    path: "/home/u/zed/settings.json".into(),
+                    transport: "—",
+                    scope: "user",
+                },
+                host("claude", true, true),
+                HostRow {
+                    client: "cursor".into(),
+                    registered: false,
+                    ok: true,
+                    detail: "unreadable: access denied".into(),
+                    path: "/home/u/cursor/mcp.json".into(),
+                    transport: "—",
+                    scope: "user",
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(overlay.rows(), vec!["claude", "zed", "cursor"]);
+        assert_eq!(overlay.host_state("cursor"), "unreadable");
+    }
+
+    #[test]
+    fn a_list_longer_than_the_viewport_draws_a_scrollbar() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 22);
+        assert!(
+            text.contains('█'),
+            "a sixteen-row catalog in a four-row viewport needs a thumb: {text}"
+        );
+    }
+
+    #[test]
+    fn the_detail_block_puts_every_value_in_one_column() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        let transport = text
+            .lines()
+            .find(|line| line.contains("Transport") && line.contains("http"))
+            .unwrap_or_else(|| panic!("no transport detail row: {text}"));
+        let auth = text
+            .lines()
+            .find(|line| line.contains("OAuth or API key"))
+            .unwrap_or_else(|| panic!("no auth detail row: {text}"));
+        let transport_value = transport.find("http").expect("transport value");
+        let auth_value = auth.find("OAuth").expect("auth value");
+        assert_eq!(
+            transport_value, auth_value,
+            "labels and values must share one column:\n{transport}\n{auth}"
+        );
+        assert!(text.lines().any(|line| line.contains("Setup")), "{text}");
+        assert!(text.lines().any(|line| line.contains("Docs")), "{text}");
+    }
+
+    #[test]
+    fn screen_reader_mode_uses_words_instead_of_glyphs() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Wired,
+            hosts: vec![host("claude", true, true)],
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        app.screen_reader = ScreenReaderMode::Plain;
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("linked"), "{text}");
+        assert!(
+            !text.contains('●'),
+            "glyphs must be words in plain mode: {text}"
+        );
     }
 }

@@ -24,13 +24,28 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::context::AppContext;
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
+
+/// Truncate and pad to `width`, so every state starts in the same column.
+fn fit(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    let mut out: String = if count > width {
+        let mut cut: String = text.chars().take(width.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        text.to_string()
+    };
+    out.push_str(&" ".repeat(width.saturating_sub(out.chars().count())));
+    out
+}
 
 /// One tool as this screen tells it.
 #[derive(Debug, Clone)]
@@ -296,6 +311,7 @@ impl Overlay for PermissionsOverlay {
         if !self.visible || area.width < 40 || area.height < 10 {
             return;
         }
+        let t = tokens();
         // A popover, like the palette: the transcript behind it is context, and
         // a decision is made in a window over it rather than in a page of its
         // own.
@@ -308,13 +324,9 @@ impl Overlay for PermissionsOverlay {
 
         let block = Block::default()
             .title(" permissions — what the agent may call ")
-            .title_style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .title_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(t.border));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         if inner.height < 5 || inner.width < 12 {
@@ -335,7 +347,7 @@ impl Overlay for PermissionsOverlay {
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!(" {} tools", self.rows.len()),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(t.text),
                 ),
                 Span::styled(
                     if denied == 0 {
@@ -343,11 +355,11 @@ impl Overlay for PermissionsOverlay {
                     } else {
                         format!(" · {denied} denied")
                     },
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(t.muted),
                 ),
                 Span::styled(
                     "  · writes always ask; this screen adds denials",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(t.muted),
                 ),
             ])),
             header_area,
@@ -371,37 +383,41 @@ impl Overlay for PermissionsOverlay {
                 self.scroll = (first + 2).saturating_sub(pages);
             }
 
+            let name_width = self
+                .rows
+                .iter()
+                .map(|row| row.name.chars().count())
+                .max()
+                .unwrap_or(8)
+                .clamp(8, 22)
+                .min((inner.width as usize).saturating_sub(18).max(8));
             let mut lines: Vec<Line<'static>> = Vec::new();
             for (index, row) in self.rows.iter().enumerate() {
                 let selected = index == self.selected;
                 let (glyph, state_style) = if row.denied {
-                    ("✗ ", Style::default().fg(Color::Red))
+                    ("✗ ", Style::default().fg(t.error))
                 } else if row.asks_first {
-                    ("? ", Style::default().fg(Color::Yellow))
+                    ("? ", Style::default().fg(t.warning))
                 } else {
-                    ("✓ ", Style::default().fg(Color::Green))
+                    ("✓ ", Style::default().fg(t.success))
                 };
                 let name_style = if selected {
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(t.text)
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
                         if selected { "› " } else { "  " },
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(glyph, state_style),
-                    Span::styled(row.name, name_style),
+                    Span::styled(fit(row.name, name_width), name_style),
                     Span::styled(format!("  {}", row.state()), state_style),
                 ]));
                 lines.push(Line::from(Span::styled(
-                    format!("      {}", row.description),
-                    Style::default().fg(Color::DarkGray),
+                    format!("    {}", row.description),
+                    Style::default().fg(t.muted),
                 )));
             }
             frame.render_widget(
@@ -412,9 +428,9 @@ impl Overlay for PermissionsOverlay {
 
         let detail = self.note.clone().unwrap_or_else(|| self.detail_text());
         let detail_style = if self.note.is_some() {
-            Style::default().fg(Color::Yellow)
+            Style::default().fg(t.warning)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(t.muted)
         };
         frame.render_widget(
             Paragraph::new(detail)

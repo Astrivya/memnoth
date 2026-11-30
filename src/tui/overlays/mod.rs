@@ -343,30 +343,6 @@ pub fn present(app: &mut App, mut overlay: Box<dyn Overlay>) {
     app.overlay_stack.adopt(overlay);
 }
 
-/// Slash command parser for overlay triggers.
-pub fn parse_slash_command(input: &str) -> Option<OverlayKind> {
-    let input = input.trim_start_matches('/').trim();
-    match input {
-        "search" => Some(OverlayKind::Search),
-        "sessions" | "resume" => Some(OverlayKind::Sessions),
-        "context" => Some(OverlayKind::Context),
-        "diff" => Some(OverlayKind::Diff),
-        "rewind" => Some(OverlayKind::Rewind),
-        // `/model` was a second browser over the same data; it is now an alias,
-        // so muscle memory keeps working and there is only one list to fix.
-        "model" | "models" => Some(OverlayKind::Models),
-        "mcps" => Some(OverlayKind::Mcps),
-        "permissions" => Some(OverlayKind::Permissions),
-        "help" => Some(OverlayKind::Help),
-        "feedback" => Some(OverlayKind::Feedback),
-        "palette" => Some(OverlayKind::Palette),
-        "commands" => Some(OverlayKind::Commands),
-        "connect" => Some(OverlayKind::Connect),
-        "evidence" => Some(OverlayKind::Evidence),
-        _ => None,
-    }
-}
-
 // Import all overlay implementations
 mod cloud_form;
 mod commands;

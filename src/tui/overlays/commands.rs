@@ -10,7 +10,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -20,6 +20,7 @@ use crate::tui::app::App;
 use crate::tui::overlays::palette::{commands, insertable, needs_arguments};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::slash::display_name;
+use crate::tui::theme::tokens;
 use memnoth_ui::palette::PaletteItem;
 
 /// The headings, in the order they are drawn, keyed by a command's first word.
@@ -177,7 +178,7 @@ impl CommandsOverlay {
                 lines.push(Line::from(Span::styled(
                     format!(" {here}"),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(tokens().accent)
                         .add_modifier(Modifier::BOLD),
                 )));
                 group = here;
@@ -185,17 +186,17 @@ impl CommandsOverlay {
             let selected = index == self.selected;
             let name = if selected {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(tokens().text)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Green)
+                Style::default().fg(tokens().success)
             };
             let text = if selected {
                 Style::default()
-                    .fg(Color::White)
+                    .fg(tokens().text)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(tokens().muted)
             };
             let first = lines.len();
             // The command is padded to one column so the eye runs down the names;
@@ -214,7 +215,7 @@ impl CommandsOverlay {
             } else {
                 format!("{count:>3}×")
             };
-            row.push((format!("{tally} "), Style::default().fg(Color::DarkGray)));
+            row.push((format!("{tally} "), Style::default().fg(tokens().muted)));
             for word in item.description.split_whitespace() {
                 row.push((format!("{word} "), text));
             }
@@ -252,7 +253,7 @@ impl CommandsOverlay {
                 for detail in super::command_rows::detail(&item.command) {
                     lines.push(Line::from(Span::styled(
                         format!("   {detail}"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(tokens().muted),
                     )));
                 }
                 spans[index] = (first, lines.len().saturating_sub(1));
@@ -389,11 +390,11 @@ impl Overlay for CommandsOverlay {
             .title(" commands — the whole registry ")
             .title_style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(tokens().accent)
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(tokens().muted));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         if inner.height < 4 || inner.width < 8 {
@@ -421,7 +422,7 @@ impl Overlay for CommandsOverlay {
                 Span::styled(
                     " > ",
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(tokens().accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -431,12 +432,12 @@ impl Overlay for CommandsOverlay {
                         self.filter.clone()
                     },
                     if self.filter.is_empty() {
-                        Style::default().fg(Color::DarkGray)
+                        Style::default().fg(tokens().muted)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(tokens().text)
                     },
                 ),
-                Span::styled(count, Style::default().fg(Color::DarkGray)),
+                Span::styled(count, Style::default().fg(tokens().muted)),
             ])),
             filter_area,
         );
@@ -463,7 +464,7 @@ impl Overlay for CommandsOverlay {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!(" no command matches \"{}\"", self.filter),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(tokens().warning),
                 ))),
                 list_area,
             );
@@ -477,7 +478,7 @@ impl Overlay for CommandsOverlay {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " S/V/C/T/W/A jump to a group  |  type to filter  |  Up/Down move  |  Enter puts it in the prompt  |  Esc close",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             )))
             .alignment(Alignment::Left),
             hint_area,

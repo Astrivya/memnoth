@@ -1105,17 +1105,26 @@ fn write_codex(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Every client this machine appears to have: a config directory that exists,
-/// or the host's own binary on `PATH`.
+/// Whether this host's own config file or config directory exists.
+///
+/// The home directory itself is not a host's config directory. Claude's config
+/// is `~/.claude.json`, so counting its parent would report Claude on every
+/// machine with a home directory — the exact false positive this guard exists
+/// to stop.
+fn config_evidence(kind: ClientKind, home: &Path) -> bool {
+    let path = kind.config_path(home);
+    path.exists()
+        || path
+            .parent()
+            .is_some_and(|parent| parent != home && parent.exists())
+}
+
+/// Every client this machine appears to have: a config file or config
+/// directory that exists, or the host's own binary on `PATH`.
 pub fn detect(home: &Path) -> Vec<ClientKind> {
     ClientKind::ALL
         .into_iter()
-        .filter(|kind| {
-            let path = kind.config_path(home);
-            path.exists()
-                || path.parent().is_some_and(Path::exists)
-                || find_binary(kind.binary()).is_some()
-        })
+        .filter(|kind| config_evidence(*kind, home) || find_binary(kind.binary()).is_some())
         .collect()
 }
 
@@ -1806,6 +1815,17 @@ mod tests {
             .to_string();
         assert!(error.contains("refusing to rewrite"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn the_home_directory_is_not_evidence_of_a_claude_install() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !config_evidence(ClientKind::Claude, dir.path()),
+            "a bare home directory is not a Claude config"
+        );
+        std::fs::write(dir.path().join(".claude.json"), "{}\n").unwrap();
+        assert!(config_evidence(ClientKind::Claude, dir.path()));
     }
 
     #[test]

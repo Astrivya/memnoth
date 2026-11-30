@@ -21,13 +21,14 @@ use std::sync::mpsc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::context::AppContext;
 use crate::tui::app::{App, EntryRole};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
 
 /// How many rows each half contributes. The overlay is a glance; the two verbs
 /// take a `--limit` for a longer list.
@@ -369,6 +370,7 @@ impl Overlay for SearchOverlay {
         if !self.visible {
             return;
         }
+        let t = tokens();
 
         frame.render_widget(Clear, area);
 
@@ -388,9 +390,9 @@ impl Overlay for SearchOverlay {
         };
 
         let query_style = if self.mode == SearchMode::Query {
-            Style::default().fg(Color::Yellow)
+            Style::default().fg(t.warning)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(t.muted)
         };
 
         let query_widget = Paragraph::new(query_text)
@@ -404,7 +406,7 @@ impl Overlay for SearchOverlay {
 
         if self.loading {
             let loading = Paragraph::new("Searching the vault and the graph…")
-                .style(Style::default().fg(Color::Yellow))
+                .style(Style::default().fg(t.warning))
                 .block(Block::default().borders(Borders::ALL).title(" Results "));
             frame.render_widget(loading, chunks[1]);
         } else if self.results.is_empty() {
@@ -415,7 +417,7 @@ impl Overlay for SearchOverlay {
                     .clone()
                     .unwrap_or_else(|| "No results found".to_string())
             })
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(t.muted))
             .wrap(ratatui::widgets::Wrap { trim: false })
             .block(Block::default().borders(Borders::ALL).title(" Results "));
             frame.render_widget(empty, chunks[1]);
@@ -432,8 +434,8 @@ impl Overlay for SearchOverlay {
                     let selected = i == self.selected;
                     let style = if selected {
                         Style::default()
-                            .bg(Color::Blue)
-                            .fg(Color::White)
+                            .bg(t.selected_bg)
+                            .fg(t.selected_fg)
                             .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
@@ -455,7 +457,7 @@ impl Overlay for SearchOverlay {
                     for chunk in crate::tui::app::wrap_text(&r.snippet, room) {
                         lines.push(Line::from(vec![
                             Span::styled("    ", Style::default()),
-                            Span::styled(chunk, style.fg(Color::Gray)),
+                            Span::styled(chunk, style.fg(t.muted)),
                         ]));
                     }
                     if let Some(path) = &r.path {
@@ -464,7 +466,7 @@ impl Overlay for SearchOverlay {
                                 Span::styled("    ", Style::default()),
                                 Span::styled(
                                     chunk,
-                                    style.fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                                    style.fg(t.muted).add_modifier(Modifier::ITALIC),
                                 ),
                             ]));
                         }
@@ -475,7 +477,7 @@ impl Overlay for SearchOverlay {
 
             let list = List::new(items)
                 .block(Block::default().borders(Borders::ALL).title(" Results "))
-                .highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
+                .highlight_style(Style::default().bg(t.selected_bg).fg(t.selected_fg));
             frame.render_stateful_widget(list, chunks[1], &mut self.list_state);
         }
 
@@ -486,7 +488,7 @@ impl Overlay for SearchOverlay {
             }
         };
         let help = Paragraph::new(help_text)
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(t.muted))
             .block(Block::default().borders(Borders::ALL));
         frame.render_widget(help, chunks[2]);
     }

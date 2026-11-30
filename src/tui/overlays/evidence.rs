@@ -8,7 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
@@ -18,6 +18,7 @@ use crate::output::ellipsize;
 use crate::tui::app::App;
 use crate::tui::commands::evidence::{PAGE_IDS, run};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
 
 /// One page of the chain, kept beside the key that jumps straight to it.
 const PAGE_JUMPS: [(&str, usize); 3] = [("l", 1), ("c", 3), ("i", 4)];
@@ -182,10 +183,10 @@ impl Overlay for EvidenceOverlay {
                 let label = format!(" {} ", id);
                 let style = if index == self.page {
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(tokens().accent)
                         .add_modifier(Modifier::REVERSED)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(tokens().muted)
                 };
                 Span::styled(label, style)
             })
@@ -200,10 +201,10 @@ impl Overlay for EvidenceOverlay {
             .and_then(|page| page["state_reason"].as_str())
             .unwrap_or("the evidence envelope has not been composed yet");
         let state_color = match state {
-            "measured" => Color::Green,
-            "partial" => Color::Yellow,
-            "stale" => Color::LightRed,
-            _ => Color::DarkGray,
+            "measured" => tokens().success,
+            "partial" => tokens().warning,
+            "stale" => tokens().error,
+            _ => tokens().muted,
         };
         let state_line = Line::from(vec![
             Span::styled(
@@ -215,7 +216,7 @@ impl Overlay for EvidenceOverlay {
             Span::raw(" "),
             Span::styled(
                 ellipsize(reason, chunks[1].width.saturating_sub(4) as usize),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(tokens().muted),
             ),
         ]);
         let mut state_lines = vec![state_line];
@@ -224,7 +225,7 @@ impl Overlay for EvidenceOverlay {
         {
             state_lines.push(Line::from(Span::styled(
                 ellipsize(note, chunks[1].width.saturating_sub(2) as usize),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(tokens().warning),
             )));
         }
         frame.render_widget(
@@ -255,7 +256,7 @@ impl Overlay for EvidenceOverlay {
                     text,
                     if selected {
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(tokens().accent)
                             .add_modifier(Modifier::REVERSED)
                     } else {
                         Style::default()
@@ -266,7 +267,7 @@ impl Overlay for EvidenceOverlay {
         let empty = if rows.is_empty() {
             vec![Line::from(Span::styled(
                 "  nothing recorded for this page",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             ))]
         } else {
             Vec::new()
@@ -277,7 +278,7 @@ impl Overlay for EvidenceOverlay {
         let keys = "tab/] next · [ prev · ↑↓ row · v detail · l/c/i jump · esc close";
         frame.render_widget(
             Paragraph::new(ellipsize(keys, chunks[3].width as usize))
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(Style::default().fg(tokens().muted)),
             chunks[3],
         );
     }

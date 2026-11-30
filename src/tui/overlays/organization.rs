@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use memnoth_cloud_client::{CloudError, OrgInfo};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use crate::context::AppContext;
 use crate::tui::app::App;
 use crate::tui::overlays::project_browser::ProjectBrowserOverlay;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
 
 type OrgReply = Result<OrgInfo, OrgFailure>;
 type ProjectsReply = Result<Value, OrgFailure>;
@@ -146,8 +147,8 @@ impl OrganizationOverlay {
 
     fn fact(label: &'static str, value: impl Into<String>) -> Line<'static> {
         Line::from(vec![
-            Span::styled(format!("{label:<18}"), Style::default().fg(Color::DarkGray)),
-            Span::styled(value.into(), Style::default().fg(Color::White)),
+            Span::styled(format!("{label:<18}"), Style::default().fg(tokens().muted)),
+            Span::styled(value.into(), Style::default().fg(tokens().text)),
         ])
     }
 
@@ -156,7 +157,7 @@ impl OrganizationOverlay {
             Line::from(Span::styled(
                 org.name.clone(),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(tokens().accent)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
@@ -185,7 +186,7 @@ impl OrganizationOverlay {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "This organization has no members, teams, or projects reported yet.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             )));
         }
         lines
@@ -322,7 +323,7 @@ impl Overlay for OrganizationOverlay {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 title,
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             ))),
             Rect::new(area.x, area.y, area.width, 1),
         );
@@ -330,14 +331,14 @@ impl Overlay for OrganizationOverlay {
         let body = if self.projects_rx.is_some() {
             vec![Line::from(Span::styled(
                 "Loading projects…",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(tokens().muted),
             ))]
         } else if let Some(error) = &self.projects_error {
             vec![
                 Line::from(Span::styled(
                     "Projects unavailable",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(tokens().warning)
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
@@ -349,14 +350,14 @@ impl Overlay for OrganizationOverlay {
             match &self.state {
                 OrgState::Loading => vec![Line::from(Span::styled(
                     "Loading organization details…",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(tokens().muted),
                 ))],
                 OrgState::Ready(org) => Self::overview_lines(org),
                 OrgState::Failed(failure) => vec![
                     Line::from(Span::styled(
                         failure.title,
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(tokens().warning)
                             .add_modifier(Modifier::BOLD),
                     )),
                     Line::from(""),
@@ -376,7 +377,7 @@ impl Overlay for OrganizationOverlay {
 
         let footer = " p projects   t teams   ·   Ctrl+R refresh   ·   Esc chat";
         frame.render_widget(
-            Paragraph::new(Span::styled(footer, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Span::styled(footer, Style::default().fg(tokens().muted))),
             Rect::new(
                 area.x,
                 area.y + area.height.saturating_sub(1),

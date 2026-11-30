@@ -13,12 +13,13 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
 
 /// The version written when the card is dismissed. Bump only for a migration,
 /// never to auto-show a new tour: `/onboarding` is the opt-in.
@@ -210,11 +211,11 @@ impl Overlay for OnboardingOverlay {
             .title(" What Mennoth can do ")
             .title_style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(tokens().accent)
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .border_style(Style::default().fg(tokens().muted));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         if inner.height < 6 || inner.width < 10 {
@@ -227,26 +228,26 @@ impl Overlay for OnboardingOverlay {
             let marker = if selected { " ▸ " } else { "   " };
             let label_style = if selected {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(tokens().accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(tokens().text)
             };
             lines.push(Line::from(vec![
-                Span::styled(marker, Style::default().fg(Color::Cyan)),
+                Span::styled(marker, Style::default().fg(tokens().accent)),
                 Span::styled(format!("{:<10}", row.label), label_style),
                 Span::styled(
                     row.example.clone(),
                     if selected {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(tokens().text)
                     } else {
-                        Style::default().fg(Color::Gray)
+                        Style::default().fg(tokens().muted)
                     },
                 ),
             ]));
             lines.push(Line::from(vec![
                 Span::styled("              ", Style::default()),
-                Span::styled(row.blurb.clone(), Style::default().fg(Color::DarkGray)),
+                Span::styled(row.blurb.clone(), Style::default().fg(tokens().muted)),
             ]));
         }
 
@@ -254,13 +255,13 @@ impl Overlay for OnboardingOverlay {
             lines.push(Line::from(""));
             if let Some(row) = self.rows.get(self.selected) {
                 lines.push(Line::from(vec![
-                    Span::styled("   detail    ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(row.advanced, Style::default().fg(Color::Gray)),
+                    Span::styled("   detail    ", Style::default().fg(tokens().muted)),
+                    Span::styled(row.advanced, Style::default().fg(tokens().muted)),
                 ]));
                 if let Some(explain) = &row.explain {
                     lines.push(Line::from(vec![
-                        Span::styled("   next      ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(explain.clone(), Style::default().fg(Color::Yellow)),
+                        Span::styled("   next      ", Style::default().fg(tokens().muted)),
+                        Span::styled(explain.clone(), Style::default().fg(tokens().warning)),
                     ]));
                 }
             }
@@ -278,7 +279,7 @@ impl Overlay for OnboardingOverlay {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Safety    reads outside workspace denied · writes ask · /permissions",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             )))
             .alignment(Alignment::Left),
             safety,
@@ -286,7 +287,7 @@ impl Overlay for OnboardingOverlay {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Enter try · Tab insert · ↑↓ move · s skip · ? detail · esc skip",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(tokens().muted),
             )))
             .alignment(Alignment::Left),
             keys,

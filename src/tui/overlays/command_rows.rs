@@ -509,7 +509,7 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/mcps",
-            "Browse recommended MCPs and host registrations",
+            "Browse the MCP catalog and host registrations",
             "opens a surface",
             "read-only",
         ),

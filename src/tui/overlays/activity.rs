@@ -526,22 +526,35 @@ impl Overlay for ActivityOverlay {
             } else {
                 Style::default().fg(t.text)
             };
-            let state_label = if row.state.is_empty() {
-                String::new()
-            } else {
-                format!("{} ", row.state)
-            };
-            lines.push(Line::from(vec![
+            // Fixed columns: state (9), title (up to 24), then the detail. The
+            // badge is right-aligned to the pane edge, so it no longer moves
+            // with the length of the title or the detail before it.
+            let avail = body_chunks[0].width as usize;
+            let fixed = 2 + indent.chars().count() + 9 + row.badge.chars().count();
+            let room = avail.saturating_sub(fixed + 2);
+            let title_room = room.clamp(1, 24);
+            let detail_room = room.saturating_sub(title_room);
+            let mut spans = vec![
                 Span::styled(pointer, pointer_style),
                 Span::styled(indent, Style::default().fg(t.muted)),
-                Span::styled(state_label, state_style),
-                Span::styled(ellipsize(&row.title, 24), title_style),
-                Span::styled(
-                    format!("  {}", ellipsize(&row.detail, 34)),
+                Span::styled(format!("{:<9}", row.state), state_style),
+                Span::styled(ellipsize(&row.title, title_room), title_style),
+            ];
+            if detail_room > 2 {
+                spans.push(Span::styled(
+                    format!("  {}", ellipsize(&row.detail, detail_room - 2)),
                     Style::default().fg(t.muted),
-                ),
-                Span::styled(row.badge.clone(), state_style),
-            ]));
+                ));
+            }
+            let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+            let pad = avail.saturating_sub(used + row.badge.chars().count());
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            if !row.badge.is_empty() {
+                spans.push(Span::styled(row.badge.clone(), state_style));
+            }
+            lines.push(Line::from(spans));
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
