@@ -893,6 +893,9 @@ jobs:
       - name: cargo deny check (advisories/bans/sources — report only)
         shell: bash
         run: |
+          # GitHub's bash shell already runs with -e -o pipefail. Turn pipefail
+          # back off here so a finding in a report-only check cannot fail CI.
+          set +o pipefail
           cargo deny --all-features --workspace check advisories bans sources 2>&1 | tee deny-report.log
           echo "::notice::cargo-deny advisories/bans/sources are report-only by policy; see deny-report.log"
 

@@ -31,6 +31,9 @@ fi
 # bare name.
 [ -x "$BIN.exe" ] && [ ! -x "$BIN" ] && BIN="$BIN.exe"
 
+# Every run below uses a throwaway temp root in a non-interactive process, and
+# the CLI refuses untrusted folders without a terminal. `--trust-folder` is a
+# per-run, non-persistent escape; it never marks the user's real vault trusted.
 WORK="$(mktemp -d)"
 PIDS=()
 cleanup() {
@@ -102,7 +105,7 @@ echo "smoke: $("$BIN" --version 2>&1 | head -1)"
 if [ -z "$CURL" ]; then
   skip "serve: no curl to make an HTTP request with"
 else
-  "$BIN" --root "$WORK" serve --host 127.0.0.1 --port 0 >"$WORK/serve.log" 2>&1 &
+  "$BIN" --trust-folder --root "$WORK" serve --host 127.0.0.1 --port 0 >"$WORK/serve.log" 2>&1 &
   PIDS+=($!)
   if PORT="$(wait_for_port "$WORK/serve.log")"; then
     if body="$(wait_for "$PORT" /health)"; then
@@ -135,7 +138,7 @@ fi
 if [ -z "$CURL" ]; then
   skip "watch: no curl to make an HTTP request with"
 else
-  "$BIN" --root "$WORK" watch --port 0 >"$WORK/watch.log" 2>&1 &
+  "$BIN" --trust-folder --root "$WORK" watch --port 0 >"$WORK/watch.log" 2>&1 &
   WATCH_PID=$!
   PIDS+=("$WATCH_PID")
   if PORT="$(wait_for_port "$WORK/watch.log")"; then
@@ -180,7 +183,7 @@ if [ -z "$MCP_BIN" ]; then
     skip "mcp test --profile $profile: no memnoth-mcp binary"
   done
 else
-  if out="$("$BIN" --root "$WORK" mcp selftest 2>&1)"; then
+  if out="$("$BIN" --trust-folder --root "$WORK" mcp selftest 2>&1)"; then
     case "$out" in
       *"not"*"implemented"* | *"TODO"*) fail "mcp selftest reports a placeholder — $out" ;;
       *) pass "mcp selftest completed" ;;
@@ -190,7 +193,7 @@ else
   fi
 
   for profile in micro memory coord code full; do
-    if out="$("$BIN" --root "$WORK" mcp test --profile "$profile" 2>&1)"; then
+    if out="$("$BIN" --trust-folder --root "$WORK" mcp test --profile "$profile" 2>&1)"; then
       pass "mcp test --profile $profile"
     else
       fail "mcp test --profile $profile — $(printf '%s' "$out" | tail -2)"
@@ -201,7 +204,7 @@ else
   # the guard itself: it must refuse, and name the transport that would work. A
   # refactor that quietly accepted agent over stdio would be handing a host a
   # profile whose tools cannot answer.
-  if out="$("$BIN" --root "$WORK" mcp test --profile agent 2>&1)"; then
+  if out="$("$BIN" --trust-folder --root "$WORK" mcp test --profile agent 2>&1)"; then
     fail "mcp test --profile agent passed over stdio; the agent profile is HTTP-only"
   else
     case "$out" in
