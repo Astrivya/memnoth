@@ -29,6 +29,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI never rebuilds incrementally; disabling it keeps target directories
+  # smaller and cache restores cheaper.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   # ======================================================================= #
@@ -194,6 +197,10 @@ jobs:
           # One cache per scope: six runners share no target directory, and a
           # shared key would make them race to save the same entry.
           key: test-${{ matrix.scope }}
+          # Pull requests only read the caches main produced. Saving from every
+          # PR both thrashes the quota and spends a minute per job uploading
+          # an entry the next PR will miss anyway.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
@@ -225,9 +232,14 @@ jobs:
             exit 1
           }
 
+      # `--status-level fail` prints only failures; the default prints a line
+      # for every passing test, which is most of a job's log. The final summary
+      # keeps the counts.
       - name: Run tests
         shell: bash
-        run: cargo nextest run --locked ${{ matrix.args }} --no-tests=fail
+        run: >-
+          cargo nextest run --locked ${{ matrix.args }} --no-tests=fail
+          --status-level fail --final-status-level fail
 
       # Doctests are not nextest's job. One platform is enough: they exercise
       # the library API, not a platform binding.
@@ -356,6 +368,9 @@ jobs:
     name: release binary budget
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Release budgets and model evaluations do not change between the commits
+    # of a pull request; they run on the branch that produces the artifact.
+    if: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -377,6 +392,7 @@ jobs:
     name: recall benchmark (10k beliefs)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    if: ${{ github.event_name != 'pull_request' }}
     env:
       CARGO_PROFILE_BENCH_DEBUG: "0"
     steps:
@@ -435,7 +451,7 @@ jobs:
       # Upload even when a lane fails so the captured JSON is available for
       # debugging; the run step above still fails the job.
       - name: Upload bench-smoke outputs
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: bench-smoke-results
@@ -489,6 +505,7 @@ jobs:
     name: pinned model CI (N=3 paired, 95% bootstrap CI)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    if: ${{ github.event_name != 'pull_request' }}
     steps:
       # Check out the ref under test (not a pinned ref): this job measures the
       # change being proposed. `fetch-depth: 0` keeps history for any future

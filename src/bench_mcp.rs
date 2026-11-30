@@ -45,7 +45,10 @@ pub const GATE_NAMES: [&str; 5] = [
 const PROFILE: &str = "memory";
 const HANDSHAKE_SOFT_MS: u64 = 200;
 const HANDSHAKE_HARD_MS: u64 = 500;
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(600);
+/// Bounds a hung server, not the latency gate. The 500 ms ceiling lives in
+/// `HANDSHAKE_HARD_MS`; this timeout has to survive a cold Windows loader and
+/// an on-access virus scan of a freshly built binary, which 600 ms does not.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const LIST_CALLS: usize = 3;
 const LATENCY_CALLS: usize = 10;
 const READ_TOOL: &str = "mem_search";

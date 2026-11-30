@@ -1,0 +1,8 @@
+# The MCP lane measures wall-clock latency and spawns a real server. On a
+# shared runner, 1,400 other tests turn scheduler jitter into a failed handshake
+# gate even though the server is healthy. Hold every CPU slot for this binary so
+# its measurement runs alone. The gate itself stays at its documented 500 ms;
+# only the scheduling around it changes.
+[[profile.default.overrides]]
+filter = "binary(bench_mcp)"
+threads-required = "num-cpus"
