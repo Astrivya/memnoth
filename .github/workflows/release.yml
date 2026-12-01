@@ -190,7 +190,7 @@ jobs:
           cargo run --quiet --locked -- docs --man --output contract/memnoth.1 --check
           cargo run --quiet --locked -- schema --output contract/commands.json --check
           cargo run --quiet --locked -- completion show --shell bash --output completions/memnoth.bash --check
-          python scripts/check_surface.py --binary target/debug/memnoth
+          python scripts/check_surface.py
           bash scripts/smoke-surfaces.sh target/debug/memnoth
           node scripts/npm-dist-tag.mjs --self-test
 
