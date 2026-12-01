@@ -570,6 +570,29 @@ fn mcp_onboarding_lifecycle_is_grounded_in_a_real_local_handshake() {
     // The human-facing diagnostic (`mn mcp doctor` is the other command the
     // console names as a receipt source) must not upgrade a past observation
     // into a live-health claim.
+    // Doctor launches the stored argv, not a reconstruction: the entry the
+    // host will run must complete a handshake on its own.
+    let doctor_json = sandbox.run(&["mcp", "doctor", "--json"]);
+    let doctor_data = data_of(&doctor_json);
+    let launch = doctor_data["host_launches"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["client"] == "opencode"))
+        .unwrap_or_else(|| panic!("doctor must launch the registered entry: {doctor_data}"));
+    assert_eq!(launch["started"], true, "{launch}");
+    assert_eq!(launch["initialized"], true, "{launch}");
+    assert!(
+        launch["tool_count"]
+            .as_u64()
+            .is_some_and(|count| count >= 2),
+        "{launch}"
+    );
+    assert!(
+        launch["command"]
+            .as_str()
+            .is_some_and(|command| command.contains("mcp serve")),
+        "the launched command must be the stored argv: {launch}"
+    );
+
     let doctor = sandbox.run(&["mcp", "doctor"]);
     let doctor_text = combined(&doctor).to_ascii_lowercase();
     for false_claim in [

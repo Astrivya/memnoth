@@ -79,6 +79,29 @@ pub fn render_doctor(report: &DoctorReport) -> String {
         }
     }
 
+    text.push_str("\nhost launches\n");
+    if report.host_launches.is_empty() {
+        text.push_str("  no local stdio registration to launch\n");
+    } else {
+        for launch in &report.host_launches {
+            text.push_str(&format!(
+                "  {:<8} {} · {} tools\n",
+                launch.client,
+                if launch.initialized {
+                    "initialize ok"
+                } else if launch.started {
+                    "failed"
+                } else {
+                    "cannot start"
+                },
+                launch.tool_count,
+            ));
+            if !launch.initialized {
+                text.push_str(&format!("           {}\n", ellipsize(&launch.detail, 110)));
+            }
+        }
+    }
+
     text.push_str("\npublished tool counts\n  ");
     let counts: Vec<String> = report
         .tool_counts

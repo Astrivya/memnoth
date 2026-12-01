@@ -724,7 +724,92 @@ fn read_codex_entry(text: &str) -> Result<Option<Value>> {
         }
         object.insert("http_headers".into(), Value::Object(map));
     }
+    if let Some(command) = table.get("command").and_then(toml::Value::as_str) {
+        object.insert("command".into(), json!(command));
+    }
+    if let Some(args) = table.get("args").and_then(toml::Value::as_array) {
+        let args: Vec<Value> = args
+            .iter()
+            .filter_map(|value| value.as_str().map(|arg| json!(arg)))
+            .collect();
+        object.insert("args".into(), Value::Array(args));
+    }
+    if let Some(env) = table.get("env").and_then(toml::Value::as_table) {
+        let mut map = Map::new();
+        for (key, value) in env {
+            if let Some(value) = value.as_str() {
+                map.insert(key.clone(), json!(value));
+            }
+        }
+        object.insert("env".into(), Value::Object(map));
+    }
     Ok(Some(Value::Object(object)))
+}
+
+/// The process a client config actually launches, exactly as a host reads it.
+///
+/// `None` when there is no entry, the entry is remote, or the file cannot be
+/// parsed. Nothing is reconstructed from memnoth's defaults: a check that
+/// launches a different argv than the host would proves nothing.
+#[derive(Debug, Clone)]
+pub struct RegisteredLaunch {
+    /// Program followed by its arguments.
+    pub argv: Vec<String>,
+    /// Environment the host adds to the launch.
+    pub env: BTreeMap<String, String>,
+}
+
+/// Read the registered stdio entry for one client.
+pub fn registered_launch(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Option<RegisteredLaunch> {
+    let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+    let entry = match kind {
+        ClientKind::Codex => read_codex_entry(&text).ok()??,
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+            read_json_entry(&text, SERVER_NAME, kind.container_key())
+                .ok()?
+                .entry?
+        }
+        ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
+    };
+    let (argv, env_key) = match kind {
+        ClientKind::OpenCode => {
+            let argv: Vec<String> = entry
+                .get("command")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            (argv, "environment")
+        }
+        _ => {
+            let command = entry.get("command")?.as_str()?.to_string();
+            let mut argv = vec![command];
+            if let Some(args) = entry.get("args").and_then(Value::as_array) {
+                argv.extend(args.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            (argv, "env")
+        }
+    };
+    if argv.is_empty() {
+        return None;
+    }
+    let env = entry
+        .get(env_key)
+        .and_then(Value::as_object)
+        .map(|env| {
+            env.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RegisteredLaunch { argv, env })
 }
 
 /// Write (or, with `dry_run`, only compose) one client's entry.

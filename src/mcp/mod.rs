@@ -6,9 +6,10 @@
 //!
 //! * [`serve`] hands its stdio to the server, so a host that registered
 //!   `memnoth mcp serve` gets the real server, not a shim.
-//! * [`doctor`] reports what is registered *and* runs the server's own
-//!   `--selftest`, so "the config looks right" and "the server answers" are
-//!   never confused.
+//! * [`doctor`] reports what is registered, runs the server's own
+//!   `--selftest`, and launches each stored client argv the way its host
+//!   would, so "the config looks right", "the server answers" and "the
+//!   host's own command starts" are never confused.
 //! * [`add`] writes each client's own shape, preserving every entry it did not
 //!   put there — and prefers `claude mcp add` when Claude Code owns its config.
 //!
@@ -29,8 +30,10 @@ pub(crate) mod clients;
 mod render;
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -80,8 +83,29 @@ pub struct DoctorReport {
     pub token_expires_at_ms: Option<i64>,
     /// Every client config that could be read.
     pub clients: Vec<ClientStatus>,
+    /// Each registered stdio entry, launched exactly as its host would.
+    pub host_launches: Vec<HostLaunch>,
     /// The published per-profile tool counts.
     pub tool_counts: Vec<Value>,
+}
+
+/// One client registration, started from its own stored argv.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostLaunch {
+    /// Client name.
+    pub client: String,
+    /// The config file the argv was read from.
+    pub path: String,
+    /// Program and arguments, as written in that file.
+    pub command: String,
+    /// Whether the process started at all.
+    pub started: bool,
+    /// Whether `initialize` came back with a protocol version.
+    pub initialized: bool,
+    /// Tools the server advertised after the handshake.
+    pub tool_count: usize,
+    /// The verdict, or the first failure line.
+    pub detail: String,
 }
 
 /// What `mcp add` wrote.
@@ -381,6 +405,7 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
             .collect(),
         None => Vec::new(),
     };
+    let host_launches = probe_host_launches(ctx);
 
     // Expiry comes from the same mint `mcp token` makes: the response carries
     // the deadline as an RFC 3339 instant (`expires_at`), not a lifetime.
@@ -400,8 +425,177 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
         token_present: ctx.mcp_token().is_some(),
         token_expires_at_ms,
         clients,
+        host_launches,
         tool_counts,
     })
+}
+
+/// How long one client gets to answer a handshake before it is stopped.
+const HOST_LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Launch every registered stdio entry the way its host does, with no TTY.
+///
+/// Remote registrations have no argv to launch and are left to the clients
+/// section. One dead config must not hide the others, so each result is a row.
+fn probe_host_launches(ctx: &AppContext) -> Vec<HostLaunch> {
+    let Some(home) = clients::home_dir() else {
+        return Vec::new();
+    };
+    ClientKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let launch = clients::registered_launch(kind, &home, Some(&ctx.root))?;
+            let path = kind
+                .config_path_for(&home, Some(&ctx.root))
+                .display()
+                .to_string();
+            Some(run_host_launch(kind.name(), path, launch, ctx))
+        })
+        .collect()
+}
+
+/// Run one stored argv, send the initialization handshake, and read the answer.
+fn run_host_launch(
+    client: &str,
+    path: String,
+    launch: clients::RegisteredLaunch,
+    ctx: &AppContext,
+) -> HostLaunch {
+    let command = launch.argv.join(" ");
+    let mut process = Command::new(&launch.argv[0]);
+    process
+        .args(&launch.argv[1..])
+        .current_dir(&ctx.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &launch.env {
+        process.env(key, value);
+    }
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return HostLaunch {
+                client: client.to_string(),
+                path,
+                command,
+                started: false,
+                initialized: false,
+                tool_count: 0,
+                detail: format!("cannot start: {error}"),
+            };
+        }
+    };
+
+    // A full-profile `tools/list` is larger than a pipe buffer. Drain both
+    // pipes while the process runs, or a healthy server blocks on write and
+    // the check reports the one failure it invented.
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = stdout_tx.send(buffer);
+    });
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        let _ = stderr_tx.send(buffer);
+    });
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for request in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "memnoth-doctor", "version": env!("CARGO_PKG_VERSION")}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        ] {
+            if serde_json::to_writer(&mut stdin, &request).is_err()
+                || stdin.write_all(b"\n").is_err()
+            {
+                break;
+            }
+        }
+        // EOF is how a host says it is done; a server that only answers while a
+        // terminal stays open would look healthy here and fail in every client.
+    }
+
+    let deadline = Instant::now() + HOST_LAUNCH_TIMEOUT;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let stdout = stdout_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let replies: Vec<Value> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let initialized = replies.iter().any(|reply| {
+        reply.get("id").and_then(Value::as_i64) == Some(1)
+            && reply.pointer("/result/protocolVersion").is_some()
+    });
+    let tool_count = replies
+        .iter()
+        .find_map(|reply| reply.pointer("/result/tools").and_then(Value::as_array))
+        .map(Vec::len)
+        .unwrap_or(0);
+    let detail = if timed_out {
+        format!("did not answer within {}s", HOST_LAUNCH_TIMEOUT.as_secs())
+    } else if initialized {
+        format!("initialize answered · {tool_count} tools")
+    } else {
+        String::from_utf8_lossy(&stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "started but did not answer initialize".to_string())
+    };
+    HostLaunch {
+        client: client.to_string(),
+        path,
+        command,
+        started: true,
+        initialized,
+        tool_count,
+        detail,
+    }
 }
 
 /// The argv a host runs for a local registration.
