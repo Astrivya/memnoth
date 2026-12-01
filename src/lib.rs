@@ -210,12 +210,12 @@ pub fn run() -> ExitCode {
                 .resume
                 .clone()
                 .or_else(|| start.name.clone())
-                .unwrap_or_else(|| "session".to_string()),
-            _ => "session".to_string(),
+                .unwrap_or_else(|| crate::session::DEFAULT_SESSION.to_string()),
+            _ => crate::session::DEFAULT_SESSION.to_string(),
         },
         (None, Some(name)) => name.clone(),
-        (None, None) => "session".to_string(),
-        _ => "session".to_string(),
+        (None, None) => crate::session::DEFAULT_SESSION.to_string(),
+        _ => crate::session::DEFAULT_SESSION.to_string(),
     };
 
     // Every interactive launch opens on the brief, `--resume NAME` included:

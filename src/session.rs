@@ -23,6 +23,13 @@ use memnoth_session::{Role, Session};
 /// vault answers into, and the field is what a future runtime will overwrite.
 pub const SESSION_MODEL: &str = "memnoth-local";
 
+/// The conversation a bare `mn` opens.
+///
+/// It used to be filed as `session.jsonl`, which made the screen read
+/// `session "session"`. The name is `main`: a conversation with a name, not the
+/// word for the concept.
+pub const DEFAULT_SESSION: &str = "main";
+
 /// Longest accepted session name. A name becomes a filename, so it is capped
 /// well inside every filesystem's limit.
 const MAX_NAME: usize = 64;
@@ -94,6 +101,15 @@ impl SessionStore {
     /// a continuation of one.
     pub fn load_or_create(&self, name: &str) -> Result<(Session, bool)> {
         let path = self.path(name)?;
+        // The default conversation used to live at `session.jsonl`. Move it to
+        // the new default rather than starting an empty one beside it: a
+        // rename of the default must not read as lost history.
+        if validate_name(name)? == DEFAULT_SESSION && !path.exists() {
+            let legacy = self.dir.join("session.jsonl");
+            if legacy.exists() {
+                let _ = std::fs::rename(&legacy, &path);
+            }
+        }
         if path.exists() {
             let mut session = Session::load(&path)
                 .with_context(|| format!("cannot resume {}", path.display()))?;

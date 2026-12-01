@@ -24,7 +24,7 @@ pub fn start(
     model: Option<&str>,
 ) -> Result<Outcome> {
     let store = SessionStore::new(&ctx.sessions_dir);
-    let name = name.unwrap_or("session");
+    let name = name.unwrap_or(crate::session::DEFAULT_SESSION);
     let validated =
         validate_name(name).with_context(|| format!("invalid session name {name:?}"))?;
 
@@ -154,7 +154,7 @@ pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
 pub fn status(ctx: &AppContext, name: Option<&str>, _json: bool) -> Result<Outcome> {
     let store = SessionStore::new(&ctx.sessions_dir);
 
-    let name = name.unwrap_or("session");
+    let name = name.unwrap_or(crate::session::DEFAULT_SESSION);
     let validated =
         validate_name(name).with_context(|| format!("invalid session name {name:?}"))?;
 
@@ -245,7 +245,7 @@ Trust: {} — {}",
 pub fn stop(ctx: &AppContext, name: Option<&str>) -> Result<Outcome> {
     let store = SessionStore::new(&ctx.sessions_dir);
 
-    let name = name.unwrap_or("session");
+    let name = name.unwrap_or(crate::session::DEFAULT_SESSION);
     let validated =
         validate_name(name).with_context(|| format!("invalid session name {name:?}"))?;
 
@@ -288,7 +288,7 @@ pub fn stop(ctx: &AppContext, name: Option<&str>) -> Result<Outcome> {
 /// `memnoth session effort` — set reasoning effort budget for the session.
 pub fn effort(ctx: &AppContext, name: Option<&str>, level: &str, _json: bool) -> Result<Outcome> {
     let store = SessionStore::new(&ctx.sessions_dir);
-    let name = name.unwrap_or("session");
+    let name = name.unwrap_or(crate::session::DEFAULT_SESSION);
     let validated =
         validate_name(name).with_context(|| format!("invalid session name {name:?}"))?;
 
