@@ -20,8 +20,9 @@
 //! involved. The only host tool used is the Python 3 interpreter (the same
 //! dependency `tests/release_docs_drift.rs` already accepts for script gates).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
@@ -615,4 +616,158 @@ fn mcp_onboarding_lifecycle_is_grounded_in_a_real_local_handshake() {
     );
 
     let _ = &sandbox.dir; // keep the tempdir alive until every assertion has run
+}
+
+/// Run the argv a host reads out of the client config, with a pipe where a
+/// terminal would be. Nothing is reconstructed: `entry["command"]` is the
+/// program and arguments, `entry["environment"]` is the environment.
+fn launch_registered_entry(sandbox: &Sandbox, entry: &Value, keep_trust_flag: bool) -> Output {
+    let argv: Vec<String> = entry["command"]
+        .as_array()
+        .expect("a stdio entry has a command argv")
+        .iter()
+        .map(|value| value.as_str().expect("argv holds strings").to_string())
+        .collect();
+    let mut args: Vec<String> = argv[1..].to_vec();
+    if !keep_trust_flag {
+        args.retain(|arg| arg != "--trust-folder");
+    }
+
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&args)
+        .current_dir(&sandbox.root)
+        // The sandbox, not the registration, owns where state lives. A real
+        // host passes its own environment through the same way.
+        .env("MEMNOTH_HOME", sandbox.home.join(".memnoth"))
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("APPDATA", sandbox.home.join("AppData").join("Roaming"))
+        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+        .env("PATH", &sandbox.bin)
+        .env("MEMNOTH_MCP_BIN", &sandbox.server)
+        .env(WIRE_ENV, &sandbox.wire)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(environment) = entry["environment"].as_object() {
+        for (key, value) in environment {
+            command.env(key, value.as_str().unwrap_or_default());
+        }
+    }
+
+    let mut child = command.spawn().expect("spawn the registered server");
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        for request in [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "host-compat", "version": "1.0"}
+                }
+            }),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        ] {
+            serde_json::to_writer(&mut stdin, &request).expect("write request");
+            stdin.write_all(b"\n").expect("write newline");
+        }
+        // Closing the pipe is what a host does when it stops: the server must
+        // answer what it was given and exit rather than wait for a terminal.
+    }
+    child
+        .wait_with_output()
+        .expect("wait for the registered server")
+}
+
+/// The file a host reads is the contract: this launches the OpenCode entry
+/// exactly as written, from a project that was never trusted, with no TTY.
+#[test]
+fn a_host_with_no_tty_can_launch_the_registered_argv_from_an_untrusted_project() {
+    let sandbox = Sandbox::new();
+    let vault_arg = sandbox.vault.to_string_lossy().to_string();
+    let add = sandbox.run(&[
+        "mcp",
+        "add",
+        "--local",
+        "--clients",
+        "opencode",
+        "--profile",
+        PROFILE,
+        "--db",
+        &vault_arg,
+    ]);
+    assert_eq!(add.status.code(), Some(0), "mcp add: {}", combined(&add));
+
+    let entry = sandbox.opencode_entry();
+    assert!(
+        entry["command"]
+            .as_array()
+            .is_some_and(|argv| argv.iter().any(|arg| arg == "--trust-folder")),
+        "the registration must carry the one-run trust flag: {entry}"
+    );
+
+    // `mcp add` verifies with its own probe; clear that so the wire below is
+    // this launch's handshake and nobody else's.
+    std::fs::remove_file(&sandbox.wire).ok();
+    let launched = launch_registered_entry(&sandbox, &entry, true);
+    assert_eq!(
+        launched.status.code(),
+        Some(0),
+        "the registered argv must start without a terminal: {}",
+        combined(&launched)
+    );
+    let replies: Vec<Value> = String::from_utf8_lossy(&launched.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(
+        replies.len() >= 2,
+        "initialize and tools/list must both answer: {}",
+        combined(&launched)
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply["id"] == 1 && reply["result"]["protocolVersion"].is_string()),
+        "initialize must answer with a protocol version: {}",
+        combined(&launched)
+    );
+    let tools = replies
+        .iter()
+        .find_map(|reply| reply["result"]["tools"].as_array())
+        .expect("tools/list must answer with tools");
+    assert!(
+        tools.iter().any(|tool| tool["name"] == SAFE_TOOL),
+        "the server's own tool list must arrive, not a fixed manifest: {tools:?}"
+    );
+    assert!(
+        wire_has(&sandbox.wire(), "initialize", None),
+        "the launched process must have reached the server: {:?}",
+        sandbox.wire()
+    );
+
+    // The one flag is the difference: without it the same argv, in the same
+    // project, is refused before the first byte because no one can answer the
+    // prompt a host never shows.
+    let refused = launch_registered_entry(&sandbox, &entry, false);
+    let refusal = combined(&refused);
+    assert_ne!(
+        refused.status.code(),
+        Some(0),
+        "an untrusted launch must fail closed: {refusal}"
+    );
+    assert!(
+        refused.stdout.is_empty(),
+        "nothing may be spoken before trust: {refusal}"
+    );
+    assert!(
+        refusal.contains("not trusted"),
+        "the refusal must name the trust gate: {refusal}"
+    );
+    let _ = &sandbox.dir;
 }
