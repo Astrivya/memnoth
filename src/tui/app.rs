@@ -455,17 +455,23 @@ pub enum EntryRole {
 
 /// What a home fact is worth: the colour, and whether the eye should go there.
 ///
-/// This is the closed vocabulary of §11 of the design: a state is one of five
-/// words, and `missing` and `stale` are the only ones that ask for an action.
+/// This is the closed vocabulary of §11 of the design: `missing` and `stale`
+/// are the only states that ask for an action; `working` is motion, not a gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HomeState {
     /// Present and usable; drawn as a plain fact.
     #[default]
     Ready,
+    /// Present but holding nothing yet. Neutral, never a success: an empty
+    /// vault is not a healthy vault, and a green dot there is a lie.
+    Empty,
     /// Absent, so `next` carries the command that builds it. Yellow.
     Missing,
-    /// Present but behind; yellow, because `next` can catch it up.
+    /// Present but behind; yellow, because `suggested` can catch it up.
     Stale,
+    /// Work is running for this row right now: the value is a live stage, not a
+    /// settled fact. Neutral ink, because motion is the signal.
+    Working,
 }
 
 /// One label/value row of the brief: `vault   412 beliefs · 18 closed`.
@@ -502,13 +508,14 @@ pub struct Step {
 /// terminal and as a table when the columns line up.
 #[derive(Debug, Clone, Default)]
 pub struct Home {
-    /// `solo · not signed in · session "payments" (new)`.
+    /// `session "payments" · astrivya`, or empty for the default conversation
+    /// on a local machine, which has nothing to add to the masthead.
     pub identity: String,
     /// The fact grid, in reading order: what is here, what is not.
     pub facts: Vec<Fact>,
     /// The shortest path to something useful, most-needed first.
     pub steps: Vec<Step>,
-    /// The last line of `next`: the invitation to type in the prompt, shown only
+    /// The last line of `suggested`: the invitation to type in the prompt, shown only
     /// when a model is configured. It is a row, not an affordance.
     pub invitation: Option<String>,
     /// How many turns the session file behind this brief already holds.
@@ -887,6 +894,11 @@ pub struct App {
     /// `None` when the graph is indexed and current — the header shows nothing
     /// rather than repeating counters `/home` already prints.
     pub graph_attention: Option<Attention>,
+    /// The background graph index, when launch started one. The home row reads
+    /// its stage every frame; see [`crate::tui::graph_index`].
+    pub(crate) graph_index: crate::tui::graph_index::GraphIndex,
+    /// The row a running verb is working on, when that verb has one.
+    pub(crate) verb_row: Option<crate::tui::graph_index::VerbRow>,
     /// Workspace root, shortened for the header.
     pub root: String,
     /// Vault path, shortened for the header.
@@ -1122,6 +1134,58 @@ fn bounded_tool_detail(text: &str) -> String {
 }
 
 impl App {
+    /// Put the live index stage on the graph row, one frame at a time.
+    ///
+    /// The value is rebuilt rather than mutated: the spinner is chosen from
+    /// the clock, so the row moves even while the indexer is between reports.
+    /// While a rebuild runs, the manual `/kg index` step is not offered — it is
+    /// already happening.
+    pub fn sync_live(&mut self, room: usize) {
+        let graph = self.graph_index.live().map(|live| live.value(room));
+        let row = self
+            .verb_row
+            .as_ref()
+            .map(|row| (row.label(), row.value(room)));
+        let Some(home) = &mut self.home else {
+            return;
+        };
+        if let Some(value) = graph {
+            if let Some(fact) = home.facts.iter_mut().find(|fact| fact.label == "graph") {
+                fact.value = value;
+                fact.state = HomeState::Working;
+            }
+            home.steps.retain(|step| step.command != "/kg index");
+        }
+        if let Some((label, value)) = row
+            && let Some(fact) = home.facts.iter_mut().find(|fact| fact.label == label)
+        {
+            fact.value = value;
+            fact.state = HomeState::Working;
+        }
+    }
+
+    /// Mark the row a verb is working on, so the home says which fact is in
+    /// motion instead of only the footer naming a command.
+    ///
+    /// Only verbs that own a row and can take measurable time are mapped; a
+    /// stage that appears for a verb that finishes in a millisecond would be
+    /// decoration, not information.
+    pub fn note_verb(&mut self, prompt: &str) {
+        use crate::tui::graph_index::VerbRow;
+        let mut words = prompt.split_whitespace();
+        let verb = words.next().unwrap_or_default();
+        let action = words.next().unwrap_or_default();
+        let row = match (verb, action) {
+            ("/vault", "init") => VerbRow::new("vault", "creating vault"),
+            ("/vault", "remember") => VerbRow::new("vault", "writing belief"),
+            ("/vault", "import") => VerbRow::new("vault", "reading beliefs"),
+            ("/vault", _) => VerbRow::new("vault", "opening vault"),
+            ("/doctor", _) | ("/sandbox", _) => VerbRow::new("sandbox", "probing backend"),
+            _ => return,
+        };
+        self.verb_row = Some(row);
+    }
+
     pub fn notify(&mut self, message: impl Into<String>, duration: std::time::Duration) {
         self.notification = Some((message.into(), std::time::Instant::now() + duration));
     }
@@ -1193,6 +1257,8 @@ impl App {
             reasoning_effort: None,
             plan_mode: false,
             graph_attention: None,
+            graph_index: crate::tui::graph_index::GraphIndex::idle(),
+            verb_row: None,
             root: String::new(),
             vault: String::new(),
             view_width: 80,

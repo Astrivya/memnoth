@@ -29,6 +29,7 @@
 pub mod agents;
 pub mod app;
 pub mod commands;
+pub mod graph_index;
 pub mod home;
 pub mod jobs;
 pub mod keymap;
@@ -266,6 +267,12 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     app.home_visible = true;
     app.home = Some(home(ctx, name, resumed, &graph, &session, first_run));
     app.graph_attention = graph.attention.clone();
+    // The graph is derived, so launch decides when it is rebuilt: a graph that
+    // is missing or behind indexes itself off the UI thread and the home row
+    // reports the stages. First paint does not wait for it.
+    if !graph.indexed || graph.stale > 0 {
+        app.graph_index.start(ctx);
+    }
     app.context = context_pane(ctx, &session);
     // Initialize the composer model and start metadata discovery before the
     // first frame. The regular refresh path runs after a turn, which used to
@@ -532,6 +539,15 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
             app.progress_lines.push_back(line);
         }
 
+        // The background graph index reports its stages here. The frame is
+        // drawn every pass, so the row animates without a timer of its own.
+        match app.graph_index.poll() {
+            Some(crate::tui::graph_index::Finished::Indexed) => refresh(ctx, &mut app, &session),
+            Some(crate::tui::graph_index::Finished::Failed(error)) => {
+                graph_index_failed(&mut app, &error)
+            }
+            None => {}
+        }
         // The release check answers once, on the first frame after it lands.
         // One entry, filed as information: it is not an error, and it must not
         // look like the answer to anything the person asked.
@@ -947,6 +963,31 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     refresh_provider_status(app, session);
 }
 
+/// A failed background index must not look like a fresh graph.
+///
+/// The row turns yellow, names the manual verb, and the step comes back so the
+/// fix is one key away. The error text stays out of the fact: it is a path or
+/// a lock, and the row has one line.
+fn graph_index_failed(app: &mut App, _error: &str) {
+    if let Some(home) = &mut app.home {
+        if let Some(fact) = home.facts.iter_mut().find(|fact| fact.label == "graph") {
+            fact.value = "index failed — /kg index".to_string();
+            fact.state = crate::tui::app::HomeState::Missing;
+        }
+        if !home.steps.iter().any(|step| step.command == "/kg index") {
+            home.steps.insert(
+                0,
+                crate::tui::app::Step {
+                    command: "/kg index".to_string(),
+                    description: "retry the graph index".to_string(),
+                    runnable: true,
+                },
+            );
+        }
+    }
+    app.notify("graph index failed — /kg index", Duration::from_secs(4));
+}
+
 /// Load the model the next turn will use and initialize its context meter.
 /// Called at startup and after state-changing actions, before the next draw.
 fn refresh_provider_status(app: &mut App, session: &Session) {
@@ -1258,7 +1299,7 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     }
 
     // The brief owns four keys while the prompt is empty: its `next` rows are
-    // selectable by Up and the 1–3 quick picks. Down opens the activity
+    // selectable by Up and the numbered quick picks. Down opens the activity
     // switcher above; the brief's footer names both ways to act.
     if app.home_showing() && app.input.is_empty() && !app.slash.is_open() {
         match key.code {
@@ -1266,7 +1307,10 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 app.home_move(-1);
                 return;
             }
-            KeyCode::Char(ch @ '1'..='3') if !ctrl => {
+            // Nine, not three: the brief can list a setup step per missing
+            // surface plus `/search`, and a row numbered above the accepted
+            // range is an action the screen advertises and cannot run.
+            KeyCode::Char(ch @ '1'..='9') if !ctrl => {
                 app.home_jump(ch.to_digit(10).unwrap_or(0) as usize);
                 return;
             }
@@ -2715,6 +2759,7 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
         return;
     }
     app.running_verb = Some(prompt.to_string());
+    app.note_verb(prompt);
     app.progress_lines.clear();
     app.progress_hidden = false;
 
@@ -2733,6 +2778,7 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
 /// Show a verb's answer, and file it against the line that asked for it.
 fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done: VerbDone) {
     app.running_verb = None;
+    app.verb_row = None;
     // A verb answer is not an agent turn; any offers on screen belong to an
     // older answer and must not survive this one.
     app.clear_follow_ups();
@@ -3308,6 +3354,10 @@ fn home(
                 .map(|age| format!(" · {age}"))
                 .unwrap_or_default();
             format!("{} stale files{age}", graph.stale)
+        } else if graph.files > 0 {
+            // The date is gone because it is no longer a decision: launch
+            // keeps the graph current. What it holds is the useful fact.
+            format!("{} files · {} symbols", graph.files, graph.symbols)
         } else {
             "up to date".to_string()
         },
@@ -3340,17 +3390,23 @@ fn home(
     }) {
         Ok(plan) => {
             let status = memnoth_sandbox::status::status(&plan);
+            // The row states what is true of this machine, in the status
+            // model's own words: the filesystem claim and the network claim,
+            // separately, because they are separate facts. It used to name the
+            // absent Windows helper instead, which made a working policy
+            // sandbox read as broken and pointed at `/doctor` — a verb with no
+            // fix to offer. The helper detail stays in `doctor`, where it can
+            // be read beside everything else.
             facts.push(Fact {
                 label: "sandbox",
-                value: if status.report.backend.starts_with("windows") {
-                    "Windows helper unavailable · /doctor".to_string()
-                } else {
-                    status.statusline()
-                },
-                state: if status.report.mode == "enforced" {
-                    HomeState::Ready
-                } else {
+                value: format!(
+                    "{} · net {}",
+                    status.report.filesystem, status.report.network
+                ),
+                state: if status.report.mode == "off" {
                     HomeState::Missing
+                } else {
+                    HomeState::Ready
                 },
             });
         }
@@ -3413,23 +3469,26 @@ fn home(
     }
 }
 
-/// `solo · not signed in · session "payments" (new)`, or the three facts a
-/// team account adds. The version rides on the line above.
+/// `session "payments" · local`, or the org and role a team account adds
+/// after it. The version rides on the line above.
+///
+/// The session comes first because it is the thing the person is in, and it is
+/// the segment that survives when a narrow window has to cut the caption.
 fn identity_line(identity: Option<&crate::auth::Identity>, name: &str, _resumed: bool) -> String {
-    let mut who = match identity {
+    // The default conversation on a local machine says nothing: the name is
+    // the default and there is no account, so the row would restate the screen.
+    // It appears when the name is one someone chose, or when an account changes
+    // who can see this conversation. The role was dropped: it is `/whoami`
+    // detail, not something that changes the next action.
+    if name == crate::session::DEFAULT_SESSION && identity.is_none() {
+        return String::new();
+    }
+    let who = match identity {
         Some(id) if id.in_team() => id.org_name.trim().to_string(),
         Some(_) => "personal".to_string(),
         None => "local".to_string(),
     };
-    if let Some(id) = identity
-        && id.in_team()
-        && !id.role.trim().is_empty()
-    {
-        who.push_str(" · ");
-        who.push_str(id.role.trim());
-    }
-    who.push_str(&format!(" · session \"{name}\""));
-    who
+    format!("session \"{name}\" · {who}")
 }
 
 /// The vault row: counters when it exists, the word `missing` when it does not.
@@ -3464,6 +3523,8 @@ fn vault_fact(ctx: &AppContext) -> Fact {
     };
     let state = if value.starts_with("unreadable") {
         HomeState::Missing
+    } else if value.starts_with("empty") {
+        HomeState::Empty
     } else {
         HomeState::Ready
     };
@@ -3678,6 +3739,10 @@ pub(crate) struct GraphStatus {
     indexed: bool,
     /// Files changed since the last index.
     stale: u64,
+    /// Files in the graph after the last index.
+    files: u64,
+    /// Declarations in the graph after the last index.
+    symbols: u64,
     /// What the header says when this needs a person, with the verb that fixes
     /// it. `None` when there is nothing to act on — decided here, beside the
     /// facts, so the header never has to parse a display string back apart.
@@ -3699,6 +3764,8 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
             GraphStatus {
                 indexed: true,
                 stale,
+                files: outcome.data["files"].as_u64().unwrap_or(0),
+                symbols: outcome.data["symbols"].as_u64().unwrap_or(0),
                 attention: (stale > 0).then(|| Attention {
                     label: format!("graph {stale} stale"),
                     fix: "/kg index".to_string(),
@@ -3708,6 +3775,8 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
         Ok(_) => GraphStatus {
             indexed: false,
             stale: 0,
+            files: 0,
+            symbols: 0,
             attention: Some(Attention {
                 label: "graph not indexed".to_string(),
                 fix: "/kg index".to_string(),
@@ -3716,6 +3785,8 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
         Err(_) => GraphStatus {
             indexed: false,
             stale: 0,
+            files: 0,
+            symbols: 0,
             attention: Some(Attention {
                 label: "graph unavailable".to_string(),
                 fix: "/doctor".to_string(),

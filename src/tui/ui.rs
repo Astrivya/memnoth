@@ -86,12 +86,28 @@ fn footer_hint(app: &App) -> String {
         format!("sign in: waiting for approval · {waited}{open}{key}")
     } else if app.home_showing() && app.input.is_empty() {
         // On a session with history the brief is standing in front of it, so
-        // the key that puts it back is named here rather than discovered.
-        if app.entries.is_empty() {
-            "1–3 choose · enter run · ↓ activity · / commands".to_string()
+        // the key that puts it back is named here rather than discovered. The
+        // range follows the rows: a brief that lists four actions must not
+        // advertise three keys, and one with no action must not say `enter`.
+        let count = app.home.as_ref().map(|home| home.steps.len()).unwrap_or(0);
+        let mut parts: Vec<String> = Vec::new();
+        if count == 0 {
+            parts.push("type a question".to_string());
         } else {
-            "1–3 choose · enter run · ↓ activity · esc chat".to_string()
+            if count > 1 {
+                parts.push(format!("1–{count} choose"));
+            }
+            parts.push("enter run".to_string());
         }
+        parts.push("↓ activity".to_string());
+        let turns = app.home.as_ref().map_or(0, |home| home.hidden_turns);
+        parts.push(match (app.entries.is_empty(), turns) {
+            (true, _) => "/ commands".to_string(),
+            (false, 1) => "esc chat · 1 turn".to_string(),
+            (false, n) if n > 1 => format!("esc chat · {n} turns"),
+            (false, _) => "esc chat".to_string(),
+        });
+        parts.join(" · ")
     } else if app.busy {
         let elapsed = ((crate::session::now_ms() - app.turn_started_ms).max(0) / 1000) as u64;
         let age = if elapsed < 60 {
@@ -167,8 +183,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             crate::tui::overlays::DOCKED_HEIGHT,
         )
     } else {
-        // Top rule, breathing row, draft, bottom rule, then one hint row.
-        composer + u16::from(!app.attachments.is_empty()) + 3
+        // Top rule, a breathing row above the draft, the draft, one below it,
+        // the bottom rule, then one hint row. The two breathing rows are what
+        // keep the caret from sitting on a frame edge.
+        composer + u16::from(!app.attachments.is_empty()) + 5
     };
     let rows = Layout::vertical([
         Constraint::Length(if splash { 0 } else { 1 }),
@@ -179,6 +197,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if !splash {
         draw_header(frame, rows[0], app);
+    }
+    // The live rows need the value column's width, which only the frame knows:
+    // below it the strip drops its bar, then its counts, instead of wrapping.
+    if splash {
+        app.sync_live((rows[1].width as usize).saturating_sub(16));
     }
     draw_body(frame, rows[1], app);
 
@@ -1503,7 +1526,7 @@ fn draw_footer(
         _ => "ctx ?".to_string(),
     });
     let suffix = format!(
-        " {effort} · {mode}{} ",
+        " effort {effort} · {mode}{} ",
         context
             .as_ref()
             .map(|value| format!(" · {value}"))
@@ -1518,7 +1541,7 @@ fn draw_footer(
         Style::default().fg(t.muted),
     )];
     title.push(Span::styled(
-        format!(" {effort} · "),
+        format!(" effort {effort} · "),
         Style::default().fg(t.muted),
     ));
     title.extend([
@@ -1543,9 +1566,9 @@ fn draw_footer(
     );
     let editor = Rect::new(
         area.x + 2,
-        area.y + 1 + chips_h,
+        area.y + 2 + chips_h,
         area.width.saturating_sub(4),
-        area.height.saturating_sub(3).saturating_sub(chips_h).max(1),
+        area.height.saturating_sub(5).saturating_sub(chips_h).max(1),
     );
     if chips_h == 1 {
         let mut chips = String::new();
@@ -1815,7 +1838,7 @@ mod tests {
         let blank = screen(&mut app, 80, 24);
         assert!(blank.contains("Ask Memnoth anything…"), "{blank}");
         assert!(
-            blank.contains("provider/actual-model:free auto · BUILD"),
+            blank.contains("provider/actual-model:free effort auto · BUILD"),
             "{blank}"
         );
         assert!(blank.contains('╭') && blank.contains('╯'), "{blank}");
@@ -1826,7 +1849,7 @@ mod tests {
         let draft = screen(&mut app, 80, 24);
         assert!(draft.contains("Explain this image"), "{draft}");
         assert!(
-            draft.contains("provider/actual-model:free auto · PLAN"),
+            draft.contains("provider/actual-model:free effort auto · PLAN"),
             "{draft}"
         );
         assert!(!draft.contains("Ask Memnoth anything…"), "{draft}");
@@ -2036,7 +2059,7 @@ mod tests {
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         assert!(text.contains("E:/ws"), "{text}");
         assert!(text.contains("missing"), "{text}");
-        assert!(text.contains("next"), "{text}");
+        assert!(text.contains("suggested"), "{text}");
         assert!(text.contains("/vault init"), "{text}");
         assert!(text.contains("beliefs with dates"), "{text}");
         // The invitation is a row, and says so: no marker, no slash.

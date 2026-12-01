@@ -1,19 +1,21 @@
 //! The brief — the home screen — and its answer to the window it was given.
 //!
-//! Width alone does not decide the shape. A 140×16 landscape split wants one
-//! status row and the actions; a 60×44 portrait terminal has rows to spend on
-//! stacked facts and a longer timeline. `HomeLayout::for_size` therefore reads
-//! width first and height second, and each variant is a named decision rather
-//! than a pair of numbers repeated at a call site.
+//! The screen reads in one pass: the masthead says what this is and whether
+//! anything needs a person; the identity line says which conversation is open;
+//! `status` lists the workspace facts with the health glyph attached to the
+//! value it describes; `suggested` numbers the ways to act. On a tall window the
+//! facts stay at the top and `suggested` is anchored just above the prompt, so the
+//! whitespace falls between the two blocks instead of stranding the actions in
+//! the middle of an empty frame.
 //!
 //! Two rules hold in every layout:
 //!
 //! * **A value wraps; it is never cut at the frame edge.** The old brief
 //!   ellipsized `graph  765 files · 12,624 symbols · 0 stal…` at 80 columns,
 //!   throwing away the number the row existed to report.
-//! * **`next` never loses its last action.** Height trims the timeline first,
-//!   then whole facts — never half of one — because an action is the reason the
-//!   screen exists.
+//! * **`suggested` never loses its last action.** Height trims a whole action
+//!   before it drops facts, and drops whole facts before it halves one: an
+//!   action is the reason the screen exists.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -28,38 +30,33 @@ use crate::tui::theme::{Tokens, tokens};
 /// Width of the label column in the brief's facts.
 const FACT_LABEL: usize = 12;
 
-/// Width of the command column in `next` when the description sits beside it.
-const STEP_COLUMN: usize = 20;
+/// Width of the health glyph and the space after it, before a fact's value.
+/// Reserved on every row, glyph or not, so all values start in one column.
+const FACT_GLYPH: usize = 2;
+
+/// Width of the command column in `suggested` when the description sits beside it.
+const STEP_COLUMN: usize = 16;
+
+/// The `▸ ` selection marker and the `[1]` quick-pick chip before a command.
+const STEP_PREFIX: usize = 6;
 
 /// Keep labels and values on the same row down to a genuinely narrow window.
 /// Values wrap beside their label above this threshold; stacking is reserved
 /// for widths where the label and a useful value fragment cannot share a row.
 const COMPACT_MIN_WIDTH: u16 = 48;
 
-/// A wide window at or below this height is a strip: a status row and the
-/// actions, with nothing that needs a paragraph.
+/// A wide window at or below this height is a strip: the facts on one line and
+/// the actions under them, with nothing that needs a paragraph.
 const STRIP_MAX_HEIGHT: u16 = 17;
-
-/// Columns the state glyph is right-aligned into, plus the space before it.
-const BADGE_WIDTH: usize = 2;
-
-/// How many rows `next` may keep when the window is short: blank, header, one
-/// action.
-const NEXT_MIN_ROWS: usize = 3;
-
-/// The narrowest window where a description sits beside its command. Below
-/// this the command column leaves too little for a clause, and two short lines
-/// read better than one cut one.
-const INLINE_MIN_WIDTH: usize = 72;
 
 /// How the brief answers the window it was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeLayout {
-    /// One column, inline label and value, the state glyph right-aligned.
+    /// One column, inline label and value, the description beside the command.
     Compact,
     /// One column, the fact label on its own line above the value.
     Portrait,
-    /// Wide but short: a status row and the actions.
+    /// Wide but short: a status line and the actions.
     Strip,
 }
 
@@ -102,28 +99,58 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
     let width = area.width as usize;
     let height = area.height as usize;
 
-    let mut header = masthead(width);
-    header.extend(identity_rows(home, width));
+    let mut top = vec![masthead(home, width)];
+    if let Some(tagline) = tagline(width) {
+        top.push(tagline);
+    }
+    top.extend(identity_rows(home, width));
+    top.push(Line::from(""));
+    top.push(section_heading("status", width));
 
     let groups = if stacked {
         stacked_groups(&home.facts, width)
     } else {
         inline_groups(&home.facts, width)
     };
+    let mut actions = step_groups(&home.steps, width, cursor, home.invitation.as_deref());
 
-    let mut steps = step_rows(&home.steps, width, cursor, None);
-
-    // The ladder: the timeline gives way first, then whole facts, and the last
-    // action row is the one thing that never goes.
-    if header.len() + group_rows(&groups) + steps.len() > height {
-        steps.truncate(NEXT_MIN_ROWS);
+    // `suggested` is the reason the screen exists, so it gives way last: while the
+    // block cannot coexist with one fact, drop a whole action, never a row.
+    while actions.len() > 1 {
+        let bottom: usize = 1 + actions.iter().map(Vec::len).sum::<usize>();
+        let first_fact = groups.first().map(Vec::len).unwrap_or(0);
+        if top.len() + first_fact + bottom <= height {
+            break;
+        }
+        actions.pop();
     }
-    let room = height.saturating_sub(header.len() + steps.len());
+
+    let bottom_rows: usize = if actions.is_empty() {
+        0
+    } else {
+        1 + actions.iter().map(Vec::len).sum::<usize>()
+    };
+    // One blank row between the two sections when both are drawn. Reserving it
+    // here keeps that gap from closing to zero when facts fill their room.
+    let separator = usize::from(!actions.is_empty() && !groups.is_empty());
+    let room = height.saturating_sub(top.len() + bottom_rows + separator);
     let facts = fit_groups(groups, room);
 
-    let mut lines = header;
+    let mut lines = top;
     lines.extend(facts);
-    lines.extend(steps);
+    if !actions.is_empty() {
+        // The blank rows are the breathing space between what is here and what
+        // to do, and they sit above `suggested` so the numbered rows end flush with
+        // the prompt that runs them.
+        let gap = height.saturating_sub(lines.len() + bottom_rows);
+        for _ in 0..gap {
+            lines.push(Line::from(""));
+        }
+        lines.push(section_heading("suggested", width));
+        for group in actions {
+            lines.extend(group);
+        }
+    }
     finish(frame, area, lines, height);
 }
 
@@ -131,19 +158,32 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
 
 fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
     let width = area.width as usize;
-    let mut lines = masthead(width);
+    let height = area.height as usize;
+    let mut lines = vec![masthead(home, width)];
+    if let Some(tagline) = tagline(width) {
+        lines.push(tagline);
+    }
+    lines.extend(identity_rows(home, width));
     lines.push(status_row(home, width));
-    lines.push(Line::from(""));
 
-    // Two actions, inline: the strip exists for the person who already knows
-    // the workspace and wants the next step without a wall of text.
-    let mut steps = step_rows(&home.steps, width, cursor, None);
-    steps.truncate(NEXT_MIN_ROWS + 2);
-    lines.extend(steps);
-    finish(frame, area, lines, area.height as usize);
+    if !home.steps.is_empty() {
+        // Two actions, inline: the strip exists for the person who already
+        // knows the workspace and wants the next step without a wall of text.
+        let mut used = lines.len() + 2; // the blank row and the heading
+        lines.push(Line::from(""));
+        lines.push(section_heading("suggested", width));
+        for group in step_groups(&home.steps, width, cursor, home.invitation.as_deref()) {
+            if used + group.len() > height {
+                break;
+            }
+            used += group.len();
+            lines.extend(group);
+        }
+    }
+    finish(frame, area, lines, height);
 }
 
-/// One row: the workspace, then the two states that need a person.
+/// One row: the workspace, then the facts whose state needs a person.
 fn status_row(home: &Home, width: usize) -> Line<'static> {
     let t = tokens();
     let share = (width / 4).max(12);
@@ -155,6 +195,10 @@ fn status_row(home: &Home, width: usize) -> Line<'static> {
         if !spans.is_empty() {
             spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
         }
+        spans.push(Span::styled(
+            format!("{label} "),
+            Style::default().fg(t.muted),
+        ));
         if let Some((mark, style)) = badge(fact) {
             spans.push(Span::styled(format!("{mark} "), style));
         }
@@ -168,13 +212,15 @@ fn status_row(home: &Home, width: usize) -> Line<'static> {
 
 // ── the pieces ───────────────────────────────────────────────────────────
 
-fn masthead(_width: usize) -> Vec<Line<'static>> {
-    // The release is a fact about this build, so it belongs next to the name
-    // rather than behind a `/version` the person has to know to ask for.
-    // The name is a heading; the version is a caption about that build, so it
-    // stays muted and never competes with the facts below it.
+/// The wordmark, the release, and the one number worth seeing before reading
+/// anything else: how many facts need a person.
+///
+/// A healthy screen says nothing at all; a screen with work says `! 2 need
+/// attention`. The glyph and the words both carry it, so `NO_COLOR` loses the
+/// emphasis but not the meaning.
+fn masthead(home: &Home, width: usize) -> Line<'static> {
     let t = tokens();
-    vec![Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             "memnoth",
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
@@ -183,67 +229,160 @@ fn masthead(_width: usize) -> Vec<Line<'static>> {
             format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(t.muted),
         ),
-    ])]
+    ];
+    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    if let Some((summary, style)) = attention_summary(home) {
+        let gap = width.saturating_sub(used + summary.chars().count());
+        if gap >= 2 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(summary, style));
+        }
+    }
+    Line::from(spans)
 }
 
-fn identity_rows(home: &Home, width: usize) -> Vec<Line<'static>> {
-    // The identity is the one string this screen may cut: it is a caption, and
-    // its full form is one `/whoami` away. A fact is a measurement and a step is
-    // an instruction, so neither of those is allowed to end in `…`.
+fn attention_summary(home: &Home) -> Option<(String, Style)> {
     let t = tokens();
-    let mut rows = vec![Line::from(Span::styled(
-        ellipsize(&home.identity, width),
-        Style::default().fg(t.muted),
-    ))];
-    if home.hidden_turns > 0 {
-        let turns = format!("{} turns · esc history", home.hidden_turns);
-        rows.push(Line::from(Span::styled(
-            ellipsize(&turns, width),
-            Style::default().fg(t.muted),
-        )));
+    let attention = home
+        .facts
+        .iter()
+        .filter(|fact| visible_fact(fact))
+        .filter(|fact| matches!(fact.state, HomeState::Missing | HomeState::Stale))
+        .count();
+    // Silence is the healthy state. A right-aligned `● ready` spends the most
+    // valuable row on saying nothing is wrong, every launch, forever.
+    if attention == 0 {
+        None
+    } else if attention == 1 {
+        Some((
+            "! 1 needs attention".to_string(),
+            Style::default().fg(t.warning),
+        ))
+    } else {
+        Some((
+            format!("! {attention} need attention"),
+            Style::default().fg(t.warning),
+        ))
     }
-    rows
+}
+
+/// The identity is a caption, so it may be cut at the frame edge — but the
+/// session name comes first, because that is the fact the line exists for.
+fn identity_rows(home: &Home, width: usize) -> Vec<Line<'static>> {
+    // The default conversation on a local machine has nothing to say here:
+    // `session "main" · local` only restates the screen. A row that is present
+    // but empty would still cost the line.
+    if home.identity.trim().is_empty() {
+        return Vec::new();
+    }
+    let t = tokens();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, segment) in home.identity.split(" · ").enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
+        }
+        let style = if segment.starts_with("session ") {
+            Style::default().fg(t.text)
+        } else {
+            Style::default().fg(t.muted)
+        };
+        spans.push(Span::styled(segment.to_string(), style));
+    }
+    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    let captioned = if used <= width {
+        Line::from(spans)
+    } else {
+        // Its full form is one `/whoami` away; the facts below are not.
+        Line::from(Span::styled(
+            ellipsize(&home.identity, width),
+            Style::default().fg(t.muted),
+        ))
+    };
+    // The turn count is a key hint, not a fact: it lives in the footer beside
+    // `esc`, where the key it describes already is. A second row for it only
+    // gave the caption something to say.
+    vec![captioned]
+}
+
+/// The one line of promise under the wordmark.
+///
+/// The home is the product's face: it opens every launch, and it is the only
+/// surface that says what this thing is. One muted row is identity, not chrome.
+/// Narrow windows keep the wordmark and drop the sentence — the brand survives,
+/// the promise does not push a fact off the screen.
+const TAGLINE: &str = "memory for your code";
+
+/// The narrowest window that can hold the tagline without wrapping it.
+const TAGLINE_MIN_WIDTH: usize = 60;
+
+fn tagline(width: usize) -> Option<Line<'static>> {
+    if width < TAGLINE_MIN_WIDTH {
+        return None;
+    }
+    Some(Line::from(Span::styled(
+        TAGLINE,
+        Style::default().fg(tokens().muted),
+    )))
+}
+
+/// A named section: the label, then a rule to the edge. One row of structure
+/// instead of the old bare lowercase word, and no box to pay for it.
+fn section_heading(label: &str, width: usize) -> Line<'static> {
+    let t = tokens();
+    let used = label.chars().count() + 1;
+    let rule = width.saturating_sub(used);
+    let mut spans = vec![Span::styled(
+        label.to_string(),
+        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+    )];
+    if rule > 0 {
+        spans.push(Span::styled(
+            format!(" {}", "─".repeat(rule)),
+            Style::default().fg(t.border),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn value_style(fact: &Fact) -> Style {
     let t = tokens();
     match fact.state {
-        HomeState::Ready => Style::default().fg(t.text),
+        HomeState::Ready | HomeState::Empty | HomeState::Working => Style::default().fg(t.text),
         HomeState::Missing | HomeState::Stale => Style::default().fg(t.warning),
     }
 }
 
 /// The glyph a fact's health earns, when health is what the row is about.
 ///
-/// `workspace`, `sessions` and `spend` are facts, not states: a green dot beside
-/// `no turns yet` would congratulate the person for a session that has not run.
-/// The glyph carries the meaning; colour only emphasises it, so `NO_COLOR`
-/// loses nothing a reader needs.
+/// `workspace` is a fact, not a state: a green dot beside a path would
+/// congratulate the person for a directory. The glyph carries the meaning;
+/// colour only emphasises it, so `NO_COLOR` loses nothing a reader needs.
 fn badge(fact: &Fact) -> Option<(char, Style)> {
     let t = tokens();
-    match fact.label {
-        "graph" | "vault" | "model" | "sandbox" => Some(match fact.state {
-            HomeState::Ready => ('●', Style::default().fg(t.success)),
-            HomeState::Stale => ('!', Style::default().fg(t.warning)),
-            HomeState::Missing => ('○', Style::default().fg(t.warning)),
-        }),
-        _ => None,
+    if !matches!(fact.label, "graph" | "vault" | "model" | "sandbox") {
+        return None;
     }
+    let (mark, colour) = match fact.state {
+        HomeState::Ready => ('●', t.success),
+        HomeState::Stale => ('!', t.warning),
+        HomeState::Missing => ('○', t.warning),
+        // A vault with no beliefs is present but idle. Green would say it is
+        // healthy; yellow would say it is broken. It is neither.
+        HomeState::Empty => ('–', t.muted),
+        // The live stage carries a spinner in its value; a second glyph here
+        // would give one row two statuses.
+        HomeState::Working => return None,
+    };
+    Some((mark, Style::default().fg(colour)))
 }
 
 /// Facts as groups, so a short window drops a whole fact instead of half of one.
 fn inline_groups(facts: &[Fact], width: usize) -> Vec<Vec<Line<'static>>> {
-    let mut groups: Vec<Vec<Line<'static>>> = facts
+    facts
         .iter()
         .filter(|fact| visible_fact(fact))
         .map(|fact| inline_fact(fact, width))
-        .collect();
-    // The blank row before the grid is part of it: fitting then cannot strand a
-    // fact under a header with no breathing room.
-    if let Some(first) = groups.first_mut() {
-        first.insert(0, Line::from(""));
-    }
-    groups
+        .collect()
 }
 
 fn stacked_groups(facts: &[Fact], width: usize) -> Vec<Vec<Line<'static>>> {
@@ -260,9 +399,7 @@ fn visible_fact(fact: &Fact) -> bool {
 
 fn inline_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
     let t = tokens();
-    let glyph = badge(fact);
-    let reserved = if glyph.is_some() { BADGE_WIDTH + 1 } else { 0 };
-    let room = width.saturating_sub(FACT_LABEL + reserved).max(8);
+    let room = width.saturating_sub(FACT_LABEL + FACT_GLYPH).max(8);
     let mut rows = Vec::new();
     for (index, chunk) in wrap_text(&fact.value, room).iter().enumerate() {
         let mut spans = Vec::new();
@@ -274,14 +411,12 @@ fn inline_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
         } else {
             spans.push(Span::raw(" ".repeat(FACT_LABEL)));
         }
-        spans.push(Span::styled(chunk.clone(), value_style(fact)));
-        if index == 0
-            && let Some((mark, style)) = glyph
-        {
-            let used = FACT_LABEL + chunk.chars().count();
-            spans.push(Span::raw(" ".repeat(width.saturating_sub(used + 1))));
-            spans.push(Span::styled(mark.to_string(), style));
+        match (index, badge(fact)) {
+            (0, Some((mark, style))) => spans.push(Span::styled(format!("{mark} "), style)),
+            (0, None) | (_, Some(_)) => spans.push(Span::raw(" ".repeat(FACT_GLYPH))),
+            (_, None) => {}
         }
+        spans.push(Span::styled(chunk.clone(), value_style(fact)));
         rows.push(Line::from(spans));
     }
     rows
@@ -290,7 +425,7 @@ fn inline_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
 fn stacked_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
     let t = tokens();
     let glyph = badge(fact);
-    let room = width.saturating_sub(6).max(8);
+    let room = width.saturating_sub(4).max(8);
     let mut rows = vec![Line::from(Span::styled(
         fact.label.to_string(),
         Style::default().fg(t.muted),
@@ -313,12 +448,13 @@ fn stacked_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
 /// The theme's `selection()` paints a whole bright band, which is right for a
 /// list where an entire row must read as one block. On the brief a single
 /// action with an orange block behind it is a glare, so selection is carried
-/// by the ink instead: the command takes the accent in bold, the detail stays
-/// muted, and there is deliberately **no background fill**. The literal `▸`
-/// marker and the bold weight both survive `strip_colors`, so the cue holds
-/// under `Palette::NoColor` where every token is `Color::Reset`.
+/// by the ink instead: the marker, the number and the command take the accent
+/// in bold, the detail stays muted, and there is deliberately **no background
+/// fill**. The literal `▸` marker and the bold weight both survive
+/// `strip_colors`, so the cue holds under `Palette::NoColor`.
 struct StepStyle {
     marker: Style,
+    number: Style,
     command: Style,
     detail: Style,
 }
@@ -327,116 +463,105 @@ fn step_styles(t: Tokens) -> StepStyle {
     StepStyle {
         // A contrasting ink token plus BOLD, never `selected_bg` as a fill.
         marker: Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        number: Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         command: Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         detail: Style::default().fg(t.muted),
     }
 }
 
-/// `next`, with the description beside the command when there is room for a
-/// clause and under it when there is not.
-fn step_rows(
+/// `suggested`, one row per action: the key that runs it, the command, and — when
+/// the window can spare the room — the clause that says why.
+///
+/// Nothing here wraps. A hint that falls to a second line doubles the height
+/// of the block and turns a numbered list of verbs into prose; the hint is
+/// optional, so a narrow window drops it instead of indenting it.
+///
+/// The `[1]` chip is not decoration: the footer promises `1–3 choose`, and a
+/// promise the rows do not name is a riddle. The chip is the number key, in
+/// the order `home_jump` reads it.
+fn step_groups(
     steps: &[Step],
     width: usize,
     cursor: usize,
     invitation: Option<&str>,
-) -> Vec<Line<'static>> {
-    if steps.is_empty() && invitation.is_none() {
-        return Vec::new();
-    }
+) -> Vec<Vec<Line<'static>>> {
     let t = tokens();
-    let mut rows = vec![
-        Line::from(""),
-        Line::from(Span::styled("next", Style::default().fg(t.text))),
-    ];
-    let inline = width >= INLINE_MIN_WIDTH;
+    // The command column is worth its width only when a few words of hint fit
+    // beside it; below that the commands stand on their own.
+    let aligned = width >= STEP_PREFIX + STEP_COLUMN + 8;
     let chosen = step_styles(t);
+    let mut groups = Vec::new();
+
     for (index, step) in steps.iter().enumerate() {
         let selected = index == cursor && step.runnable;
-        // Selection changes ink, not fill: the `▸` marker and bold weight name
-        // the row Enter runs, and both survive every colour being stripped.
-        // No span here paints a background block behind the text.
-        let (marker_style, command_style, description_style) = if selected {
-            (chosen.marker, chosen.command, chosen.detail)
+        let (marker_style, number_style, command_style, detail_style) = if selected {
+            (chosen.marker, chosen.number, chosen.command, chosen.detail)
         } else {
             (
+                Style::default().fg(t.muted),
                 Style::default().fg(t.muted),
                 Style::default().fg(t.text),
                 Style::default().fg(t.muted),
             )
         };
+        // Selection changes ink, not fill: the `▸` marker, the accented number
+        // and the bold command name the row Enter runs. No span here paints a
+        // background block behind the text.
         let marker = if selected { "▸ " } else { "  " };
-
-        if inline {
-            let room = width.saturating_sub(2 + STEP_COLUMN).max(8);
-            let mut wrapped = wrap_text(&step.description, room);
-            let first = wrapped.first().cloned().unwrap_or_default();
-            rows.push(Line::from(vec![
-                Span::styled(marker, marker_style),
-                Span::styled(format!("{:<STEP_COLUMN$}", step.command), command_style),
-                Span::styled(first, description_style),
-            ]));
-            // A description that does not fit beside the command continues
-            // under it, aligned with the column it started in. It is never cut.
-            for chunk in wrapped.drain(1..) {
-                rows.push(Line::from(Span::styled(
-                    format!("{}{chunk}", " ".repeat(2 + STEP_COLUMN)),
-                    description_style,
-                )));
-            }
+        // A row that cannot run gets no number, because a key that does
+        // nothing is worse than no key at all.
+        let chip = if step.runnable {
+            format!("{:<4}", format!("[{}]", index + 1))
         } else {
-            rows.push(Line::from(vec![
-                Span::styled(marker, marker_style),
-                Span::styled(step.command.clone(), command_style),
-            ]));
-            let room = width.saturating_sub(4).max(8);
-            for chunk in wrap_text(&step.description, room) {
-                rows.push(Line::from(Span::styled(
-                    format!("    {chunk}"),
-                    description_style,
-                )));
-            }
+            "    ".to_string()
+        };
+
+        // One row per action, never two. The command is padded into a column
+        // when the window can afford it, and the hint shares that row only if
+        // it fits whole: a hint that would wrap is dropped, because a second
+        // line under a verb reads as prose and doubles the block.
+        let mut head = if aligned {
+            format!("{:<width$}", step.command, width = STEP_COLUMN)
+        } else {
+            step.command.clone()
+        };
+        let room = width.saturating_sub(STEP_PREFIX + head.chars().count() + 1);
+        let mut spans = vec![
+            Span::styled(marker, marker_style),
+            Span::styled(chip, number_style),
+        ];
+        if !step.description.is_empty() && step.description.chars().count() <= room {
+            head.push(' ');
+            spans.push(Span::styled(head, command_style));
+            spans.push(Span::styled(step.description.clone(), detail_style));
+        } else {
+            spans.push(Span::styled(head, command_style));
         }
+        groups.push(vec![Line::from(spans)]);
     }
 
     // The row that is not a verb: it says what the prompt accepts, and the
     // cursor skips it, so nothing looks clickable and does nothing.
     if let Some(invitation) = invitation {
-        if inline {
-            let room = width.saturating_sub(2 + STEP_COLUMN).max(8);
-            let mut wrapped = wrap_text(invitation, room);
-            let first = wrapped.first().cloned().unwrap_or_default();
-            rows.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    format!("{:<STEP_COLUMN$}", "ask anything"),
-                    Style::default().fg(t.muted),
-                ),
-                Span::styled(first, Style::default().fg(t.muted)),
-            ]));
-            for chunk in wrapped.drain(1..) {
-                rows.push(Line::from(Span::styled(
-                    format!("{}{chunk}", " ".repeat(2 + STEP_COLUMN)),
-                    Style::default().fg(t.muted),
-                )));
-            }
+        let muted = Style::default().fg(t.muted);
+        let head = if aligned {
+            format!("{:<width$}", "ask anything", width = STEP_COLUMN)
         } else {
-            rows.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled("ask anything", Style::default().fg(t.muted)),
-            ]));
-            for chunk in wrap_text(invitation, width.saturating_sub(4).max(8)) {
-                rows.push(Line::from(Span::styled(
-                    format!("    {chunk}"),
-                    Style::default().fg(t.muted),
-                )));
-            }
+            "ask anything".to_string()
+        };
+        let room = width.saturating_sub(STEP_PREFIX + head.chars().count() + 1);
+        // The invitation is the whole row. Without room for its clause it is
+        // not a row at all: `ask anything` alone names nothing.
+        if invitation.chars().count() <= room {
+            groups.push(vec![Line::from(vec![
+                Span::raw(" ".repeat(STEP_PREFIX)),
+                Span::styled(format!("{head} "), muted),
+                Span::styled(invitation.to_string(), muted),
+            ])]);
         }
     }
-    rows
-}
 
-fn group_rows(groups: &[Vec<Line<'static>>]) -> usize {
-    groups.iter().map(Vec::len).sum()
+    groups
 }
 
 /// Keep whole facts while they fit, and always keep at least one: a brief with
@@ -472,8 +597,7 @@ mod tests {
 
     fn home() -> Home {
         Home {
-            identity: "Default (team) · amruthjakku@gmail.com · owner · session \"hi\" (new)"
-                .into(),
+            identity: "session \"hi\" · Default · owner".into(),
             facts: vec![
                 Fact {
                     label: "workspace",
@@ -548,27 +672,43 @@ mod tests {
         assert!(rows.len() > 1, "the value has to continue somewhere");
     }
 
+    /// The block is a numbered list, not prose: one row per action. A hint
+    /// that cannot fit whole on its row is dropped, never wrapped under it.
     #[test]
-    fn a_narrow_pane_puts_the_description_under_its_command() {
-        let rows = step_rows(&home().steps, 60, 0, None);
-        let rendered = text(&rows);
-        assert!(rendered.contains("/vault init"), "{rendered}");
+    fn every_action_keeps_to_one_row_and_a_long_hint_is_dropped() {
+        let groups = step_groups(&home().steps, 60, 0, None);
+        assert!(groups.iter().all(|group| group.len() == 1), "{groups:#?}");
+        let rendered = text(&groups.concat());
+        assert!(rendered.contains("[1] /vault init"), "{rendered}");
+        assert!(rendered.contains("[2] /search"), "{rendered}");
+        assert!(!rendered.contains("answer from both stores"), "{rendered}");
+    }
+
+    /// The footer says `1–3 choose`; the rows have to name those keys.
+    #[test]
+    fn every_action_names_the_number_that_runs_it() {
+        let rendered = text(&step_groups(&home().steps, 100, 0, None).concat());
+        assert!(rendered.contains("[1]"), "{rendered}");
+        assert!(rendered.contains("[2]"), "{rendered}");
         assert!(
-            rendered.contains("    create the vault"),
-            "the description is indented under the command: {rendered}"
+            rendered.contains("[1] /vault init"),
+            "the chip sits before the command: {rendered}"
         );
-        assert!(!rendered.contains('…'), "{rendered}");
     }
 
     #[test]
-    fn the_inline_row_keeps_the_state_glyph_in_the_last_column() {
+    fn the_state_glyph_sits_beside_the_value_it_describes() {
         let groups = inline_groups(&home().facts, 80);
         let graph = groups
             .iter()
             .find(|group| group.iter().any(|line| line.to_string().contains("graph")))
             .expect("the graph fact is on the brief");
         let row = graph[0].to_string();
-        assert!(row.ends_with('●'), "{row:?}");
+        assert!(row.contains("● 765 files"), "{row:?}");
+        assert!(
+            !row.trim_end().ends_with('●'),
+            "the glyph belongs to the value, not the frame edge: {row:?}"
+        );
     }
 
     #[test]
@@ -580,6 +720,38 @@ mod tests {
         );
         assert!(badge(&facts[1]).is_some(), "vault state is");
         assert!(badge(&facts[2]).is_some(), "graph state is");
+    }
+
+    #[test]
+    fn an_empty_vault_is_neutral_not_a_success() {
+        let t = tokens();
+        let empty = Fact {
+            label: "vault",
+            value: "empty · local".into(),
+            state: HomeState::Empty,
+        };
+        assert_eq!(value_style(&empty).fg, Some(t.text));
+        let (mark, style) = badge(&empty).expect("the vault always has a state");
+        assert_eq!(mark, '–');
+        assert_eq!(style.fg, Some(t.muted));
+    }
+
+    #[test]
+    fn the_masthead_says_how_many_need_attention() {
+        // The fixture's vault is missing; the rest is ready.
+        let line = masthead(&home(), 100).to_string();
+        assert!(line.contains("1 needs attention"), "{line}");
+
+        let mut clear = home();
+        for fact in &mut clear.facts {
+            fact.state = HomeState::Ready;
+        }
+        let line = masthead(&clear, 100).to_string();
+        assert!(!line.contains("attention"), "{line}");
+        assert!(
+            !line.contains("ready"),
+            "a healthy screen says nothing at all: {line}"
+        );
     }
 
     #[test]
@@ -613,8 +785,7 @@ mod tests {
     #[test]
     fn masthead_keeps_the_version_as_a_muted_span() {
         let t = tokens();
-        let line = &masthead(80)[0];
-        assert_eq!(line.spans.len(), 2, "{line:?}");
+        let line = masthead(&home(), 80);
         assert_eq!(line.spans[0].content.as_ref(), "memnoth");
         assert_eq!(line.spans[0].style.fg, Some(t.text));
         assert_eq!(
@@ -638,23 +809,35 @@ mod tests {
         // The glyph is the meaning: it survives every colour being stripped.
         assert_eq!(badge(&facts[2]).unwrap().0, '●');
         assert_eq!(badge(&facts[1]).unwrap().0, '○');
+        // An empty vault is a neutral state, not a success and not a fault.
+        let empty = Fact {
+            label: "vault",
+            value: "empty · local".into(),
+            state: HomeState::Empty,
+        };
+        assert_eq!(badge(&empty).unwrap().0, '–');
+        assert_eq!(badge(&empty).unwrap().1.fg, Some(t.muted));
     }
 
     #[test]
     fn the_selected_step_changes_ink_not_fill() {
         let t = tokens();
-        let steps = &home().steps;
-        let selected = step_rows(steps, 80, 0, None)
-            .into_iter()
+        let groups = step_groups(&home().steps, 80, 0, None);
+        let selected = groups[0]
+            .iter()
             .find(|line| line.to_string().contains("/vault init"))
             .expect("the first action is on a row");
         assert_eq!(selected.spans[0].content.as_ref(), "▸ ");
+        // The number key is named by the row, so the footer's promise is
+        // discoverable without a manual.
+        assert_eq!(selected.spans[1].content.as_ref(), "[1] ");
         // No span on the selected row paints a band behind the text.
         for span in &selected.spans {
             assert_eq!(span.style.bg, None, "no selected-bg fill: {span:?}");
         }
-        // The command — the row's name — uses a contrasting ink token, never
-        // the selection fill, and is bold so the cue survives NO_COLOR.
+        // The number and the command — the row's names — use a contrasting
+        // ink token, never the selection fill, and are bold so the cue survives
+        // NO_COLOR.
         assert_eq!(selected.spans[1].style.fg, Some(t.accent));
         assert!(
             selected.spans[1]
@@ -662,17 +845,23 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
+        assert_eq!(selected.spans[2].style.fg, Some(t.accent));
+        assert!(
+            selected.spans[2]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
         // The detail stays muted: readable, but quieter than the command.
-        assert_eq!(selected.spans[2].style.fg, Some(t.muted));
-        assert_eq!(selected.spans[2].style.bg, None);
+        assert_eq!(selected.spans[3].style.fg, Some(t.muted));
+        assert_eq!(selected.spans[3].style.bg, None);
 
-        let other = step_rows(steps, 80, 1, None)
-            .into_iter()
-            .find(|line| line.to_string().contains("/vault init"))
-            .expect("the other action is on a row");
-        assert_eq!(other.spans[0].content.as_ref(), "  ");
-        assert_eq!(other.spans[0].style.fg, Some(t.muted));
-        assert_eq!(other.spans[1].style.fg, Some(t.text));
+        // The next row is the other action, unselected.
+        let second = &groups[1][0];
+        assert_eq!(second.spans[0].content.as_ref(), "  ");
+        assert_eq!(second.spans[0].style.fg, Some(t.muted));
+        assert_eq!(second.spans[1].style.fg, Some(t.muted));
+        assert_eq!(second.spans[2].style.fg, Some(t.text));
     }
 
     #[test]
@@ -683,18 +872,18 @@ mod tests {
         let chosen = step_styles(no_color);
         // Under NoColor every token is Reset: no raw colour may carry the cue.
         assert_eq!(chosen.marker.fg, Some(Color::Reset));
+        assert_eq!(chosen.number.fg, Some(Color::Reset));
         assert_eq!(chosen.command.fg, Some(Color::Reset));
         assert_eq!(chosen.marker.bg, None);
+        assert_eq!(chosen.number.bg, None);
         assert_eq!(chosen.command.bg, None);
         assert_eq!(chosen.detail.bg, None);
         // BOLD survives strip_colors, so it is the ink-side cue; the literal
         // marker is the other half, and neither depends on the palette.
         assert!(chosen.marker.add_modifier.contains(Modifier::BOLD));
+        assert!(chosen.number.add_modifier.contains(Modifier::BOLD));
         assert!(chosen.command.add_modifier.contains(Modifier::BOLD));
-        let selected = step_rows(&home().steps, 80, 0, None)
-            .into_iter()
-            .find(|line| line.to_string().contains("/vault init"))
-            .expect("the first action is on a row");
+        let selected = step_groups(&home().steps, 80, 0, None)[0][0].clone();
         assert_eq!(selected.spans[0].content.as_ref(), "▸ ");
     }
 
@@ -744,5 +933,45 @@ mod tests {
                 "a colour outside the token set reached the brief: {cell:?}"
             );
         }
+    }
+
+    /// On a tall window the actions end flush with the prompt below them: the
+    /// gap is between the facts and `suggested`, not under the last action.
+    #[test]
+    fn next_sits_at_the_bottom_of_a_tall_brief() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        // Production passes no invitation; with one, it is deliberately the
+        // last row of the `suggested` block. This test is about the action rows.
+        let mut brief = home();
+        brief.invitation = None;
+        terminal
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .expect("draw must not fail");
+        let rows: Vec<String> = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| {
+                        terminal
+                            .backend()
+                            .buffer()
+                            .cell((x, y))
+                            .map(|cell| cell.symbol())
+                            .unwrap_or("")
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        let last = rows.last().map(|row| row.trim()).unwrap_or_default();
+        assert!(
+            last.contains("/search"),
+            "the last action should end the brief: {last:?}\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("/vault init")),
+            "{}",
+            rows.join("\n")
+        );
     }
 }
