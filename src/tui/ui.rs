@@ -178,9 +178,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         )
     } else {
         // Top rule, a breathing row above the draft, the draft, one below it,
-        // the bottom rule, then one hint row. The two breathing rows are what
-        // keep the caret from sitting on a frame edge.
-        composer + u16::from(!app.attachments.is_empty()) + 5
+        // the bottom rule, the runtime caption, then one hint row. The two
+        // breathing rows are what keep the caret from sitting on a frame edge.
+        composer + u16::from(!app.attachments.is_empty()) + 6
     };
     let rows = Layout::vertical([
         Constraint::Length(if splash { 0 } else { 1 }),
@@ -425,15 +425,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
     let room = width.saturating_sub(used + 1);
     if room > 4 {
-        // The rail carries the runtime at 88+; below that the header buys the
-        // model with the path's room, because "what will answer" outranks
-        // "which folder" once the folder no longer has its own column.
-        let right = if width >= CONTEXT_MIN_WIDTH as usize {
-            short_path(&app.root)
-        } else {
-            model_alias(&runtime_model(app))
-        };
-        let right = ellipsize(&right, room);
+        let right = ellipsize(&short_path(&app.root), room);
         let pad = room.saturating_sub(right.chars().count());
         spans.push(Span::raw(" ".repeat(pad + 1)));
         spans.push(Span::styled(right, Style::default().fg(t.muted)));
@@ -577,34 +569,8 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled("unassigned", Style::default().fg(t.warning)),
         ]));
     }
-    // Runtime: what will answer the next turn, how hard it will think, and how
-    // much of its window is spent. This is reference, not a control, so it
-    // belongs on the rail rather than against the line being typed.
-    //
-    // A full id that cannot fit is shortened to its alias rather than left to
-    // wrap mid-token: `nemotron-3.5-super-` over `vl:free` is harder to read
-    // than a clean alias, and `/model` still shows the full id.
-    let model = runtime_model(app);
-    let model = if model.chars().count() + 6 > inner.width as usize {
-        let room = inner.width.saturating_sub(6) as usize;
-        ellipsize(&model_alias(&model), room)
-    } else {
-        model
-    };
-    lines.push(Line::from(vec![
-        Span::styled("model ", Style::default().fg(t.muted)),
-        Span::styled(model, Style::default().fg(t.text)),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("effort ", Style::default().fg(t.muted)),
-        Span::styled(
-            app.reasoning_effort
-                .as_deref()
-                .unwrap_or("auto")
-                .to_string(),
-            Style::default().fg(t.text),
-        ),
-    ]));
+    // How much of the window is spent. The model and effort are a caption
+    // under the composer now, so they are not repeated here.
     if let Some(meter) = context_meter(app, inner.width as usize) {
         lines.push(meter);
     }
@@ -637,8 +603,8 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
 /// The model that will answer the next turn, named once.
 ///
 /// `app.model` is authoritative when a turn has already resolved one; before
-/// that, the home fact is the fallback. Kept out of the composer on purpose:
-/// a 60-column border cannot hold an id without cutting it.
+/// that, the home fact is the fallback. The caption under the composer has the
+/// full width, so an id is only cut when the terminal itself is narrow.
 fn runtime_model(app: &App) -> String {
     if !app.model.trim().is_empty() {
         return app.model.clone();
@@ -663,14 +629,6 @@ fn runtime_model(app: &App) -> String {
     } else {
         parts.next().unwrap_or(first).to_string()
     }
-}
-
-/// A model id short enough for a one-line header or a narrow rail: the model
-/// name without its vendor prefix. `nvidia/nemotron-3.5-super-vl:free` most
-/// often has exactly one slash, so "last two segments" would keep the vendor
-/// and throw away the width the name needed.
-fn model_alias(model: &str) -> String {
-    model.rsplit('/').next().unwrap_or(model).to_string()
 }
 
 /// The widest the usage meter may draw, in cells. Narrow rails shrink it
@@ -1639,11 +1597,12 @@ fn draw_footer(
 
     // The active draft is the only framed surface in the conversation.
     let chips_h = u16::from(!app.attachments.is_empty());
-    let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+    // The last two rows are the runtime caption and the key hint.
+    let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2));
     // The border names the mode and nothing else. PLAN is a caution about what
     // a turn will do, so it borrows the warning role; every other state uses
-    // the one accent. Model, effort and context are reference facts and live
-    // in the context rail, where the model id is not cut mid-name.
+    // the one accent. Model and effort sit below the composer; context lives
+    // in the rail.
     let accent = if app.plan_mode { t.warning } else { t.accent };
     let mode = if app.plan_mode { "PLAN" } else { "BUILD" };
     frame.render_widget(
@@ -1662,7 +1621,23 @@ fn draw_footer(
         area.x + 2,
         area.y + 2 + chips_h,
         area.width.saturating_sub(4),
-        area.height.saturating_sub(5).saturating_sub(chips_h).max(1),
+        area.height.saturating_sub(6).saturating_sub(chips_h).max(1),
+    );
+    // One quiet caption under the composer: what will answer, and how hard it
+    // will think. Read as a footnote to the draft, not as chrome on its edge.
+    let effort = app.reasoning_effort.as_deref().unwrap_or("auto");
+    let runtime = format!("{} · effort {effort}", runtime_model(app));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            ellipsize(&runtime, area.width.saturating_sub(2) as usize),
+            Style::default().fg(t.muted),
+        ))),
+        Rect::new(
+            area.x + 2,
+            area.y + area.height.saturating_sub(2),
+            area.width.saturating_sub(2),
+            1,
+        ),
     );
     if chips_h == 1 {
         let mut chips = String::new();
@@ -1894,13 +1869,16 @@ mod tests {
         app.model = "kilo/beam-free".to_string();
         app.reasoning_effort = Some("medium".to_string());
 
-        // Wide: the context rail carries the full id and the effort, and the
-        // composer border carries only the mode.
+        // Wide: the caption under the composer carries the id and the effort,
+        // and the border carries only the mode.
         let wide = screen(&mut app, 100, 24);
-        assert!(wide.contains("kilo/beam-free"), "{wide}");
-        assert!(wide.contains("medium"), "{wide}");
-        assert!(wide.contains("BUILD"), "{wide}");
-        assert!(!wide.contains("effort auto"), "{wide}");
+        assert!(wide.contains("kilo/beam-free · effort medium"), "{wide}");
+        let border = wide
+            .lines()
+            .find(|line| line.contains("BUILD"))
+            .expect("the composer border");
+        assert!(!border.contains("beam-free"), "{border}");
+        assert!(!border.contains("effort"), "{border}");
 
         // Narrow: no rail, so the header keeps a short alias and the composer
         // still names the mode.
@@ -2078,11 +2056,9 @@ mod tests {
         assert!(text.contains("session \"payments\""), "{text}");
         assert!(!text.contains("(resumed)"), "{text}");
         assert!(!text.contains("graph missing"), "{text}");
-        // At 80 there is no rail to carry the runtime, so the header's right
-        // edge spends itself on the model instead of the path.
-        assert!(text.contains("default model"), "{text}");
-        let wide = screen(&mut app, 100, 30);
-        assert!(wide.contains("D:/ws"), "{wide}");
+        assert!(text.contains("D:/ws"), "{text}");
+        // The runtime caption sits directly under the composer at every width.
+        assert!(text.contains("default model · effort auto"), "{text}");
         assert!(text.contains("what changed?"), "{text}");
         assert!(text.contains("a fact from the vault"), "{text}");
         assert!(text.contains("type message"), "{text}");
