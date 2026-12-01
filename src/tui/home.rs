@@ -1054,6 +1054,7 @@ mod tests {
                 text: "review src/api.rs".into(),
                 unread: true,
                 command: Some("/teams inbox".into()),
+                at: 1,
             },
             TeamUpdate {
                 age: "1h ago".into(),
@@ -1061,6 +1062,7 @@ mod tests {
                 text: "fix the parser · in progress".into(),
                 unread: false,
                 command: Some("/teams tasks".into()),
+                at: 2,
             },
         ];
 

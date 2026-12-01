@@ -3,7 +3,7 @@
   "manifest_version": "0.1",
   "name": "memnoth",
   "display_name": "Memnoth Memory Vault",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Local-first bi-temporal memory vault and code graph, served over MCP by the Memnoth CLI.",
   "long_description": "Memnoth keeps durable memory in a local SQLite vault and indexes code graphs per workspace. This bundle runs the real Memnoth CLI as a stdio MCP server against the vault you choose at install time. Nothing leaves your machine unless you supply an optional hosted token. Three representative tools are declared below; the server exposes additional mem_* and kg_* tools at runtime.",
   "author": {

@@ -265,7 +265,16 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     // same way on a fresh machine and on the fortieth day of a session, while
     // still leaving `esc` with something to show.
     app.home_visible = true;
-    app.home = Some(home(ctx, name, resumed, &graph, &session, first_run));
+    app.home = Some(home(
+        ctx,
+        name,
+        resumed,
+        &graph,
+        &session,
+        first_run,
+        &app.remote_team,
+    ));
+    fetch_team_updates(ctx, &mut app);
     app.graph_attention = graph.attention.clone();
     // The graph is derived, so launch decides when it is rebuilt: a graph that
     // is missing or behind indexes itself off the UI thread and the home row
@@ -488,6 +497,14 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                     app.push(EntryRole::Error, format!("sign in failed: {message}"));
                 }
             }
+        }
+
+        // The org's activity arrives on its own thread. Applying it here keeps
+        // a slow or unreachable plane from holding the first frame, and the
+        // rebuild is what puts the rows beside the local board.
+        while let Ok(rows) = app.team_remote_rx.try_recv() {
+            app.remote_team = rows;
+            refresh(ctx, &mut app, &session);
         }
 
         // Finished children are reaped and mirrored into the rail every tick;
@@ -956,8 +973,19 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     // recording any more.
     let name = app.name.clone();
     let resumed = app.resumed;
-    app.home = Some(home(ctx, &name, resumed, &graph, session, false));
+    app.home = Some(home(
+        ctx,
+        &name,
+        resumed,
+        &graph,
+        session,
+        false,
+        &app.remote_team,
+    ));
     app.graph_attention = graph.attention.clone();
+    // Rate-limited inside: a rebuild after every command must not become a
+    // request after every command.
+    fetch_team_updates(ctx, app);
     app.home_reset_cursor();
     app.context = context_pane(ctx, session);
     refresh_provider_status(app, session);
@@ -3334,6 +3362,7 @@ fn home(
     graph: &GraphStatus,
     session: &Session,
     first_run: bool,
+    remote: &[TeamUpdate],
 ) -> Home {
     let turns = session.turns().len();
     let (model, model_ready) = model_state(ctx);
@@ -3465,7 +3494,7 @@ fn home(
         // The board reports itself on every rebuild: a local read, no network,
         // and a sentence rather than an empty table when there is no account
         // or no activity.
-        team: team_updates(ctx, identity.as_ref(), first_run),
+        team: team_updates(ctx, identity.as_ref(), first_run, remote),
         // Turns, not messages: a briefing that says "6 earlier turns" for three
         // questions and three answers is off by the half people count.
         hidden_turns: turns,
@@ -3484,6 +3513,7 @@ fn team_updates(
     ctx: &AppContext,
     identity: Option<&crate::auth::Identity>,
     first_run: bool,
+    remote: &[TeamUpdate],
 ) -> Vec<TeamUpdate> {
     let sentence = |text: &str| {
         vec![TeamUpdate {
@@ -3492,6 +3522,7 @@ fn team_updates(
             text: text.to_string(),
             unread: false,
             command: None,
+            at: 0,
         }]
     };
     let action = |command: &str, description: &str| TeamUpdate {
@@ -3500,6 +3531,7 @@ fn team_updates(
         text: description.to_string(),
         unread: false,
         command: Some(command.to_string()),
+        at: 0,
     };
     if first_run {
         return Vec::new();
@@ -3514,7 +3546,18 @@ fn team_updates(
         }
         None => return vec![action("/login", "sign in to share memory with a team")],
     }
+    // The cloud's rows are already events: no local board file is needed to
+    // show what teammates did.
+    let remote_rows = || {
+        let mut rows = remote.to_vec();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.at));
+        rows.truncate(3);
+        rows
+    };
     if !ctx.coord_path().exists() {
+        if !remote.is_empty() {
+            return remote_rows();
+        }
         // Nothing to report yet, so the section offers what there is to do
         // instead of a sentence that ends the thought.
         return vec![
@@ -3523,6 +3566,9 @@ fn team_updates(
         ];
     }
     let Ok(coord) = memnoth_coord::Coord::open(&ctx.coord_path()) else {
+        if !remote.is_empty() {
+            return remote_rows();
+        }
         return sentence("the team board could not be read");
     };
     let now = now_ms();
@@ -3545,13 +3591,7 @@ fn team_updates(
     };
     // Ages under a minute are "just now": a feed that opens on `13ms ago`
     // reports the clock, not the event.
-    let age = |at: i64| {
-        if now.saturating_sub(at) < 60_000 {
-            "just now".to_string()
-        } else {
-            human_age(at, now)
-        }
-    };
+    let age = |at: i64| update_age(at, now);
     let mut events: Vec<(i64, TeamUpdate)> = Vec::new();
     if let Ok(messages) = coord.recent_messages(4) {
         for message in messages {
@@ -3567,6 +3607,7 @@ fn team_updates(
                     text: body.to_string(),
                     unread: message.acked_at.is_none(),
                     command: Some("/teams inbox".to_string()),
+                    at: message.created_at,
                 },
             ));
         }
@@ -3585,9 +3626,13 @@ fn team_updates(
                     text: format!("{} · {}", task.title, task.status.as_str()),
                     unread: false,
                     command: Some("/teams tasks".to_string()),
+                    at: task.updated_at,
                 },
             ));
         }
+    }
+    for update in remote {
+        events.push((update.at, update.clone()));
     }
     events.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     let rows: Vec<TeamUpdate> = events
@@ -3602,6 +3647,77 @@ fn team_updates(
         ];
     }
     rows
+}
+
+/// `just now` under a minute, a human age after that.
+fn update_age(at: i64, now: i64) -> String {
+    if now.saturating_sub(at) < 60_000 {
+        "just now".to_string()
+    } else {
+        human_age(at, now)
+    }
+}
+
+/// One cloud activity row, in the shape the team section draws.
+///
+/// The actor is the local part of the email: the section is one line wide, and
+/// the domain is the same for every colleague in an org.
+fn team_update_from_remote(item: memnoth_cloud_client::UpdateItem, now: i64) -> TeamUpdate {
+    let at = chrono::DateTime::parse_from_rfc3339(&item.at)
+        .map(|at| at.timestamp_millis())
+        .unwrap_or(now);
+    let actor = item
+        .who
+        .split('@')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("team")
+        .to_string();
+    TeamUpdate {
+        age: update_age(at, now),
+        actor,
+        text: item.what,
+        unread: false,
+        // The row is org activity, so Enter opens the team directory rather
+        // than a local board view that does not hold it.
+        command: Some("/teams".to_string()),
+        at,
+    }
+}
+
+/// Ask the control plane for the org's recent activity, at most once a minute.
+///
+/// The brief is rebuilt after every command; a request per rebuild would turn
+/// a feed into a poll. A signed-out or teamless machine asks for nothing, and
+/// an unreachable plane yields an empty feed rather than a launch failure.
+fn fetch_team_updates(ctx: &AppContext, app: &mut App) {
+    let Some(identity) = crate::auth::signed_in_identity() else {
+        return;
+    };
+    if !identity.in_team() {
+        return;
+    }
+    if app
+        .team_fetch_at
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+    {
+        return;
+    }
+    app.team_fetch_at = Some(std::time::Instant::now());
+    let tx = app.team_remote_tx.clone();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let now = now_ms();
+        let rows = crate::teams::remote_updates(&ctx, 4)
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| team_update_from_remote(item, now))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _ = tx.send(rows);
+    });
 }
 
 /// `session "payments" · local`, or the org and role a team account adds
@@ -4667,7 +4783,7 @@ mod tests {
         let ctx = context(dir.path());
         let graph = graph_state(&ctx);
         let session = Session::new(crate::session::SESSION_MODEL);
-        let home = home(&ctx, "payments", false, &graph, &session, false);
+        let home = home(&ctx, "payments", false, &graph, &session, false, &[]);
 
         // Not the `solo` prefix: whether this machine is signed in is the
         // machine's business, and a test that fails on the developer's account
@@ -4751,7 +4867,7 @@ mod tests {
         let ctx = context(dir.path());
         let graph = graph_state(&ctx);
         let session = Session::new(crate::session::SESSION_MODEL);
-        let fresh = home(&ctx, "first", false, &graph, &session, true);
+        let fresh = home(&ctx, "first", false, &graph, &session, true, &[]);
         assert!(fresh.steps.len() <= 4, "{:?}", fresh.steps);
         assert!(
             fresh
@@ -4769,13 +4885,13 @@ mod tests {
 
         // No account: one actionable row, not a sentence that ends the
         // thought.
-        let signed_out = team_updates(&ctx, None, false);
+        let signed_out = team_updates(&ctx, None, false, &[]);
         assert_eq!(signed_out.len(), 1);
         assert_eq!(signed_out[0].command.as_deref(), Some("/login"));
         assert!(signed_out[0].text.contains("sign in"), "{signed_out:?}");
 
         // The first launch has no team section at all.
-        assert!(team_updates(&ctx, None, true).is_empty());
+        assert!(team_updates(&ctx, None, true, &[]).is_empty());
 
         let member = crate::auth::Identity {
             email: "a@example.com".into(),
@@ -4786,17 +4902,36 @@ mod tests {
             org_name: String::new(),
             ..member.clone()
         };
-        let solo = team_updates(&ctx, Some(&personal), false);
+        let solo = team_updates(&ctx, Some(&personal), false, &[]);
         assert_eq!(solo[0].command.as_deref(), Some("/teams"));
         assert!(solo[0].text.contains("create a team"), "{solo:?}");
 
         // A member with no board yet gets the two rows that open one; there is
         // nothing to date, so this is the empty state, not an empty table.
-        let empty = team_updates(&ctx, Some(&member), false);
+        let empty = team_updates(&ctx, Some(&member), false, &[]);
         assert_eq!(empty.len(), 2);
         assert!(empty.iter().all(|row| row.age.is_empty()));
         assert_eq!(empty[0].command.as_deref(), Some("/teams tasks"));
         assert_eq!(empty[1].command.as_deref(), Some("/teams inbox"));
+
+        // A cloud row needs no local board file, and it is not replaced by the
+        // two empty-state actions.
+        let remote_row = TeamUpdate {
+            age: "just now".into(),
+            actor: "sam".into(),
+            text: "Finished a session on gpt".into(),
+            unread: false,
+            command: Some("/teams".into()),
+            at: 1,
+        };
+        let remote_only = team_updates(
+            &ctx,
+            Some(&member),
+            false,
+            std::slice::from_ref(&remote_row),
+        );
+        assert_eq!(remote_only.len(), 1, "{remote_only:?}");
+        assert_eq!(remote_only[0].command.as_deref(), Some("/teams"));
 
         // A message and a task become dated updates, newest first and bounded.
         std::fs::create_dir_all(&ctx.home).unwrap();
@@ -4807,7 +4942,7 @@ mod tests {
             .unwrap();
         coord.task_create("fix the parser", "", None).unwrap();
 
-        let rows = team_updates(&ctx, Some(&member), false);
+        let rows = team_updates(&ctx, Some(&member), false, &[]);
         assert!(!rows.is_empty() && rows.len() <= 3, "{rows:?}");
         assert!(rows.iter().all(|row| !row.age.is_empty()), "{rows:?}");
         assert!(
@@ -4823,6 +4958,34 @@ mod tests {
                 && row.command.as_deref() == Some("/teams tasks")),
             "an unclaimed task names the board and opens it: {rows:?}"
         );
+
+        // Remote and local rows share one time-ordered feed, newest first.
+        let mut newest = remote_row;
+        newest.at = now_ms();
+        let merged = team_updates(&ctx, Some(&member), false, &[newest]);
+        assert!(merged.len() <= 3, "{merged:?}");
+        assert_eq!(merged[0].command.as_deref(), Some("/teams"), "{merged:?}");
+    }
+
+    #[test]
+    fn a_cloud_row_names_the_actor_and_opens_the_team_directory() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let row = team_update_from_remote(
+            memnoth_cloud_client::UpdateItem {
+                kind: "session".into(),
+                what: "Finished a session on gpt".into(),
+                who: "sam@example.com".into(),
+                at: "2026-12-01T09:00:00Z".into(),
+            },
+            at + 120_000,
+        );
+        assert_eq!(row.actor, "sam");
+        assert_eq!(row.at, at);
+        assert_eq!(row.command.as_deref(), Some("/teams"));
+        assert!(row.text.contains("Finished a session"), "{row:?}");
+        assert!(!row.age.is_empty(), "{row:?}");
     }
 
     #[test]

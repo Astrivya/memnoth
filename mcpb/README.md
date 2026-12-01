@@ -88,7 +88,7 @@ evidence than the install dialog alone.
   signature appended by `mcpb sign` with an X.509 code-signing certificate.
   The published 0.1.1 release manifest is documented with
   `"signatures.minisign": null` (unsigned), and no document here confirms the
-  status of 0.1.2. **Check the release manifest** before calling any release
+  status of 0.1.3. **Check the release manifest** before calling any release
   signed, and do not call the `.mcpb` signed unless you actually ran
   `mcpb sign` and `mcpb verify` on that file. An unsigned bundle is still a
   valid ZIP; some hosts will warn or refuse it.

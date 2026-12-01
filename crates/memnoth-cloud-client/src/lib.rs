@@ -18,6 +18,7 @@ pub use types::{
     ProjectGraphSyncStatus, ProjectInfo, ProjectSettings, ProjectUsage, ProjectsResponse,
     RevokeKeyResponse, SessionReport, SyncManifestAck, SyncManifestList, SyncManifestSummary,
     SyncObjectAck, Team, TeamDetail, TeamEnvelope, TeamMember, TeamProject, TeamsResponse,
+    UpdateItem, UpdatesResponse,
 };
 
 /// Response from GET /api/v1/models
@@ -1085,6 +1086,15 @@ impl CloudClient {
         Self::handle_response(self.get(&format!("teams/{id}"))?)
     }
 
+    /// GET /api/v1/updates — the org's recent activity, newest first.
+    pub fn updates(&self, limit: Option<i64>) -> CloudResult<UpdatesResponse> {
+        let path = match limit {
+            Some(limit) => format!("updates?limit={limit}"),
+            None => "updates".to_string(),
+        };
+        Self::handle_response(self.get(&path)?)
+    }
+
     fn compute_local_totals(receipts: &[LocalReceipt]) -> LocalTotals {
         let mut tokens_in: u64 = 0;
         let mut tokens_out: u64 = 0;
@@ -1170,6 +1180,28 @@ mod tests {
         assert!(params.range.is_none());
         assert!(params.by.is_none());
         assert!(params.since.is_none());
+    }
+
+    #[test]
+    fn updates_asks_for_the_limit_and_reads_the_feed() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/api/v1/updates?limit=4")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(
+                r#"{"updates":[{"kind":"session","what":"Finished a session","who":"sam@example.com","at":"2026-12-01T09:00:00Z"}]}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let feed = client.updates(Some(4)).unwrap();
+
+        assert_eq!(feed.updates.len(), 1);
+        assert_eq!(feed.updates[0].who, "sam@example.com");
+        assert_eq!(feed.updates[0].at, "2026-12-01T09:00:00Z");
+        mock.assert();
     }
 
     #[test]

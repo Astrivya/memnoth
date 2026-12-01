@@ -5,10 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-01
 
 ### Added
 
+- **Cloud team activity in the home brief.** The team section merges the org's recent activity from `GET /api/v1/updates` with the local coordination board, newest first, so work on another machine appears beside local messages. The fetch is backgrounded and runs at most once a minute.
 - **One-command install setup (opt-in).** `curl … | bash -s -- --setup` (and the Windows one-liner with `--setup`) installs the release and then runs `mn setup --yes` once. Without the flag the installer behaves exactly as before. The installers also retry the same release path once against the canonical GitHub release host when the configured source fails; the switch is announced and the archive is still checksum-verified.
 - **Honest setup report.** `mn setup` installs shell completions through the same public code path `mn completion install` uses, and reports `ready`, `not_ready` and an overall verdict with a reason for every step it could not complete. `--yes` accepts the safe defaults and never signs in or claims a skipped step was done.
 - **Per-package CI splitting.** Windows test archives and jobs are split into small per-package scopes, release verification and npm publishing run as short separate jobs, and fuzzing runs as a parallel per-target matrix instead of one long job.
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP servers start under hosts with no terminal.** Local registration accepts `--trust-folder`, so a host that cannot answer the trust prompt still launches the server. Doctor now launches each client's stored argv, and Windows `cmd /C` shim arguments are quoted for cmd's parser.
 - **Zed settings path no longer escapes a sandbox home.** `mn mcp add` resolved Zed's settings through `%APPDATA%` regardless of the home it was given, pointing a sandbox caller at the real user's JSONC file. The path is now a pure function of the supplied home, with tests for the sandbox boundary and for preferring an existing settings file.
 - **Support widget no longer shows a broken composer when unconfigured.** When the assistant key is absent the widget reads the availability probe and shows an honest fallback instead of an input that cannot be used.
 - **npm README onboarding phrases.** Restored the canonical onboarding phrases in the standalone MCP package README.

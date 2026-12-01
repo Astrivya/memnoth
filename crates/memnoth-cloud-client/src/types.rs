@@ -731,6 +731,27 @@ pub struct TeamsResponse {
     pub demo: bool,
 }
 
+/// One row of `GET /api/v1/updates` — the org's recent activity.
+///
+/// `kind` is `session` or `org`; `who` is empty for a system action. `at` is
+/// the server's RFC 3339 instant, kept as text because the client does not
+/// parse dates and every caller that shows an age already has a clock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateItem {
+    pub kind: String,
+    pub what: String,
+    #[serde(default)]
+    pub who: String,
+    pub at: String,
+}
+
+/// `GET /api/v1/updates`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesResponse {
+    #[serde(default)]
+    pub updates: Vec<UpdateItem>,
+}
+
 /// One person in a team, with the org role that decides what they may do
 /// elsewhere. Visible to org admins and to that team's own members.
 #[derive(Debug, Clone, Serialize, Deserialize)]

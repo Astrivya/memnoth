@@ -519,6 +519,9 @@ pub struct TeamUpdate {
     /// the command itself on an action row. `None` on a row that is only a
     /// sentence.
     pub command: Option<String>,
+    /// When the row happened, as epoch milliseconds. Zero on a hint or action
+    /// row; ordering is only meaningful for events.
+    pub at: i64,
 }
 
 /// The startup screen: what this session opened, what is missing, what to do
@@ -987,6 +990,15 @@ pub struct App {
     pub slash: crate::tui::slash::SlashMenu,
     /// The signed-in cloud account, when this machine has one.
     pub account: Option<String>,
+    /// The org's recent activity from the last cloud fetch, newest first.
+    /// Merged with the local board rows when the brief is rebuilt.
+    pub remote_team: Vec<TeamUpdate>,
+    /// When the last fetch started, so a rebuild every command cannot become
+    /// a poll of the control plane.
+    pub team_fetch_at: Option<std::time::Instant>,
+    /// The background fetch's answer, drained by the tick loop.
+    pub team_remote_tx: mpsc::Sender<Vec<TeamUpdate>>,
+    pub team_remote_rx: mpsc::Receiver<Vec<TeamUpdate>>,
     /// The project this machine files sessions under, as `mn projects use`
     /// stored it, resolved to a name once at launch. `None` means the console's
     /// unassigned queue, which is a state worth showing rather than hiding.
@@ -1237,6 +1249,7 @@ impl App {
         let (login_tx, login_rx) = mpsc::channel();
         let (verb_tx, verb_rx) = mpsc::channel();
         let (progress_tx, progress_rx) = mpsc::channel();
+        let (team_remote_tx, team_remote_rx) = mpsc::channel();
         Self {
             name: name.to_string(),
             resumed,
@@ -1329,6 +1342,10 @@ impl App {
             // test must never open the keyring.
             account: None,
             project: None,
+            remote_team: Vec::new(),
+            team_fetch_at: None,
+            team_remote_tx,
+            team_remote_rx,
             login_tx,
             login_rx,
             login_busy: false,
@@ -5714,6 +5731,7 @@ mod tests {
             text: "on the board".into(),
             unread: false,
             command: Some(command.into()),
+            at: 0,
         };
         let mut app = App::new("s", false);
         app.home = Some(Home {

@@ -22,6 +22,19 @@ use memnoth_cloud_client::{
 };
 use serde_json::{Value, json};
 
+/// The org's recent activity, for the session's team section.
+///
+/// One request behind a signed-in client; the caller merges the rows with the
+/// local coordination board. An unreachable plane is an empty feed, never a
+/// startup failure — the local rows are still true.
+pub fn remote_updates(
+    ctx: &crate::context::AppContext,
+    limit: i64,
+) -> anyhow::Result<Vec<memnoth_cloud_client::UpdateItem>> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    Ok(client.updates(Some(limit))?.updates)
+}
+
 /// Run the `mn teams join` command.
 pub fn join(ctx: &AppContext, args: &crate::cli::TeamsJoinArgs) -> Result<Outcome> {
     let client = crate::cloud::signed_in_client(ctx)?;
