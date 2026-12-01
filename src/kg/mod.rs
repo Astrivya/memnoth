@@ -708,7 +708,12 @@ pub fn index(
     ));
     let mut extracted: HashMap<String, Vec<ExtractedSymbol>> = HashMap::new();
     let mut texts: HashMap<String, String> = HashMap::new();
-    for file in &changed {
+    for (index, file) in changed.iter().enumerate() {
+        // One honest count per file, throttled so a monorepo does not flood a
+        // live host's channel with a line per file.
+        if index % 8 == 0 || index + 1 == changed.len() {
+            progress(&format!("extracting {}/{}", index + 1, changed.len()));
+        }
         // A file that is not valid UTF-8 is skipped exactly as the old eager
         // read skipped it: it simply never becomes a row.
         let Some(text) = read_text_file(&file.path) else {
@@ -796,7 +801,12 @@ pub fn index(
             graph.insert_symbols(&file.relative, symbols)?;
         }
 
-        for file in &files {
+        for (index, file) in files.iter().enumerate() {
+            // The mention scan is the longest phase on a large tree, so it
+            // reports a count too. Throttled for the same reason.
+            if index % 64 == 0 || index + 1 == files.len() {
+                progress(&format!("indexing mentions {}/{}", index + 1, files.len()));
+            }
             // Mentions are evidence only from files whose declarations this build
             // can read. Markdown prose, CSS selectors, JSON schemas and lockfiles
             // were producing a third of the reference table on a normal frontend
