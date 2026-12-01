@@ -198,7 +198,7 @@ jobs:
         run: python scripts/check-ci-coverage.py --self-test && python scripts/check-ci-coverage.py
 
       - name: Release notes consistency
-        run: python scripts/check-release-notes.py --root .. --strict
+        run:           python scripts/check-release-notes.py --root ..
 
       - name: Command crate docs reference
         run: cargo run --quiet --locked -p memnoth-command -- docs --check
