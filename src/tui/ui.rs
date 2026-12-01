@@ -85,27 +85,21 @@ fn footer_hint(app: &App) -> String {
         };
         format!("sign in: waiting for approval · {waited}{open}{key}")
     } else if app.home_showing() && app.input.is_empty() {
-        // On a session with history the brief is standing in front of it, so
-        // the key that puts it back is named here rather than discovered. The
-        // range follows the rows: a brief that lists four actions must not
-        // advertise three keys, and one with no action must not say `enter`.
+        // Three keys, and only ones that work here. The numbered range is gone:
+        // every row prints its own `[1]` chip, so `1–2 choose` was the same
+        // fact written twice. The turn count lives in the masthead.
         let count = app.home.as_ref().map(|home| home.steps.len()).unwrap_or(0);
         let mut parts: Vec<String> = Vec::new();
         if count == 0 {
             parts.push("type a question".to_string());
         } else {
-            if count > 1 {
-                parts.push(format!("1–{count} choose"));
-            }
             parts.push("enter run".to_string());
         }
         parts.push("↓ activity".to_string());
-        let turns = app.home.as_ref().map_or(0, |home| home.hidden_turns);
-        parts.push(match (app.entries.is_empty(), turns) {
-            (true, _) => "/ commands".to_string(),
-            (false, 1) => "esc chat · 1 turn".to_string(),
-            (false, n) if n > 1 => format!("esc chat · {n} turns"),
-            (false, _) => "esc chat".to_string(),
+        parts.push(if app.entries.is_empty() {
+            "/ commands".to_string()
+        } else {
+            "esc chat".to_string()
         });
         parts.join(" · ")
     } else if app.busy {
@@ -135,16 +129,16 @@ fn footer_hint(app: &App) -> String {
         // Keep the graph repair action beside its warning while retaining the
         // correct send affordance for the current draft state.
         if app.input.is_empty() && app.attachments.is_empty() {
-            "type message · ctrl-g fix · / commands · ? help".to_string()
+            "type message · ctrl-g fix · / commands".to_string()
         } else {
-            "enter send · shift-enter newline · ctrl-g fix · shift-tab mode".to_string()
+            "enter send · shift-enter newline · ctrl-g fix".to_string()
         }
     } else if !app.attachments.is_empty() {
         "enter send · ctrl-x remove attachment · shift-tab mode".to_string()
     } else if !app.input.is_empty() {
         "enter send · shift-enter newline · shift-tab mode".to_string()
     } else {
-        "type message · ↓ activity · shift-tab mode · / commands".to_string()
+        "type message · ↓ activity · / commands".to_string()
     }
 }
 
@@ -403,10 +397,17 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = tokens();
     let width = area.width as usize;
+    let turns = app.home.as_ref().map_or(0, |home| home.hidden_turns);
     let mut spans = vec![Span::styled(
-        format!(" {}", app.name),
+        format!(" session \"{}\"", app.name),
         Style::default().fg(t.text).add_modifier(Modifier::BOLD),
     )];
+    if turns > 0 {
+        spans.push(Span::styled(
+            format!(" · {turns} turn{}", if turns == 1 { "" } else { "s" }),
+            Style::default().fg(t.muted),
+        ));
+    }
 
     // A state with no action is a riddle, so the only graph fact that earns this
     // line names the verb that resolves it (`mod.rs::graph_state` decides both
@@ -424,10 +425,18 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
     let room = width.saturating_sub(used + 1);
     if room > 4 {
-        let path = ellipsize(&short_path(&app.root), room);
-        let pad = room.saturating_sub(path.chars().count());
+        // The rail carries the runtime at 88+; below that the header buys the
+        // model with the path's room, because "what will answer" outranks
+        // "which folder" once the folder no longer has its own column.
+        let right = if width >= CONTEXT_MIN_WIDTH as usize {
+            short_path(&app.root)
+        } else {
+            model_alias(&runtime_model(app))
+        };
+        let right = ellipsize(&right, room);
+        let pad = room.saturating_sub(right.chars().count());
         spans.push(Span::raw(" ".repeat(pad + 1)));
-        spans.push(Span::styled(path, Style::default().fg(t.muted)));
+        spans.push(Span::styled(right, Style::default().fg(t.muted)));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -568,6 +577,37 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled("unassigned", Style::default().fg(t.warning)),
         ]));
     }
+    // Runtime: what will answer the next turn, how hard it will think, and how
+    // much of its window is spent. This is reference, not a control, so it
+    // belongs on the rail rather than against the line being typed.
+    //
+    // A full id that cannot fit is shortened to its alias rather than left to
+    // wrap mid-token: `nemotron-3.5-super-` over `vl:free` is harder to read
+    // than a clean alias, and `/model` still shows the full id.
+    let model = runtime_model(app);
+    let model = if model.chars().count() + 6 > inner.width as usize {
+        let room = inner.width.saturating_sub(6) as usize;
+        ellipsize(&model_alias(&model), room)
+    } else {
+        model
+    };
+    lines.push(Line::from(vec![
+        Span::styled("model ", Style::default().fg(t.muted)),
+        Span::styled(model, Style::default().fg(t.text)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("effort ", Style::default().fg(t.muted)),
+        Span::styled(
+            app.reasoning_effort
+                .as_deref()
+                .unwrap_or("auto")
+                .to_string(),
+            Style::default().fg(t.text),
+        ),
+    ]));
+    if let Some(meter) = context_meter(app, inner.width as usize) {
+        lines.push(meter);
+    }
     for line in app.context.lines() {
         let text = line.trim();
         if text.is_empty() {
@@ -592,6 +632,118 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 
     cache_rail_selection(frame, inner, app);
+}
+
+/// The model that will answer the next turn, named once.
+///
+/// `app.model` is authoritative when a turn has already resolved one; before
+/// that, the home fact is the fallback. Kept out of the composer on purpose:
+/// a 60-column border cannot hold an id without cutting it.
+fn runtime_model(app: &App) -> String {
+    if !app.model.trim().is_empty() {
+        return app.model.clone();
+    }
+    let home_model = app
+        .home
+        .as_ref()
+        .and_then(|home| home.facts.iter().find(|fact| fact.label == "model"))
+        .map(|fact| fact.value.as_str())
+        .unwrap_or("default model");
+    let mut parts = home_model.split(" · ");
+    let first = parts.next().unwrap_or(home_model);
+    if first.eq_ignore_ascii_case("not configured") {
+        "default model".to_string()
+    } else if first == "model"
+        || parts
+            .clone()
+            .next()
+            .is_some_and(|state| state.starts_with("no key"))
+    {
+        first.to_string()
+    } else {
+        parts.next().unwrap_or(first).to_string()
+    }
+}
+
+/// A model id short enough for a one-line header or a narrow rail: the model
+/// name without its vendor prefix. `nvidia/nemotron-3.5-super-vl:free` most
+/// often has exactly one slash, so "last two segments" would keep the vendor
+/// and throw away the width the name needed.
+fn model_alias(model: &str) -> String {
+    model.rsplit('/').next().unwrap_or(model).to_string()
+}
+
+/// The widest the usage meter may draw, in cells. Narrow rails shrink it
+/// before they drop the percentage.
+const METER_CELLS: usize = 8;
+
+/// Used versus window: a bar and a percentage when both are known.
+///
+/// A ratio is the only honest meter. With one half missing there is nothing to
+/// divide, so the row says `12.4k used` or `1.0m window` instead of drawing a
+/// bar against an unknown total. With neither, it prints nothing at all — the
+/// old `ctx —/1.0m` was a fact-shaped hole on the composer border.
+fn context_meter(app: &App, room: usize) -> Option<Line<'static>> {
+    let t = tokens();
+    let lane = Style::default().fg(t.muted);
+    match (app.context_window_used, app.context_window_size) {
+        (Some(used), Some(window)) if window > 0 => {
+            let pct = ((used as f64 / window as f64) * 100.0).round().min(100.0) as usize;
+            let pct_text = format!("{pct}%");
+            let numbers = format!("{}/{}", compact_tokens(used), compact_tokens(window));
+            // Cells go before the absolute counts do: `25%` still answers the
+            // question the meter exists for when the rail is narrow.
+            let numbers =
+                if 4 + METER_CELLS + 1 + pct_text.chars().count() + 1 + numbers.chars().count()
+                    <= room
+                {
+                    Some(numbers)
+                } else {
+                    None
+                };
+            let mut cells = METER_CELLS;
+            let fixed = 4
+                + 1
+                + pct_text.chars().count()
+                + numbers.as_ref().map_or(0, |n| n.chars().count() + 1);
+            while cells > 4 && fixed + cells > room {
+                cells -= 1;
+            }
+            if fixed + cells > room {
+                return Some(Line::from(Span::styled(
+                    format!("ctx {pct_text}"),
+                    Style::default().fg(t.text),
+                )));
+            }
+            let filled = (pct * cells).div_ceil(100);
+            let ink = if pct >= 85 { t.warning } else { t.accent };
+            let mut spans = vec![
+                Span::styled("ctx ", lane),
+                Span::styled("▰".repeat(filled), Style::default().fg(ink)),
+                Span::styled("▱".repeat(cells - filled), Style::default().fg(t.border)),
+                Span::styled(format!(" {pct_text}"), Style::default().fg(t.text)),
+            ];
+            if let Some(numbers) = numbers {
+                spans.push(Span::styled(format!(" {numbers}"), lane));
+            }
+            Some(Line::from(spans))
+        }
+        (Some(used), _) => Some(Line::from(vec![
+            Span::styled("ctx ", lane),
+            Span::styled(
+                format!("{} used", compact_tokens(used)),
+                Style::default().fg(t.text),
+            ),
+        ])),
+        (_, Some(window)) if window > 0 => Some(Line::from(vec![
+            Span::styled("ctx ", lane),
+            Span::styled(
+                format!("{} window", compact_tokens(window)),
+                Style::default().fg(t.text),
+            ),
+        ])),
+        _ => None,
+    }
 }
 
 fn cache_rail_selection(frame: &mut Frame, inner: Rect, app: &mut App) {
@@ -1488,80 +1640,22 @@ fn draw_footer(
     // The active draft is the only framed surface in the conversation.
     let chips_h = u16::from(!app.attachments.is_empty());
     let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-    // PLAN is a caution about what a turn will do, so it borrows the warning
-    // role; every other state uses the one accent.
+    // The border names the mode and nothing else. PLAN is a caution about what
+    // a turn will do, so it borrows the warning role; every other state uses
+    // the one accent. Model, effort and context are reference facts and live
+    // in the context rail, where the model id is not cut mid-name.
     let accent = if app.plan_mode { t.warning } else { t.accent };
-    let effort = app.reasoning_effort.as_deref().unwrap_or("auto");
     let mode = if app.plan_mode { "PLAN" } else { "BUILD" };
-    let home_model = app
-        .home
-        .as_ref()
-        .and_then(|home| home.facts.iter().find(|fact| fact.label == "model"))
-        .map(|fact| fact.value.as_str())
-        .unwrap_or("default model");
-    let model_id = if app.model.trim().is_empty() {
-        let mut parts = home_model.split(" · ");
-        let first = parts.next().unwrap_or(home_model);
-        if first.eq_ignore_ascii_case("not configured") {
-            "default model"
-        } else if first == "model"
-            || parts
-                .clone()
-                .next()
-                .is_some_and(|state| state.starts_with("no key"))
-        {
-            first
-        } else {
-            parts.next().unwrap_or(first)
-        }
-    } else {
-        app.model.as_str()
-    };
-    let context = Some(match (app.context_window_used, app.context_window_size) {
-        (Some(used), Some(window)) if window > 0 => {
-            format!("ctx {}/{}", compact_tokens(used), compact_tokens(window))
-        }
-        (Some(used), _) => format!("ctx {}/?", compact_tokens(used)),
-        (_, Some(window)) if window > 0 => format!("ctx —/{}", compact_tokens(window)),
-        _ => "ctx ?".to_string(),
-    });
-    let suffix = format!(
-        " effort {effort} · {mode}{} ",
-        context
-            .as_ref()
-            .map(|value| format!(" · {value}"))
-            .unwrap_or_default()
-    );
-    let model = ellipsize(
-        model_id,
-        (area.width as usize).saturating_sub(suffix.chars().count() + 4),
-    );
-    let mut title = vec![Span::styled(
-        format!(" {model}"),
-        Style::default().fg(t.muted),
-    )];
-    title.push(Span::styled(
-        format!(" effort {effort} · "),
-        Style::default().fg(t.muted),
-    ));
-    title.extend([
-        Span::styled(
-            mode,
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
-        ),
-        context
-            .map(|value| Span::styled(format!(" · {value}"), Style::default().fg(t.muted)))
-            .unwrap_or_else(|| Span::raw("")),
-        Span::raw(" "),
-    ]);
-    let title = Line::from(title);
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(accent))
-            .title_bottom(title)
-            .title_alignment(Alignment::Right),
+            .title(Span::styled(
+                format!(" {mode} "),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ))
+            .title_alignment(Alignment::Left),
         surface,
     );
     let editor = Rect::new(
@@ -1795,22 +1889,56 @@ mod tests {
     }
 
     #[test]
-    fn the_model_and_session_controls_stay_visible_in_the_composer_status() {
+    fn runtime_facts_live_in_the_rail_and_the_header_fallback() {
         let mut app = App::new("s", false);
-        app.model = "kilo/reflection/beam-free".to_string();
+        app.model = "kilo/beam-free".to_string();
         app.reasoning_effort = Some("medium".to_string());
-        let wide = screen(&mut app, 80, 24);
-        assert!(wide.contains("kilo/reflection/beam-free"), "{wide}");
-        assert!(wide.contains("medium"), "{wide}");
 
-        // The model clips to fit on a narrow terminal, preserving effort and
-        // mode in the status strip.
+        // Wide: the context rail carries the full id and the effort, and the
+        // composer border carries only the mode.
+        let wide = screen(&mut app, 100, 24);
+        assert!(wide.contains("kilo/beam-free"), "{wide}");
+        assert!(wide.contains("medium"), "{wide}");
+        assert!(wide.contains("BUILD"), "{wide}");
+        assert!(!wide.contains("effort auto"), "{wide}");
+
+        // Narrow: no rail, so the header keeps a short alias and the composer
+        // still names the mode.
         app.plan_mode = true;
-        let narrow = screen(&mut app, 44, 24);
-        assert!(narrow.contains("kilo/"), "{narrow}");
-        assert!(narrow.contains("medium"), "{narrow}");
+        let narrow = screen(&mut app, 80, 24);
+        assert!(narrow.contains("beam-free"), "{narrow}");
         assert!(narrow.contains("PLAN"), "{narrow}");
         assert!(narrow.contains("type message"), "{narrow}");
+
+        // With used and window both known the rail draws a meter, not just
+        // two numbers.
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+        let metered = screen(&mut app, 100, 24);
+        assert!(metered.contains("25%"), "{metered}");
+        assert!(metered.contains('▰') && metered.contains('▱'), "{metered}");
+    }
+
+    #[test]
+    fn the_composer_border_names_only_the_mode() {
+        // The defect this covers: the model id, effort and context rode on the
+        // composer border, where the id was cut mid-name and a `ctx —/1.0m`
+        // took a row for a figure that was not known yet.
+        let mut app = App::new("s", false);
+        app.model = "provider/actual-model:free".to_string();
+        app.reasoning_effort = Some("high".to_string());
+        app.context_window_used = Some(250_000);
+        app.context_window_size = Some(1_000_000);
+
+        let text = screen(&mut app, 100, 24);
+        let border = text
+            .lines()
+            .find(|line| line.contains("BUILD"))
+            .expect("the composer border");
+        assert!(border.contains('╭') && border.contains('╮'), "{border}");
+        assert!(!border.contains("actual-model"), "{border}");
+        assert!(!border.contains("high"), "{border}");
+        assert!(!border.contains("ctx"), "{border}");
     }
 
     #[test]
@@ -1837,10 +1965,8 @@ mod tests {
         app.model = "provider/actual-model:free".into();
         let blank = screen(&mut app, 80, 24);
         assert!(blank.contains("Ask Memnoth anything…"), "{blank}");
-        assert!(
-            blank.contains("provider/actual-model:free effort auto · BUILD"),
-            "{blank}"
-        );
+        assert!(blank.contains("actual-model:free"), "{blank}");
+        assert!(blank.contains("BUILD"), "{blank}");
         assert!(blank.contains('╭') && blank.contains('╯'), "{blank}");
 
         app.input = "Explain this image".into();
@@ -1848,10 +1974,7 @@ mod tests {
         app.plan_mode = true;
         let draft = screen(&mut app, 80, 24);
         assert!(draft.contains("Explain this image"), "{draft}");
-        assert!(
-            draft.contains("provider/actual-model:free effort auto · PLAN"),
-            "{draft}"
-        );
+        assert!(draft.contains("PLAN"), "{draft}");
         assert!(!draft.contains("Ask Memnoth anything…"), "{draft}");
 
         app.attachments.push(crate::provider::Attachment {
@@ -1952,10 +2075,14 @@ mod tests {
         let text = screen(&mut app, 80, 30);
         // The header carries the session and the place, and nothing that cannot
         // change your next action: no version, no `(resumed)`.
-        assert!(text.contains(" payments"), "{text}");
+        assert!(text.contains("session \"payments\""), "{text}");
         assert!(!text.contains("(resumed)"), "{text}");
         assert!(!text.contains("graph missing"), "{text}");
-        assert!(text.contains("D:/ws"), "{text}");
+        // At 80 there is no rail to carry the runtime, so the header's right
+        // edge spends itself on the model instead of the path.
+        assert!(text.contains("default model"), "{text}");
+        let wide = screen(&mut app, 100, 30);
+        assert!(wide.contains("D:/ws"), "{wide}");
         assert!(text.contains("what changed?"), "{text}");
         assert!(text.contains("a fact from the vault"), "{text}");
         assert!(text.contains("type message"), "{text}");
@@ -2121,6 +2248,11 @@ mod tests {
         let mut app = App::new("payments", true);
         let mut home = example_home();
         home.hidden_turns = 3;
+        // Attention outranks history in the masthead; keep this fixture healthy
+        // so the turn count is the fact under test.
+        for fact in &mut home.facts {
+            fact.state = crate::tui::app::HomeState::Ready;
+        }
         app.home = Some(home);
         app.push(EntryRole::User, "what changed?");
         app.open_home();

@@ -231,7 +231,22 @@ fn masthead(home: &Home, width: usize) -> Line<'static> {
         ),
     ];
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-    if let Some((summary, style)) = attention_summary(home) {
+    // Attention outranks history. When nothing needs a person, the number of
+    // turns behind `esc` is the one fact worth the right edge — history belongs
+    // with the identity, not in the key bar at the bottom.
+    let right = attention_summary(home).or_else(|| {
+        (home.hidden_turns > 0).then(|| {
+            (
+                format!(
+                    "{} turn{}",
+                    home.hidden_turns,
+                    if home.hidden_turns == 1 { "" } else { "s" }
+                ),
+                Style::default().fg(t.muted),
+            )
+        })
+    });
+    if let Some((summary, style)) = right {
         let gap = width.saturating_sub(used + summary.chars().count());
         if gap >= 2 {
             spans.push(Span::raw(" ".repeat(gap)));
