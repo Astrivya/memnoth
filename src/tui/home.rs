@@ -3,9 +3,10 @@
 //! The screen reads in one pass: the masthead says what this is and whether
 //! anything needs a person; the identity line says which conversation is open;
 //! `status` lists the workspace facts with the health glyph attached to the
-//! value it describes; `suggested` numbers the ways to act. On a tall window the
-//! facts stay at the top and `suggested` is anchored just above the prompt, so the
-//! whitespace falls between the two blocks instead of stranding the actions in
+//! value it describes; `team` offers the account's team actions under them;
+//! `suggested` numbers the ways to act. On a tall window the facts and the team
+//! rows stay at the top and `suggested` is anchored just above the prompt, so the
+//! whitespace falls between the blocks instead of stranding the actions in
 //! the middle of an empty frame.
 //!
 //! Two rules hold in every layout:
@@ -112,33 +113,61 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
     } else {
         inline_groups(&home.facts, width)
     };
-    let mut actions = step_groups(&home.steps, width, cursor, home.invitation.as_deref());
+    let (team_steps, suggested_steps) = split_steps(home);
+    let mut team = step_groups(team_steps, 0, width, cursor, None);
+    let mut actions = step_groups(
+        suggested_steps,
+        team_steps.len(),
+        width,
+        cursor,
+        home.invitation.as_deref(),
+    );
 
-    // `suggested` is the reason the screen exists, so it gives way last: while the
-    // block cannot coexist with one fact, drop a whole action, never a row.
-    while actions.len() > 1 {
-        let bottom: usize = 1 + actions.iter().map(Vec::len).sum::<usize>();
+    // The team block is an offer where `suggested` is the next step, so the
+    // offer gives way first — one whole row at a time — and only then does
+    // `suggested` lose its last action. Facts are never halved; a row is.
+    loop {
         let first_fact = groups.first().map(Vec::len).unwrap_or(0);
-        if top.len() + first_fact + bottom <= height {
+        let cost = top.len()
+            + first_fact
+            + section_rows(&team)
+            + section_rows(&actions)
+            + separator_rows(&team, &actions, !groups.is_empty());
+        if cost <= height {
             break;
         }
-        actions.pop();
+        if !team.is_empty() {
+            team.pop();
+        } else if actions.len() > 1 {
+            actions.pop();
+        } else {
+            break;
+        }
     }
 
-    let bottom_rows: usize = if actions.is_empty() {
-        0
-    } else {
-        1 + actions.iter().map(Vec::len).sum::<usize>()
-    };
-    // One blank row between the two sections when both are drawn. Reserving it
+    // One blank row between each pair of sections that is drawn. Reserving it
     // here keeps that gap from closing to zero when facts fill their room.
-    let separator = usize::from(!actions.is_empty() && !groups.is_empty());
-    let room = height.saturating_sub(top.len() + bottom_rows + separator);
+    let reserved = top.len()
+        + section_rows(&team)
+        + section_rows(&actions)
+        + separator_rows(&team, &actions, !groups.is_empty());
+    let room = height.saturating_sub(reserved);
     let facts = fit_groups(groups, room);
+    let has_facts = !facts.is_empty();
 
     let mut lines = top;
     lines.extend(facts);
+    if !team.is_empty() {
+        if has_facts {
+            lines.push(Line::from(""));
+        }
+        lines.push(section_heading("team", width));
+        for group in team {
+            lines.extend(group);
+        }
+    }
     if !actions.is_empty() {
+        let bottom_rows: usize = 1 + actions.iter().map(Vec::len).sum::<usize>();
         // The blank rows are the breathing space between what is here and what
         // to do, and they sit above `suggested` so the numbered rows end flush with
         // the prompt that runs them.
@@ -166,13 +195,32 @@ fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
     lines.extend(identity_rows(home, width));
     lines.push(status_row(home, width));
 
-    if !home.steps.is_empty() {
+    // The strip carries the same two sections as the column, in the same
+    // order, with a whole row dropped when the height runs out.
+    let (team_steps, suggested_steps) = split_steps(home);
+    let sections = [
+        ("team", step_groups(team_steps, 0, width, cursor, None)),
+        (
+            "suggested",
+            step_groups(
+                suggested_steps,
+                team_steps.len(),
+                width,
+                cursor,
+                home.invitation.as_deref(),
+            ),
+        ),
+    ];
+    for (label, groups) in sections {
+        if groups.is_empty() {
+            continue;
+        }
         // Two actions, inline: the strip exists for the person who already
         // knows the workspace and wants the next step without a wall of text.
         let mut used = lines.len() + 2; // the blank row and the heading
         lines.push(Line::from(""));
-        lines.push(section_heading("suggested", width));
-        for group in step_groups(&home.steps, width, cursor, home.invitation.as_deref()) {
+        lines.push(section_heading(label, width));
+        for group in groups {
             if used + group.len() > height {
                 break;
             }
@@ -408,6 +456,32 @@ fn stacked_groups(facts: &[Fact], width: usize) -> Vec<Vec<Line<'static>>> {
         .collect()
 }
 
+/// The two action sections: team rows first, in reading order, then the rows
+/// under `suggested`. One list backs both, so the number keys and the cursor
+/// address every action the same way.
+fn split_steps(home: &Home) -> (&[Step], &[Step]) {
+    home.steps.split_at(home.team_len.min(home.steps.len()))
+}
+
+/// Rows one action section costs, its heading included.
+fn section_rows(groups: &[Vec<Line<'static>>]) -> usize {
+    if groups.is_empty() {
+        0
+    } else {
+        1 + groups.iter().map(Vec::len).sum::<usize>()
+    }
+}
+
+/// The blank rows between `status`, `team` and `suggested` when all are drawn.
+fn separator_rows(
+    team: &[Vec<Line<'static>>],
+    suggested: &[Vec<Line<'static>>],
+    facts: bool,
+) -> usize {
+    usize::from(!team.is_empty() && facts)
+        + usize::from(!suggested.is_empty() && (!team.is_empty() || facts))
+}
+
 fn visible_fact(fact: &Fact) -> bool {
     matches!(fact.label, "workspace" | "vault" | "graph" | "sandbox")
 }
@@ -496,6 +570,7 @@ fn step_styles(t: Tokens) -> StepStyle {
 /// the order `home_jump` reads it.
 fn step_groups(
     steps: &[Step],
+    first: usize,
     width: usize,
     cursor: usize,
     invitation: Option<&str>,
@@ -508,7 +583,10 @@ fn step_groups(
     let mut groups = Vec::new();
 
     for (index, step) in steps.iter().enumerate() {
-        let selected = index == cursor && step.runnable;
+        // `first` is the row's place in the whole action list, which is what the
+        // number key and the cursor address; `index` only walks this section.
+        let number = first + index;
+        let selected = number == cursor && step.runnable;
         let (marker_style, number_style, command_style, detail_style) = if selected {
             (chosen.marker, chosen.number, chosen.command, chosen.detail)
         } else {
@@ -526,7 +604,7 @@ fn step_groups(
         // A row that cannot run gets no number, because a key that does
         // nothing is worse than no key at all.
         let chip = if step.runnable {
-            format!("{:<4}", format!("[{}]", index + 1))
+            format!("{:<4}", format!("[{}]", number + 1))
         } else {
             "    ".to_string()
         };
@@ -649,6 +727,7 @@ mod tests {
             ],
             invitation: Some("a turn with the vault and the graph as tools".into()),
             hidden_turns: 0,
+            team_len: 0,
         }
     }
 
@@ -691,7 +770,7 @@ mod tests {
     /// that cannot fit whole on its row is dropped, never wrapped under it.
     #[test]
     fn every_action_keeps_to_one_row_and_a_long_hint_is_dropped() {
-        let groups = step_groups(&home().steps, 60, 0, None);
+        let groups = step_groups(&home().steps, 0, 60, 0, None);
         assert!(groups.iter().all(|group| group.len() == 1), "{groups:#?}");
         let rendered = text(&groups.concat());
         assert!(rendered.contains("[1] /vault init"), "{rendered}");
@@ -702,7 +781,7 @@ mod tests {
     /// The footer says `1–3 choose`; the rows have to name those keys.
     #[test]
     fn every_action_names_the_number_that_runs_it() {
-        let rendered = text(&step_groups(&home().steps, 100, 0, None).concat());
+        let rendered = text(&step_groups(&home().steps, 0, 100, 0, None).concat());
         assert!(rendered.contains("[1]"), "{rendered}");
         assert!(rendered.contains("[2]"), "{rendered}");
         assert!(
@@ -837,7 +916,7 @@ mod tests {
     #[test]
     fn the_selected_step_changes_ink_not_fill() {
         let t = tokens();
-        let groups = step_groups(&home().steps, 80, 0, None);
+        let groups = step_groups(&home().steps, 0, 80, 0, None);
         let selected = groups[0]
             .iter()
             .find(|line| line.to_string().contains("/vault init"))
@@ -880,6 +959,65 @@ mod tests {
     }
 
     #[test]
+    fn the_team_section_sits_between_status_and_suggested() {
+        let mut brief = home();
+        brief.steps.insert(
+            0,
+            Step {
+                command: "/teams".into(),
+                description: "your org's teams and who is on them".into(),
+                runnable: true,
+            },
+        );
+        brief.team_len = 1;
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .expect("draw must not fail");
+        let rows: Vec<String> = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| {
+                        terminal
+                            .backend()
+                            .buffer()
+                            .cell((x, y))
+                            .map(|cell| cell.symbol())
+                            .unwrap_or("")
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} missing from\n{}", rows.join("\n")))
+        };
+        let status = at("status ");
+        let team = at("team ");
+        let suggested = at("suggested ");
+        assert!(
+            status < team && team < suggested,
+            "team belongs under status, above suggested:\n{}",
+            rows.join("\n")
+        );
+        // The section keeps the one action list's numbering: the team row is
+        // [1], and `suggested` continues from [2].
+        assert!(
+            rows.iter().any(|row| row.contains("[1] /teams")),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("[2] /vault init")),
+            "{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
     fn no_color_selection_is_carried_by_the_marker_and_bold() {
         let no_color = Tokens::for_palette(Palette::NoColor);
         assert_eq!(no_color.accent, Color::Reset);
@@ -898,7 +1036,7 @@ mod tests {
         assert!(chosen.marker.add_modifier.contains(Modifier::BOLD));
         assert!(chosen.number.add_modifier.contains(Modifier::BOLD));
         assert!(chosen.command.add_modifier.contains(Modifier::BOLD));
-        let selected = step_groups(&home().steps, 80, 0, None)[0][0].clone();
+        let selected = step_groups(&home().steps, 0, 80, 0, None)[0][0].clone();
         assert_eq!(selected.spans[0].content.as_ref(), "▸ ");
     }
 

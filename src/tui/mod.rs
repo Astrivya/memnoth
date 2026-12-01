@@ -958,7 +958,7 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     let resumed = app.resumed;
     app.home = Some(home(ctx, &name, resumed, &graph, session, false));
     app.graph_attention = graph.attention.clone();
-    app.home_cursor = 0;
+    app.home_reset_cursor();
     app.context = context_pane(ctx, session);
     refresh_provider_status(app, session);
 }
@@ -975,8 +975,10 @@ fn graph_index_failed(app: &mut App, _error: &str) {
             fact.state = crate::tui::app::HomeState::Missing;
         }
         if !home.steps.iter().any(|step| step.command == "/kg index") {
+            // Into `suggested`, not in front of the team rows: a suggested step
+            // landing in the team prefix would be drawn under the wrong heading.
             home.steps.insert(
-                0,
+                home.team_len.min(home.steps.len()),
                 crate::tui::app::Step {
                     command: "/kg index".to_string(),
                     description: "retry the graph index".to_string(),
@@ -3443,13 +3445,6 @@ fn home(
     if !ctx.vault_path.exists() {
         setup("/vault init", "start a local memory vault");
     }
-    // The team layer is offered by what the account actually is, not by what
-    // the product hopes it will buy: a member gets the two surfaces that are
-    // useful on day one, an account with no organisation gets the one door
-    // that creates or joins one, and a machine that has never signed in gets
-    // the sign-in. Setup rows stay first: a team CTA above a missing model is
-    // a menu in front of a locked room.
-    steps.extend(team_steps(identity.as_ref(), first_run));
     steps.push(Step {
         command: "/search".to_string(),
         description: "answer from both stores, no model needed".to_string(),
@@ -3465,10 +3460,18 @@ fn home(
         });
     }
 
+    // The team CTAs are their own section under `status`, so they lead the
+    // list: the numbers and the cursor run in reading order, and the rows keep
+    // their chips in the section they are drawn under.
+    let mut ordered = team_steps(identity.as_ref(), first_run);
+    let team_len = ordered.len();
+    ordered.extend(steps);
+
     Home {
         identity: identity_line(identity.as_ref(), name, resumed),
         facts,
-        steps,
+        steps: ordered,
+        team_len,
         // Turns, not messages: a briefing that says "6 earlier turns" for three
         // questions and three answers is off by the half people count.
         hidden_turns: turns,
@@ -3482,8 +3485,7 @@ fn home(
 /// roster and the shared board, an account without one gets the picker that
 /// also names how to create or join, and a machine that has never signed in
 /// gets `/login`. The first launch gets none, whatever the account is: its
-/// brief is a setup list, and a team CTA above a missing model is a menu in
-/// front of a locked room.
+/// brief is a setup list.
 fn team_steps(identity: Option<&crate::auth::Identity>, first_run: bool) -> Vec<Step> {
     if first_run {
         return Vec::new();
@@ -4009,7 +4011,7 @@ fn switch_session(
             );
         }
     }
-    app.home_cursor = 0;
+    app.home_reset_cursor();
     app.scroll = 0;
     app.follow = true;
     refresh(ctx, app, session);

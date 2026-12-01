@@ -1885,6 +1885,7 @@ mod tests {
             identity: "solo · not signed in".to_string(),
             facts: Vec::new(),
             steps: Vec::new(),
+            team_len: 0,
             invitation: None,
             hidden_turns: 0,
         });
@@ -2224,6 +2225,7 @@ mod tests {
                     runnable: true,
                 },
             ],
+            team_len: 0,
             invitation: None,
             hidden_turns: 0,
         }
