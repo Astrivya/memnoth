@@ -958,7 +958,7 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     let resumed = app.resumed;
     app.home = Some(home(ctx, &name, resumed, &graph, session, false));
     app.graph_attention = graph.attention.clone();
-    app.home_cursor = 0;
+    app.home_reset_cursor();
     app.context = context_pane(ctx, session);
     refresh_provider_status(app, session);
 }
@@ -3485,27 +3485,45 @@ fn team_updates(
     identity: Option<&crate::auth::Identity>,
     first_run: bool,
 ) -> Vec<TeamUpdate> {
-    let hint = |text: &str| {
+    let sentence = |text: &str| {
         vec![TeamUpdate {
             age: String::new(),
             actor: String::new(),
             text: text.to_string(),
             unread: false,
+            command: None,
         }]
+    };
+    let action = |command: &str, description: &str| TeamUpdate {
+        age: String::new(),
+        actor: String::new(),
+        text: description.to_string(),
+        unread: false,
+        command: Some(command.to_string()),
     };
     if first_run {
         return Vec::new();
     }
     match identity {
         Some(identity) if identity.in_team() => {}
-        Some(_) => return hint("no team yet — an admin's invite code joins one"),
-        None => return hint("sign in to see your team's updates"),
+        Some(_) => {
+            return vec![action(
+                "/teams",
+                "create a team, or join one with an invite code",
+            )];
+        }
+        None => return vec![action("/login", "sign in to share memory with a team")],
     }
     if !ctx.coord_path().exists() {
-        return hint("no team activity on this machine yet");
+        // Nothing to report yet, so the section offers what there is to do
+        // instead of a sentence that ends the thought.
+        return vec![
+            action("/teams tasks", "open the board and claim work"),
+            action("/teams inbox", "read messages and handoffs"),
+        ];
     }
     let Ok(coord) = memnoth_coord::Coord::open(&ctx.coord_path()) else {
-        return hint("the team board could not be read");
+        return sentence("the team board could not be read");
     };
     let now = now_ms();
     // The board stores session ids, which are opaque and change per room. The
@@ -3548,6 +3566,7 @@ fn team_updates(
                     actor: actor(&message.from_session),
                     text: body.to_string(),
                     unread: message.acked_at.is_none(),
+                    command: Some("/teams inbox".to_string()),
                 },
             ));
         }
@@ -3565,6 +3584,7 @@ fn team_updates(
                         .unwrap_or_else(|| "board".to_string()),
                     text: format!("{} · {}", task.title, task.status.as_str()),
                     unread: false,
+                    command: Some("/teams tasks".to_string()),
                 },
             ));
         }
@@ -3576,7 +3596,10 @@ fn team_updates(
         .map(|(_, update)| update)
         .collect();
     if rows.is_empty() {
-        return hint("no team activity on this machine yet");
+        return vec![
+            action("/teams tasks", "open the board and claim work"),
+            action("/teams inbox", "read messages and handoffs"),
+        ];
     }
     rows
 }
@@ -4085,7 +4108,7 @@ fn switch_session(
             );
         }
     }
-    app.home_cursor = 0;
+    app.home_reset_cursor();
     app.scroll = 0;
     app.follow = true;
     refresh(ctx, app, session);
@@ -4744,11 +4767,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
 
-        // No account: one sentence about what signing in buys, with no command
-        // pretending to be an update.
+        // No account: one actionable row, not a sentence that ends the
+        // thought.
         let signed_out = team_updates(&ctx, None, false);
         assert_eq!(signed_out.len(), 1);
-        assert!(signed_out[0].actor.is_empty());
+        assert_eq!(signed_out[0].command.as_deref(), Some("/login"));
         assert!(signed_out[0].text.contains("sign in"), "{signed_out:?}");
 
         // The first launch has no team section at all.
@@ -4763,17 +4786,17 @@ mod tests {
             org_name: String::new(),
             ..member.clone()
         };
-        assert!(
-            team_updates(&ctx, Some(&personal), false)[0]
-                .text
-                .contains("no team yet")
-        );
+        let solo = team_updates(&ctx, Some(&personal), false);
+        assert_eq!(solo[0].command.as_deref(), Some("/teams"));
+        assert!(solo[0].text.contains("create a team"), "{solo:?}");
 
-        // A member with no board yet is told so; the section is not an empty
-        // table.
+        // A member with no board yet gets the two rows that open one; there is
+        // nothing to date, so this is the empty state, not an empty table.
         let empty = team_updates(&ctx, Some(&member), false);
-        assert_eq!(empty.len(), 1);
-        assert!(empty[0].text.contains("no team activity"), "{empty:?}");
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|row| row.age.is_empty()));
+        assert_eq!(empty[0].command.as_deref(), Some("/teams tasks"));
+        assert_eq!(empty[1].command.as_deref(), Some("/teams inbox"));
 
         // A message and a task become dated updates, newest first and bounded.
         std::fs::create_dir_all(&ctx.home).unwrap();
@@ -4790,13 +4813,15 @@ mod tests {
         assert!(
             rows.iter().any(|row| row.text.contains("review src/api.rs")
                 && row.unread
-                && row.actor == "sam"),
-            "the unread message names its sender: {rows:?}"
+                && row.actor == "sam"
+                && row.command.as_deref() == Some("/teams inbox")),
+            "the unread message names its sender and opens the inbox: {rows:?}"
         );
         assert!(
-            rows.iter()
-                .any(|row| row.text.contains("fix the parser") && row.actor == "board"),
-            "an unclaimed task names the board: {rows:?}"
+            rows.iter().any(|row| row.text.contains("fix the parser")
+                && row.actor == "board"
+                && row.command.as_deref() == Some("/teams tasks")),
+            "an unclaimed task names the board and opens it: {rows:?}"
         );
     }
 

@@ -515,6 +515,10 @@ pub struct TeamUpdate {
     pub text: String,
     /// True while a message nobody has acknowledged.
     pub unread: bool,
+    /// The view Enter opens: the inbox for a message, the board for a task,
+    /// the command itself on an action row. `None` on a row that is only a
+    /// sentence.
+    pub command: Option<String>,
 }
 
 /// The startup screen: what this session opened, what is missing, what to do
@@ -544,6 +548,22 @@ pub struct Home {
     /// makes `esc` a specific promise — "show those" — instead of a key that
     /// might close the screen.
     pub hidden_turns: usize,
+}
+
+impl Home {
+    /// How many team rows do something. They hold the cursor positions before
+    /// `steps`, in reading order.
+    pub fn team_actions(&self) -> usize {
+        self.team.iter().filter(|row| row.command.is_some()).count()
+    }
+
+    /// The team row at cursor position `position`.
+    pub fn team_at(&self, position: usize) -> Option<&TeamUpdate> {
+        self.team
+            .iter()
+            .filter(|row| row.command.is_some())
+            .nth(position)
+    }
 }
 
 /// One concrete follow-up prompt offered under a finished answer.
@@ -1409,7 +1429,7 @@ impl App {
             follow_ups: Vec::new(),
         });
         self.home_visible = false;
-        self.home_cursor = 0;
+        self.home_reset_cursor();
         self.follow = true;
     }
 
@@ -1735,7 +1755,7 @@ impl App {
         self.scroll = 0;
         self.follow = true;
         self.home_visible = false;
-        self.home_cursor = 0;
+        self.home_reset_cursor();
         self.clear_follow_ups();
     }
 
@@ -1749,7 +1769,7 @@ impl App {
     pub fn open_home(&mut self) {
         if self.home.is_some() {
             self.home_visible = true;
-            self.home_cursor = 0;
+            self.home_reset_cursor();
         }
     }
 
@@ -1761,14 +1781,33 @@ impl App {
         }
     }
 
-    /// Positions in `steps` the selection may occupy, in order.
-    fn home_runnable(&self) -> Vec<usize> {
-        match &self.home {
-            Some(home) => (0..home.steps.len())
+    /// Cursor positions the brief may occupy, in reading order: the team rows
+    /// that open something, then the `suggested` steps that can run.
+    fn home_positions(&self) -> Vec<usize> {
+        let Some(home) = &self.home else {
+            return Vec::new();
+        };
+        let base = home.team_actions();
+        let mut positions: Vec<usize> = (0..base).collect();
+        positions.extend(
+            (0..home.steps.len())
                 .filter(|index| home.steps[*index].runnable)
-                .collect(),
-            None => Vec::new(),
-        }
+                .map(|index| base + index),
+        );
+        positions
+    }
+
+    /// Point the brief at the next workspace step, not at a team row: the
+    /// highlighted row is the one Enter opens, and indexing a fresh workspace
+    /// outranks reading the board. A brief with only team rows selects one.
+    pub fn home_reset_cursor(&mut self) {
+        let Some(home) = &self.home else {
+            self.home_cursor = 0;
+            return;
+        };
+        let base = home.team_actions();
+        let first_step = (0..home.steps.len()).find(|index| home.steps[*index].runnable);
+        self.home_cursor = first_step.map(|index| base + index).unwrap_or(0); // 0 is a team row or nothing
     }
 
     /// Move the selection by `delta` rows, wrapping at both ends.
@@ -1777,35 +1816,43 @@ impl App {
     /// the top row is the recommended one, so the fast way back to it is one
     /// key, not three.
     pub fn home_move(&mut self, delta: i32) {
-        let runnable = self.home_runnable();
-        if runnable.is_empty() {
+        let positions = self.home_positions();
+        if positions.is_empty() {
             return;
         }
-        let Some(position) = runnable.iter().position(|index| *index == self.home_cursor) else {
-            self.home_cursor = runnable[0];
+        let Some(position) = positions
+            .iter()
+            .position(|index| *index == self.home_cursor)
+        else {
+            self.home_cursor = positions[0];
             return;
         };
-        let len = runnable.len() as i64;
+        let len = positions.len() as i64;
         let next = (position as i64 + delta as i64).rem_euclid(len) as usize;
-        self.home_cursor = runnable[next];
+        self.home_cursor = positions[next];
     }
 
     /// Jump to step `index` (1-based, as it is printed) if it is runnable.
     pub fn home_jump(&mut self, index: usize) {
-        if let Some(home) = &self.home
-            && home
-                .steps
-                .get(index.saturating_sub(1))
-                .is_some_and(|step| step.runnable)
-        {
-            self.home_cursor = index - 1;
+        if let Some(home) = &self.home {
+            let step = index.saturating_sub(1);
+            if home.steps.get(step).is_some_and(|step| step.runnable) {
+                // Numbers keep addressing `suggested`: a team row has no chip,
+                // so pressing one must never land on a row the screen did not
+                // number.
+                self.home_cursor = home.team_actions() + step;
+            }
         }
     }
 
     /// The command under the selection, ready to be put in the prompt.
     pub fn home_command(&self) -> Option<String> {
         let home = self.home.as_ref()?;
-        let step = home.steps.get(self.home_cursor)?;
+        let base = home.team_actions();
+        if self.home_cursor < base {
+            return home.team_at(self.home_cursor)?.command.clone();
+        }
+        let step = home.steps.get(self.home_cursor - base)?;
         step.runnable.then(|| step.command.clone())
     }
 
@@ -5652,6 +5699,53 @@ mod tests {
             !labels.iter().any(|label| label.contains("rerun")),
             "re-running a suite that just passed is invented work: {labels:?}"
         );
+    }
+
+    #[test]
+    fn a_team_row_and_a_step_share_one_cursor() {
+        let step = |command: &str| Step {
+            command: command.into(),
+            description: String::new(),
+            runnable: true,
+        };
+        let update = |command: &str, actor: &str| TeamUpdate {
+            age: "2m ago".into(),
+            actor: actor.into(),
+            text: "on the board".into(),
+            unread: false,
+            command: Some(command.into()),
+        };
+        let mut app = App::new("s", false);
+        app.home = Some(Home {
+            steps: vec![step("/kg index"), step("/search")],
+            team: vec![
+                update("/teams inbox", "sam"),
+                update("/teams tasks", "board"),
+            ],
+            ..Home::default()
+        });
+
+        // The brief opens on the next workspace step, not on the board.
+        app.home_reset_cursor();
+        assert_eq!(app.home_command().as_deref(), Some("/kg index"));
+
+        // Numbers keep addressing `suggested`: the rows have chips, the team
+        // rows do not.
+        app.home_jump(1);
+        assert_eq!(app.home_command().as_deref(), Some("/kg index"));
+        app.home_jump(2);
+        assert_eq!(app.home_command().as_deref(), Some("/search"));
+
+        // The arrows walk into the team rows, and Enter there opens the
+        // matching view: /search, /kg index, the board, the inbox.
+        app.home_move(-1);
+        assert_eq!(app.home_command().as_deref(), Some("/kg index"));
+        app.home_move(-1);
+        assert_eq!(app.home_command().as_deref(), Some("/teams tasks"));
+        app.home_move(-1);
+        assert_eq!(app.home_command().as_deref(), Some("/teams inbox"));
+        app.home_move(1);
+        assert_eq!(app.home_command().as_deref(), Some("/teams tasks"));
     }
 
     #[test]

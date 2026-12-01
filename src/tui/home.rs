@@ -113,8 +113,16 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
     } else {
         inline_groups(&home.facts, width)
     };
-    let mut team = update_groups(&home.team, width);
-    let mut actions = step_groups(&home.steps, width, cursor, home.invitation.as_deref());
+    let team_base = home.team_actions();
+    let mut team = update_groups(&home.team, width, cursor);
+    let mut actions = step_groups(
+        &home.steps,
+        width,
+        // Team rows hold the cursor positions before `suggested`; a cursor in
+        // that range selects no step.
+        cursor.checked_sub(team_base).unwrap_or(usize::MAX),
+        home.invitation.as_deref(),
+    );
 
     // The team block is news where `suggested` is the next step, so the news
     // gives way first — one whole row at a time — and only then does
@@ -191,10 +199,17 @@ fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
     // The strip carries the same two sections as the column, in the same
     // order, with a whole row dropped when the height runs out.
     let sections = [
-        ("team", update_groups(&home.team, width)),
+        ("team", update_groups(&home.team, width, cursor)),
         (
             "suggested",
-            step_groups(&home.steps, width, cursor, home.invitation.as_deref()),
+            step_groups(
+                &home.steps,
+                width,
+                cursor
+                    .checked_sub(home.team_actions())
+                    .unwrap_or(usize::MAX),
+                home.invitation.as_deref(),
+            ),
         ),
     ];
     for (label, groups) in sections {
@@ -462,46 +477,97 @@ fn separator_rows(
 }
 
 /// The team section: one row per update, newest first.
-fn update_groups(updates: &[TeamUpdate], width: usize) -> Vec<Vec<Line<'static>>> {
+///
+/// Only rows that open something take a cursor position, so the marker and the
+/// arrow keys skip a sentence the way the step list skips an invitation.
+fn update_groups(updates: &[TeamUpdate], width: usize, cursor: usize) -> Vec<Vec<Line<'static>>> {
+    let mut position = 0usize;
     updates
         .iter()
-        .map(|update| vec![update_row(update, width)])
+        .map(|update| {
+            let selectable = update.command.is_some();
+            let selected = selectable && cursor == position;
+            if selectable {
+                position += 1;
+            }
+            vec![update_row(update, width, selected)]
+        })
         .collect()
 }
 
-/// When it happened, who, and what.
+/// When it happened, who, and what — or, when there is nothing to report, the
+/// command that opens the view that would say.
 ///
 /// The age and the actor are columns, so three rows read as one timeline
 /// rather than three unrelated sentences. The text is ellipsised, never
 /// wrapped: an update that takes two rows turns the feed into prose. An
-/// unread message is marked with `●`, which survives NO_COLOR.
-fn update_row(update: &TeamUpdate, width: usize) -> Line<'static> {
+/// unread message is marked with `●`, which survives NO_COLOR; the selected
+/// row carries `▸` and the accent, the two cues that survive it too.
+fn update_row(update: &TeamUpdate, width: usize, selected: bool) -> Line<'static> {
     const AGE: usize = 8;
     const ACTOR: usize = 12;
+    const COMMAND: usize = 16;
     let t = tokens();
-    if update.actor.is_empty() {
-        return Line::from(Span::styled(
-            format!("  {}", ellipsize(&update.text, width.saturating_sub(2))),
-            Style::default().fg(t.muted),
-        ));
+    let marker = if selected {
+        Span::styled(
+            "▸ ",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        )
+    } else if update.unread {
+        Span::styled("● ", Style::default().fg(t.accent))
+    } else {
+        Span::raw("  ")
+    };
+    if update.command.is_none() {
+        return Line::from(vec![
+            marker,
+            Span::styled(
+                ellipsize(&update.text, width.saturating_sub(2)),
+                Style::default().fg(t.muted),
+            ),
+        ]);
     }
-    let marker = if update.unread { "● " } else { "  " };
+    if update.age.is_empty() {
+        // An action row: the command that opens the view, and why it is worth
+        // a key. It is an empty state, so there is no event to date.
+        let command = update.command.clone().unwrap_or_default();
+        let head = format!("{:<COMMAND$}", ellipsize(&command, COMMAND));
+        let room = width.saturating_sub(2 + COMMAND + 1);
+        let head_style = if selected {
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text)
+        };
+        let mut spans = vec![marker, Span::styled(head, head_style)];
+        if update.text.chars().count() <= room {
+            spans.push(Span::styled(
+                format!(" {}", update.text),
+                Style::default().fg(t.muted),
+            ));
+        }
+        return Line::from(spans);
+    }
     let age = format!("{:<AGE$}", ellipsize(&update.age, AGE));
     let actor = format!("{:<ACTOR$}", ellipsize(&update.actor, ACTOR));
     let used = 2 + AGE + 2 + ACTOR + 2;
     let text = ellipsize(&update.text, width.saturating_sub(used).max(8));
-    let actor_style = if update.unread {
+    let actor_style = if selected || update.unread {
         Style::default().fg(t.accent)
     } else {
         Style::default().fg(t.muted)
     };
+    let text_style = if selected {
+        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.text)
+    };
     Line::from(vec![
-        Span::styled(marker, Style::default().fg(t.accent)),
+        marker,
         Span::styled(age, Style::default().fg(t.muted)),
         Span::raw("  "),
         Span::styled(actor, actor_style),
         Span::raw("  "),
-        Span::styled(text, Style::default().fg(t.text)),
+        Span::styled(text, text_style),
     ])
 }
 
@@ -987,19 +1053,23 @@ mod tests {
                 actor: "sam".into(),
                 text: "review src/api.rs".into(),
                 unread: true,
+                command: Some("/teams inbox".into()),
             },
             TeamUpdate {
                 age: "1h ago".into(),
                 actor: "board".into(),
                 text: "fix the parser · in progress".into(),
                 unread: false,
+                command: Some("/teams tasks".into()),
             },
         ];
 
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
+        // The cursor sits on the first step, so the update rows keep their own
+        // markers: `●` on the unread message, none on the read task.
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 2))
             .expect("draw must not fail");
         let rows: Vec<String> = (0..30)
             .map(|y| {
@@ -1054,6 +1124,26 @@ mod tests {
             rows.iter().any(|row| row.contains("[2] /search")),
             "{}",
             rows.join("\n")
+        );
+
+        // With the cursor on a team row that row carries the step marker: the
+        // marker is the promise that Enter opens something here.
+        terminal
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .expect("draw must not fail");
+        let first_team_row: String = (0..100)
+            .map(|x| {
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, (team + 1) as u16))
+                    .map(|cell| cell.symbol())
+                    .unwrap_or("")
+            })
+            .collect();
+        assert!(
+            first_team_row.contains("▸") && first_team_row.contains("review src/api.rs"),
+            "the selected update carries the marker: {first_team_row:?}"
         );
     }
 
