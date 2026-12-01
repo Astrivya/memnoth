@@ -72,7 +72,7 @@ use crate::session::{SessionStore, validate_name};
 use crate::tui::app::VerbDone;
 use crate::tui::app::{
     App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingShell, SessionSwitch, Step,
-    TasksCommand, combined_search_answer, display_path, parse_line,
+    TasksCommand, TeamUpdate, combined_search_answer, display_path, parse_line,
 };
 /// How far one wheel notch moves the transcript.
 ///
@@ -958,7 +958,7 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     let resumed = app.resumed;
     app.home = Some(home(ctx, &name, resumed, &graph, session, false));
     app.graph_attention = graph.attention.clone();
-    app.home_reset_cursor();
+    app.home_cursor = 0;
     app.context = context_pane(ctx, session);
     refresh_provider_status(app, session);
 }
@@ -975,10 +975,8 @@ fn graph_index_failed(app: &mut App, _error: &str) {
             fact.state = crate::tui::app::HomeState::Missing;
         }
         if !home.steps.iter().any(|step| step.command == "/kg index") {
-            // Into `suggested`, not in front of the team rows: a suggested step
-            // landing in the team prefix would be drawn under the wrong heading.
             home.steps.insert(
-                home.team_len.min(home.steps.len()),
+                0,
                 crate::tui::app::Step {
                     command: "/kg index".to_string(),
                     description: "retry the graph index".to_string(),
@@ -3460,18 +3458,14 @@ fn home(
         });
     }
 
-    // The team CTAs are their own section under `status`, so they lead the
-    // list: the numbers and the cursor run in reading order, and the rows keep
-    // their chips in the section they are drawn under.
-    let mut ordered = team_steps(identity.as_ref(), first_run);
-    let team_len = ordered.len();
-    ordered.extend(steps);
-
     Home {
         identity: identity_line(identity.as_ref(), name, resumed),
         facts,
-        steps: ordered,
-        team_len,
+        steps,
+        // The board reports itself on every rebuild: a local read, no network,
+        // and a sentence rather than an empty table when there is no account
+        // or no activity.
+        team: team_updates(ctx, identity.as_ref(), first_run),
         // Turns, not messages: a briefing that says "6 earlier turns" for three
         // questions and three answers is off by the half people count.
         hidden_turns: turns,
@@ -3479,32 +3473,112 @@ fn home(
     }
 }
 
-/// The team CTAs the brief offers, in the order they are pressed.
+/// What the team board has to report, newest first.
 ///
-/// Three accounts, three honest rows: a member of an organisation gets the
-/// roster and the shared board, an account without one gets the picker that
-/// also names how to create or join, and a machine that has never signed in
-/// gets `/login`. The first launch gets none, whatever the account is: its
+/// The brief is drawn before the first command and after every one, so this
+/// reads the local coordination room only: the file is already on disk and
+/// nothing here waits on the cloud. A machine in no team says so in one row
+/// instead of drawing an empty table, and the first launch says nothing — its
 /// brief is a setup list.
-fn team_steps(identity: Option<&crate::auth::Identity>, first_run: bool) -> Vec<Step> {
+fn team_updates(
+    ctx: &AppContext,
+    identity: Option<&crate::auth::Identity>,
+    first_run: bool,
+) -> Vec<TeamUpdate> {
+    let hint = |text: &str| {
+        vec![TeamUpdate {
+            age: String::new(),
+            actor: String::new(),
+            text: text.to_string(),
+            unread: false,
+        }]
+    };
     if first_run {
         return Vec::new();
     }
-    let step = |command: &str, description: &str| Step {
-        command: command.to_string(),
-        description: description.to_string(),
-        runnable: true,
-    };
     match identity {
-        Some(identity) if identity.in_team() => vec![
-            step("/teams", "your org's teams and who is on them"),
-            step("/teams tasks", "the board your team shares"),
-        ],
-        // Signed in without an organisation: the team picker is also the empty
-        // state that says how to create one or join with an invite code.
-        Some(_) => vec![step("/teams", "create a team, or join one with a code")],
-        None => vec![step("/login", "sign in to share memory with a team")],
+        Some(identity) if identity.in_team() => {}
+        Some(_) => return hint("no team yet — an admin's invite code joins one"),
+        None => return hint("sign in to see your team's updates"),
     }
+    if !ctx.coord_path().exists() {
+        return hint("no team activity on this machine yet");
+    }
+    let Ok(coord) = memnoth_coord::Coord::open(&ctx.coord_path()) else {
+        return hint("the team board could not be read");
+    };
+    let now = now_ms();
+    // The board stores session ids, which are opaque and change per room. The
+    // feed names the person: an id column tells a reader nothing.
+    let names: std::collections::HashMap<String, String> = coord
+        .status()
+        .map(|sessions| {
+            sessions
+                .into_iter()
+                .map(|session| (session.session_id, session.name))
+                .collect()
+        })
+        .unwrap_or_default();
+    let actor = |id: &str| {
+        names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.chars().take(8).collect())
+    };
+    // Ages under a minute are "just now": a feed that opens on `13ms ago`
+    // reports the clock, not the event.
+    let age = |at: i64| {
+        if now.saturating_sub(at) < 60_000 {
+            "just now".to_string()
+        } else {
+            human_age(at, now)
+        }
+    };
+    let mut events: Vec<(i64, TeamUpdate)> = Vec::new();
+    if let Ok(messages) = coord.recent_messages(4) {
+        for message in messages {
+            let body = message.body.split('\n').next().unwrap_or_default().trim();
+            if body.is_empty() {
+                continue;
+            }
+            events.push((
+                message.created_at,
+                TeamUpdate {
+                    age: age(message.created_at),
+                    actor: actor(&message.from_session),
+                    text: body.to_string(),
+                    unread: message.acked_at.is_none(),
+                },
+            ));
+        }
+    }
+    if let Ok(tasks) = coord.task_list() {
+        for task in tasks {
+            events.push((
+                task.updated_at,
+                TeamUpdate {
+                    age: age(task.updated_at),
+                    actor: task
+                        .claimed_by
+                        .as_deref()
+                        .map(actor)
+                        .unwrap_or_else(|| "board".to_string()),
+                    text: format!("{} · {}", task.title, task.status.as_str()),
+                    unread: false,
+                },
+            ));
+        }
+    }
+    events.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let rows: Vec<TeamUpdate> = events
+        .into_iter()
+        .take(3)
+        .map(|(_, update)| update)
+        .collect();
+    if rows.is_empty() {
+        return hint("no team activity on this machine yet");
+    }
+    rows
 }
 
 /// `session "payments" · local`, or the org and role a team account adds
@@ -4011,7 +4085,7 @@ fn switch_session(
             );
         }
     }
-    app.home_reset_cursor();
+    app.home_cursor = 0;
     app.scroll = 0;
     app.follow = true;
     refresh(ctx, app, session);
@@ -4666,38 +4740,64 @@ mod tests {
     }
 
     #[test]
-    fn the_brief_offers_the_team_layer_by_what_the_account_is() {
+    fn the_team_section_reports_the_account_before_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+
+        // No account: one sentence about what signing in buys, with no command
+        // pretending to be an update.
+        let signed_out = team_updates(&ctx, None, false);
+        assert_eq!(signed_out.len(), 1);
+        assert!(signed_out[0].actor.is_empty());
+        assert!(signed_out[0].text.contains("sign in"), "{signed_out:?}");
+
+        // The first launch has no team section at all.
+        assert!(team_updates(&ctx, None, true).is_empty());
+
         let member = crate::auth::Identity {
             email: "a@example.com".into(),
             org_name: "astrivya".into(),
             role: "member".into(),
         };
-        fn commands(steps: Vec<Step>) -> Vec<String> {
-            steps.into_iter().map(|step| step.command).collect()
-        }
-
-        // A member gets the roster and the board, both runnable exactly as
-        // printed: a row that needs an argument would be a key that only
-        // prints usage.
-        let team = team_steps(Some(&member), false);
-        assert!(team.iter().all(|step| step.runnable));
-        assert_eq!(commands(team), vec!["/teams", "/teams tasks"]);
-
-        // Signed in without an organisation: the one door that also names how
-        // to create a team or join one with an invite code.
         let personal = crate::auth::Identity {
             org_name: String::new(),
             ..member.clone()
         };
-        assert_eq!(commands(team_steps(Some(&personal), false)), vec!["/teams"]);
+        assert!(
+            team_updates(&ctx, Some(&personal), false)[0]
+                .text
+                .contains("no team yet")
+        );
 
-        // No account: signing in is the team row.
-        assert_eq!(commands(team_steps(None, false)), vec!["/login"]);
+        // A member with no board yet is told so; the section is not an empty
+        // table.
+        let empty = team_updates(&ctx, Some(&member), false);
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].text.contains("no team activity"), "{empty:?}");
 
-        // The first launch is a setup list, not a menu: no team row at all,
-        // whatever the account is.
-        assert!(team_steps(Some(&member), true).is_empty());
-        assert!(team_steps(None, true).is_empty());
+        // A message and a task become dated updates, newest first and bounded.
+        std::fs::create_dir_all(&ctx.home).unwrap();
+        let coord = memnoth_coord::Coord::open(&ctx.coord_path()).unwrap();
+        let session = coord.join("sam", 1, "/w").unwrap();
+        coord
+            .send_message(&session, None, "review src/api.rs")
+            .unwrap();
+        coord.task_create("fix the parser", "", None).unwrap();
+
+        let rows = team_updates(&ctx, Some(&member), false);
+        assert!(!rows.is_empty() && rows.len() <= 3, "{rows:?}");
+        assert!(rows.iter().all(|row| !row.age.is_empty()), "{rows:?}");
+        assert!(
+            rows.iter().any(|row| row.text.contains("review src/api.rs")
+                && row.unread
+                && row.actor == "sam"),
+            "the unread message names its sender: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("fix the parser") && row.actor == "board"),
+            "an unclaimed task names the board: {rows:?}"
+        );
     }
 
     #[test]

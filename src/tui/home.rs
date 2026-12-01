@@ -25,7 +25,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::output::ellipsize;
-use crate::tui::app::{Fact, Home, HomeState, Step, wrap_text};
+use crate::tui::app::{Fact, Home, HomeState, Step, TeamUpdate, wrap_text};
 use crate::tui::theme::{Tokens, tokens};
 
 /// Width of the label column in the brief's facts.
@@ -113,18 +113,11 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
     } else {
         inline_groups(&home.facts, width)
     };
-    let (team_steps, suggested_steps) = split_steps(home);
-    let mut team = step_groups(team_steps, 0, width, cursor, None);
-    let mut actions = step_groups(
-        suggested_steps,
-        team_steps.len(),
-        width,
-        cursor,
-        home.invitation.as_deref(),
-    );
+    let mut team = update_groups(&home.team, width);
+    let mut actions = step_groups(&home.steps, width, cursor, home.invitation.as_deref());
 
-    // The team block is an offer where `suggested` is the next step, so the
-    // offer gives way first — one whole row at a time — and only then does
+    // The team block is news where `suggested` is the next step, so the news
+    // gives way first — one whole row at a time — and only then does
     // `suggested` lose its last action. Facts are never halved; a row is.
     loop {
         let first_fact = groups.first().map(Vec::len).unwrap_or(0);
@@ -197,18 +190,11 @@ fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
 
     // The strip carries the same two sections as the column, in the same
     // order, with a whole row dropped when the height runs out.
-    let (team_steps, suggested_steps) = split_steps(home);
     let sections = [
-        ("team", step_groups(team_steps, 0, width, cursor, None)),
+        ("team", update_groups(&home.team, width)),
         (
             "suggested",
-            step_groups(
-                suggested_steps,
-                team_steps.len(),
-                width,
-                cursor,
-                home.invitation.as_deref(),
-            ),
+            step_groups(&home.steps, width, cursor, home.invitation.as_deref()),
         ),
     ];
     for (label, groups) in sections {
@@ -456,13 +442,6 @@ fn stacked_groups(facts: &[Fact], width: usize) -> Vec<Vec<Line<'static>>> {
         .collect()
 }
 
-/// The two action sections: team rows first, in reading order, then the rows
-/// under `suggested`. One list backs both, so the number keys and the cursor
-/// address every action the same way.
-fn split_steps(home: &Home) -> (&[Step], &[Step]) {
-    home.steps.split_at(home.team_len.min(home.steps.len()))
-}
-
 /// Rows one action section costs, its heading included.
 fn section_rows(groups: &[Vec<Line<'static>>]) -> usize {
     if groups.is_empty() {
@@ -480,6 +459,50 @@ fn separator_rows(
 ) -> usize {
     usize::from(!team.is_empty() && facts)
         + usize::from(!suggested.is_empty() && (!team.is_empty() || facts))
+}
+
+/// The team section: one row per update, newest first.
+fn update_groups(updates: &[TeamUpdate], width: usize) -> Vec<Vec<Line<'static>>> {
+    updates
+        .iter()
+        .map(|update| vec![update_row(update, width)])
+        .collect()
+}
+
+/// When it happened, who, and what.
+///
+/// The age and the actor are columns, so three rows read as one timeline
+/// rather than three unrelated sentences. The text is ellipsised, never
+/// wrapped: an update that takes two rows turns the feed into prose. An
+/// unread message is marked with `●`, which survives NO_COLOR.
+fn update_row(update: &TeamUpdate, width: usize) -> Line<'static> {
+    const AGE: usize = 8;
+    const ACTOR: usize = 12;
+    let t = tokens();
+    if update.actor.is_empty() {
+        return Line::from(Span::styled(
+            format!("  {}", ellipsize(&update.text, width.saturating_sub(2))),
+            Style::default().fg(t.muted),
+        ));
+    }
+    let marker = if update.unread { "● " } else { "  " };
+    let age = format!("{:<AGE$}", ellipsize(&update.age, AGE));
+    let actor = format!("{:<ACTOR$}", ellipsize(&update.actor, ACTOR));
+    let used = 2 + AGE + 2 + ACTOR + 2;
+    let text = ellipsize(&update.text, width.saturating_sub(used).max(8));
+    let actor_style = if update.unread {
+        Style::default().fg(t.accent)
+    } else {
+        Style::default().fg(t.muted)
+    };
+    Line::from(vec![
+        Span::styled(marker, Style::default().fg(t.accent)),
+        Span::styled(age, Style::default().fg(t.muted)),
+        Span::raw("  "),
+        Span::styled(actor, actor_style),
+        Span::raw("  "),
+        Span::styled(text, Style::default().fg(t.text)),
+    ])
 }
 
 fn visible_fact(fact: &Fact) -> bool {
@@ -570,7 +593,6 @@ fn step_styles(t: Tokens) -> StepStyle {
 /// the order `home_jump` reads it.
 fn step_groups(
     steps: &[Step],
-    first: usize,
     width: usize,
     cursor: usize,
     invitation: Option<&str>,
@@ -583,10 +605,7 @@ fn step_groups(
     let mut groups = Vec::new();
 
     for (index, step) in steps.iter().enumerate() {
-        // `first` is the row's place in the whole action list, which is what the
-        // number key and the cursor address; `index` only walks this section.
-        let number = first + index;
-        let selected = number == cursor && step.runnable;
+        let selected = index == cursor && step.runnable;
         let (marker_style, number_style, command_style, detail_style) = if selected {
             (chosen.marker, chosen.number, chosen.command, chosen.detail)
         } else {
@@ -604,7 +623,7 @@ fn step_groups(
         // A row that cannot run gets no number, because a key that does
         // nothing is worse than no key at all.
         let chip = if step.runnable {
-            format!("{:<4}", format!("[{}]", number + 1))
+            format!("{:<4}", format!("[{}]", index + 1))
         } else {
             "    ".to_string()
         };
@@ -727,7 +746,7 @@ mod tests {
             ],
             invitation: Some("a turn with the vault and the graph as tools".into()),
             hidden_turns: 0,
-            team_len: 0,
+            team: Vec::new(),
         }
     }
 
@@ -770,7 +789,7 @@ mod tests {
     /// that cannot fit whole on its row is dropped, never wrapped under it.
     #[test]
     fn every_action_keeps_to_one_row_and_a_long_hint_is_dropped() {
-        let groups = step_groups(&home().steps, 0, 60, 0, None);
+        let groups = step_groups(&home().steps, 60, 0, None);
         assert!(groups.iter().all(|group| group.len() == 1), "{groups:#?}");
         let rendered = text(&groups.concat());
         assert!(rendered.contains("[1] /vault init"), "{rendered}");
@@ -781,7 +800,7 @@ mod tests {
     /// The footer says `1–3 choose`; the rows have to name those keys.
     #[test]
     fn every_action_names_the_number_that_runs_it() {
-        let rendered = text(&step_groups(&home().steps, 0, 100, 0, None).concat());
+        let rendered = text(&step_groups(&home().steps, 100, 0, None).concat());
         assert!(rendered.contains("[1]"), "{rendered}");
         assert!(rendered.contains("[2]"), "{rendered}");
         assert!(
@@ -916,7 +935,7 @@ mod tests {
     #[test]
     fn the_selected_step_changes_ink_not_fill() {
         let t = tokens();
-        let groups = step_groups(&home().steps, 0, 80, 0, None);
+        let groups = step_groups(&home().steps, 80, 0, None);
         let selected = groups[0]
             .iter()
             .find(|line| line.to_string().contains("/vault init"))
@@ -961,15 +980,21 @@ mod tests {
     #[test]
     fn the_team_section_sits_between_status_and_suggested() {
         let mut brief = home();
-        brief.steps.insert(
-            0,
-            Step {
-                command: "/teams".into(),
-                description: "your org's teams and who is on them".into(),
-                runnable: true,
+        brief.invitation = None;
+        brief.team = vec![
+            TeamUpdate {
+                age: "2m ago".into(),
+                actor: "sam".into(),
+                text: "review src/api.rs".into(),
+                unread: true,
             },
-        );
-        brief.team_len = 1;
+            TeamUpdate {
+                age: "1h ago".into(),
+                actor: "board".into(),
+                text: "fix the parser · in progress".into(),
+                unread: false,
+            },
+        ];
 
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -1003,15 +1028,30 @@ mod tests {
             "team belongs under status, above suggested:\n{}",
             rows.join("\n")
         );
-        // The section keeps the one action list's numbering: the team row is
-        // [1], and `suggested` continues from [2].
+        // The rows are updates, not verbs: age, actor and what happened, with
+        // the unread marker on the message nobody has acknowledged.
         assert!(
-            rows.iter().any(|row| row.contains("[1] /teams")),
+            rows.iter().any(|row| row.contains("● 2m ago")
+                && row.contains("sam")
+                && row.contains("review src/api.rs")),
             "{}",
             rows.join("\n")
         );
         assert!(
-            rows.iter().any(|row| row.contains("[2] /vault init")),
+            rows.iter().any(|row| row.contains("1h ago")
+                && row.contains("board")
+                && row.contains("fix the parser")),
+            "{}",
+            rows.join("\n")
+        );
+        // Suggested still numbers from [1]: an update row is not an action.
+        assert!(
+            rows.iter().any(|row| row.contains("[1] /vault init")),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("[2] /search")),
             "{}",
             rows.join("\n")
         );
@@ -1036,7 +1076,7 @@ mod tests {
         assert!(chosen.marker.add_modifier.contains(Modifier::BOLD));
         assert!(chosen.number.add_modifier.contains(Modifier::BOLD));
         assert!(chosen.command.add_modifier.contains(Modifier::BOLD));
-        let selected = step_groups(&home().steps, 0, 80, 0, None)[0][0].clone();
+        let selected = step_groups(&home().steps, 80, 0, None)[0][0].clone();
         assert_eq!(selected.spans[0].content.as_ref(), "▸ ");
     }
 

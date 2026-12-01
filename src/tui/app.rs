@@ -500,6 +500,23 @@ pub struct Step {
     pub runnable: bool,
 }
 
+/// One line of team news: what the coordination board recorded, and when.
+///
+/// It is a fact, not an affordance: the team section reports what happened on
+/// the board, and the verbs that act on it stay where commands live.
+#[derive(Debug, Clone)]
+pub struct TeamUpdate {
+    /// Humanised age (`2m ago`). Empty on a hint row.
+    pub age: String,
+    /// Session the update came from, or `board` for an unclaimed task. Empty
+    /// on a hint row.
+    pub actor: String,
+    /// One line, already stripped of newlines.
+    pub text: String,
+    /// True while a message nobody has acknowledged.
+    pub unread: bool,
+}
+
 /// The startup screen: what this session opened, what is missing, what to do
 /// next — then out of the way.
 ///
@@ -515,10 +532,9 @@ pub struct Home {
     pub facts: Vec<Fact>,
     /// The shortest path to something useful, most-needed first.
     pub steps: Vec<Step>,
-    /// How many leading `steps` are drawn under the `team` heading. The rest
-    /// are `suggested`; one list backs both, so the number keys and the cursor
-    /// address every action the same way.
-    pub team_len: usize,
+    /// What the board recorded recently, newest first. Drawn as the `team`
+    /// section under `status`; a hint row when there is nothing to report.
+    pub team: Vec<TeamUpdate>,
     /// The last line of `suggested`: the invitation to type in the prompt, shown only
     /// when a model is configured. It is a row, not an affordance.
     pub invitation: Option<String>,
@@ -1393,7 +1409,7 @@ impl App {
             follow_ups: Vec::new(),
         });
         self.home_visible = false;
-        self.home_reset_cursor();
+        self.home_cursor = 0;
         self.follow = true;
     }
 
@@ -1719,7 +1735,7 @@ impl App {
         self.scroll = 0;
         self.follow = true;
         self.home_visible = false;
-        self.home_reset_cursor();
+        self.home_cursor = 0;
         self.clear_follow_ups();
     }
 
@@ -1733,22 +1749,8 @@ impl App {
     pub fn open_home(&mut self) {
         if self.home.is_some() {
             self.home_visible = true;
-            self.home_reset_cursor();
-        }
-    }
-
-    /// Point the brief's cursor at the next workspace step rather than at the
-    /// team offer that sits under `status`: the highlighted row is the one
-    /// Enter runs, and indexing a fresh workspace outranks browsing teams.
-    pub fn home_reset_cursor(&mut self) {
-        let Some(home) = &self.home else {
             self.home_cursor = 0;
-            return;
-        };
-        let runnable = |index: &usize| home.steps[*index].runnable;
-        let after_team = (home.team_len..home.steps.len()).find(runnable);
-        let anywhere = (0..home.steps.len()).find(runnable);
-        self.home_cursor = after_team.or(anywhere).unwrap_or(0);
+        }
     }
 
     /// Put the transcript back (`esc` on the brief). Leaves an empty session
@@ -5650,35 +5652,6 @@ mod tests {
             !labels.iter().any(|label| label.contains("rerun")),
             "re-running a suite that just passed is invented work: {labels:?}"
         );
-    }
-
-    #[test]
-    fn the_brief_opens_on_the_workspace_step_not_the_team_offer() {
-        let step = |command: &str| Step {
-            command: command.into(),
-            description: String::new(),
-            runnable: true,
-        };
-        let mut app = App::new("s", false);
-        app.home = Some(Home {
-            steps: vec![step("/teams"), step("/teams tasks"), step("/kg index")],
-            team_len: 2,
-            ..Home::default()
-        });
-        app.home_reset_cursor();
-        assert_eq!(
-            app.home_cursor, 2,
-            "the highlighted row is the next workspace step"
-        );
-
-        // A brief that is nothing but team rows still selects the first one.
-        app.home = Some(Home {
-            steps: vec![step("/teams")],
-            team_len: 1,
-            ..Home::default()
-        });
-        app.home_reset_cursor();
-        assert_eq!(app.home_cursor, 0);
     }
 
     #[test]

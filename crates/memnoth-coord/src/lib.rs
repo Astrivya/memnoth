@@ -789,6 +789,33 @@ impl Coord {
         Ok(messages)
     }
 
+    /// The newest messages in the room, newest first, at most `limit`.
+    ///
+    /// The home brief reads this to say what happened while the person was
+    /// away. It deliberately takes no session id: the brief is drawn before
+    /// any command runs, and reading the board must not join the room.
+    pub fn recent_messages(&self, limit: usize) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, from_session, to_session, body, created_at, acked_at
+             FROM coord_messages ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(MessageRow {
+                id: row.get(0)?,
+                from_session: row.get(1)?,
+                to_session: row.get(2)?,
+                body: row.get(3)?,
+                created_at: row.get(4)?,
+                acked_at: row.get(5)?,
+            })
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
+        Ok(messages)
+    }
+
     /// Acknowledge a message; returns the timestamp recorded.
     ///
     /// Acking twice returns the first timestamp: an ack is a fact, not an
@@ -983,6 +1010,26 @@ mod tests {
         coord.ack(direct).unwrap();
         assert!(coord.inbox(&b, false).unwrap()[0].acked_at.is_some());
         assert!(coord.ack(9_999).is_err());
+    }
+
+    #[test]
+    fn recent_messages_are_the_newest_first_and_bounded() {
+        let coord = Coord::open_in_memory().unwrap();
+        let a = coord.join("a", 1, "/w").unwrap();
+        let b = coord.join("b", 2, "/w").unwrap();
+        coord.send_message(&a, Some(&b), "first").unwrap();
+        coord.send_message(&b, None, "second").unwrap();
+
+        // Newest first: the brief prints the top of the list, not the bottom.
+        let all = coord.recent_messages(10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].body, "second");
+        assert_eq!(all[1].body, "first");
+
+        // The limit is the row count, not decoration.
+        let one = coord.recent_messages(1).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].body, "second");
     }
 
     #[test]
