@@ -194,8 +194,11 @@ mn mcp add --local --clients claude,cursor,codex,zed --dry-run
 memnoth mcp add --local --clients opencode   # OpenCode chooses the CLI-managed path
 ```
 
-The written entry launches `<path-to-memnoth> mcp serve --db <absolute-vault>`
-with `MEMNOTH_MCP_PROFILE` and `MEMNOTH_MCP_READ_ONLY` in its environment. Local
+The written entry launches
+`<path-to-memnoth> mcp serve --db <absolute-vault> --trust-folder` with
+`MEMNOTH_MCP_PROFILE` and `MEMNOTH_MCP_READ_ONLY` in its environment. The flag
+is per-run: a host has no terminal to answer the folder-trust prompt, so the
+registration itself is the trust decision and nothing is persisted. Local
 mode writes no token into the client config and reports `token_used: false` with
 an empty `url`. The config files are `~/.claude.json` (Claude Code),
 `~/.cursor/mcp.json` (Cursor), `~/.codex/config.toml` (Codex) and Zed's

@@ -404,6 +404,23 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
     })
 }
 
+/// The argv a host runs for a local registration.
+///
+/// `--trust-folder` is not optional. A host launches this process with no
+/// terminal, so the first launch in a project the person has not opened in
+/// memnoth would otherwise die at the trust gate with a refusal nobody can
+/// see or answer. Registering the server is the trust decision; the flag
+/// allows this run and writes nothing.
+fn local_server_args(vault: &str) -> Vec<String> {
+    vec![
+        "mcp".to_string(),
+        "serve".to_string(),
+        "--db".to_string(),
+        vault.to_string(),
+        "--trust-folder".to_string(),
+    ]
+}
+
 pub struct AddOptions<'a> {
     pub client_names: &'a [String],
     pub profile: Option<Profile>,
@@ -471,12 +488,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         );
         let entry = Entry::stdio(
             command_str.clone(),
-            vec![
-                "mcp".to_string(),
-                "serve".to_string(),
-                "--db".to_string(),
-                vault_str.clone(),
-            ],
+            local_server_args(&vault_str),
             server_env,
         );
         (
@@ -2316,6 +2328,23 @@ mod tests {
             report.results.iter().any(|row| row.ok),
             "the dry run must succeed for the named client: {:?}",
             report.results
+        );
+    }
+
+    /// A host launches the server with no terminal, so the trust prompt can
+    /// never be answered. The written argv carries the one-run escape; without
+    /// it the first launch in a project memnoth has not opened dies at the
+    /// gate and the host reports a server that failed to start.
+    #[test]
+    fn a_local_registration_runs_without_a_terminal_for_the_trust_prompt() {
+        let args = local_server_args("/home/me/.memnoth/vault.db");
+        assert_eq!(args[0], "mcp");
+        assert_eq!(args[1], "serve");
+        assert_eq!(args[2], "--db");
+        assert_eq!(args[3], "/home/me/.memnoth/vault.db");
+        assert!(
+            args.iter().any(|arg| arg == "--trust-folder"),
+            "the host cannot answer the trust prompt: {args:?}"
         );
     }
 
