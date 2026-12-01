@@ -112,9 +112,13 @@ impl Graph {
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open the graph at {}", path.display()))?;
         let graph = Self { conn };
+        // WAL lets the session read the graph while a background index writes
+        // it. The timeout is for the other writer: a second `mn` auto-indexing
+        // the same workspace waits instead of failing on the first frame.
         graph.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
         )?;
         graph.init_schema()?;
         Ok(graph)
@@ -128,6 +132,9 @@ impl Graph {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("cannot open the graph at {}", path.display()))?;
+        // A checkpoint or schema read can briefly meet the indexer's write
+        // lock; wait it out instead of reporting the graph as missing.
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         Ok(Self { conn })
     }
 
