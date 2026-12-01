@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **npm README onboarding phrases.** Restored the canonical onboarding phrases in the standalone MCP package README.
 - **PowerShell 5.1 `--setup` binding.** The Windows one-liner passes `--setup` through the argument array instead of as a named parameter, so Windows PowerShell 5.1 does not reject it during parameter validation before the installer body runs.
 - **Static marketing claims.** Landing and setup copy now says "One install" rather than "One binary", and the setup-section claims were corrected to describe what the installer actually does.
-- **Signed-release provisioning.** A minisign key is provisioned as a GitHub secret, pubkeys are checked in, and the release workflow installs minisign, bakes the pubkey into binaries and requires a signature in the post-publish check. This is source-side provisioning only: the already-published 0.1.1 release is still unsigned.
+- **Release signing setup.** A minisign key is provisioned as a GitHub secret, pubkeys are checked in, and the release workflow installs minisign, bakes the pubkey into binaries and requires a signature in the post-publish check. This is source-side provisioning only: the already-published 0.1.1 release is still unsigned.
 
 ## [0.1.2] - 2026-11-21
 

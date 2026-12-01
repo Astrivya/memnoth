@@ -83,13 +83,15 @@ fn every_manifest_states_the_same_version() {
 
 #[test]
 fn the_changelog_names_the_shipping_version_or_unreleased() {
+    let manifest = read(&repo_root().join("Cargo.toml"));
+    let package = table_version(&manifest, "[package]").expect("a root package version");
     let changelog = read(&repo_root().join("CHANGELOG.md"));
     let first = changelog
         .lines()
         .find(|line| line.starts_with("## ["))
         .expect("a changelog heading");
     assert!(
-        first.contains("[Unreleased]") || first.contains("0.1.0-beta.2"),
-        "the newest changelog section is {first:?}, which names neither the shipping version nor Unreleased"
+        first.contains("[Unreleased]") || first.contains(&package),
+        "the newest changelog section is {first:?}, which names neither {package} nor Unreleased"
     );
 }

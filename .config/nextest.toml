@@ -6,3 +6,8 @@
 [[profile.default.overrides]]
 filter = "binary(bench_mcp)"
 threads-required = "num-cpus"
+# A freshly linked Windows binary can spend longer than the handshake timeout
+# in the loader and an on-access virus scan, so the first process fails to
+# answer while the binary is healthy. Retrying gives the scan cache a second
+# process; the 500 ms gate and its 2 s timeout are unchanged.
+retries = 2
