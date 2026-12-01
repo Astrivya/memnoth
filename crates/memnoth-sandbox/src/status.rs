@@ -150,7 +150,10 @@ impl SandboxStatus {
 
 /// One doctor row, aligned like the rest of the report.
 fn row(key: &str, value: &str) -> String {
-    format!("  {key:<11}{value}")
+    // One space after the widest key: `fail-closed` is exactly eleven
+    // characters, and without the separator its value printed as
+    // `fail-closedno (...)`.
+    format!("  {key:<11} {value}")
 }
 
 /// The policy the status reports, for a caller that wants the value rather than

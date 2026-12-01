@@ -18,7 +18,7 @@ use memnoth_sandbox::{
     status::status,
 };
 
-use crate::output::Outcome;
+use crate::output::{ExitCode, Outcome};
 
 /// Run the `mn sandbox` verb.
 pub fn run(ctx: &crate::AppContext, args: &crate::cli::SandboxArgs) -> anyhow::Result<Outcome> {
@@ -29,6 +29,11 @@ pub fn run(ctx: &crate::AppContext, args: &crate::cli::SandboxArgs) -> anyhow::R
 }
 
 /// `mn sandbox test <cmd>`: run `selftest::sandbox_test` and render the report.
+///
+/// The prediction prints the same enforcement rows `doctor` does: the summary
+/// says what would happen to this command, and the rows say what the machine
+/// can actually enforce. A one-line verdict without the split is how a
+/// `policy-checked` machine gets read as a sandboxed one.
 fn run_test(ctx: &crate::AppContext, command: &str) -> anyhow::Result<Outcome> {
     // Load the sandbox policy for this workspace (same loader as `!cmd` and
     // `session exec`, so all three entry points agree).
@@ -70,13 +75,26 @@ fn run_test(ctx: &crate::AppContext, command: &str) -> anyhow::Result<Outcome> {
         "notes": report.notes,
     });
 
-    Ok(Outcome::new("sandbox.test", report.summary(), data))
+    // The rows are the status model's own, not a second rendering: `doctor`
+    // and this verb cannot drift apart about what is enforced.
+    let mut text = report.summary();
+    text.push_str("\nenforcement");
+    for line in report.status.lines() {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    Ok(Outcome::new("sandbox.test", text, data))
 }
 
 /// `mn sandbox setup`: report the helper installation state.
 ///
 /// Windows (D15): write the helper marker and report what was installed.
 /// Other platforms: report that no elevated helper exists yet.
+///
+/// This process exits non-zero whenever nothing was installed. The verb is
+/// named `setup`, so a zero exit is a promise a script reads as "the sandbox
+/// helper is on this machine"; this build has no installer for it, and that
+/// has to be visible in `$?` and not only in prose.
 fn run_setup(ctx: &crate::AppContext) -> anyhow::Result<Outcome> {
     if cfg!(target_os = "windows") {
         let marker_path = memnoth_sandbox::windows::helper_marker_path();
@@ -108,8 +126,14 @@ fn run_setup(ctx: &crate::AppContext) -> anyhow::Result<Outcome> {
                     "installed": false,
                     "marker_path": marker_path.display().to_string(),
                     "state": state.label(),
+                    "reason": "this build has no installer for the Windows helper",
                 });
-                return Ok(Outcome::new("sandbox.setup", text, data));
+                let mut outcome = Outcome::new("sandbox.setup", text, data);
+                // 8 is `Unsupported`: the build cannot do this, and retrying
+                // will not change that. A zero here would be the same dead end
+                // with a success code, which is worse than the dead end.
+                outcome.exit_code = ExitCode::Unsupported as u8;
+                return Ok(outcome);
             }
             memnoth_sandbox::windows::HelperState::Unreadable { reason } => {
                 let text = format!("sandbox helper marker unreadable: {reason}\n",);
@@ -118,7 +142,11 @@ fn run_setup(ctx: &crate::AppContext) -> anyhow::Result<Outcome> {
                     "marker_path": marker_path.display().to_string(),
                     "state": format!("unreadable: {reason}"),
                 });
-                return Ok(Outcome::new("sandbox.setup", text, data));
+                // A corrupt marker is not evidence of an install: the state is
+                // unknown, so the exit is a failure rather than a success.
+                let mut outcome = Outcome::new("sandbox.setup", text, data);
+                outcome.exit_code = ExitCode::Unexpected as u8;
+                return Ok(outcome);
             }
         }
     }
