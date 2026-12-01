@@ -178,9 +178,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         )
     } else {
         // Top rule, a breathing row above the draft, the draft, one below it,
-        // the bottom rule, the runtime caption, then one hint row. The two
-        // breathing rows are what keep the caret from sitting on a frame edge.
-        composer + u16::from(!app.attachments.is_empty()) + 6
+        // the bottom rule, then the one key row. The two breathing rows are
+        // what keep the caret from sitting on a frame edge.
+        composer + u16::from(!app.attachments.is_empty()) + 5
     };
     let rows = Layout::vertical([
         Constraint::Length(if splash { 0 } else { 1 }),
@@ -569,8 +569,8 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled("unassigned", Style::default().fg(t.warning)),
         ]));
     }
-    // How much of the window is spent. The model and effort are a caption
-    // under the composer now, so they are not repeated here.
+    // How much of the window is spent. The model and effort are a footnote on
+    // the key row now, so they are not repeated here.
     if let Some(meter) = context_meter(app, inner.width as usize) {
         lines.push(meter);
     }
@@ -603,8 +603,7 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
 /// The model that will answer the next turn, named once.
 ///
 /// `app.model` is authoritative when a turn has already resolved one; before
-/// that, the home fact is the fallback. The caption under the composer has the
-/// full width, so an id is only cut when the terminal itself is narrow.
+/// that, the home fact is the fallback.
 fn runtime_model(app: &App) -> String {
     if !app.model.trim().is_empty() {
         return app.model.clone();
@@ -629,6 +628,32 @@ fn runtime_model(app: &App) -> String {
     } else {
         parts.next().unwrap_or(first).to_string()
     }
+}
+
+/// The runtime facts that fit in `room` cells, or none when the row is too
+/// tight to say anything honest about them.
+///
+/// The full id is preferred, then its last segment, then the segment alone: a
+/// provider path is the part that can go without losing which model answers.
+/// A cut id is the last resort; an empty corner says less than a short one.
+fn runtime_facts(app: &App, room: usize) -> Option<String> {
+    if room < 12 {
+        return None;
+    }
+    let effort = app.reasoning_effort.as_deref().unwrap_or("auto");
+    let model = runtime_model(app);
+    let alias = model.rsplit('/').next().unwrap_or(&model);
+    let candidates = [
+        format!("{model} · effort {effort}"),
+        format!("{alias} · effort {effort}"),
+        alias.to_string(),
+    ];
+    for candidate in &candidates {
+        if candidate.chars().count() <= room {
+            return Some(candidate.clone());
+        }
+    }
+    Some(ellipsize(&candidates[2], room))
 }
 
 /// The widest the usage meter may draw, in cells. Narrow rails shrink it
@@ -1588,17 +1613,31 @@ fn draw_footer(
         .as_ref()
         .filter(|(_, expires)| std::time::Instant::now() < *expires);
     let hint_text = notice
-        .map(|(message, _)| ellipsize(message, area.width as usize))
-        .unwrap_or_else(|| ellipsize(&footer_hint(app), area.width as usize));
-    // One hint row, always muted: the keys are stable chrome, and a bright
-    // colour here would pull the eye off the answer above it. A notice borrows
-    // the row for a moment but does not change its weight.
-    let hint = Line::from(Span::styled(hint_text, Style::default().fg(t.muted)));
+        .map(|(message, _)| message.clone())
+        .unwrap_or_else(|| footer_hint(app));
+    // One key row under the composer, always muted: the keys are stable chrome,
+    // and a bright colour here would pull the eye off the answer above it. A
+    // notice borrows the row for a moment but does not change its weight.
+    //
+    // The runtime rides at the right edge of that same row. It used to be a
+    // caption of its own, which put two lines of small print under the draft;
+    // the footnote costs no row when it shares the line the keys already own.
+    let runtime = runtime_facts(
+        app,
+        (area.width as usize).saturating_sub(hint_text.chars().count() + 2),
+    );
+    let hint_room = runtime.as_ref().map_or(area.width as usize, |text| {
+        (area.width as usize).saturating_sub(text.chars().count() + 2)
+    });
+    let hint = Line::from(Span::styled(
+        ellipsize(&hint_text, hint_room),
+        Style::default().fg(t.muted),
+    ));
 
     // The active draft is the only framed surface in the conversation.
     let chips_h = u16::from(!app.attachments.is_empty());
-    // The last two rows are the runtime caption and the key hint.
-    let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2));
+    // The last row is the key hint, which carries the runtime on its right.
+    let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
     // The border names the mode and nothing else. PLAN is a caution about what
     // a turn will do, so it borrows the warning role; every other state uses
     // the one accent. Model and effort sit below the composer; context lives
@@ -1621,23 +1660,7 @@ fn draw_footer(
         area.x + 2,
         area.y + 2 + chips_h,
         area.width.saturating_sub(4),
-        area.height.saturating_sub(6).saturating_sub(chips_h).max(1),
-    );
-    // One quiet caption under the composer: what will answer, and how hard it
-    // will think. Read as a footnote to the draft, not as chrome on its edge.
-    let effort = app.reasoning_effort.as_deref().unwrap_or("auto");
-    let runtime = format!("{} · effort {effort}", runtime_model(app));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            ellipsize(&runtime, area.width.saturating_sub(2) as usize),
-            Style::default().fg(t.muted),
-        ))),
-        Rect::new(
-            area.x + 2,
-            area.y + area.height.saturating_sub(2),
-            area.width.saturating_sub(2),
-            1,
-        ),
+        area.height.saturating_sub(5).saturating_sub(chips_h).max(1),
     );
     if chips_h == 1 {
         let mut chips = String::new();
@@ -1693,6 +1716,20 @@ fn draw_footer(
         Paragraph::new(hint),
         Rect::new(area.x, area.y + area.height - 1, area.width, 1),
     );
+    // What will answer the next turn, and how hard it will think: a footnote to
+    // the draft, right-aligned on the key row rather than a line of its own.
+    if let Some(runtime) = runtime {
+        let width = runtime.chars().count() as u16;
+        frame.render_widget(
+            Paragraph::new(Span::styled(runtime, Style::default().fg(t.muted))),
+            Rect::new(
+                area.x + area.width.saturating_sub(width + 1),
+                area.y + area.height - 1,
+                width,
+                1,
+            ),
+        );
+    }
 
     if !counter.is_empty() && (area.width as usize) > counter.chars().count() + 4 {
         let width = counter.chars().count() as u16;
@@ -1920,6 +1957,47 @@ mod tests {
     }
 
     #[test]
+    fn the_row_under_the_composer_is_one_line_of_keys_and_runtime() {
+        // The defect this covers: the runtime caption and the key hint were two
+        // stacked rows of small print beneath the draft. The facts belong on
+        // the row the keys already own, right-aligned, not on a row of their own.
+        let mut app = App::new("s", false);
+        app.model = "nvidia/nemotron-3.5-super-vl:free".to_string();
+
+        let text = screen(&mut app, 100, 24);
+        let lines: Vec<&str> = text.lines().collect();
+        let last = lines.last().expect("the key row is the frame's last line");
+        assert!(
+            last.contains("nemotron-3.5-super-vl:free · effort auto"),
+            "{last}"
+        );
+        assert!(
+            last.contains("type message · ↓ activity · / commands"),
+            "{last}"
+        );
+        // Exactly one line carries the runtime: no second caption row anywhere.
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("effort auto"))
+                .count(),
+            1,
+            "{text}"
+        );
+
+        // A narrow row keeps the keys and shortens the id to its last segment
+        // rather than spending a second line on the provider path.
+        let mut narrow = App::new("s", false);
+        narrow.model = "nvidia/nemotron-3.5-super-vl:free".to_string();
+        narrow.input = "Explain this image".to_string();
+        let text = screen(&mut narrow, 80, 24);
+        let last = text.lines().last().expect("the key row");
+        assert!(last.contains("shift-enter newline"), "{last}");
+        assert!(last.contains("nemotron-3.5-super-vl:free"), "{last}");
+        assert!(!last.contains("nvidia/"), "{last}");
+    }
+
+    #[test]
     fn the_composer_grows_with_the_line_and_stops_at_eight_rows() {
         // The defect this covers: a long question wrapped into one clipped row,
         // so the words past the right edge were typed but never drawn.
@@ -2057,7 +2135,7 @@ mod tests {
         assert!(!text.contains("(resumed)"), "{text}");
         assert!(!text.contains("graph missing"), "{text}");
         assert!(text.contains("D:/ws"), "{text}");
-        // The runtime caption sits directly under the composer at every width.
+        // The runtime rides on the one row under the composer at every width.
         assert!(text.contains("default model · effort auto"), "{text}");
         assert!(text.contains("what changed?"), "{text}");
         assert!(text.contains("a fact from the vault"), "{text}");
