@@ -1174,6 +1174,32 @@ pub fn run_host_cli(binary: &Path, args: &[String]) -> std::io::Result<std::proc
     run_host_cli_at(binary, args, None)
 }
 
+/// One `cmd.exe` command line, quoted for cmd's parser rather than for
+/// `CreateProcess`.
+///
+/// `Command` quotes arguments for `CreateProcess`, but `cmd /C` re-parses its
+/// own line: an unquoted `C:\Users\Jane Doe\npm\opencode.cmd` arrived as a
+/// command named `C:\Users\Jane`. The program path and every argument that
+/// contains whitespace, a quote or a cmd metacharacter is quoted here.
+pub fn host_command_line(binary: &Path, args: &[String]) -> String {
+    fn quote(value: &str) -> String {
+        let needs_quotes = value.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')')
+        });
+        if !needs_quotes {
+            return value.to_string();
+        }
+        format!("\"{}\"", value.replace('"', "\"\""))
+    }
+
+    let mut line = quote(&binary.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote(arg));
+    }
+    line
+}
+
 /// Run a host CLI from the project whose config it should edit.
 pub fn run_host_cli_at(
     binary: &Path,
@@ -1186,8 +1212,18 @@ pub fn run_host_cli_at(
         .unwrap_or_default()
         .to_ascii_lowercase();
     if cfg!(windows) && (extension == "cmd" || extension == "bat") {
+        let line = host_command_line(binary, args);
         let mut command = std::process::Command::new("cmd");
-        command.arg("/C").arg(binary).args(args);
+        command.arg("/C");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            // cmd strips the first and last quote from `/C`; the outer pair
+            // keeps the quoted program path intact.
+            command.raw_arg(format!("\"{line}\""));
+        }
+        #[cfg(not(windows))]
+        command.arg(format!("\"{line}\""));
         if let Some(current_dir) = current_dir {
             command.current_dir(current_dir);
         }
@@ -1365,6 +1401,25 @@ mod tests {
             ],
             env,
         )
+    }
+
+    /// `cmd /C` re-parses the line, so a program under a profile directory
+    /// whose name has a space arrived as a command named `C:\Users\Jane`.
+    #[test]
+    fn a_program_path_with_a_space_survives_cmd_parsing() {
+        let line = host_command_line(
+            Path::new(r"C:\Users\Jane Doe\AppData\Roaming\npm\opencode.cmd"),
+            &[
+                "mcp".to_string(),
+                "add".to_string(),
+                "--env".to_string(),
+                "MEMNOTH_MCP_PROFILE=memory".to_string(),
+            ],
+        );
+        assert_eq!(
+            line,
+            r#""C:\Users\Jane Doe\AppData\Roaming\npm\opencode.cmd" mcp add --env MEMNOTH_MCP_PROFILE=memory"#
+        );
     }
 
     #[test]
