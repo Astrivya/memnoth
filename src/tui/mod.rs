@@ -3333,7 +3333,7 @@ fn home(
     resumed: bool,
     graph: &GraphStatus,
     session: &Session,
-    _first_run: bool,
+    first_run: bool,
 ) -> Home {
     let turns = session.turns().len();
     let (model, model_ready) = model_state(ctx);
@@ -3443,6 +3443,13 @@ fn home(
     if !ctx.vault_path.exists() {
         setup("/vault init", "start a local memory vault");
     }
+    // The team layer is offered by what the account actually is, not by what
+    // the product hopes it will buy: a member gets the two surfaces that are
+    // useful on day one, an account with no organisation gets the one door
+    // that creates or joins one, and a machine that has never signed in gets
+    // the sign-in. Setup rows stay first: a team CTA above a missing model is
+    // a menu in front of a locked room.
+    steps.extend(team_steps(identity.as_ref(), first_run));
     steps.push(Step {
         command: "/search".to_string(),
         description: "answer from both stores, no model needed".to_string(),
@@ -3466,6 +3473,35 @@ fn home(
         // questions and three answers is off by the half people count.
         hidden_turns: turns,
         invitation: None,
+    }
+}
+
+/// The team CTAs the brief offers, in the order they are pressed.
+///
+/// Three accounts, three honest rows: a member of an organisation gets the
+/// roster and the shared board, an account without one gets the picker that
+/// also names how to create or join, and a machine that has never signed in
+/// gets `/login`. The first launch gets none, whatever the account is: its
+/// brief is a setup list, and a team CTA above a missing model is a menu in
+/// front of a locked room.
+fn team_steps(identity: Option<&crate::auth::Identity>, first_run: bool) -> Vec<Step> {
+    if first_run {
+        return Vec::new();
+    }
+    let step = |command: &str, description: &str| Step {
+        command: command.to_string(),
+        description: description.to_string(),
+        runnable: true,
+    };
+    match identity {
+        Some(identity) if identity.in_team() => vec![
+            step("/teams", "your org's teams and who is on them"),
+            step("/teams tasks", "the board your team shares"),
+        ],
+        // Signed in without an organisation: the team picker is also the empty
+        // state that says how to create one or join with an invite code.
+        Some(_) => vec![step("/teams", "create a team, or join one with a code")],
+        None => vec![step("/login", "sign in to share memory with a team")],
     }
 }
 
@@ -4625,6 +4661,41 @@ mod tests {
                 .all(|step| step.command != "/doctor" && step.command != "/login")
         );
         assert!(fresh.invitation.is_none());
+    }
+
+    #[test]
+    fn the_brief_offers_the_team_layer_by_what_the_account_is() {
+        let member = crate::auth::Identity {
+            email: "a@example.com".into(),
+            org_name: "astrivya".into(),
+            role: "member".into(),
+        };
+        fn commands(steps: Vec<Step>) -> Vec<String> {
+            steps.into_iter().map(|step| step.command).collect()
+        }
+
+        // A member gets the roster and the board, both runnable exactly as
+        // printed: a row that needs an argument would be a key that only
+        // prints usage.
+        let team = team_steps(Some(&member), false);
+        assert!(team.iter().all(|step| step.runnable));
+        assert_eq!(commands(team), vec!["/teams", "/teams tasks"]);
+
+        // Signed in without an organisation: the one door that also names how
+        // to create a team or join one with an invite code.
+        let personal = crate::auth::Identity {
+            org_name: String::new(),
+            ..member.clone()
+        };
+        assert_eq!(commands(team_steps(Some(&personal), false)), vec!["/teams"]);
+
+        // No account: signing in is the team row.
+        assert_eq!(commands(team_steps(None, false)), vec!["/login"]);
+
+        // The first launch is a setup list, not a menu: no team row at all,
+        // whatever the account is.
+        assert!(team_steps(Some(&member), true).is_empty());
+        assert!(team_steps(None, true).is_empty());
     }
 
     #[test]
