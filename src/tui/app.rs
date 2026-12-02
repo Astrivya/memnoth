@@ -1174,6 +1174,10 @@ pub struct ModelsLoaded {
 pub struct VerbDone {
     pub prompt: String,
     pub result: Result<crate::output::Outcome, String>,
+    /// The directory tab this verb opens on success, carried so a failed list
+    /// can still open the same page instead of only reporting an error.
+    /// `None` for every verb that is not a directory list.
+    pub(crate) directory: Option<crate::tui::overlays::DirectoryTab>,
 }
 
 /// Render a burst of tool activity as one calm transcript row. Individual

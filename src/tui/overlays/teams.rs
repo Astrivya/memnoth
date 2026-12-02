@@ -33,7 +33,8 @@ use crate::tui::theme::tokens;
 type TeamsReply = Result<(Vec<Team>, bool), String>;
 type TeamDetailReply = Result<TeamDetail, String>;
 
-use memnoth_cloud_client::{Team, TeamDetail};
+use memnoth_cloud_client::{Team, TeamDetail, TeamsResponse};
+use serde_json::Value;
 
 use crate::context::AppContext;
 use crate::tui::app::App;
@@ -127,6 +128,35 @@ pub struct TeamsOverlay {
 }
 
 impl TeamsOverlay {
+    /// Build the tab from a `teams.list` answer the command already fetched.
+    ///
+    /// The CLI reads the list once; opening the directory must not ask the
+    /// server the same question again. An empty list is still a valid tab.
+    pub(crate) fn from_answer(data: &Value) -> Option<Self> {
+        let response: TeamsResponse = serde_json::from_value(data.clone()).ok()?;
+        Some(Self {
+            visible: false,
+            ctx: None,
+            loaded: Loaded::Ready(response.teams),
+            rx: None,
+            demo: response.demo,
+            filter: String::new(),
+            selected: 0,
+            sort: TeamSort::Name,
+            sort_desc: false,
+            sort_note: None,
+            detail: None,
+            detail_rx: None,
+            detail_scroll: 0,
+        })
+    }
+
+    /// Give a seeded tab the session context and saved view without refetching.
+    pub(crate) fn attach(&mut self, app: &App) {
+        self.ctx = app.ctx.clone();
+        self.apply_preferences(app);
+    }
+
     pub fn new() -> Self {
         Self {
             visible: false,
@@ -419,71 +449,192 @@ impl TeamsOverlay {
         lines
     }
 
-    fn detail_text(detail: &DetailLoaded) -> String {
+    /// The detail as styled rows: a title block, the facts the API reports, then
+    /// one section per kind of thing it returned.
+    ///
+    /// This was a column of prose — every fact on its own line, nothing aligned,
+    /// and the two disclaimers buried mid-sentence. The label gutter and the
+    /// section headings are what make it scannable. The words are unchanged:
+    /// each of them is a claim about what the API does and does not report, and
+    /// they are still said once, in the same place.
+    fn detail_lines(detail: &DetailLoaded, width: u16) -> Vec<Line<'static>> {
+        let t = tokens();
         match detail {
-            DetailLoaded::Loading => "Loading team detail…".to_string(),
-            DetailLoaded::Failed(error) => format!("Team detail unavailable\n\n{error}"),
+            DetailLoaded::Loading => vec![Line::from(Span::styled(
+                "Loading team detail…",
+                Style::default().fg(t.muted),
+            ))],
+            DetailLoaded::Failed(error) => vec![
+                Line::from(Span::styled(
+                    "Team detail unavailable",
+                    Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(error.clone(), Style::default().fg(t.text))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "esc back to the list · ctrl+r reloads the teams",
+                    Style::default().fg(t.muted),
+                )),
+            ],
             DetailLoaded::Ready(detail) => {
+                let access = match (detail.team.is_member, detail.can_manage) {
+                    (true, true) => "member · can manage",
+                    (true, false) => "member · read only",
+                    (false, true) => "not a member · can manage",
+                    (false, false) => "not a member · read only",
+                };
                 let mut lines = vec![
-                    detail.team.name.clone(),
-                    detail.team.id.clone(),
-                    format!(
-                        "{} member(s) · {} project(s)",
-                        detail.team.member_count, detail.team.project_count
-                    ),
-                    format!(
-                        "Effective access: {}",
-                        match (detail.team.is_member, detail.can_manage) {
-                            (true, true) => "member · can manage".to_string(),
-                            (true, false) => "member · read only".to_string(),
-                            (false, true) => "not a member · can manage".to_string(),
-                            (false, false) => "not a member · read only".to_string(),
-                        }
-                    ),
+                    Line::from(Span::styled(
+                        detail.team.name.clone(),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        detail.team.id.clone(),
+                        Style::default().fg(t.muted),
+                    )),
+                    Line::from(""),
+                    rule(width),
+                    Line::from(""),
+                    fact("members", detail.team.member_count.to_string()),
+                    fact("projects", detail.team.project_count.to_string()),
+                    fact("access", access),
                     // Locality: these are cloud control-plane team-directory
                     // facts, not local coordination/presence data. D28 hides
                     // team screens until M8; never imply shared local data.
-                    "Source: cloud control-plane team directory (/api/v1/teams).".to_string(),
-                    "Local coordination (tasks, inbox, presence) is separate and is not shared here.".to_string(),
-                    "No freshness timestamp is reported by the API.".to_string(),
-                    String::new(),
-                    "Members".to_string(),
+                    fact("source", "cloud control-plane team directory (/api/v1/teams)"),
+                    Line::from(""),
+                    section("Members", detail.team.member_count),
                 ];
                 if detail.members.is_empty() {
-                    lines.push("No member details returned.".into());
+                    lines.push(Line::from(Span::styled(
+                        "  No member details returned.",
+                        Style::default().fg(t.muted),
+                    )));
                 } else {
+                    // One name column, so the addresses line up down the page
+                    // even when one person's name is far longer than another's.
+                    let name_width = detail
+                        .members
+                        .iter()
+                        .map(|member| member.name.chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .clamp(12, 28);
                     for member in &detail.members {
-                        lines.push(format!(
-                            "{} · {} · org role {}",
-                            if member.name.is_empty() {
-                                &member.email
-                            } else {
-                                &member.name
-                            },
-                            member.email,
-                            member.org_role
-                        ));
+                        let mut spans = vec![Span::styled("  ● ", Style::default().fg(t.accent))];
+                        if member.name.is_empty() {
+                            // No name: the address is the name, once.
+                            spans.push(Span::styled(
+                                member.email.clone(),
+                                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                            ));
+                        } else {
+                            spans.push(Span::styled(
+                                format!("{:<name_width$}  ", member.name),
+                                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                            ));
+                            spans.push(Span::styled(
+                                member.email.clone(),
+                                Style::default().fg(t.muted),
+                            ));
+                        }
+                        if !member.org_role.is_empty() {
+                            spans.push(Span::styled(
+                                format!("  ·  org role {}", member.org_role),
+                                Style::default().fg(t.muted),
+                            ));
+                        }
+                        lines.push(Line::from(spans));
                     }
                 }
-                lines.push(String::new());
-                lines.push("Projects (team grants, read only)".to_string());
+                lines.push(Line::from(""));
+                lines.push(section(
+                    "Projects · team grants, read only",
+                    detail.team.project_count,
+                ));
                 if detail.projects.is_empty() {
-                    lines.push("No project details returned.".into());
+                    lines.push(Line::from(Span::styled(
+                        "  No project details returned.",
+                        Style::default().fg(t.muted),
+                    )));
                 } else {
                     // `TeamProject.level` is a real reported grant level. The
                     // typed API carries no direct-vs-inherited provenance, so
                     // each row says that plainly instead of guessing.
                     for project in &detail.projects {
-                        lines.push(format!(
-                            "{} · {} · grant source: not reported by the API",
-                            project.name, project.level
-                        ));
+                        lines.push(Line::from(vec![
+                            Span::styled("  ▸ ", Style::default().fg(t.accent)),
+                            Span::styled(
+                                project.name.clone(),
+                                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" · {}", project.level),
+                                Style::default().fg(t.text),
+                            ),
+                            Span::styled(
+                                " · grant source: not reported by the API",
+                                Style::default().fg(t.muted),
+                            ),
+                        ]));
                     }
                 }
-                lines.join("\n")
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Local coordination (tasks, inbox, presence) is separate and is not shared \
+                     here. No freshness timestamp is reported by the API.",
+                    Style::default().fg(t.muted),
+                )));
+                lines
             }
         }
     }
+
+    /// The same rows as plain text, for the tests that pin the exact wording.
+    #[cfg(test)]
+    fn detail_text(detail: &DetailLoaded) -> String {
+        Self::detail_lines(detail, 80)
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// A horizontal rule across the detail body, capped so a wide terminal does not
+/// stretch it into a table border.
+fn rule(width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width.min(88) as usize),
+        Style::default().fg(tokens().border),
+    ))
+}
+
+/// A `label  value` fact with the label in a fixed gutter.
+///
+/// The gutter is what makes a stack of facts read as a column instead of as
+/// sentences: every value starts at the same character, so the eye scans down
+/// rather than reading across.
+fn fact(label: &str, value: impl Into<String>) -> Line<'static> {
+    let t = tokens();
+    Line::from(vec![
+        Span::styled(format!("{label:<12}"), Style::default().fg(t.muted)),
+        Span::styled(value.into(), Style::default().fg(t.text)),
+    ])
+}
+
+/// A section heading: the name in the accent and its count beside it. The count
+/// is the server's number, not the length of what was drawn.
+fn section(title: &str, count: impl std::fmt::Display) -> Line<'static> {
+    let t = tokens();
+    Line::from(vec![
+        Span::styled(
+            title.to_string(),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {count}"), Style::default().fg(t.muted)),
+    ])
 }
 
 impl Default for TeamsOverlay {
@@ -683,7 +834,7 @@ impl Overlay for TeamsOverlay {
         }
 
         if let Some(detail) = &self.detail {
-            let content = Self::detail_text(detail);
+            let content = Self::detail_lines(detail, body.width);
             frame.render_widget(
                 Paragraph::new(content)
                     .wrap(Wrap { trim: true })
@@ -1272,6 +1423,47 @@ mod tests {
             !text.contains("direct grant") && !text.contains("inherited grant"),
             "the typed API has no provenance to report: {text}"
         );
+    }
+
+    /// The detail is a page, not a wall of text: a title block, a rule, facts in
+    /// one label gutter, and a heading over each kind of row. The test above
+    /// pins the wording; this pins the shape that made it readable.
+    #[test]
+    fn team_detail_is_a_laid_out_page_not_a_wall_of_text() {
+        let mut platform = team("platform", "id-platform", 1, 1);
+        platform.is_member = true;
+        let mut overlay = ready(vec![platform.clone()]);
+        overlay.detail = Some(DetailLoaded::Ready(TeamDetail {
+            team: platform,
+            members: vec![memnoth_cloud_client::TeamMember {
+                user_id: "u-1".into(),
+                email: "amruthjakku@gmail.com".into(),
+                name: "Amruth Jakku".into(),
+                org_role: "owner".into(),
+            }],
+            projects: vec![memnoth_cloud_client::TeamProject {
+                id: "p-1".into(),
+                name: "Memnoth".into(),
+                level: "maintain".into(),
+            }],
+            can_manage: true,
+        }));
+        let text = drawn_at(&mut overlay, 100);
+
+        assert!(text.contains("───"), "the title gets a rule:\n{text}");
+        assert!(
+            text.contains("members     1"),
+            "facts share one label gutter:\n{text}"
+        );
+        assert!(text.contains("projects    1"), "{text}");
+        assert!(text.contains("access      member · can manage"), "{text}");
+        assert!(text.contains("Members  1"), "a heading per section:\n{text}");
+        assert!(
+            text.contains("Amruth Jakku") && text.contains("amruthjakku@gmail.com"),
+            "{text}"
+        );
+        assert!(text.contains("org role owner"), "{text}");
+        assert!(text.contains("Projects · team grants, read only  1"), "{text}");
     }
 
     #[test]

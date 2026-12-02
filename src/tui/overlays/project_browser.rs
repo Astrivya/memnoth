@@ -175,7 +175,10 @@ impl ProjectBrowserOverlay {
             .iter()
             .filter_map(Project::from_value)
             .collect::<Vec<_>>();
-        (!projects.is_empty()).then_some(Self {
+        // An empty org still belongs in the directory: the tab has an empty
+        // state, and falling back to the old popover made `/projects` change
+        // shape depending on how many rows the server returned.
+        Some(Self {
             visible: true,
             projects,
             filter: String::new(),
@@ -706,6 +709,32 @@ mod tests {
             {"id":"p-1", "name":"Alpha", "visibility":"org", "access_level":"read", "repos":2, "member_count":5},
             {"id":"p-2", "name":"Beta"}
         ]})).expect("project list")
+    }
+
+    #[test]
+    fn an_empty_project_list_still_opens_the_directory() {
+        let overlay = ProjectBrowserOverlay::from_answer(&json!({ "projects": [] }))
+            .expect("an empty list is still the projects directory");
+        assert!(overlay.projects.is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                let mut overlay = ProjectBrowserOverlay::from_answer(&json!({ "projects": [] }))
+                    .expect("empty directory");
+                overlay.render(frame, frame.area(), &App::new("s", false));
+            })
+            .unwrap();
+        let text = (0..20)
+            .map(|y| {
+                (0..90)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("[ Projects ]"), "{text}");
+        assert!(text.contains("No project rows were returned"), "{text}");
     }
 
     #[test]

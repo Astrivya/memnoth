@@ -11,13 +11,13 @@
 
 use std::sync::mpsc::{self, Receiver};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use memnoth_cloud_client::ProjectsResponse;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::context::AppContext;
 use crate::tui::app::App;
@@ -237,6 +237,9 @@ pub(crate) struct DirectoryOverlay {
     projects_error: Option<String>,
     teams: Option<TeamsOverlay>,
     organization: Option<OrganizationOverlay>,
+    /// The last frame's rectangle, so a click can be resolved against the tab
+    /// strip that was actually drawn.
+    area: Rect,
 }
 
 impl DirectoryOverlay {
@@ -251,6 +254,7 @@ impl DirectoryOverlay {
             projects_error: None,
             teams: None,
             organization: None,
+            area: Rect::default(),
         }
     }
 
@@ -259,9 +263,30 @@ impl DirectoryOverlay {
         Self::new(DirectoryTab::Teams)
     }
 
+    /// Open `/teams` with the rows the command already fetched.
+    pub(crate) fn with_teams(mut teams: TeamsOverlay) -> Self {
+        teams.show();
+        let mut directory = Self::new(DirectoryTab::Teams);
+        directory.visible = true;
+        directory.teams = Some(teams);
+        directory
+    }
+
     /// Open `/org` on its tab; Projects and Teams load on first visit.
     pub(crate) fn organization() -> Self {
         Self::new(DirectoryTab::Organization)
+    }
+
+    /// Open the directory on `tab` with no rows yet.
+    ///
+    /// This is the answer when the list verb itself failed: `/projects` and
+    /// `/teams` used to leave a raw `network error` in the transcript and no
+    /// page, while `/org` always opened the tabbed directory and reported the
+    /// failure inside it. The tab fetches on open and says what went wrong with
+    /// `Ctrl+R` to try again, so an unreachable plane still lands the person on
+    /// the page they asked for.
+    pub(crate) fn opening(tab: DirectoryTab) -> Self {
+        Self::new(tab)
     }
 
     fn new(tab: DirectoryTab) -> Self {
@@ -274,6 +299,7 @@ impl DirectoryOverlay {
             projects_error: None,
             teams: None,
             organization: None,
+            area: Rect::default(),
         }
     }
 
@@ -333,6 +359,30 @@ impl DirectoryOverlay {
         }
         Some("reading the org's projects…".to_string())
     }
+
+    /// Resolve a click against the tab strip drawn on the last frame.
+    fn tab_at(&self, column: u16, row: u16) -> Option<DirectoryTab> {
+        if row != self.area.y.saturating_add(1) {
+            return None;
+        }
+        let mut x = self.area.x.saturating_add(2);
+        for (index, tab) in DirectoryTab::ALL.iter().enumerate() {
+            if index > 0 {
+                x = x.saturating_add(2);
+            }
+            let width = if *tab == self.tab {
+                format!("[ {} ]", tab.label()).chars().count()
+            } else {
+                format!(" {} ", tab.label()).chars().count()
+            };
+            let width = u16::try_from(width).unwrap_or(u16::MAX);
+            if column >= x && column < x.saturating_add(width) {
+                return Some(*tab);
+            }
+            x = x.saturating_add(width);
+        }
+        None
+    }
 }
 
 impl Overlay for DirectoryOverlay {
@@ -356,6 +406,11 @@ impl Overlay for DirectoryOverlay {
         self.ctx = app.ctx.clone();
         if let Some(projects) = self.projects.as_mut() {
             projects.apply_preferences(app);
+        }
+        // A tab opened from an answer has its rows already; attach the session
+        // context (for team detail) and the saved sort without refetching.
+        if let Some(teams) = self.teams.as_mut() {
+            teams.attach(app);
         }
         self.ensure(self.tab, app);
     }
@@ -453,10 +508,26 @@ impl Overlay for DirectoryOverlay {
         }
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent, app: &mut App) -> OverlayAction {
+        if !self.visible {
+            return OverlayAction::None;
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(tab) = self.tab_at(mouse.column, mouse.row)
+            && tab != self.tab
+        {
+            self.ensure(tab, app);
+        }
+        // The tab strip is the directory's only pointer target. The list tabs
+        // keep their keyboard actions, which is where focus and selection live.
+        OverlayAction::None
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible || area.width < 24 || area.height < 7 {
             return;
         }
+        self.area = area;
         let active = match self.tab {
             DirectoryTab::Projects => self.projects.as_mut().map(|projects| {
                 projects.render(frame, area, app);
@@ -477,6 +548,7 @@ impl Overlay for DirectoryOverlay {
             DirectoryTab::Projects if self.projects_error.is_some() => "unavailable",
             _ => "read only",
         };
+        frame.render_widget(Clear, area);
         let body = render_header(frame, area, self.tab, right);
         if let Some(text) = self.active_placeholder() {
             frame.render_widget(
@@ -677,6 +749,39 @@ mod tests {
         let after = drawn(&mut directory);
 
         assert_eq!(before, after, "the projects tab kept its filter and rows");
+    }
+
+    #[test]
+    fn a_seeded_team_list_opens_on_teams_without_a_second_request() {
+        let teams = TeamsOverlay::from_answer(&json!({
+            "teams": [
+                { "id": "t-1", "name": "Platform", "member_count": 2, "project_count": 1 }
+            ]
+        }))
+        .expect("team list");
+        let mut directory = DirectoryOverlay::with_teams(teams);
+        assert_eq!(directory.tab, DirectoryTab::Teams);
+        assert!(directory.teams.is_some());
+        let text = drawn(&mut directory);
+        assert!(text.contains("[ Teams ]"), "{text}");
+        assert!(text.contains("Platform"), "{text}");
+    }
+
+    #[test]
+    fn clicking_a_tab_switches_the_directory() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+        // Rendering records where the strip was drawn; the click below lands on
+        // the Teams label in the same row.
+        let _ = drawn(&mut directory);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 17,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(directory.handle_mouse(click, &mut app), OverlayAction::None);
+        assert_eq!(directory.tab, DirectoryTab::Teams);
     }
 
     #[test]

@@ -2949,12 +2949,38 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
     let prompt = prompt.to_string();
     let tx = app.verb_tx.clone();
     let progress_tx = app.progress_tx.clone();
+    // Read before the verb is moved into the worker: a failed list has to know
+    // which page it was trying to open.
+    let directory = directory_tab(&verb);
     std::thread::spawn(move || {
         let mut ctx = ctx;
         ctx.progress_tx = Some(progress_tx);
         let result = crate::commands::execute(&ctx, &verb).map_err(|error| format!("{error:#}"));
-        let _ = tx.send(crate::tui::app::VerbDone { prompt, result });
+        let _ = tx.send(crate::tui::app::VerbDone {
+            prompt,
+            result,
+            directory,
+        });
     });
+}
+
+/// The directory tab a list verb opens.
+///
+/// `/projects` and `/teams` open the same tabbed directory `/org` does, and
+/// naming the tab in one place keeps the success and failure paths from drifting:
+/// a list that answered opened it from the answer, a list that could not reach
+/// the cloud opens it anyway.
+fn directory_tab(verb: &Verb) -> Option<crate::tui::overlays::DirectoryTab> {
+    use crate::tui::overlays::DirectoryTab;
+    match verb {
+        Verb::Projects(args) if matches!(args.action, crate::cli::ProjectsCommand::List(_)) => {
+            Some(DirectoryTab::Projects)
+        }
+        Verb::Teams(args) if matches!(args.action, crate::cli::TeamsCommand::List(_)) => {
+            Some(DirectoryTab::Teams)
+        }
+        _ => None,
+    }
 }
 
 /// Show a verb's answer, and file it against the line that asked for it.
@@ -2977,24 +3003,27 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
             // into prose. It renders the same `data` the pipe gets, so the two
             // doors cannot disagree about what the verb found; the full text is
             // still what the session file keeps, so a resume reads as before.
-            let project_browser = (outcome.command == "projects.list")
-                .then(|| {
+            let directory = match outcome.command {
+                "projects.list" => {
                     crate::tui::overlays::project_browser::ProjectBrowserOverlay::from_answer(
                         &outcome.data,
                     )
-                })
-                .flatten();
-            match project_browser {
+                    .map(crate::tui::overlays::DirectoryOverlay::with_projects)
+                }
+                "teams.list" => crate::tui::overlays::TeamsOverlay::from_answer(&outcome.data)
+                    .map(crate::tui::overlays::DirectoryOverlay::with_teams),
+                _ => None,
+            };
+            match directory {
                 Some(overlay) => {
-                    crate::tui::overlays::present(
-                        app,
-                        Box::new(crate::tui::overlays::DirectoryOverlay::with_projects(
-                            overlay,
-                        )),
-                    );
+                    crate::tui::overlays::present(app, Box::new(overlay));
                     app.push(
                         EntryRole::Answer,
-                        "projects · browse and inspect; Ctrl+Enter uses a project for this chat\n  full-screen browser opened · esc returns to chat".to_string(),
+                        if outcome.command == "teams.list" {
+                            "teams · browse and inspect; Enter opens a team\n  full-screen directory opened · esc returns to chat".to_string()
+                        } else {
+                            "projects · browse and inspect; Ctrl+Enter uses a project for this chat\n  full-screen directory opened · esc returns to chat".to_string()
+                        },
                     );
                     persist(app, store, session, &done.prompt, &text);
                 }
@@ -3024,7 +3053,27 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
             }
         }
         Err(text) => {
-            app.push(EntryRole::Error, text.clone());
+            // A list verb that could not reach the cloud still opens the page it
+            // was asked for. The tab fetches for itself and reports the failure
+            // there, with Ctrl+R to retry, which is what `/org` has always done;
+            // leaving only the error in the transcript gave the person no
+            // directory and no way back to one.
+            match done.directory {
+                Some(tab) => {
+                    crate::tui::overlays::present(
+                        app,
+                        Box::new(crate::tui::overlays::DirectoryOverlay::opening(tab)),
+                    );
+                    app.push(
+                        EntryRole::Error,
+                        format!(
+                            "{} unavailable · full-screen directory opened\n  {text}\n  Ctrl+R retries · esc returns to chat",
+                            tab.label()
+                        ),
+                    );
+                }
+                None => app.push(EntryRole::Error, text.clone()),
+            }
             persist(app, store, session, &done.prompt, &format!("error: {text}"));
         }
     }
@@ -4922,6 +4971,77 @@ mod tests {
             ),
             "the next launch reads [ui] screen_reader"
         );
+    }
+
+    /// A list verb names the directory tab it opens, so a failed fetch can still
+    /// put the person on that page instead of only printing an error.
+    #[test]
+    fn the_directory_verbs_name_the_tab_they_open() {
+        use crate::tui::overlays::DirectoryTab;
+
+        let projects = Verb::Projects(crate::cli::ProjectsArgs {
+            action: crate::cli::ProjectsCommand::List(crate::cli::ProjectsListArgs { json: false }),
+        });
+        assert_eq!(directory_tab(&projects), Some(DirectoryTab::Projects));
+
+        let teams = Verb::Teams(crate::cli::TeamsArgs {
+            action: crate::cli::TeamsCommand::List(crate::cli::TeamsListArgs { json: false }),
+        });
+        assert_eq!(directory_tab(&teams), Some(DirectoryTab::Teams));
+
+        let create = Verb::Projects(crate::cli::ProjectsArgs {
+            action: crate::cli::ProjectsCommand::Create(crate::cli::ProjectsCreateArgs {
+                name: "acme".into(),
+                visibility: None,
+                json: false,
+            }),
+        });
+        assert_eq!(
+            directory_tab(&create),
+            None,
+            "only a list is the directory; a write is not"
+        );
+    }
+
+    /// `/projects` used to stop at a bare `network error` in the transcript,
+    /// while `/org` opened the tabbed directory and reported the failure inside
+    /// it. A failed list now opens its page, which carries the error and Ctrl+R.
+    #[test]
+    fn a_failed_project_list_still_opens_the_directory() {
+        use crate::tui::overlays::DirectoryTab;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let store = SessionStore::new(ctx.sessions_dir.clone());
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+
+        finish_verb(
+            &mut app,
+            &store,
+            &mut session,
+            VerbDone {
+                prompt: "/projects".to_string(),
+                result: Err(
+                    "memnoth: network error: error sending request for url \
+                     (http://127.0.0.1:8787/api/v1/projects)"
+                        .to_string(),
+                ),
+                directory: Some(DirectoryTab::Projects),
+            },
+        );
+
+        assert!(
+            app.overlay_stack.has_overlay(),
+            "the directory has to be on screen after a failed list"
+        );
+        let text = app
+            .entries
+            .last()
+            .map(|entry| entry.text.clone())
+            .unwrap_or_default();
+        assert!(text.contains("Projects unavailable"), "{text}");
+        assert!(text.contains("Ctrl+R"), "{text}");
     }
 
     fn wait_for_verb(app: &mut App) -> VerbDone {

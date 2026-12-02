@@ -377,7 +377,7 @@ pub use commands::CommandsOverlay;
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
 pub use diff::DiffOverlay;
-pub(crate) use directory::DirectoryOverlay;
+pub(crate) use directory::{DirectoryOverlay, DirectoryTab};
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
 pub use models::ModelsOverlay;
