@@ -45,8 +45,9 @@ pub mod ui;
 use anyhow::{Context, Result};
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -325,7 +326,8 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         stdout,
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableMouseCapture
+        EnableMouseCapture,
+        EnableFocusChange
     ) {
         restore_console_output_code_page(output_code_page);
         let _ = disable_raw_mode();
@@ -339,6 +341,12 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
 
     let mut busy: Option<Busy> = None;
     let mut approval: Option<Pending> = None;
+    // Focus reporting lets a finished turn call for attention only when the
+    // person is looking somewhere else. A terminal that never reports focus
+    // stays "focused", so the bell never fires on a guess.
+    let mut focused = true;
+    let mut attention = false;
+    let mut last_title = String::new();
     let mut finished = false;
     // The first tool row of the turn in flight. Every running tool row from
     // here on belongs to it, so the answer can resolve them without guessing
@@ -420,6 +428,10 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             app.resolve_tools(from);
                         }
                         settle(&mut app, &store, &mut session, &current, tools, *result);
+                        if !focused {
+                            attention = true;
+                            ring_terminal_bell();
+                        }
                         // Tokens, files and cost just moved, and the plane's row
                         // is cumulative: one report per finished turn is what
                         // makes the console's numbers match this machine's.
@@ -584,6 +596,17 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
             app.push(EntryRole::Info, notice);
         }
 
+        let title = if app.busy {
+            "memnoth · working".to_string()
+        } else if attention {
+            "memnoth · done".to_string()
+        } else {
+            format!("memnoth · {}", app.name)
+        };
+        if title != last_title {
+            set_terminal_title(&title);
+            last_title = title;
+        }
         terminal
             .draw(|frame| {
                 let area = frame.area();
@@ -602,7 +625,11 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                 // and with no overlay it goes in the prompt, because losing a
                 // pasted stack trace is the worst thing a terminal agent can do
                 // with it.
-                Event::FocusGained | Event::FocusLost => {}
+                Event::FocusGained => {
+                    focused = true;
+                    attention = false;
+                }
+                Event::FocusLost => focused = false,
                 Event::Paste(text) => {
                     if !app.overlay_stack.handle_paste(&text) && !app.overlay_stack.has_overlay() {
                         for ch in text.chars() {
@@ -792,6 +819,7 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                 // every character twice. Every other `Event::Key` arm below
                 // this one is unreachable, so this must stay the only one.
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    attention = false;
                     if let Some(pending) = app.pending_shell.take() {
                         // Three outcomes, not two: a key that is not an answer
                         // must leave the question standing. Only y/n/enter/esc
@@ -1217,6 +1245,28 @@ fn context_cache_key(provider: &str, model: &str) -> String {
     )
 }
 
+/// Name the window after the session, the turn state, or the finished turn.
+/// Control characters are stripped: a session title is user text.
+fn set_terminal_title(title: &str) {
+    let clean: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    let mut out = io::stdout();
+    let _ = write!(out, "\x1b]0;{clean}\x07");
+    let _ = out.flush();
+}
+
+/// One audible mark for work that finished while the window was out of focus.
+/// Never called on a guess: focus reporting must have said the terminal lost
+/// focus, or the bell would interrupt someone already reading the answer.
+fn ring_terminal_bell() {
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x07");
+    let _ = out.flush();
+}
+
 /// Leave raw mode and the alternate screen, on every path.
 struct RestoreTerminal {
     output_code_page: Option<u32>,
@@ -1226,8 +1276,10 @@ impl Drop for RestoreTerminal {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut out = io::stdout();
+        set_terminal_title("memnoth");
         let _ = execute!(
             out,
+            DisableFocusChange,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
