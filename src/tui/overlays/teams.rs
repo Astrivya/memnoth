@@ -12,6 +12,8 @@
 //!   type       filter by name or id
 //!   ↑/↓        move            pgup/pgdn, home/end  travel
 //!   enter      inspect the selected team's members and projects
+//!   alt+y      copy the selected team id
+//!   alt+o      open the selected team's console page
 //!   ctrl+r     read the list again
 //!   esc        close
 
@@ -264,10 +266,11 @@ impl TeamsOverlay {
         self.matches().get(self.selected).copied()
     }
 
-    /// The console has one teams page, not a team-by-id route. Open that page
-    /// honestly rather than inventing a deep link the console would ignore.
-    fn console_link(&self) -> String {
-        crate::context::console_url("teams")
+    /// The console's team detail page, addressed by id so the link cannot open
+    /// whichever team the list happened to highlight.
+    fn console_link(&self) -> Option<String> {
+        self.selected_team()
+            .map(|team| crate::context::console_url(&format!("teams/{}", team.id)))
     }
 
     fn copy_selected_id(&self, app: &mut App) {
@@ -287,7 +290,9 @@ impl TeamsOverlay {
     }
 
     fn open_in_console(&self, app: &mut App) {
-        let url = self.console_link();
+        let Some(url) = self.console_link() else {
+            return;
+        };
         match crate::auth::open_browser(&url) {
             Ok(()) => app.notify(
                 "Opened teams in the console".to_string(),
@@ -857,7 +862,7 @@ impl Overlay for TeamsOverlay {
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
             ("alt+y", "copy the selected team id"),
-            ("alt+o", "open the teams page in the console"),
+            ("alt+o", "open the selected team in the console"),
             ("alt+s / alt+r", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),
@@ -992,12 +997,12 @@ mod tests {
     }
 
     #[test]
-    fn console_link_opens_the_teams_page_that_exists() {
+    fn console_link_addresses_the_selected_team_by_id() {
         let overlay = ready(vec![team("platform", "id-platform", 1, 1)]);
-        let url = overlay.console_link();
+        let url = overlay.console_link().expect("selected team link");
         assert!(
-            url.ends_with("/app/teams"),
-            "the console has no team-by-id route: {url}"
+            url.ends_with("/app/teams/id-platform"),
+            "the link must address this team, not the org-wide list: {url}"
         );
     }
 
