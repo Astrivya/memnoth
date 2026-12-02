@@ -207,6 +207,16 @@ pub struct UiConfig {
     /// Model ids pinned in `/models`, so the Favorites tab survives a restart.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_models: Vec<String>,
+    /// `/projects` sort, as `<key>` or `<key>-desc` (`name`, `members`,
+    /// `repos`). Saved when the view is changed, so reopening the directory
+    /// starts where the person left it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_sort: Option<String>,
+    /// `/teams` sort, as `<key>` or `<key>-desc` (`name`, `members`,
+    /// `projects`). Kept separate from `project_sort`: the two lists have
+    /// different useful orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_sort: Option<String>,
 }
 
 /// Sync configuration

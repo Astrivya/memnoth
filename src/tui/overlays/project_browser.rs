@@ -14,6 +14,53 @@ use crate::tui::overlays::directory::{self, DirectoryTab};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::{Tokens, tokens};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectSort {
+    Name,
+    Members,
+    Repositories,
+}
+
+impl ProjectSort {
+    const ALL: [Self; 3] = [Self::Name, Self::Members, Self::Repositories];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Members => "members",
+            Self::Repositories => "repos",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|key| *key == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    fn from_config(value: &str) -> Option<(Self, bool)> {
+        let (key, desc) = match value.strip_suffix("-desc") {
+            Some(key) => (key, true),
+            None => (value, false),
+        };
+        let sort = match key {
+            "name" => Self::Name,
+            "members" => Self::Members,
+            "repos" | "repositories" => Self::Repositories,
+            _ => return None,
+        };
+        Some((sort, desc))
+    }
+
+    fn config_value(self, desc: bool) -> String {
+        format!("{}{}", self.label(), if desc { "-desc" } else { "" })
+    }
+
+    fn indicator(self, desc: bool) -> &'static str {
+        let _ = self;
+        if desc { "↓" } else { "↑" }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Project {
     id: String,
@@ -110,6 +157,9 @@ pub(crate) struct ProjectBrowserOverlay {
     filter: String,
     selected: usize,
     scroll: usize,
+    sort: ProjectSort,
+    sort_desc: bool,
+    sort_note: Option<String>,
     detail: bool,
     /// What Esc returns to. "chat" when opened from `/projects`, "org" when
     /// opened in place from the organization overview. No global state: the
@@ -131,6 +181,9 @@ impl ProjectBrowserOverlay {
             filter: String::new(),
             selected: 0,
             scroll: 0,
+            sort: ProjectSort::Name,
+            sort_desc: false,
+            sort_note: None,
             detail: false,
             esc_label: "chat",
         })
@@ -145,7 +198,8 @@ impl ProjectBrowserOverlay {
 
     fn matches(&self) -> Vec<usize> {
         let query = self.filter.to_lowercase();
-        self.projects
+        let mut matches = self
+            .projects
             .iter()
             .enumerate()
             .filter(|(_, project)| {
@@ -154,7 +208,76 @@ impl ProjectBrowserOverlay {
                     || project.id.to_lowercase().contains(&query)
             })
             .map(|(index, _)| index)
-            .collect()
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| {
+            let left = &self.projects[*left];
+            let right = &self.projects[*right];
+            let ordering = match self.sort {
+                ProjectSort::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                ProjectSort::Members => {
+                    left.members.unwrap_or(-1).cmp(&right.members.unwrap_or(-1))
+                }
+                ProjectSort::Repositories => {
+                    left.repos.unwrap_or(-1).cmp(&right.repos.unwrap_or(-1))
+                }
+            };
+            let ordering = if self.sort_desc {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            ordering.then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+        matches
+    }
+
+    /// Reapply a saved view when the directory opens.
+    pub(crate) fn apply_preferences(&mut self, app: &App) {
+        if let Some(raw) = app
+            .config
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.project_sort.as_deref())
+            .and_then(ProjectSort::from_config)
+        {
+            self.sort = raw.0;
+            self.sort_desc = raw.1;
+        }
+    }
+
+    /// Change the order, keep the selected project selected when it is still
+    /// in the list, and save the choice. A read-only config leaves the order in
+    /// force for this session and says so in the footer.
+    fn set_sort(&mut self, app: &mut App, sort: ProjectSort, desc: bool) {
+        let selected = self.selected_project().map(|project| project.id.clone());
+        self.sort = sort;
+        self.sort_desc = desc;
+        self.selected = selected
+            .and_then(|id| {
+                self.matches()
+                    .iter()
+                    .position(|index| self.projects[*index].id == id)
+            })
+            .unwrap_or(0);
+        self.scroll = 0;
+
+        app.config.ui.get_or_insert_default().project_sort =
+            Some(self.sort.config_value(self.sort_desc));
+        self.sort_note = if app.config_path.as_os_str().is_empty() {
+            None
+        } else if app.config.save(&app.config_path).is_err() {
+            Some("sort not saved".to_string())
+        } else {
+            None
+        };
+    }
+
+    fn sort_context(&self) -> String {
+        format!(
+            "{} {}",
+            self.sort.label(),
+            self.sort.indicator(self.sort_desc)
+        )
     }
 
     fn selected_project(&self) -> Option<&Project> {
@@ -254,6 +377,15 @@ impl Overlay for ProjectBrowserOverlay {
 
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && key.code == KeyCode::Char('s') {
+            self.set_sort(app, self.sort.next(), self.sort_desc);
+            return OverlayAction::None;
+        }
+        if alt && key.code == KeyCode::Char('r') {
+            self.set_sort(app, self.sort, !self.sort_desc);
+            return OverlayAction::None;
+        }
         // Ctrl+Enter is the only modified key this browser owns. Sibling
         // navigation belongs to the directory chrome, which consumes Ctrl+T
         // and Ctrl+O before this screen sees them; keeping a second Push path
@@ -334,17 +466,37 @@ impl Overlay for ProjectBrowserOverlay {
             self.selected.min(shown - 1) + 1
         };
         let context = if self.filter.is_empty() {
-            format!("{position}/{} listed", self.projects.len())
+            format!(
+                "{position}/{} listed · {}",
+                self.projects.len(),
+                self.sort_context()
+            )
         } else {
-            format!("{position}/{shown} of {} listed", self.projects.len())
+            format!(
+                "{position}/{shown} of {} listed · {}",
+                self.projects.len(),
+                self.sort_context()
+            )
         };
         let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
 
         let footer = if self.detail {
-            "Ctrl+Enter use for this chat · Tab switch tabs · Esc projects".to_string()
+            "Ctrl+Enter use for this chat · Tab tabs · Esc projects".to_string()
+        } else if area.width >= 100 {
+            let mut footer = format!(
+                "↑↓ move · Enter inspect · Alt+S sort · Alt+R reverse · Ctrl+Enter use · Tab tabs · Esc {}",
+                self.esc_label
+            );
+            if let Some(note) = &self.sort_note {
+                footer.push_str(" · ");
+                footer.push_str(note);
+            }
+            footer
         } else {
+            // Keep the escape path on screen: the full key vocabulary lives in
+            // help, and a clipped footer is worse than a shorter one.
             format!(
-                "↑↓ move · Enter inspect · Ctrl+Enter use · Tab switch tabs · Esc {}",
+                "Enter inspect · Alt+S sort · Ctrl+Enter use · Esc {}",
                 self.esc_label
             )
         };
@@ -497,6 +649,7 @@ impl Overlay for ProjectBrowserOverlay {
                 "inspect the selected project; does not change assignment",
             ),
             ("ctrl+enter", "use the selected project for this chat"),
+            ("alt+s / alt+r", "change sort key / reverse direction"),
             ("tab", "switch directory tab"),
             ("esc", "return to chat"),
         ]
@@ -645,6 +798,64 @@ mod tests {
             );
             assert!(!app.pending_submit);
         }
+    }
+
+    #[test]
+    fn sort_changes_order_keeps_the_selected_row_and_saves_the_view() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = App::new("s", false);
+        app.config_path = dir.path().join("config.toml");
+        let mut overlay = overlay();
+
+        assert_eq!(
+            overlay.handle_key(
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+                &mut app
+            ),
+            OverlayAction::None
+        );
+        assert_eq!(overlay.sort, ProjectSort::Members);
+        assert_eq!(
+            overlay
+                .selected_project()
+                .map(|project| project.name.as_str()),
+            Some("Alpha"),
+            "the highlighted project stays highlighted across a reorder"
+        );
+        assert_eq!(
+            overlay.projects[overlay.matches()[0]].name,
+            "Beta",
+            "a project with no reported members sorts below one with members"
+        );
+        assert_eq!(
+            app.config.ui.as_ref().unwrap().project_sort.as_deref(),
+            Some("members")
+        );
+
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            &mut app,
+        );
+        assert_eq!(overlay.projects[overlay.matches()[0]].name, "Alpha");
+        let saved = crate::Config::load(&app.config_path).expect("saved config");
+        assert_eq!(
+            saved.ui.unwrap().project_sort.as_deref(),
+            Some("members-desc")
+        );
+    }
+
+    #[test]
+    fn saved_project_sort_is_applied_before_the_first_frame() {
+        let mut app = App::new("s", false);
+        app.config.ui = Some(crate::context::UiConfig {
+            project_sort: Some("members-desc".into()),
+            ..Default::default()
+        });
+        let mut overlay = overlay();
+        overlay.apply_preferences(&app);
+        assert_eq!(overlay.sort, ProjectSort::Members);
+        assert!(overlay.sort_desc);
+        assert_eq!(overlay.projects[overlay.matches()[0]].name, "Alpha");
     }
 
     #[test]

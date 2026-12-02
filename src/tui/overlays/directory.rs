@@ -300,6 +300,9 @@ impl Overlay for DirectoryOverlay {
 
     fn on_open(&mut self, app: &mut App) {
         self.ctx = app.ctx.clone();
+        if let Some(projects) = self.projects.as_mut() {
+            projects.apply_preferences(app);
+        }
         self.ensure(self.tab, app);
     }
 
@@ -313,7 +316,10 @@ impl Overlay for DirectoryOverlay {
                         .ok()
                         .and_then(|value| ProjectBrowserOverlay::from_answer(&value))
                     {
-                        Some(browser) => self.projects = Some(browser),
+                        Some(mut browser) => {
+                            browser.apply_preferences(app);
+                            self.projects = Some(browser);
+                        }
                         None => {
                             self.projects_error =
                                 Some("The cloud API returned no project rows.".to_string());

@@ -221,7 +221,7 @@ impl Overlay for OrganizationOverlay {
         self.reload();
     }
 
-    fn on_tick(&mut self, _app: &mut App) {
+    fn on_tick(&mut self, app: &mut App) {
         if let Some(rx) = self.rx.take() {
             match rx.try_recv() {
                 Ok(Ok(org)) => self.state = OrgState::Ready(org),
@@ -238,8 +238,12 @@ impl Overlay for OrganizationOverlay {
         if let Some(rx) = self.projects_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(value)) => {
-                    self.projects = ProjectBrowserOverlay::from_answer(&value)
+                    let mut browser = ProjectBrowserOverlay::from_answer(&value)
                         .map(|browser| browser.returning_to("org"));
+                    if let Some(browser) = browser.as_mut() {
+                        browser.apply_preferences(app);
+                    }
+                    self.projects = browser;
                     if self.projects.is_none() {
                         self.projects_error =
                             Some("The cloud API returned no project rows.".to_string());

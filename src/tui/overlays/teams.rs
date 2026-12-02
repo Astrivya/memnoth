@@ -37,6 +37,52 @@ use crate::context::AppContext;
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeamSort {
+    Name,
+    Members,
+    Projects,
+}
+
+impl TeamSort {
+    const ALL: [Self; 3] = [Self::Name, Self::Members, Self::Projects];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Members => "members",
+            Self::Projects => "projects",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|key| *key == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    fn from_config(value: &str) -> Option<(Self, bool)> {
+        let (key, desc) = match value.strip_suffix("-desc") {
+            Some(key) => (key, true),
+            None => (value, false),
+        };
+        let sort = match key {
+            "name" => Self::Name,
+            "members" => Self::Members,
+            "projects" => Self::Projects,
+            _ => return None,
+        };
+        Some((sort, desc))
+    }
+
+    fn config_value(self, desc: bool) -> String {
+        format!("{}{}", self.label(), if desc { "-desc" } else { "" })
+    }
+
+    fn indicator(desc: bool) -> &'static str {
+        if desc { "↓" } else { "↑" }
+    }
+}
+
 /// What is known about the org's teams at this instant.
 #[derive(Debug)]
 enum Loaded {
@@ -70,6 +116,9 @@ pub struct TeamsOverlay {
     filter: String,
     /// Index into the *filtered* list, never into the loaded one.
     selected: usize,
+    sort: TeamSort,
+    sort_desc: bool,
+    sort_note: Option<String>,
     detail: Option<DetailLoaded>,
     detail_rx: Option<Receiver<TeamDetailReply>>,
     detail_scroll: u16,
@@ -85,6 +134,9 @@ impl TeamsOverlay {
             demo: false,
             filter: String::new(),
             selected: 0,
+            sort: TeamSort::Name,
+            sort_desc: false,
+            sort_note: None,
             detail: None,
             detail_rx: None,
             detail_scroll: 0,
@@ -140,14 +192,72 @@ impl TeamsOverlay {
             return Vec::new();
         };
         let needle = self.filter.trim().to_lowercase();
-        teams
+        let mut matches = teams
             .iter()
             .filter(|team| {
                 needle.is_empty()
                     || team.name.to_lowercase().contains(needle.as_str())
                     || team.id.to_lowercase().contains(needle.as_str())
             })
-            .collect()
+            .collect::<Vec<_>>();
+        matches.sort_by(|left, right| {
+            let ordering = match self.sort {
+                TeamSort::Name => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+                TeamSort::Members => left.member_count.cmp(&right.member_count),
+                TeamSort::Projects => left.project_count.cmp(&right.project_count),
+            };
+            let ordering = if self.sort_desc {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            ordering.then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+        matches
+    }
+
+    /// Reapply the saved view when the directory first opens this tab.
+    fn apply_preferences(&mut self, app: &App) {
+        if let Some((sort, desc)) = app
+            .config
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.team_sort.as_deref())
+            .and_then(TeamSort::from_config)
+        {
+            self.sort = sort;
+            self.sort_desc = desc;
+        }
+    }
+
+    fn set_sort(&mut self, app: &mut App, sort: TeamSort, desc: bool) {
+        let selected = self
+            .matches()
+            .get(self.selected)
+            .map(|team| team.id.clone());
+        self.sort = sort;
+        self.sort_desc = desc;
+        self.selected = selected
+            .and_then(|id| self.matches().iter().position(|team| team.id == id))
+            .unwrap_or(0);
+
+        app.config.ui.get_or_insert_default().team_sort =
+            Some(self.sort.config_value(self.sort_desc));
+        self.sort_note = if app.config_path.as_os_str().is_empty() {
+            None
+        } else if app.config.save(&app.config_path).is_err() {
+            Some("sort not saved".to_string())
+        } else {
+            None
+        };
+    }
+
+    fn sort_context(&self) -> String {
+        format!(
+            "{} {}",
+            self.sort.label(),
+            TeamSort::indicator(self.sort_desc)
+        )
     }
 
     /// How many rows the filter leaves.
@@ -357,6 +467,7 @@ impl Overlay for TeamsOverlay {
 
     fn on_open(&mut self, app: &mut App) {
         self.ctx = app.ctx.clone();
+        self.apply_preferences(app);
         self.reload();
     }
 
@@ -399,11 +510,20 @@ impl Overlay for TeamsOverlay {
         self.detail_scroll = 0;
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
+    fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && key.code == KeyCode::Char('s') {
+            self.set_sort(app, self.sort.next(), self.sort_desc);
+            return OverlayAction::None;
+        }
+        if alt && key.code == KeyCode::Char('r') {
+            self.set_sort(app, self.sort, !self.sort_desc);
+            return OverlayAction::None;
+        }
         // Sibling navigation belongs to the directory chrome. The old Ctrl+O
         // Push path would stack an org screen above the tabbed directory.
         // Detail is a distinct browsing state. Never let navigation or typed
@@ -500,9 +620,13 @@ impl Overlay for TeamsOverlay {
             self.selected.min(shown - 1) + 1
         };
         let count = if self.filter.is_empty() {
-            format!("{position}/{shown} teams{demo}")
+            format!("{position}/{shown} teams{demo} · {}", self.sort_context())
         } else {
-            format!("{position}/{shown} of {}{demo}", self.loaded_count())
+            format!(
+                "{position}/{shown} of {}{demo} · {}",
+                self.loaded_count(),
+                self.sort_context()
+            )
         };
         let body = directory::render_header(frame, area, DirectoryTab::Teams, &count);
         if body.height < 4 || body.width < 8 {
@@ -673,11 +797,16 @@ impl Overlay for TeamsOverlay {
             }
         }
 
-        directory::render_footer(
-            frame,
-            area,
-            "↑↓ move · Enter inspect · Tab switch tabs · Esc chat",
-        );
+        let mut footer = if area.width >= 100 {
+            "↑↓ move · Enter inspect · Alt+S sort · Alt+R reverse · Tab tabs · Esc chat".to_string()
+        } else {
+            "Enter inspect · Alt+S sort · Esc chat".to_string()
+        };
+        if let Some(note) = &self.sort_note {
+            footer.push_str(" · ");
+            footer.push_str(note);
+        }
+        directory::render_footer(frame, area, &footer);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -685,6 +814,7 @@ impl Overlay for TeamsOverlay {
             ("type", "filter by name or id"),
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
+            ("alt+s / alt+r", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),
             ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
@@ -764,6 +894,56 @@ mod tests {
     }
 
     #[test]
+    fn sort_changes_order_keeps_the_selected_row_and_saves_the_view() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = App::new("s", false);
+        app.config_path = dir.path().join("config.toml");
+        let mut overlay = ready(vec![
+            team("small", "id-small", 1, 9),
+            team("large", "id-large", 9, 1),
+        ]);
+        overlay.selected = 1;
+
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            &mut app,
+        );
+        assert_eq!(overlay.sort, TeamSort::Members);
+        assert_eq!(overlay.matches()[0].name, "small");
+        assert_eq!(overlay.selected, 0);
+        assert_eq!(overlay.matches()[1].name, "large");
+        assert_eq!(
+            app.config.ui.as_ref().unwrap().team_sort.as_deref(),
+            Some("members")
+        );
+
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            &mut app,
+        );
+        assert_eq!(overlay.matches()[0].name, "large");
+        let saved = crate::Config::load(&app.config_path).expect("saved config");
+        assert_eq!(saved.ui.unwrap().team_sort.as_deref(), Some("members-desc"));
+    }
+
+    #[test]
+    fn saved_team_sort_is_applied_before_the_first_request() {
+        let mut app = App::new("s", false);
+        app.config.ui = Some(crate::context::UiConfig {
+            team_sort: Some("projects-desc".into()),
+            ..Default::default()
+        });
+        let mut overlay = ready(vec![
+            team("few", "id-few", 5, 1),
+            team("many", "id-many", 1, 8),
+        ]);
+        overlay.apply_preferences(&app);
+        assert_eq!(overlay.sort, TeamSort::Projects);
+        assert!(overlay.sort_desc);
+        assert_eq!(overlay.matches()[0].name, "many");
+    }
+
+    #[test]
     fn wide_frames_preview_a_team_without_fetching_and_narrow_frames_do_not() {
         let mut overlay = ready(vec![team("platform", "id-platform", 4, 2)]);
         let wide = drawn(&mut overlay);
@@ -801,6 +981,13 @@ mod tests {
             mine,
             team("design", "4f2a9c10-0000-4000-8000-000000000004", 1, 0),
         ]);
+        // The wide layout drops the per-row id column to keep the list
+        // scannable; the selected row's full id lives in the preview.
+        overlay.selected = overlay
+            .matches()
+            .iter()
+            .position(|team| team.name == "platform")
+            .expect("platform row");
 
         let text = drawn(&mut overlay);
         assert!(text.contains("yours · can manage"), "{text}");
@@ -811,10 +998,14 @@ mod tests {
         assert!(text.contains("members"), "{text}");
         assert!(text.contains("projects"), "{text}");
 
-        // The team the caller is not in must not borrow the markers.
-        let design = text.find("design").expect("design row");
+        // The team the caller is not in must not borrow the markers. Check the
+        // row itself, not the preview pane beside it.
+        let design = text
+            .lines()
+            .find(|line| line.contains("design"))
+            .expect("design row");
         assert!(
-            !text[design..].contains("yours"),
+            !design.contains("yours"),
             "markers belong to their own row: {text}"
         );
     }
