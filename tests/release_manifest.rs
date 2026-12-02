@@ -2,7 +2,7 @@
 //! targets. The installers must not grow a second list.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 const MANIFEST: &str = r#"
@@ -102,7 +102,8 @@ fn dist_json_string_escapes_minisign_signature() {
         panic!("no POSIX sh found to exercise scripts/dist.sh");
     };
 
-    let dist = include_str!("../scripts/dist.sh");
+    // Git checks this file out with CRLF on Windows; normalise before the scan.
+    let dist = include_str!("../scripts/dist.sh").replace("\r\n", "\n");
     let start = dist
         .find("json_string() {")
         .expect("dist.sh must define json_string()");
