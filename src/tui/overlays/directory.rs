@@ -447,6 +447,7 @@ impl Overlay for DirectoryOverlay {
         };
         help.push(("tab / shift-tab", "switch directory tab"));
         help.push(("alt+1 / 2 / 3", "jump to projects, teams, organization"));
+        help.push(("ctrl+p / t / o", "jump to projects, teams, organization"));
         help
     }
 }
@@ -455,9 +456,11 @@ impl Overlay for DirectoryOverlay {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
+    use memnoth_cloud_client::ProjectInfo;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+    use std::sync::mpsc;
 
     fn directory() -> DirectoryOverlay {
         let browser = ProjectBrowserOverlay::from_answer(&json!({"projects": [
@@ -500,6 +503,18 @@ mod tests {
         assert_eq!(directory.tab, DirectoryTab::Projects);
         directory.handle_key(KeyEvent::from(KeyCode::BackTab), &mut app);
         assert_eq!(directory.tab, DirectoryTab::Organization);
+
+        // The old Ctrl chords are aliases for the same tabs, not stack pushes.
+        directory.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            &mut app,
+        );
+        assert_eq!(directory.tab, DirectoryTab::Teams);
+        directory.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &mut app,
+        );
+        assert_eq!(directory.tab, DirectoryTab::Projects);
     }
 
     #[test]
@@ -524,6 +539,68 @@ mod tests {
             OverlayAction::None
         );
         assert_eq!(directory.tab, DirectoryTab::Teams);
+    }
+
+    #[test]
+    fn hidden_projects_reply_keeps_the_visible_tab_and_is_cached() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+        directory.projects = None;
+        let (tx, rx) = mpsc::channel();
+        directory.projects_rx = Some(rx);
+        directory.tab = DirectoryTab::Teams;
+
+        tx.send(Ok(ProjectsResponse {
+            projects: vec![ProjectInfo {
+                id: "p-2".into(),
+                name: "Beta".into(),
+                visibility: "org".into(),
+                access_level: "read".into(),
+                member_count: 3,
+                repos: 1,
+                created_at: "2026-01-01T00:00:00Z".into(),
+            }],
+        }))
+        .expect("send the hidden reply");
+        directory.on_tick(&mut app);
+
+        assert_eq!(
+            directory.tab,
+            DirectoryTab::Teams,
+            "the reply belongs to Projects, not the visible tab"
+        );
+        assert!(directory.projects.is_some());
+        assert!(
+            directory.projects_rx.is_none(),
+            "the hidden reply was drained exactly once"
+        );
+
+        // Visiting Projects later uses the cached rows instead of fetching again.
+        directory.handle_key(KeyEvent::from(KeyCode::BackTab), &mut app);
+        assert_eq!(directory.tab, DirectoryTab::Projects);
+        assert!(directory.projects_rx.is_none(), "no second request");
+        assert!(drawn(&mut directory).contains("Beta"));
+    }
+
+    #[test]
+    fn hidden_projects_failure_does_not_switch_the_visible_tab() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+        directory.projects = None;
+        let (tx, rx) = mpsc::channel();
+        directory.projects_rx = Some(rx);
+        directory.tab = DirectoryTab::Teams;
+
+        tx.send(Err("offline while reading projects".to_string()))
+            .expect("send the hidden failure");
+        directory.on_tick(&mut app);
+
+        assert_eq!(directory.tab, DirectoryTab::Teams);
+        assert!(directory.projects.is_none());
+        assert_eq!(
+            directory.projects_error.as_deref(),
+            Some("offline while reading projects")
+        );
     }
 
     #[test]

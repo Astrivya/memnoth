@@ -367,8 +367,7 @@ impl Overlay for OrganizationOverlay {
         if self.projects.is_some() {
             return vec![
                 ("enter", "inspect the project (read only)"),
-                ("ctrl+t", "browse the organization's teams (read only)"),
-                ("ctrl+o", "open the organization overview (read only)"),
+                ("tab / shift-tab", "switch directory tab"),
                 ("esc", "back to the organization overview"),
             ];
         }

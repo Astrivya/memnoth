@@ -254,16 +254,12 @@ impl Overlay for ProjectBrowserOverlay {
 
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Connected navigation works from both the list and the detail view.
-        // These use the existing surface stack; neither touches the chat draft
-        // or transcript. No bare letter is taken, so filtering still works.
-        if ctrl {
-            match key.code {
-                KeyCode::Char('t') => return OverlayAction::Push(OverlayKind::Teams),
-                KeyCode::Char('o') => return OverlayAction::Push(OverlayKind::Organization),
-                KeyCode::Enter => return self.use_selected(app),
-                _ => {}
-            }
+        // Ctrl+Enter is the only modified key this browser owns. Sibling
+        // navigation belongs to the directory chrome, which consumes Ctrl+T
+        // and Ctrl+O before this screen sees them; keeping a second Push path
+        // here would create a stack the tab strip cannot describe.
+        if ctrl && key.code == KeyCode::Enter {
+            return self.use_selected(app);
         }
         if self.detail {
             return match key.code {
@@ -447,8 +443,7 @@ impl Overlay for ProjectBrowserOverlay {
                 "inspect the selected project; does not change assignment",
             ),
             ("ctrl+enter", "use the selected project for this chat"),
-            ("ctrl+t", "browse the organization's teams (read only)"),
-            ("ctrl+o", "open the organization overview (read only)"),
+            ("tab", "switch directory tab"),
             ("esc", "return to chat"),
         ]
     }
@@ -570,24 +565,18 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_navigation_pushes_surfaces_without_touching_chat_state() {
+    fn ctrl_t_and_o_no_longer_stack_surfaces() {
         let mut app = App::new("s", false);
         app.input = "unfinished question".into();
         app.cursor = 4;
         let entries = app.entries.clone();
         let mut overlay = overlay();
 
-        for (key, expected) in [
-            (
-                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
-                OverlayAction::Push(OverlayKind::Teams),
-            ),
-            (
-                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
-                OverlayAction::Push(OverlayKind::Organization),
-            ),
+        for key in [
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
         ] {
-            assert_eq!(overlay.handle_key(key, &mut app), expected);
+            assert_eq!(overlay.handle_key(key, &mut app), OverlayAction::None);
             assert_eq!(app.input, "unfinished question");
             assert_eq!(app.cursor, 4);
             assert_eq!(

@@ -345,12 +345,8 @@ impl Overlay for TeamsOverlay {
             return OverlayAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Connected navigation: the org overview stays on the surface stack,
-        // so the chat draft and transcript are untouched. A modifier keeps the
-        // bare `o` available for filtering the team list.
-        if ctrl && key.code == KeyCode::Char('o') {
-            return OverlayAction::Push(OverlayKind::Organization);
-        }
+        // Sibling navigation belongs to the directory chrome. The old Ctrl+O
+        // Push path would stack an org screen above the tabbed directory.
         // Detail is a distinct browsing state. Never let navigation or typed
         // characters mutate the hidden team list or leak into the chat prompt.
         if self.detail.is_some() {
@@ -583,7 +579,6 @@ impl Overlay for TeamsOverlay {
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),
             ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
-            ("ctrl+o", "open the organization overview (read only)"),
             ("esc", "close"),
         ]
     }
@@ -810,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_pushes_the_org_overview_without_touching_chat_state() {
+    fn ctrl_o_no_longer_stacks_the_org_overview() {
         let mut app = App::new("s", false);
         app.input = "unfinished question".into();
         app.cursor = 4;
@@ -822,7 +817,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
                 &mut app
             ),
-            OverlayAction::Push(OverlayKind::Organization)
+            OverlayAction::None
         );
         assert_eq!(app.input, "unfinished question");
         assert_eq!(app.cursor, 4);
