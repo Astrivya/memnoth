@@ -617,17 +617,29 @@ jobs:
           npm --version | grep -Fx '11.5.1'
 
       # Every target's artifact lands in its own directory, which is the shape
-      # `dist.sh` searches: `download-artifact` is not asked to merge them
-      # because the per-target name is what tells two artifacts apart.
+      # `dist.sh` searches. `pattern` takes one glob, not a newline-separated
+      # list, so name each artifact instead of trying to list five patterns at
+      # once.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts
-          pattern: |
-            x86_64-unknown-linux-gnu
-            aarch64-unknown-linux-gnu
-            x86_64-apple-darwin
-            aarch64-apple-darwin
-            x86_64-pc-windows-msvc
+          name: x86_64-unknown-linux-gnu
+          path: artifacts/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aarch64-unknown-linux-gnu
+          path: artifacts/aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: x86_64-apple-darwin
+          path: artifacts/x86_64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aarch64-apple-darwin
+          path: artifacts/aarch64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: x86_64-pc-windows-msvc
+          path: artifacts/x86_64-pc-windows-msvc
 
       # dist.sh treats MEMNOTH_MINISIGN_SECRET_KEY as a PATH to a key file
       # (`minisign -S -s "$MEMNOTH_MINISIGN_SECRET_KEY"`). The GitHub secret holds
