@@ -259,6 +259,8 @@ mod tests {
             model: Some("model-x".to_string()),
             worktree: None,
             unread: true,
+            remote: false,
+            activity: Vec::new(),
         }
     }
 

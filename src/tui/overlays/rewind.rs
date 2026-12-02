@@ -157,6 +157,7 @@ impl RewindOverlay {
                     EntryRole::ToolFailed => "tool failed",
                     EntryRole::ToolInterrupted => "tool interrupted",
                     EntryRole::Thinking => "thinking",
+                    EntryRole::Agent => "agent",
                 },
                 text: entry.text.clone(),
             })

@@ -1101,6 +1101,35 @@ pub fn requires_approval(name: &str) -> bool {
     matches!(name, "vault_remember" | "edit_file")
 }
 
+/// Lifecycle of a child the main agent delegated to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentKind {
+    /// The child exists and its plan is about to run.
+    Started,
+    /// The child reached a step worth naming.
+    Progress,
+    /// The child finished and returned a result.
+    Returned,
+    /// The child stopped with an error.
+    Failed,
+}
+
+/// One child event sent to the host so the Deck and the transcript can show
+/// the same run the model is waiting on.
+#[derive(Debug, Clone)]
+pub struct SubagentEvent {
+    pub run_id: String,
+    pub name: String,
+    pub task: String,
+    pub kind: SubagentKind,
+    /// A step name while running, or the returned/failure line when settled.
+    pub detail: String,
+}
+
+/// Called for every delegated child event. A host without a screen can leave
+/// it unset; the run still completes, it is just not displayed.
+type SubagentObserver<'a> = Box<dyn FnMut(SubagentEvent) + Send + 'a>;
+
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
@@ -1116,6 +1145,8 @@ pub struct Toolbox<'a> {
     /// Why the hook file could not be read, kept so the first tool call refuses
     /// loudly instead of running with the policy silently switched off.
     hooks_error: Option<String>,
+    /// Host-side mirror of the delegated children this turn creates.
+    subagent_observer: Option<SubagentObserver<'a>>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -1129,6 +1160,19 @@ impl<'a> Toolbox<'a> {
             turn_id: None,
             hooks,
             hooks_error,
+            subagent_observer: None,
+        }
+    }
+
+    /// Report delegated child lifecycle to the host that owns the Deck.
+    pub fn with_subagent_observer(mut self, observer: SubagentObserver<'a>) -> Self {
+        self.subagent_observer = Some(observer);
+        self
+    }
+
+    fn observe_subagent(&mut self, event: SubagentEvent) {
+        if let Some(observer) = self.subagent_observer.as_mut() {
+            observer(event);
         }
     }
 
@@ -1206,10 +1250,24 @@ impl<'a> Toolbox<'a> {
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
+        self.observe_subagent(SubagentEvent {
+            run_id: child.agent_id.clone(),
+            name: name.clone(),
+            task: task.clone(),
+            kind: SubagentKind::Started,
+            detail: "delegated".to_string(),
+        });
         let steps = vec![
             memnoth_agent::Step::with_detail("read_file", task.clone()),
             memnoth_agent::Step::with_detail("grep", task.clone()),
         ];
+        self.observe_subagent(SubagentEvent {
+            run_id: child.agent_id.clone(),
+            name: name.clone(),
+            task: task.clone(),
+            kind: SubagentKind::Progress,
+            detail: "reading and searching".to_string(),
+        });
         let task_owned = task.clone();
         let agent_name = name.clone();
         let mut executor = memnoth_agent::Executor::without_hooks(&mut delegator);
@@ -1250,13 +1308,27 @@ impl<'a> Toolbox<'a> {
             }
         }
         drop(executor);
-        let summary = match run_result {
+        let summary = match &run_result {
             Ok(result) => format!(
                 "child {} ({name}) finished: {}",
                 child.agent_id, result.summary
             ),
             Err(error) => format!("child {} ({name}) failed: {error}", child.agent_id),
         };
+        let (kind, detail) = match &run_result {
+            Ok(result) => (
+                SubagentKind::Returned,
+                format!("{} · {accepted} proposal(s)", result.summary.trim()),
+            ),
+            Err(error) => (SubagentKind::Failed, error.to_string()),
+        };
+        self.observe_subagent(SubagentEvent {
+            run_id: child.agent_id.clone(),
+            name: name.clone(),
+            task: task.clone(),
+            kind,
+            detail,
+        });
         Ok(format!(
             "{summary}\nrun {} · log {} · {accepted} proposal(s) staged in the vault (they need approval before they are facts)",
             child.agent_id,

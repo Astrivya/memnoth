@@ -448,6 +448,10 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
             Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
             "▸",
         ),
+        EntryRole::Agent => (
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            "↳",
+        ),
     }
 }
 
@@ -508,6 +512,7 @@ mod tests {
             (EntryRole::ToolFailed, t.error, "✗"),
             (EntryRole::ToolInterrupted, t.muted, "·"),
             (EntryRole::Thinking, t.muted, "▸"),
+            (EntryRole::Agent, t.text, "↳"),
         ];
         for (role, color, glyph) in expected {
             let (style, got_glyph) = style_for(role);

@@ -377,6 +377,20 @@ impl AgentDeck {
         if let Some(worktree) = &child.worktree {
             lines.push(format!("worktree: {worktree}"));
         }
+        if child.remote {
+            // This run belongs to the main agent's tool, not this delegator:
+            // its log cannot be read from here. The mirrored activity is the
+            // honest source for the Deck, not an "unavailable" dead end.
+            lines.push("source: main agent · delegate tool".to_string());
+            lines.push(String::new());
+            lines.push("recent activity".to_string());
+            if child.activity.is_empty() {
+                lines.push("waiting for the child's first report".to_string());
+            } else {
+                lines.extend(child.activity.iter().rev().take(6).rev().cloned());
+            }
+            return lines;
+        }
         if let Some(cost) = events
             .as_ref()
             .and_then(|result| result.as_ref().ok())
@@ -634,6 +648,24 @@ impl AgentDeck {
         let Some(child) = self.detail_child() else {
             return vec!["run is no longer in the roster".to_string()];
         };
+        if child.remote {
+            // The provider owns this run's log; the mirrored activity is the
+            // only honest detail available on this side, and it is enough to
+            // see what the child was given and what it sent back.
+            let mut lines = vec![
+                format!("{}  ·  {}", child.role, child.status.label()),
+                child.task.clone(),
+                "source: main agent · delegate tool".to_string(),
+                String::new(),
+                "activity".to_string(),
+            ];
+            if child.activity.is_empty() {
+                lines.push("waiting for the child's first report".to_string());
+            } else {
+                lines.extend(child.activity.iter().cloned());
+            }
+            return lines;
+        }
         let events = self.detail_events(app);
         detail_view::page_lines(self.detail_page, &child, &events)
     }
@@ -843,7 +875,16 @@ impl Overlay for AgentDeck {
         // delegation you just made, not the session itself. With rows in spawn
         // order the newest is the last row in flat view, and selecting by
         // spawn_seq covers the tree view too, where depth decides position.
-        let newest = self.children.iter().map(|child| child.spawn_seq).max();
+        let newest = app
+            .focus_agent
+            .as_deref()
+            .and_then(|id| {
+                self.children
+                    .iter()
+                    .find(|child| child.agent_id == id)
+                    .map(|child| child.spawn_seq)
+            })
+            .or_else(|| self.children.iter().map(|child| child.spawn_seq).max());
         if let Some(newest) = newest
             && let Some(index) = self.visible_position(|child| child.spawn_seq == newest)
         {
@@ -1240,6 +1281,11 @@ impl Overlay for AgentDeck {
             .iter()
             .filter(|child| child.status == AgentStatus::Waiting)
             .count();
+        let completed = self
+            .children
+            .iter()
+            .filter(|child| child.status == AgentStatus::Done)
+            .count();
         let compact = area.width < 100;
         let header_height = 2.min(area.height);
         let footer_height = 1.min(area.height.saturating_sub(header_height));
@@ -1254,7 +1300,7 @@ impl Overlay for AgentDeck {
             .split(area);
 
         let summary = format!(
-            "{} runs  ·  {active} active  ·  {waiting} waiting",
+            "{} runs  ·  {active} active  ·  {waiting} waiting  ·  {completed} completed",
             self.children.len()
         );
         let heading = if self.searching {
@@ -1982,6 +2028,8 @@ mod tests {
                 model: None,
                 worktree: None,
                 unread: false,
+                remote: false,
+                activity: Vec::new(),
             })
             .collect();
         deck.rebuild_order();
@@ -2589,6 +2637,8 @@ mod tests {
             model: None,
             worktree: None,
             unread: true,
+            remote: false,
+            activity: Vec::new(),
         }];
         deck.rebuild_order();
         deck.rebuild_filter();
@@ -2644,6 +2694,8 @@ mod tests {
             model: None,
             worktree: None,
             unread: false,
+            remote: false,
+            activity: Vec::new(),
         };
         let mut deck = AgentDeck::new();
         deck.children = vec![

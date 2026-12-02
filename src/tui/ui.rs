@@ -1501,6 +1501,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         .fg(t.muted)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM),
                     (EntryRole::Tool, true) => Style::default().fg(t.text),
+                    (EntryRole::Agent, _) => Style::default().fg(t.text),
                     (EntryRole::ToolDone, _) | (EntryRole::ToolInterrupted, _) => {
                         Style::default().fg(t.muted)
                     }
@@ -1518,6 +1519,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.muted)),
                     (EntryRole::ToolDone, true) if tool_summary => (
                         "▸ ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Agent, _) => (
+                        "↳ ",
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::Tool, true) => (
@@ -1555,6 +1560,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     && matches!(
                         role,
                         EntryRole::Thinking
+                            | EntryRole::Agent
                             | EntryRole::Tool
                             | EntryRole::ToolDone
                             | EntryRole::ToolFailed
@@ -1917,6 +1923,7 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
             Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
             "",
         ),
+        EntryRole::Agent => (Style::default().fg(t.text), "↳ "),
     }
 }
 

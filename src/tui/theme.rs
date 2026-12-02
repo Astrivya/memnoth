@@ -178,6 +178,7 @@ impl ColorScheme {
             crate::tui::app::EntryRole::ToolFailed => (self.error, "✗"),
             crate::tui::app::EntryRole::ToolInterrupted => (self.dim, "·"),
             crate::tui::app::EntryRole::Thinking => (self.dim, "◇"),
+            crate::tui::app::EntryRole::Agent => (self.assistant, "↳"),
         };
 
         let mut style = Style::default().fg(base_color).add_modifier(Modifier::BOLD);
@@ -858,6 +859,7 @@ impl ScreenReaderOutput {
             crate::tui::app::EntryRole::ToolFailed => "[TOOL FAILED]",
             crate::tui::app::EntryRole::ToolInterrupted => "[TOOL INTERRUPTED]",
             crate::tui::app::EntryRole::Thinking => "[THINKING]",
+            crate::tui::app::EntryRole::Agent => "[AGENT]",
         };
         format!("{} {}", role_str, entry.text)
     }

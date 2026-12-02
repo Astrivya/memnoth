@@ -164,6 +164,8 @@ mod tests {
             model: None,
             worktree: None,
             unread: true,
+            remote: false,
+            activity: Vec::new(),
         }
     }
 

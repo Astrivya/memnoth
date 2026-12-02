@@ -82,34 +82,48 @@ impl AgentStatus {
 /// opened on the session or the child by a per-process coin flip. Both the
 /// deck and the trace select from this one list, so stability belongs here.
 pub fn roster(app: &crate::tui::app::App) -> Vec<ChildInfo> {
-    let Some(delegator) = app.delegator.as_ref() else {
-        return Vec::new();
-    };
-    let mut roster: Vec<ChildInfo> = delegator
-        .nodes()
-        .into_iter()
-        .map(|node| {
-            let status = delegator
-                .registry()
-                .get(&node.agent_id)
-                .map(|entry| AgentStatus::from_run_status(entry.status))
-                .unwrap_or(AgentStatus::Starting);
-            ChildInfo {
-                agent_id: node.agent_id.clone(),
-                parent_id: node.parent_id.clone(),
-                root_id: Some(node.root_id.clone()),
-                session_id: node.session_id.clone(),
-                role: node.agent.clone(),
-                task: node.task.clone(),
-                status,
-                spawn_seq: node.spawn_seq,
-                depth: node.depth,
-                model: node.model.clone(),
-                worktree: node.worktree.clone(),
-                unread: true,
-            }
+    let mut roster: Vec<ChildInfo> = app
+        .delegator
+        .as_ref()
+        .map(|delegator| {
+            delegator
+                .nodes()
+                .into_iter()
+                .map(|node| {
+                    let status = delegator
+                        .registry()
+                        .get(&node.agent_id)
+                        .map(|entry| AgentStatus::from_run_status(entry.status))
+                        .unwrap_or(AgentStatus::Starting);
+                    ChildInfo {
+                        agent_id: node.agent_id.clone(),
+                        parent_id: node.parent_id.clone(),
+                        root_id: Some(node.root_id.clone()),
+                        session_id: node.session_id.clone(),
+                        role: node.agent.clone(),
+                        task: node.task.clone(),
+                        status,
+                        spawn_seq: node.spawn_seq,
+                        depth: node.depth,
+                        model: node.model.clone(),
+                        worktree: node.worktree.clone(),
+                        unread: true,
+                        remote: false,
+                        activity: Vec::new(),
+                    }
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
+    // Children delegated by the main agent's `delegate` tool live in the
+    // provider's delegator, not this one. They are mirrored onto the app as
+    // they report, and merged here so the Deck is the session's whole fleet,
+    // not only the runs `/delegate` spawned.
+    for child in &app.subagents {
+        if !roster.iter().any(|known| known.agent_id == child.agent_id) {
+            roster.push(child.clone());
+        }
+    }
     roster.sort_by_key(|child| child.spawn_seq);
     roster
 }
@@ -142,6 +156,11 @@ pub struct ChildInfo {
     pub model: Option<String>,
     pub worktree: Option<String>,
     pub unread: bool,
+    /// True when the main agent's tool created this run. Its log lives in the
+    /// provider's delegator, so the Deck reads the mirrored activity instead.
+    pub remote: bool,
+    /// Recent progress/report lines mirrored from a remote run.
+    pub activity: Vec<String>,
 }
 
 #[cfg(test)]

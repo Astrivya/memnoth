@@ -451,6 +451,10 @@ pub enum EntryRole {
     /// The model's reasoning for one turn, collapsed to a header row until
     /// expandable reasoning/tool detail. Never persisted: it is not the answer.
     Thinking,
+    /// A child the main agent delegated to: the task it was given, then what
+    /// it reported back. Never persisted as a chat message; the run log is the
+    /// durable record.
+    Agent,
 }
 
 /// The live state of a turn, derived rather than stored so it cannot disagree
@@ -1084,6 +1088,10 @@ pub struct App {
     /// The spawn tree behind the Deck and the Trace. `None` until the run loop
     /// has a workspace context to root the child logs in.
     pub delegator: Option<memnoth_agent::Delegator>,
+    /// Children the main agent's `delegate` tool started. They live in the
+    /// provider's own delegator, so this is the session's mirror of them for
+    /// the Deck and for the transcript rows.
+    pub subagents: Vec<crate::tui::agents::ChildInfo>,
     /// The run that represents this session at the root of the tree.
     pub delegation_root: Option<String>,
     /// The child the Focus overlay is showing, chosen in the Deck or Trace.
@@ -1239,7 +1247,16 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
             format!("Edit {}", clip_plain(text("path"), 72))
         }
         "delegate" if !text("task").is_empty() => {
-            format!("Delegate {}", clip_plain(text("task"), 64))
+            let name = text("name");
+            if name.is_empty() {
+                format!("Delegate {}", clip_plain(text("task"), 64))
+            } else {
+                format!(
+                    "Delegate {} · {}",
+                    clip_plain(name, 20),
+                    clip_plain(text("task"), 56)
+                )
+            }
         }
         "kg_index" => "Build code graph".to_string(),
         "vault_remember" if !text("name").is_empty() => {
@@ -1519,6 +1536,7 @@ impl App {
             approval: None,
             context: String::new(),
             delegator: None,
+            subagents: Vec::new(),
             delegation_root: None,
             focus_agent: None,
             focus_attention: None,
@@ -1635,6 +1653,93 @@ impl App {
     pub fn set_paths(&mut self, root: String, vault: String) {
         self.root = root;
         self.vault = vault;
+    }
+
+    /// Fold one delegated-child event into both views: the Deck's roster and
+    /// the chat transcript. The start row keeps the task the main agent gave
+    /// the child; the settled row reports what came back. Progress only moves
+    /// the Deck's status, because replacing the task in chat would erase what
+    /// was delegated.
+    pub fn apply_subagent(&mut self, event: crate::provider::SubagentEvent, session_id: &str) {
+        use crate::provider::SubagentKind;
+        use crate::tui::agents::{AgentStatus, ChildInfo};
+
+        let detail = event
+            .detail
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let known = self
+            .subagents
+            .iter()
+            .position(|child| child.agent_id == event.run_id);
+        match event.kind {
+            SubagentKind::Started => {
+                if known.is_none() {
+                    self.subagents.push(ChildInfo {
+                        agent_id: event.run_id.clone(),
+                        parent_id: None,
+                        root_id: None,
+                        session_id: Some(session_id.to_string()),
+                        role: event.name.clone(),
+                        task: event.task.clone(),
+                        status: AgentStatus::Running,
+                        spawn_seq: self.subagents.len() as u64 + 1,
+                        depth: 1,
+                        model: None,
+                        worktree: None,
+                        unread: true,
+                        remote: true,
+                        activity: vec![format!("delegated: {}", event.task)],
+                    });
+                }
+                // The tool row already names the child and the task
+                // (`Delegate scout · …`); a second start row would repeat it.
+                // The report row below is what belongs in the transcript.
+            }
+            SubagentKind::Progress => {
+                if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
+                    child.status = AgentStatus::Running;
+                    if !detail.is_empty() {
+                        child.activity.push(detail);
+                    }
+                }
+            }
+            SubagentKind::Returned | SubagentKind::Failed => {
+                let (status, label) = if event.kind == SubagentKind::Failed {
+                    (AgentStatus::Failed, "failed")
+                } else {
+                    (AgentStatus::Done, "returned")
+                };
+                if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
+                    child.status = status;
+                    child.activity.push(format!("{label}: {detail}"));
+                }
+                self.push(
+                    EntryRole::Agent,
+                    format!("{} {label} · {}", event.name, clip_plain(&detail, 110)),
+                );
+                if let Some(row) = self.entries.len().checked_sub(1) {
+                    self.entries[row].tool_call_id = Some(event.run_id.clone());
+                }
+            }
+        }
+    }
+
+    /// The turn ended. A child that never reported cannot keep claiming to be
+    /// running: the Deck says it was cut off with the turn rather than showing
+    /// a live spinner forever.
+    pub fn settle_subagents(&mut self) {
+        for child in &mut self.subagents {
+            if child.remote && child.status == crate::tui::agents::AgentStatus::Running {
+                child.status = crate::tui::agents::AgentStatus::Killed;
+                child
+                    .activity
+                    .push("turn ended before this child reported".to_string());
+            }
+        }
     }
 
     /// Append one entry and snap the view to it.
@@ -6728,6 +6833,78 @@ mod tests {
                 .iter()
                 .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
             "a settled block stays one row until asked for"
+        );
+    }
+
+    #[test]
+    fn a_delegated_child_joins_the_deck_and_reports_in_chat() {
+        use crate::provider::{SubagentEvent, SubagentKind};
+        use crate::tui::agents::AgentStatus;
+
+        let mut app = App::new("s", false);
+        app.start_tool_call("0:call-1", "delegate");
+        app.append_tool_input(
+            "0:call-1",
+            r#"{"name":"scout","task":"map the session endpoints"}"#,
+        );
+        assert!(
+            app.entries[0].text.contains("Delegate scout"),
+            "the tool row names the child: {}",
+            app.entries[0].text
+        );
+        app.apply_subagent(
+            SubagentEvent {
+                run_id: "run-1".into(),
+                name: "scout".into(),
+                task: "map the session endpoints".into(),
+                kind: SubagentKind::Started,
+                detail: "delegated".into(),
+            },
+            "session-1",
+        );
+        assert_eq!(
+            app.entries.len(),
+            1,
+            "the delegate tool row carries the task; no duplicate start row"
+        );
+        assert_eq!(app.subagents[0].status, AgentStatus::Running);
+        assert_eq!(
+            crate::tui::agents::roster(&app)[0].status,
+            AgentStatus::Running
+        );
+
+        app.apply_subagent(
+            SubagentEvent {
+                run_id: "run-1".into(),
+                name: "scout".into(),
+                task: "map the session endpoints".into(),
+                kind: SubagentKind::Returned,
+                detail: "read 2 files · 1 proposal".into(),
+            },
+            "session-1",
+        );
+        assert_eq!(app.subagents[0].status, AgentStatus::Done);
+        app.finish_tool_call("0:call-1", "child finished", None);
+        assert_eq!(
+            app.entries[0].role,
+            EntryRole::ToolDone,
+            "the delegate call still resolves after the child reports"
+        );
+        let report = app.entries.last().expect("the report row");
+        assert_eq!(report.role, EntryRole::Agent);
+        assert!(report.text.contains("scout returned"), "{}", report.text);
+        assert!(report.text.contains("1 proposal"));
+
+        let roster = crate::tui::agents::roster(&app);
+        assert_eq!(roster.len(), 1, "the child is visible in the Deck");
+        assert_eq!(roster[0].agent_id, "run-1");
+        assert_eq!(roster[0].status, AgentStatus::Done);
+        assert!(roster[0].remote);
+        assert!(
+            roster[0]
+                .activity
+                .iter()
+                .any(|line| line.contains("read 2 files"))
         );
     }
 

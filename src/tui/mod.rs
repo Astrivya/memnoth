@@ -105,6 +105,10 @@ enum TurnEvent {
     /// The screen does not need it today; the socket harness and the benchmark
     /// runner are the consumers, and they must see the same stream.
     Api(memnoth_harness_api::ApiEvent),
+    /// A child the main agent delegated to was born, moved, or returned. This
+    /// is the bridge that keeps the chat transcript and the Agent Deck on the
+    /// same run instead of two private delegators.
+    Subagent(provider::SubagentEvent),
 }
 
 /// A model turn that is currently in flight.
@@ -405,6 +409,9 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             _ => {}
                         }
                     }
+                    Ok(TurnEvent::Subagent(event)) => {
+                        app.apply_subagent(event, &session.id);
+                    }
                     Ok(TurnEvent::Ask { request, reply }) => {
                         app.approval = Some(format!(
                             "{}\n\n{}\n\ny approve · n or esc reject",
@@ -421,6 +428,7 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                         app.busy = false;
                         app.approval = None;
                         approval = None;
+                        app.settle_subagents();
                         let tools = tools_from
                             .map(|from| app.entries.len().saturating_sub(from))
                             .unwrap_or(0);
@@ -727,8 +735,22 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             {
                                 // A historical reasoning/tool header opens
                                 // itself; `ctrl-r` remains the newest-row
-                                // shortcut for keyboard-only use.
-                                app.toggle_detail(index);
+                                // shortcut for keyboard-only use. A delegation
+                                // row is the bridge to the fleet: it opens the
+                                // Agent Deck on the run it names.
+                                if app
+                                    .entries
+                                    .get(index)
+                                    .is_some_and(|entry| entry.role == EntryRole::Agent)
+                                {
+                                    app.focus_agent = app
+                                        .entries
+                                        .get(index)
+                                        .and_then(|entry| entry.tool_call_id.clone());
+                                    open_overlay(&mut app, crate::tui::overlays::OverlayKind::Deck);
+                                } else {
+                                    app.toggle_detail(index);
+                                }
                             } else if let Some(prompt) = app
                                 .follow_up_rows
                                 .iter()
@@ -3169,9 +3191,13 @@ fn start_turn(
         } else {
             Box::new(AskOnScreen { tx: asker })
         };
+        let sub_tx = tx.clone();
         let mut tools = provider::Toolbox::new(&worker_ctx)
             .with_approver(approver)
-            .with_turn_id(turn_id);
+            .with_turn_id(turn_id)
+            .with_subagent_observer(Box::new(move |event| {
+                let _ = sub_tx.send(TurnEvent::Subagent(event));
+            }));
         let events = tx.clone();
         let mut emit = move |event: memnoth_harness_api::ApiEvent| {
             let _ = events.send(TurnEvent::Api(event));
@@ -4304,6 +4330,11 @@ fn switch_session(
             app.name = name;
             app.resumed = false;
             app.entries.clear();
+            // The Deck is this session's fleet. A child delegated in the old
+            // conversation must not follow the person into the new one.
+            app.subagents.clear();
+            app.delegation_root = None;
+            app.focus_agent = None;
             // A fresh conversation has nothing to show yet, so it shows the
             // brief — the same screen a launch gives, naming the new session.
             app.home_visible = true;
@@ -4316,6 +4347,9 @@ fn switch_session(
             app.name = session.id.clone();
             app.resumed = true;
             app.entries.clear();
+            app.subagents.clear();
+            app.delegation_root = None;
+            app.focus_agent = None;
             app.seed(session);
             // The conversation is what was picked, so it is what is shown.
             app.home_visible = false;
