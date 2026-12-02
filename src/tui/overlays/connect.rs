@@ -24,15 +24,14 @@
 //!   r          reload from disk
 //!   esc / q    close
 
-use crate::connect::{
-    get_provider_key, known_providers, probe_provider, remove_provider_key, store_provider_key,
-};
+use crate::connect::{get_provider_key, known_providers, probe_provider, remove_provider_key};
+use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings};
 use crate::tui::app::{App, ModelsLoaded, ProviderTestResult};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -144,8 +143,10 @@ pub struct ConnectOverlay {
     /// point at a different provider after every action.
     selected: Option<&'static str>,
     table: TableState,
-    mode: Mode,
-    buffer: String,
+    /// The key being typed, if any. The field is shared with `/models`, so both
+    /// screens collect, mask and store a key the same way rather than each
+    /// growing its own rules.
+    key: Option<KeyForm>,
     /// Delete is two presses: the first arms, the second acts.
     delete_armed: Option<&'static str>,
     info: Option<&'static str>,
@@ -159,8 +160,7 @@ impl ConnectOverlay {
             rows: Vec::new(),
             selected: None,
             table: TableState::default(),
-            mode: Mode::Browse,
-            buffer: String::new(),
+            key: None,
             delete_armed: None,
             info: None,
             note: None,
@@ -407,9 +407,21 @@ impl ConnectOverlay {
     }
 
     fn begin_key(&mut self) {
-        self.mode = Mode::Key;
-        self.buffer.clear();
+        let Some((name, display)) = self.row().map(|row| (row.name, row.display)) else {
+            return;
+        };
+        self.key = Some(KeyForm::new(name, display));
         self.note = None;
+    }
+
+    /// Browsing or typing a key. Derived from the field, so the two can never
+    /// disagree about which mode the screen is in.
+    fn mode(&self) -> Mode {
+        if self.key.is_some() {
+            Mode::Key
+        } else {
+            Mode::Browse
+        }
     }
 
     fn start_test(&mut self, app: &mut App) {
@@ -535,33 +547,6 @@ impl ConnectOverlay {
         }
     }
 
-    /// Commit the API key that was being typed.
-    fn commit(&mut self, app: &mut App) {
-        if self.mode != Mode::Key {
-            return;
-        }
-        let key = self.buffer.trim().to_string();
-        self.mode = Mode::Browse;
-        self.buffer.clear();
-        let Some(row) = self.row().cloned() else {
-            return;
-        };
-        if key.is_empty() {
-            self.fail("empty key — nothing stored");
-            return;
-        }
-        match store_provider_key(row.name, &key) {
-            Ok(()) => {
-                self.reload(app);
-                self.ok(format!(
-                    "key stored for {} — press enter to use it, t to test it",
-                    row.display
-                ));
-            }
-            Err(error) => self.fail(format!("cannot store the key: {error:#}")),
-        }
-    }
-
     /// The line that explains the screen, without telling anyone how to type a
     /// model id.
     fn header(&self) -> Line<'static> {
@@ -604,36 +589,25 @@ impl ConnectOverlay {
 
     /// Where the caret goes while a key is being typed, and `None` otherwise.
     fn key_caret(&self, row: Rect) -> Option<Position> {
-        if self.mode != Mode::Key {
-            return None;
-        }
+        let form = self.key.as_ref()?;
         let prefix = self.key_field_prefix().chars().count() as u16;
-        let dots = self
-            .buffer
-            .chars()
-            .count()
-            .min(row.width.saturating_sub(prefix) as usize) as u16;
-        let x = (row.x + prefix + dots).min(row.x + row.width.saturating_sub(1));
-        Some(Position::new(x, row.y))
+        Some(form.caret(row, prefix))
     }
 
     /// The status line under the table. Always drawn, so nothing moves.
     fn status(&self, width: u16) -> Line<'static> {
         let t = tokens();
-        if self.mode == Mode::Key {
+        if let Some(form) = &self.key {
             let mut spans = vec![Span::styled(
                 self.key_field_prefix(),
                 Style::default().fg(t.accent),
             )];
-            if self.buffer.is_empty() {
+            if form.is_empty() {
                 spans.push(Span::styled("paste the key", Style::default().fg(t.muted)));
             } else {
+                spans.push(Span::styled(form.masked(), Style::default().fg(t.text)));
                 spans.push(Span::styled(
-                    "•".repeat(self.buffer.chars().count()),
-                    Style::default().fg(t.text),
-                ));
-                spans.push(Span::styled(
-                    format!("  {} chars", self.buffer.chars().count()),
+                    format!("  {} chars", form.len()),
                     Style::default().fg(t.muted),
                 ));
             }
@@ -657,7 +631,7 @@ impl ConnectOverlay {
     /// The hint under the status line. One row, always, ellipsized rather than
     /// wrapped: a hint that wraps is a hint that covers the row it describes.
     fn hints(&self) -> &'static str {
-        match self.mode {
+        match self.mode() {
             Mode::Key => "enter stores the key · esc cancels · the key is masked",
             Mode::Browse => {
                 "↑↓ move · enter use · k key · t test · x remove key · i info · esc close"
@@ -683,8 +657,7 @@ impl Overlay for ConnectOverlay {
 
     fn show(&mut self) {
         self.visible = true;
-        self.mode = Mode::Browse;
-        self.buffer.clear();
+        self.key = None;
         self.delete_armed = None;
         self.info = None;
         self.note = None;
@@ -730,23 +703,25 @@ impl Overlay for ConnectOverlay {
         if self.info.take().is_some() {
             return OverlayAction::None;
         }
-        if self.mode == Mode::Key {
-            match key.code {
-                KeyCode::Esc => {
-                    self.mode = Mode::Browse;
-                    self.buffer.clear();
+        if let Some(mut form) = self.key.take() {
+            match form.handle_key(key) {
+                KeyInput::Edit => self.key = Some(form),
+                KeyInput::Cancelled => self.note = None,
+                KeyInput::Empty => {
+                    self.fail("empty key — nothing stored");
+                    self.key = Some(form);
                 }
-                KeyCode::Enter => self.commit(app),
-                KeyCode::Backspace => {
-                    self.buffer.pop();
+                KeyInput::Failed(error) => {
+                    self.fail(error);
+                    self.key = Some(form);
                 }
-                KeyCode::Char(ch)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    self.buffer.push(ch);
+                KeyInput::Stored => {
+                    let display = form.display().to_string();
+                    self.reload(app);
+                    self.ok(format!(
+                        "key stored for {display} — press enter to use it, t to test it"
+                    ));
                 }
-                _ => {}
             }
             return OverlayAction::None;
         }
@@ -789,11 +764,10 @@ impl Overlay for ConnectOverlay {
     /// newline or a space, and a key with a newline in it is a 401 that looks
     /// like a bad key.
     fn handle_paste(&mut self, text: &str) -> bool {
-        if self.mode != Mode::Key {
+        let Some(form) = self.key.as_mut() else {
             return false;
-        }
-        self.buffer
-            .extend(text.chars().filter(|ch| !ch.is_whitespace()));
+        };
+        form.paste(text);
         true
     }
 
@@ -1048,34 +1022,45 @@ mod tests {
     #[test]
     fn the_only_thing_to_edit_is_the_key() {
         let mut app = App::new("s", false);
-        let mut overlay = connected();
+        let mut overlay = sample();
 
         for key in ['e', 'b', 'm'] {
             overlay.handle_key(KeyEvent::from(KeyCode::Char(key)), &mut app);
-            assert_eq!(overlay.mode, Mode::Browse, "{key} opened an editor");
+            assert_eq!(overlay.mode(), Mode::Browse, "{key} opened an editor");
         }
 
         overlay.handle_key(KeyEvent::from(KeyCode::Char('k')), &mut app);
-        assert_eq!(overlay.mode, Mode::Key, "k starts the key prompt");
+        assert_eq!(overlay.mode(), Mode::Key, "k starts the key prompt");
         overlay.handle_key(KeyEvent::from(KeyCode::Char('a')), &mut app);
-        assert_eq!(overlay.buffer, "a", "the key is collected, not the model");
+        assert_eq!(
+            overlay.key.as_ref().map(|form| form.masked()),
+            Some("•".to_string()),
+            "the key is collected, not the model"
+        );
 
         overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
-        assert_eq!(overlay.mode, Mode::Browse);
-        assert!(overlay.buffer.is_empty(), "escaping forgets what was typed");
+        assert_eq!(overlay.mode(), Mode::Browse);
+        assert!(
+            overlay.key.is_none(),
+            "escaping forgets what was typed"
+        );
     }
 
     #[test]
     fn a_pasted_key_arrives_without_its_newline() {
         let mut app = App::new("s", false);
-        let mut overlay = connected();
+        let mut overlay = sample();
 
         // Nothing is being typed, so the paste belongs to nobody here.
         assert!(!overlay.handle_paste("sk-kilo-123\n"));
 
         overlay.handle_key(KeyEvent::from(KeyCode::Char('k')), &mut app);
         assert!(overlay.handle_paste("sk-kilo-123\n"));
-        assert_eq!(overlay.buffer, "sk-kilo-123");
+        assert_eq!(
+            overlay.key.as_ref().map(|form| form.masked()),
+            Some("•".repeat(11)),
+            "the paste arrives, and only as bullets"
+        );
     }
 
     #[test]
@@ -1087,7 +1072,7 @@ mod tests {
         overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
 
         assert_eq!(
-            overlay.mode,
+            overlay.mode(),
             Mode::Key,
             "a provider with no key asks for the key right there"
         );
@@ -1103,8 +1088,9 @@ mod tests {
 
         assert_eq!(overlay.key_caret(row), None, "browsing has no caret");
 
-        overlay.mode = Mode::Key;
-        overlay.buffer = "sk-kilo-123".to_string();
+        let mut form = KeyForm::new("anthropic", "Anthropic (Claude)");
+        form.paste("sk-kilo-123");
+        overlay.key = Some(form);
         let caret = overlay.key_caret(row).expect("typing has a caret");
         let prefix = overlay.key_field_prefix().chars().count() as u16;
         assert_eq!(caret.y, 20, "the caret is on the field's own row");
@@ -1114,8 +1100,9 @@ mod tests {
     #[test]
     fn a_long_key_never_pushes_the_caret_off_the_screen() {
         let mut overlay = sample();
-        overlay.mode = Mode::Key;
-        overlay.buffer = "k".repeat(400);
+        let mut form = KeyForm::new("anthropic", "Anthropic (Claude)");
+        form.paste(&"k".repeat(400));
+        overlay.key = Some(form);
         let row = Rect::new(0, 0, 40, 1);
         let caret = overlay.key_caret(row).expect("typing has a caret");
         assert_eq!(caret.x, 39, "clamped to the last column");
@@ -1245,7 +1232,11 @@ mod tests {
     fn key_field_prefix_is_the_focused_accent_marker() {
         let t = tokens();
         let mut overlay = sample();
-        overlay.mode = Mode::Key;
+        let (name, display) = overlay
+            .row()
+            .map(|row| (row.name, row.display))
+            .expect("a selected provider");
+        overlay.key = Some(KeyForm::new(name, display));
 
         let line = overlay.status(80);
         assert_eq!(line.spans[0].content, overlay.key_field_prefix());
@@ -1253,7 +1244,11 @@ mod tests {
         assert_eq!(line.spans[1].content, "paste the key");
         assert_eq!(line.spans[1].style.fg, Some(t.muted));
 
-        overlay.buffer = "secret".to_string();
+        overlay
+            .key
+            .as_mut()
+            .expect("the field is open")
+            .paste("secret");
         let line = overlay.status(80);
         assert_eq!(line.spans[1].style.fg, Some(t.text)); // masked secret
         assert_eq!(line.spans[2].style.fg, Some(t.muted)); // char count

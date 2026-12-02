@@ -366,6 +366,7 @@ pub(crate) mod popover;
 /// fields: one file per family, dispatched from `spec_for`.
 pub(crate) mod popover_specs;
 pub(crate) mod project_browser;
+pub(crate) mod provider_key;
 mod rewind;
 mod search;
 mod sessions;

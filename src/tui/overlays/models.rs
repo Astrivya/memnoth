@@ -55,6 +55,7 @@ type CatalogueRow = (
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings, builtin_price};
 use crate::tui::app::{App, ModelsLoaded};
+use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -255,6 +256,9 @@ impl Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusZone {
     Tabs,
+    /// The provider rail: up/down walks providers, enter filters to one — or
+    /// asks for its key when it has none.
+    Rail,
     Table,
 }
 
@@ -290,6 +294,17 @@ impl SortField {
     }
 }
 
+/// One provider in the rail: what it is called, whether it has a key, how many
+/// of its models the list holds, and whether the session is using it.
+#[derive(Debug, Clone)]
+pub(crate) struct RailEntry {
+    pub name: String,
+    pub display: String,
+    pub ready: bool,
+    pub count: usize,
+    pub active: bool,
+}
+
 #[derive(Debug)]
 pub struct ModelsOverlay {
     visible: bool,
@@ -303,6 +318,17 @@ pub struct ModelsOverlay {
     /// has no zone — typing always searches — so the horizontal arrows belong
     /// to whichever zone is focused, and `tab` moves between them.
     focus: FocusZone,
+    /// Every provider this build knows, with the one thing the model rows cannot
+    /// say on their own: whether it can answer at all. The rail is what makes a
+    /// "no key" row fixable instead of merely refused.
+    rail: Vec<RailEntry>,
+    rail_selected: usize,
+    rail_area: Rect,
+    /// The key being typed for a provider the person just tried to use.
+    key_form: Option<KeyForm>,
+    /// The model that was chosen before the key turned out to be missing. Set so
+    /// the choice survives the detour through the key field.
+    wanted: Option<String>,
     /// Last frame's hit areas, so a click can be mapped to a tab or a row.
     tabs_area: Rect,
     table_area: Rect,
@@ -338,6 +364,11 @@ impl ModelsOverlay {
             table: TableState::default(),
             search: String::new(),
             focus: FocusZone::Table,
+            rail: Vec::new(),
+            rail_selected: 0,
+            rail_area: Rect::default(),
+            key_form: None,
+            wanted: None,
             tabs_area: Rect::default(),
             table_area: Rect::default(),
             effort_col: (0, 0),
@@ -407,17 +438,48 @@ impl ModelsOverlay {
                 self.loading = None;
                 self.note = Some((
                     false,
-                    "no provider has a key yet — open /connect, then come back".to_string(),
+                    "no provider has a key yet — enter on a model connects it here".to_string(),
                 ));
             }
         }
 
+        self.rebuild_rail(app, settings.as_ref());
         self.apply_filters();
         // The cursor starts on what the session is actually using, not on
         // whichever id sorts first.
         if let Some(current) = self.current.clone() {
             self.focus(&current);
         }
+    }
+
+    /// Fill the rail: every provider this build knows, whether it has a key, how
+    /// many of its models are listed, and which one the session is using.
+    fn rebuild_rail(&mut self, app: &App, settings: Option<&Settings>) {
+        let active = settings
+            .filter(|settings| settings.ready())
+            .and_then(|settings| settings.provider_name.clone());
+        self.rail = crate::connect::known_providers()
+            .into_iter()
+            .map(|info| RailEntry {
+                name: info.name.to_string(),
+                display: info.display_name.to_string(),
+                ready: provider_ready(app, settings, info.name),
+                count: self
+                    .rows
+                    .iter()
+                    .filter(|row| row.provider == info.name)
+                    .count(),
+                active: active.as_deref() == Some(info.name),
+            })
+            .collect();
+        // The rail follows the filter when one is set, and otherwise starts on
+        // a provider that can actually answer.
+        self.rail_selected = self
+            .provider_filter
+            .as_deref()
+            .and_then(|name| self.rail.iter().position(|entry| entry.name == name))
+            .or_else(|| self.rail.iter().position(|entry| entry.ready))
+            .unwrap_or(0);
     }
 
     /// Ask one provider for its own list, on a thread, and report to the host.
@@ -646,12 +708,22 @@ impl ModelsOverlay {
         // A model on a provider with no key cannot answer a turn. Writing it
         // anyway looked like a switch and failed on the next message, which
         // reads as a model problem instead of a missing connection.
+        //
+        // The person has already chosen a model, so the key is asked for here
+        // and the choice is remembered: sending them to another screen to
+        // connect, and then back to pick the same row again, is the friction
+        // this avoids.
         if !row.connected {
+            self.key_form = Some(KeyForm::new(
+                row.provider.clone(),
+                display_name(&row.provider),
+            ));
+            self.wanted = Some(row.id.clone());
             self.note = Some((
                 false,
                 format!(
-                    "no key for {} — open /connect to add one, then pick here",
-                    row.provider
+                    "{} has no key yet — paste one to use {}",
+                    row.provider, row.id
                 ),
             ));
             return;
@@ -760,6 +832,90 @@ impl ModelsOverlay {
         );
     }
 
+    /// Move the rail selection, clamped to the ends.
+    fn rail_by(&mut self, delta: isize) {
+        if self.rail.is_empty() {
+            return;
+        }
+        let last = self.rail.len().saturating_sub(1) as isize;
+        self.rail_selected = (self.rail_selected as isize + delta).clamp(0, last) as usize;
+    }
+
+    /// Enter on the rail: narrow the list to that provider, and ask for its key
+    /// when it has none.
+    ///
+    /// Same two outcomes Enter has everywhere else on this screen — use what is
+    /// highlighted, or make it usable — in the order the rail can do them.
+    fn enter_rail(&mut self) {
+        let Some(entry) = self.rail.get(self.rail_selected).cloned() else {
+            return;
+        };
+        self.provider_filter = Some(entry.name.clone());
+        self.apply_filters();
+        if entry.ready {
+            self.focus = FocusZone::Table;
+            self.note = Some((
+                true,
+                format!("{} · {} models listed", entry.display, entry.count),
+            ));
+            return;
+        }
+        // A provider with no key is the one thing the rail can fix itself.
+        self.key_form = Some(KeyForm::new(entry.name, entry.display.clone()));
+        self.wanted = None;
+        self.focus = FocusZone::Table;
+        self.note = Some((
+            false,
+            format!("{} has no key yet — paste one", entry.display),
+        ));
+    }
+
+    /// The rail: one line per provider, its key state, and its model count.
+    fn render_rail(&self, frame: &mut Frame, area: Rect) {
+        if area.width < 12 || area.height < 3 {
+            return;
+        }
+        let t = tokens();
+        let focused = self.focus == FocusZone::Rail;
+        let mut lines: Vec<Line> = Vec::new();
+        for (index, entry) in self.rail.iter().enumerate() {
+            let selected = index == self.rail_selected;
+            let dot = if entry.ready { "●" } else { "○" };
+            let dot_color = if entry.ready { t.success } else { t.warning };
+            let style = if selected && focused {
+                selected_ink()
+            } else if selected {
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.text)
+            };
+            let name_room = area.width.saturating_sub(11) as usize;
+            lines.push(Line::from(vec![
+                // The active provider is marked even when it is not the
+                // highlighted row: those are two different facts.
+                Span::styled(
+                    if entry.active { "★ " } else { "  " },
+                    Style::default().fg(t.accent),
+                ),
+                Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+                Span::styled(ellipsize(&entry.display, name_room), style),
+                Span::styled(format!(" {}", entry.count), Style::default().fg(t.muted)),
+            ]));
+        }
+        // Untested counts are not worth a blank rail: say why it is empty.
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "no providers in this build",
+                Style::default().fg(t.muted),
+            )));
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" providers ")
+            .border_style(Style::default().fg(if focused { t.accent } else { t.border }));
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+
     fn set_provider_filter(&mut self, provider: &str) {
         self.provider_filter = if self.provider_filter.as_deref() == Some(provider) {
             None
@@ -855,10 +1011,14 @@ impl ModelsOverlay {
 
     /// The hint row: one line, always present, ellipsized rather than wrapped.
     fn hints(&self) -> &'static str {
+        if self.key_form.is_some() {
+            return "enter stores the key · esc cancels · the key is masked";
+        }
         match self.focus {
             FocusZone::Tabs => "←→ tabs · ↑↓ models/tabs · tab focus · enter use · esc close",
+            FocusZone::Rail => "↑↓ providers · enter filter or connect · alt+p models · esc models",
             FocusZone::Table => {
-                "type to filter · ↑↓ models · ←→ reasoning · enter use · tab tabs · esc close"
+                "type to filter · ↑↓ models · ←→ reasoning · enter use · alt+p providers · esc close"
             }
         }
     }
@@ -907,6 +1067,16 @@ fn base_url_for(provider: &str, kind: Kind) -> String {
 /// The same precedence the request path uses: a stored preset key, the account
 /// token for Memnoth, then the provider's own environment variable, then the
 /// resolved settings for the provider this session is already pointed at.
+/// What the rail and the key prompt call a provider. The id is the fallback: a
+/// provider this build does not preset still has one.
+fn display_name(provider: &str) -> String {
+    crate::connect::known_providers()
+        .into_iter()
+        .find(|info| info.name == provider)
+        .map(|info| info.display_name.to_string())
+        .unwrap_or_else(|| provider.to_string())
+}
+
 fn provider_ready(_app: &App, settings: Option<&Settings>, provider: &str) -> bool {
     let preset = crate::connect::known_providers()
         .into_iter()
@@ -1062,9 +1232,51 @@ impl Overlay for ModelsOverlay {
             return OverlayAction::None;
         }
 
+        // The key field owns the keyboard while it is open: a character typed
+        // for a key must never also land in the search behind it.
+        if let Some(mut form) = self.key_form.take() {
+            match form.handle_key(key) {
+                KeyInput::Edit => self.key_form = Some(form),
+                KeyInput::Cancelled => {
+                    self.wanted = None;
+                    self.note = Some((false, "key not set — nothing stored".to_string()));
+                }
+                KeyInput::Empty => {
+                    self.note = Some((false, "empty key — nothing stored".to_string()));
+                    self.key_form = Some(form);
+                }
+                KeyInput::Failed(error) => {
+                    self.note = Some((false, error));
+                    self.key_form = Some(form);
+                }
+                KeyInput::Stored => {
+                    let provider = form.provider().to_string();
+                    let display = form.display().to_string();
+                    // Re-read connectivity from the credential store before
+                    // anything else: the row this key was for has to stop
+                    // saying "no key" before it is used.
+                    self.reload(app);
+                    self.provider_filter = Some(provider);
+                    self.apply_filters();
+                    match self.wanted.take() {
+                        Some(id) => {
+                            self.focus(&id);
+                            self.apply_selection(app);
+                        }
+                        None => {
+                            self.note =
+                                Some((true, format!("key stored for {display} — enter uses one")));
+                        }
+                    }
+                }
+            }
+            return OverlayAction::None;
+        }
+
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Esc if self.focus == FocusZone::Rail => self.focus = FocusZone::Table,
             KeyCode::Esc => {
                 // One esc clears the filter; the next closes. A filter that
                 // cannot be cleared with the same key as every other cancel
@@ -1084,6 +1296,9 @@ impl Overlay for ModelsOverlay {
                 self.focus = match self.focus {
                     FocusZone::Tabs => FocusZone::Table,
                     FocusZone::Table => FocusZone::Tabs,
+                    // The rail is a side road, not part of the tab/model loop:
+                    // `tab` from it returns to the models it filters.
+                    FocusZone::Rail => FocusZone::Table,
                 };
             }
             KeyCode::Up => match self.focus {
@@ -1092,10 +1307,12 @@ impl Overlay for ModelsOverlay {
                 FocusZone::Table if self.selected == 0 => self.focus = FocusZone::Tabs,
                 FocusZone::Table => self.move_by(-1),
                 FocusZone::Tabs => self.cycle_tab(false),
+                FocusZone::Rail => self.rail_by(-1),
             },
             KeyCode::Down => match self.focus {
                 FocusZone::Tabs => self.focus = FocusZone::Table,
                 FocusZone::Table => self.move_by(1),
+                FocusZone::Rail => self.rail_by(1),
             },
             KeyCode::PageUp => {
                 if self.focus == FocusZone::Table {
@@ -1125,12 +1342,17 @@ impl Overlay for ModelsOverlay {
             KeyCode::Left => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(false),
                 FocusZone::Table => self.cycle_effort(false),
+                FocusZone::Rail => self.rail_by(-1),
             },
             KeyCode::Right => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(true),
                 FocusZone::Table => self.cycle_effort(true),
+                FocusZone::Rail => self.rail_by(1),
             },
-            KeyCode::Enter => self.apply_selection(app),
+            KeyCode::Enter => match self.focus {
+                FocusZone::Rail => self.enter_rail(),
+                _ => self.apply_selection(app),
+            },
             // Typing searches, so the one-letter actions moved behind alt:
             // the letters they used to take are the letters of the models.
             KeyCode::Char(ch) if alt => match ch.to_ascii_lowercase() {
@@ -1142,6 +1364,15 @@ impl Overlay for ModelsOverlay {
                     self.apply_filters();
                 }
                 'r' => self.refresh_live(app),
+                // `p` cannot be bare — typing searches — so the rail is a
+                // modifier away, like every other action here.
+                'p' => {
+                    self.focus = if self.focus == FocusZone::Rail {
+                        FocusZone::Table
+                    } else {
+                        FocusZone::Rail
+                    }
+                }
                 '0' => {
                     self.provider_filter = None;
                     self.apply_filters();
@@ -1172,8 +1403,13 @@ impl Overlay for ModelsOverlay {
         OverlayAction::None
     }
 
-    /// A pasted query is a search, not a set of key presses.
+    /// A pasted query is a search, not a set of key presses — unless a key
+    /// field is open, which is what a paste is usually for.
     fn handle_paste(&mut self, text: &str) -> bool {
+        if let Some(form) = self.key_form.as_mut() {
+            form.paste(text);
+            return true;
+        }
         self.search
             .extend(text.chars().filter(|ch| !ch.is_control()));
         self.apply_filters();
@@ -1195,7 +1431,18 @@ impl Overlay for ModelsOverlay {
             MouseEventKind::ScrollUp => self.wheel(true),
             MouseEventKind::ScrollDown => self.wheel(false),
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.tabs_area.contains(Position::new(position, row)) {
+                if self.rail_area.contains(Position::new(position, row)) {
+                    // One line per provider, under the block's top border.
+                    let first = self.rail_area.y.saturating_add(1);
+                    if row >= first {
+                        let index = (row - first) as usize;
+                        if index < self.rail.len() {
+                            self.rail_selected = index;
+                            self.focus = FocusZone::Rail;
+                            self.enter_rail();
+                        }
+                    }
+                } else if self.tabs_area.contains(Position::new(position, row)) {
                     let quarter = ((position.saturating_sub(self.tabs_area.x)) as usize) * 4
                         / self.tabs_area.width.max(1) as usize;
                     let tab =
@@ -1415,10 +1662,16 @@ impl Overlay for ModelsOverlay {
         .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
         .highlight_symbol("▸");
 
-        self.table_area = chunks[2];
+        // The rail takes the left column: which providers can answer at all is
+        // the question the model rows cannot answer for themselves.
+        let columns =
+            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).split(chunks[2]);
+        self.rail_area = columns[0];
+        self.table_area = columns[1];
+        self.render_rail(frame, columns[0]);
         // The reasoning column's x range, for click-to-cycle: one border plus
         // the five columns left of it.
-        let effort_x = chunks[2].x.saturating_add(1 + 28 + 11 + 6 + 7 + 7 + 1);
+        let effort_x = columns[1].x.saturating_add(1 + 28 + 11 + 6 + 7 + 7 + 1);
         self.effort_col = (effort_x, effort_x + 10);
         let mut state = self.table.clone();
         state.select(if self.filtered.is_empty() {
@@ -1426,7 +1679,7 @@ impl Overlay for ModelsOverlay {
         } else {
             Some(self.selected)
         });
-        frame.render_stateful_widget(table, chunks[2], &mut state);
+        frame.render_stateful_widget(table, columns[1], &mut state);
         self.table = state;
 
         frame.render_widget(Paragraph::new(self.status(chunks[3].width)), chunks[3]);
@@ -1448,6 +1701,20 @@ impl Overlay for ModelsOverlay {
         {
             self.render_compare(frame, area, row, default_model.as_deref());
         }
+
+        // The key field is drawn last, over everything: while it is open it owns
+        // the keyboard, so it has to own the eye as well.
+        if let Some(form) = &self.key_form {
+            let width = area.width.saturating_sub(8).clamp(32, 72);
+            let height = 5.min(area.height);
+            let popup = Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height.saturating_sub(height)) / 2,
+                width,
+                height,
+            );
+            form.render(frame, popup);
+        }
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -1456,8 +1723,13 @@ impl Overlay for ModelsOverlay {
             ("type", "Filter by model id or provider — typing searches"),
             ("↑/↓", "Move through models; ↑ at the top reaches the tabs"),
             ("←/→", "Reasoning on a model row, tabs on the tab bar"),
-            ("Enter", "Use this model now, and save it"),
+            (
+                "Enter",
+                "Use this model — or, on a provider with no key, ask for the key here",
+            ),
             ("Tab", "Move between the tab bar and the models"),
+            ("Alt+p", "The provider rail: who has a key, and who is active"),
+            ("Enter on the rail", "Filter to that provider, or connect it"),
             ("Alt+1..6, Alt+0", "Filter by provider, alt-0 clears"),
             ("Alt+s, Ctrl+s", "Sort field, direction"),
             ("Alt+f", "Favorite (persisted)"),
@@ -1666,6 +1938,98 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Enter on a model whose provider has no key asks for the key here and
+    /// keeps the chosen row. Refusing and naming another screen made the person
+    /// leave, connect, and come back to pick the same row again.
+    #[test]
+    fn enter_on_a_keyless_model_opens_the_key_field_and_keeps_the_choice() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        let position = overlay
+            .filtered
+            .iter()
+            .position(|index| !overlay.rows[*index].connected)
+            .expect("the catalogue lists providers this machine has no key for");
+        overlay.selected = position;
+        let row = overlay.rows[overlay.filtered[position]].clone();
+
+        overlay.handle_key(key(KeyCode::Enter), &mut app);
+
+        let form = overlay.key_form.as_ref().expect("the key field opens");
+        assert_eq!(form.provider(), row.provider.as_str());
+        assert_eq!(overlay.wanted.as_deref(), Some(row.id.as_str()));
+        assert!(
+            app.config.provider.is_none(),
+            "nothing is written before a key exists"
+        );
+        assert!(
+            !overlay.note.as_ref().expect("a note").0,
+            "the note says what is missing"
+        );
+    }
+
+    /// The rail says which providers can answer, and Enter either narrows the
+    /// list to one or asks for the key that is missing.
+    #[test]
+    fn the_rail_shows_key_state_and_connects_what_it_cannot_use() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        overlay.rail = vec![
+            RailEntry {
+                name: "anthropic".into(),
+                display: "Anthropic (Claude)".into(),
+                ready: true,
+                count: 3,
+                active: false,
+            },
+            RailEntry {
+                name: "openai".into(),
+                display: "OpenAI".into(),
+                ready: false,
+                count: 2,
+                active: false,
+            },
+        ];
+
+        overlay.focus = FocusZone::Rail;
+        overlay.rail_selected = 0;
+        overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert_eq!(overlay.provider_filter.as_deref(), Some("anthropic"));
+        assert!(
+            overlay.key_form.is_none(),
+            "a connected provider needs no key"
+        );
+        assert_eq!(overlay.focus, FocusZone::Table);
+
+        overlay.focus = FocusZone::Rail;
+        overlay.rail_selected = 1;
+        overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert_eq!(
+            overlay.key_form.as_ref().map(|form| form.provider()),
+            Some("openai"),
+            "a provider with no key asks for it right there"
+        );
+    }
+
+    /// A character typed for a key must never also land in the search behind
+    /// it: the field owns the keyboard while it is open.
+    #[test]
+    fn the_open_key_field_swallows_typing() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        overlay.key_form = Some(crate::tui::overlays::provider_key::KeyForm::new(
+            "openai", "OpenAI",
+        ));
+
+        overlay.handle_key(key(KeyCode::Char('z')), &mut app);
+
+        assert!(overlay.search.is_empty(), "the letter went to the key");
+        assert_eq!(
+            overlay.key_form.as_ref().map(|form| form.masked()),
+            Some("•".to_string())
+        );
     }
 
     /// Typing filters without a prefix key: the search is on from the moment
