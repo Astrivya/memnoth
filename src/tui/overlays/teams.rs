@@ -260,6 +260,46 @@ impl TeamsOverlay {
         )
     }
 
+    fn selected_team(&self) -> Option<&Team> {
+        self.matches().get(self.selected).copied()
+    }
+
+    /// The console has one teams page, not a team-by-id route. Open that page
+    /// honestly rather than inventing a deep link the console would ignore.
+    fn console_link(&self) -> String {
+        crate::context::console_url("teams")
+    }
+
+    fn copy_selected_id(&self, app: &mut App) {
+        let Some(team) = self.selected_team() else {
+            return;
+        };
+        match crate::auth::copy_to_clipboard(&team.id) {
+            Ok(()) => app.notify(
+                format!("Copied team id {}", team.id),
+                std::time::Duration::from_secs(3),
+            ),
+            Err(error) => app.notify(
+                format!("Copy failed: {error:#}"),
+                std::time::Duration::from_secs(4),
+            ),
+        }
+    }
+
+    fn open_in_console(&self, app: &mut App) {
+        let url = self.console_link();
+        match crate::auth::open_browser(&url) {
+            Ok(()) => app.notify(
+                "Opened teams in the console".to_string(),
+                std::time::Duration::from_secs(3),
+            ),
+            Err(error) => app.notify(
+                format!("Could not open the console: {error:#}"),
+                std::time::Duration::from_secs(4),
+            ),
+        }
+    }
+
     /// How many rows the filter leaves.
     fn total(&self) -> usize {
         self.matches().len()
@@ -516,6 +556,14 @@ impl Overlay for TeamsOverlay {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && key.code == KeyCode::Char('y') {
+            self.copy_selected_id(app);
+            return OverlayAction::None;
+        }
+        if alt && key.code == KeyCode::Char('o') {
+            self.open_in_console(app);
+            return OverlayAction::None;
+        }
         if alt && key.code == KeyCode::Char('s') {
             self.set_sort(app, self.sort.next(), self.sort_desc);
             return OverlayAction::None;
@@ -644,7 +692,7 @@ impl Overlay for TeamsOverlay {
             directory::render_footer(
                 frame,
                 area,
-                "↑/↓ scroll · Esc back to teams · Tab switch tabs",
+                "Alt+Y copy id · Alt+O console · ↑/↓ scroll · Esc teams",
             );
             return;
         }
@@ -814,6 +862,8 @@ impl Overlay for TeamsOverlay {
             ("type", "filter by name or id"),
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
+            ("alt+y", "copy the selected team id"),
+            ("alt+o", "open the teams page in the console"),
             ("alt+s / alt+r", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),
@@ -924,6 +974,16 @@ mod tests {
         assert_eq!(overlay.matches()[0].name, "large");
         let saved = crate::Config::load(&app.config_path).expect("saved config");
         assert_eq!(saved.ui.unwrap().team_sort.as_deref(), Some("members-desc"));
+    }
+
+    #[test]
+    fn console_link_opens_the_teams_page_that_exists() {
+        let overlay = ready(vec![team("platform", "id-platform", 1, 1)]);
+        let url = overlay.console_link();
+        assert!(
+            url.ends_with("/app/teams"),
+            "the console has no team-by-id route: {url}"
+        );
     }
 
     #[test]

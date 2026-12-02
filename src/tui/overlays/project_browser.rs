@@ -280,6 +280,45 @@ impl ProjectBrowserOverlay {
         )
     }
 
+    /// The console page for the highlighted project, addressed by id so the
+    /// link cannot silently open whatever project the sidebar was scoped to.
+    fn console_link(&self) -> Option<String> {
+        self.selected_project()
+            .map(|project| crate::context::console_url(&format!("projects/{}", project.id)))
+    }
+
+    fn copy_selected_id(&self, app: &mut App) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        match crate::auth::copy_to_clipboard(&project.id) {
+            Ok(()) => app.notify(
+                format!("Copied project id {}", project.id),
+                std::time::Duration::from_secs(3),
+            ),
+            Err(error) => app.notify(
+                format!("Copy failed: {error:#}"),
+                std::time::Duration::from_secs(4),
+            ),
+        }
+    }
+
+    fn open_in_console(&self, app: &mut App) {
+        let Some(url) = self.console_link() else {
+            return;
+        };
+        match crate::auth::open_browser(&url) {
+            Ok(()) => app.notify(
+                "Opened project in the console".to_string(),
+                std::time::Duration::from_secs(3),
+            ),
+            Err(error) => app.notify(
+                format!("Could not open the console: {error:#}"),
+                std::time::Duration::from_secs(4),
+            ),
+        }
+    }
+
     fn selected_project(&self) -> Option<&Project> {
         self.matches()
             .get(self.selected)
@@ -378,6 +417,14 @@ impl Overlay for ProjectBrowserOverlay {
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if alt && key.code == KeyCode::Char('y') {
+            self.copy_selected_id(app);
+            return OverlayAction::None;
+        }
+        if alt && key.code == KeyCode::Char('o') {
+            self.open_in_console(app);
+            return OverlayAction::None;
+        }
         if alt && key.code == KeyCode::Char('s') {
             self.set_sort(app, self.sort.next(), self.sort_desc);
             return OverlayAction::None;
@@ -481,7 +528,7 @@ impl Overlay for ProjectBrowserOverlay {
         let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
 
         let footer = if self.detail {
-            "Ctrl+Enter use for this chat · Tab tabs · Esc projects".to_string()
+            "Alt+Y copy id · Alt+O console · Ctrl+Enter use · Esc projects".to_string()
         } else if area.width >= 100 {
             let mut footer = format!(
                 "↑↓ move · Enter inspect · Alt+S sort · Alt+R reverse · Ctrl+Enter use · Tab tabs · Esc {}",
@@ -649,6 +696,8 @@ impl Overlay for ProjectBrowserOverlay {
                 "inspect the selected project; does not change assignment",
             ),
             ("ctrl+enter", "use the selected project for this chat"),
+            ("alt+y", "copy the selected project id"),
+            ("alt+o", "open the selected project in the console"),
             ("alt+s / alt+r", "change sort key / reverse direction"),
             ("tab", "switch directory tab"),
             ("esc", "return to chat"),
@@ -841,6 +890,16 @@ mod tests {
         assert_eq!(
             saved.ui.unwrap().project_sort.as_deref(),
             Some("members-desc")
+        );
+    }
+
+    #[test]
+    fn console_link_addresses_the_selected_project_by_id() {
+        let overlay = overlay();
+        let url = overlay.console_link().expect("selected project link");
+        assert!(
+            url.ends_with("/app/projects/p-1"),
+            "the link must address this project, not the sidebar scope: {url}"
         );
     }
 
