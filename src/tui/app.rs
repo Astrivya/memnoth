@@ -741,6 +741,15 @@ pub fn derive_followups(facts: &TurnFacts) -> Vec<FollowUp> {
     out
 }
 
+/// One drawn transcript row, with the entry it came from when there is one.
+type VisualLine = (
+    EntryRole,
+    ratatui::text::Line<'static>,
+    bool,
+    Option<usize>,
+    Option<usize>,
+);
+
 /// One entry in the transcript. Wrapped lines still belong to one entry.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -760,6 +769,10 @@ pub struct Entry {
     pub live: bool,
     /// Expanded state for reasoning and correlated tool details.
     pub expanded: bool,
+    /// How long reasoning took, once it settled. `None` for every other role
+    /// and for reasoning that is still streaming; the header reads it as
+    /// `Thought for 4s` instead of inventing a duration.
+    pub duration_ms: Option<i64>,
     /// The turn's pace, stamped when the answer settles: `17s · 5.5 tps ·
     /// ↑24k ↓8`. Rendered as one dim line under the answer; never persisted,
     /// because the receipt already carries the same numbers in the file.
@@ -892,6 +905,10 @@ pub struct App {
     /// Screen row each visible follow-up button was drawn on, absolute. Filled
     /// by the drawer so a click can be mapped back to a concrete prompt.
     pub follow_up_rows: Vec<(u16, String)>,
+    /// Screen row of every visible detail header, paired with its entry index.
+    /// Filled by the drawer so a click can open a historical reasoning or tool
+    /// block, not only the newest one `ctrl-r` can reach.
+    pub detail_rows: Vec<(u16, usize)>,
     /// Visual-line indices (into the last `visual_lines` result) that are
     /// follow-up buttons, paired with their flat button index. Refreshed on
     /// every `visual_lines` call so the drawer and the hit-test agree.
@@ -1201,6 +1218,28 @@ fn plural(count: usize, singular: &str) -> String {
     }
 }
 
+/// The first meaningful line of reasoning, stripped of markdown decoration
+/// and bounded to the header's remaining width. The full text stays in the
+/// block; this is a label, not a summary the model did not write.
+fn short_subject(text: &str, max: usize) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .trim_start_matches(['#', '*', '-', ' '])
+        .trim_matches('*')
+        .trim();
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= max {
+        return Some(line.to_string());
+    }
+    let mut clipped: String = line.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    Some(clipped)
+}
+
 fn bounded_tool_detail(text: &str) -> String {
     const LIMIT: usize = 4_000;
     let redacted = memnoth_auth::redaction::redact_token(text);
@@ -1360,6 +1399,7 @@ impl App {
             follow_ups: Vec::new(),
             follow_up_focus: None,
             follow_up_rows: Vec::new(),
+            detail_rows: Vec::new(),
             follow_up_line_indices: Vec::new(),
             notification: None,
             selection_anchor: None,
@@ -1483,6 +1523,7 @@ impl App {
                 at_ms: message.at_ms,
                 live: false,
                 expanded: false,
+                duration_ms: None,
                 stats: None,
                 tool_call_id: None,
                 tool_detail: None,
@@ -1530,6 +1571,7 @@ impl App {
             at_ms: crate::session::now_ms(),
             live: false,
             expanded: false,
+            duration_ms: None,
             stats: None,
             tool_call_id: None,
             tool_detail: None,
@@ -1554,6 +1596,7 @@ impl App {
                     at_ms: crate::session::now_ms(),
                     live: true,
                     expanded: false,
+                    duration_ms: None,
                     stats: None,
                     tool_call_id: None,
                     tool_detail: None,
@@ -1592,6 +1635,7 @@ impl App {
                     at_ms: crate::session::now_ms(),
                     live: true,
                     expanded: false,
+                    duration_ms: None,
                     stats: None,
                     tool_call_id: None,
                     tool_detail: None,
@@ -1630,33 +1674,86 @@ impl App {
         }
     }
 
+    /// Whether an entry has a detail body the transcript can open.
+    fn is_detail(entry: &Entry) -> bool {
+        entry.role == EntryRole::Thinking
+            || (entry.tool_call_id.is_some()
+                && entry.tool_detail.is_some()
+                && matches!(
+                    entry.role,
+                    EntryRole::Tool
+                        | EntryRole::ToolDone
+                        | EntryRole::ToolFailed
+                        | EntryRole::ToolInterrupted
+                ))
+    }
+
+    /// Expand or collapse one row, addressed by its transcript index. This is
+    /// what a click on a historical header uses; `toggle_thinking` is only the
+    /// keyboard shortcut for the newest one.
+    pub fn toggle_detail(&mut self, index: usize) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(index)
+            .filter(|entry| Self::is_detail(entry))
+        else {
+            return false;
+        };
+        entry.expanded = !entry.expanded;
+        true
+    }
+
     /// Expand or collapse the newest reasoning block or tool detail.
     pub fn toggle_thinking(&mut self) {
-        let entry = self.entries.iter_mut().rev().find(|entry| {
-            entry.role == EntryRole::Thinking
-                || (entry.tool_call_id.is_some()
-                    && matches!(
-                        entry.role,
-                        EntryRole::Tool
-                            | EntryRole::ToolDone
-                            | EntryRole::ToolFailed
-                            | EntryRole::ToolInterrupted
-                    ))
-        });
-        if let Some(entry) = entry {
-            entry.expanded = !entry.expanded;
+        let index = self.entries.iter().rposition(Self::is_detail);
+        if let Some(index) = index {
+            self.toggle_detail(index);
+        }
+    }
+
+    /// Expand every detail in the transcript, or collapse them all when at
+    /// least one is already open. This is the keyboard path to history that
+    /// the newest-row shortcut cannot reach.
+    pub fn toggle_all_details(&mut self) {
+        let indexes: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| Self::is_detail(entry))
+            .map(|(index, _)| index)
+            .collect();
+        if indexes.is_empty() {
+            return;
+        }
+        let open = indexes
+            .iter()
+            .any(|index| self.entries.get(*index).is_some_and(|entry| entry.expanded));
+        for index in indexes {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.expanded = !open;
+            }
+        }
+    }
+
+    /// Reasoning has stopped. Freeze its real duration before the block is
+    /// tucked away; a header that says “Thought for 4s” must not read the
+    /// clock again on every later frame.
+    pub fn finish_reasoning(&mut self) {
+        if let Some(index) = self.stream_think
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            if entry.live && entry.duration_ms.is_none() {
+                entry.duration_ms = Some(crate::session::now_ms().saturating_sub(entry.at_ms));
+            }
+            entry.expanded = false;
+            entry.live = false;
         }
     }
 
     /// When the first answer piece lands, the thinking that produced it tucks
     /// itself away: one row until the person asks for it.
     pub fn collapse_thinking(&mut self) {
-        if let Some(index) = self.stream_think
-            && let Some(entry) = self.entries.get_mut(index)
-        {
-            entry.expanded = false;
-            entry.live = false;
-        }
+        self.finish_reasoning();
     }
 
     /// End the turn's streaming: the live answer and thinking entries stop
@@ -2402,6 +2499,47 @@ impl App {
         &self,
         width: usize,
     ) -> Vec<(EntryRole, ratatui::text::Line<'static>, bool, Option<usize>)> {
+        self.visual_lines_with_entries(width)
+            .into_iter()
+            .map(|(role, line, header, follow, _entry)| (role, line, header, follow))
+            .collect()
+    }
+
+    /// The one-row reasoning header: live duration while it streams, then a
+    /// settled `Thought for 4s` with the first meaningful line as subject.
+    fn thinking_header(entry: &Entry, width: usize) -> String {
+        let marker = if entry.expanded { "▾" } else { "▸" };
+        let elapsed = entry.duration_ms.unwrap_or_else(|| {
+            if entry.live {
+                crate::session::now_ms().saturating_sub(entry.at_ms)
+            } else {
+                0
+            }
+        });
+        let duration = if elapsed < 60_000 {
+            format!("{}s", elapsed / 1000)
+        } else {
+            format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
+        };
+        if entry.live {
+            return format!("{marker} thinking · {duration}");
+        }
+        let mut header = if entry.duration_ms.is_some() {
+            format!("{marker} Thought for {duration}")
+        } else {
+            format!("{marker} thinking")
+        };
+        if let Some(subject) = short_subject(&entry.text, width.saturating_sub(18).max(20)) {
+            header.push_str(" · ");
+            header.push_str(&subject);
+        }
+        header
+    }
+
+    /// The transcript plus the entry each row came from, for hit-testing a
+    /// historical header. The public four-tuple stays the stable view for
+    /// tests and the drawing code that does not need the index.
+    pub fn visual_lines_with_entries(&self, width: usize) -> Vec<VisualLine> {
         // Every row is drawn after a [`GUTTER`]-wide glyph, so the text may only
         // use what is left of the pane. Wrapping to the full width let the
         // terminal re-wrap the last word onto a line of its own.
@@ -2417,7 +2555,13 @@ impl App {
             // glyph. The blank never carries one either — a `›` on an empty
             // row reads as a second prompt.
             if entry.role == EntryRole::User && index > 0 {
-                out.push((EntryRole::User, ratatui::text::Line::from(""), false, None));
+                out.push((
+                    EntryRole::User,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
             }
             // Correlated calls retain their own status and evidence row. The
             // legacy note-only rows below may still use the compact burst view.
@@ -2427,12 +2571,13 @@ impl App {
                     ratatui::text::Line::from(entry.text.clone()),
                     true,
                     None,
+                    Some(index),
                 ));
                 if entry.expanded
                     && let Some(detail) = &entry.tool_detail
                 {
                     for line in crate::tui::markdown::lines(detail, width.saturating_sub(2)) {
-                        out.push((entry.role, line, false, None));
+                        out.push((entry.role, line, false, None, Some(index)));
                     }
                 }
                 continue;
@@ -2457,6 +2602,7 @@ impl App {
                     ratatui::text::Line::from(summary),
                     true,
                     None,
+                    Some(index),
                 ));
                 // A whole burst of calls is one transcript event. The trace
                 // overlay remains the place for individual calls and details.
@@ -2469,12 +2615,12 @@ impl App {
                 // tail (three lines) shows the last of it. The fixed height
                 // is the point — a preview that grows and shrinks with the
                 // token count makes the whole screen jump on every chunk.
-                let marker = if entry.expanded { "▾" } else { "▸" };
-                // The header says one word. A character count is noise the
-                // eye re-reads every frame, and the expand hint lives under
-                // the pointer (see `ui::draw_transcript`), not in the text.
-                let header = ratatui::text::Line::from(format!("{marker} thinking"));
-                out.push((EntryRole::Thinking, header, true, None));
+                // The header says how long it took and what the first line
+                // was about. A character count is noise the eye re-reads every
+                // frame; the expand hint lives under the pointer (see
+                // `ui::draw_transcript`), not in the text.
+                let header = ratatui::text::Line::from(Self::thinking_header(entry, width));
+                out.push((EntryRole::Thinking, header, true, None, Some(index)));
                 if !entry.text.trim().is_empty() {
                     // The body indents two columns deeper than the rail, so
                     // the wrap budget comes off the same two: nested reasoning
@@ -2492,7 +2638,7 @@ impl App {
                         &[][..]
                     };
                     for line in shown {
-                        out.push((EntryRole::Thinking, line.clone(), false, None));
+                        out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
                     }
                 }
                 continue;
@@ -2524,7 +2670,7 @@ impl App {
                         ratatui::style::Style::default(),
                     ));
                 }
-                out.push((entry.role, line, position == 0, None));
+                out.push((entry.role, line, position == 0, None, Some(index)));
             }
             // The pace line belongs to the answer, not to the session: one
             // dim row under it, and the next user's blank line reclaims the
@@ -2534,6 +2680,7 @@ impl App {
                     EntryRole::Info,
                     ratatui::text::Line::from(stats),
                     false,
+                    None,
                     None,
                 ));
             }
@@ -2555,7 +2702,7 @@ impl App {
                     // Info carries the row's muted glyph; the fourth field marks
                     // it as a button so the drawer can give it ink-only focus
                     // and the hit-test can map a click to this prompt.
-                    out.push((EntryRole::Info, text, false, Some(position)));
+                    out.push((EntryRole::Info, text, false, Some(position), None));
                 }
             }
         }
@@ -6339,6 +6486,75 @@ mod tests {
             })
             .collect();
         assert!(body.is_empty(), "the settled block is one row: {body:?}");
+    }
+
+    #[test]
+    fn settled_reasoning_names_its_duration_and_subject() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("inspect the transcript state machine\nmore detail");
+        let index = app.stream_think.expect("a live block");
+        app.entries[index].at_ms = crate::session::now_ms() - 4_200;
+        app.finish_reasoning();
+
+        let duration = app.entries[index].duration_ms.expect("a frozen duration");
+        assert!((4_000..5_000).contains(&duration), "{duration}ms");
+        let visual = app.visual_lines(96);
+        let header = visual
+            .iter()
+            .find(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .map(|(_, line, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .expect("the settled header");
+        assert!(header.contains("Thought for 4s"), "{header}");
+        assert!(header.contains("inspect the transcript"), "{header}");
+        assert!(
+            !visual
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "a settled block stays one row until asked for"
+        );
+    }
+
+    #[test]
+    fn every_detail_can_be_opened_not_only_the_newest() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("first thought");
+        app.finish_reasoning();
+        app.push(EntryRole::Answer, "middle answer");
+        app.append_reasoning_delta("second thought");
+        app.finish_reasoning();
+
+        app.toggle_all_details();
+        assert!(
+            app.entries
+                .iter()
+                .filter(|e| e.role == EntryRole::Thinking)
+                .all(|e| e.expanded)
+        );
+        app.toggle_all_details();
+        assert!(!app.entries.iter().any(|e| e.expanded));
+
+        let first = app
+            .entries
+            .iter()
+            .position(|e| e.role == EntryRole::Thinking)
+            .expect("first thought");
+        assert!(
+            app.toggle_detail(first),
+            "a historical header is addressable"
+        );
+        assert!(app.entries[first].expanded);
+        assert!(
+            !app.entries
+                .iter()
+                .skip(first + 1)
+                .any(|e| e.role == EntryRole::Thinking && e.expanded),
+            "opening one block must not open the others"
+        );
     }
 
     #[test]

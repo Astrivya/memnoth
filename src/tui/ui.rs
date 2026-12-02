@@ -1420,7 +1420,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let text_width = inner.width.saturating_sub(u16::from(bar));
     app.set_viewport(text_width as usize, inner.height as usize);
 
-    let visual = app.visual_lines(text_width as usize);
+    let visual = app.visual_lines_with_entries(text_width as usize);
     let max = visual.len().saturating_sub(inner.height as usize);
     #[cfg(test)]
     eprintln!(
@@ -1437,9 +1437,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let start = app.scroll.min(visual.len());
     let end = (start + inner.height as usize).min(visual.len());
 
-    // The pointer's row, translated into the visible window. The shortcut
-    // operates on the newest reasoning/tool detail, so only that row advertises
-    // it; hovering an older row must not imply it will be the one expanded.
+    // The pointer's row, translated into the visible window. Every detail
+    // header is clickable, including historical ones that `ctrl-r` cannot
+    // reach, so the hint is `click` rather than a key that only works on the
+    // newest block.
     let hovered = app.mouse_row.and_then(|row| {
         if row >= inner.y {
             let offset = (row - inner.y) as usize;
@@ -1449,13 +1450,82 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         None
     });
-    let latest_detail =
-        visual
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, (role, _, header, _))| {
-                (*header
+    let t = tokens();
+    let mut detail_rows = Vec::new();
+    let lines: Vec<Line> = visual[start..end]
+        .iter()
+        .enumerate()
+        .map(
+            |(offset, (role, line, header, follow_index, entry_index))| {
+                // A follow-up button is ink only: accent + BOLD when hovered,
+                // keyboard-focused or drag-selected, muted otherwise. There is no
+                // background fill at any point — an orange band under a prompt is
+                // the exact thing this surface avoids. Under NO_COLOR the `›`/`[ ]`
+                // glyphs and BOLD carry the cue, not ink.
+                if let Some(button) = follow_index {
+                    let active = app.follow_up_focus == Some(*button)
+                        || hovered == Some(start + offset)
+                        || app.selection.is_some_and(|(first, last)| {
+                            (first..=last).contains(&(start + offset))
+                        });
+                    return followup_line(line, active, t);
+                }
+                let (style, glyph) = style_for(*role);
+                let selected = app
+                    .selection
+                    .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
+                // A blank separator row carries no glyph: the space is the whole
+                // of its ink. A thinking header carries its own marker, and its
+                // body runs down a rail under it.
+                if line.width() == 0 {
+                    return Line::from("");
+                }
+                // The rail is what makes reasoning impossible to mistake for the
+                // answer, in a dark theme or a light one. Three marks stack: the
+                // header wears the accent in bold, the body is the muted token
+                // in italic faint under an accent gutter, and the body indents
+                // one level deeper than any answer text. Any one of the three is
+                // subtle; together they are unmistakable.
+                let style = if *role == EntryRole::Thinking {
+                    if *header {
+                        Style::default()
+                            .fg(t.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::ITALIC)
+                    } else {
+                        Style::default()
+                            .fg(t.muted)
+                            .add_modifier(Modifier::ITALIC | Modifier::DIM)
+                    }
+                } else {
+                    style
+                };
+                let (glyph, mut glyph_style) = match (*role, *header) {
+                    (EntryRole::Thinking, true) => ("", style),
+                    (EntryRole::User, _) => (
+                        glyph,
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.accent)),
+                    _ => (glyph, style.add_modifier(Modifier::BOLD)),
+                };
+                if selected {
+                    glyph_style = mouse_selection_style(glyph_style, t);
+                }
+                let mut spans = vec![Span::styled(glyph, glyph_style)];
+                for span in &line.spans {
+                    // The row's colour belongs to the row; a span that named one
+                    // (inline code, say) keeps it, and every span keeps its weight.
+                    let mut patched = style.add_modifier(span.style.add_modifier);
+                    if let Some(fg) = span.style.fg {
+                        patched = patched.fg(fg);
+                    }
+                    if selected {
+                        patched = mouse_selection_style(patched, t);
+                    }
+                    spans.push(Span::styled(span.content.clone(), patched));
+                }
+                let clickable = *header
+                    && entry_index.is_some()
                     && matches!(
                         role,
                         EntryRole::Thinking
@@ -1463,98 +1533,28 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                             | EntryRole::ToolDone
                             | EntryRole::ToolFailed
                             | EntryRole::ToolInterrupted
-                    ))
-                .then_some(index)
-            });
-    let t = tokens();
-    let lines: Vec<Line> = visual[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, (role, line, header, follow_index))| {
-            // A follow-up button is ink only: accent + BOLD when hovered,
-            // keyboard-focused or drag-selected, muted otherwise. There is no
-            // background fill at any point — an orange band under a prompt is
-            // the exact thing this surface avoids. Under NO_COLOR the `›`/`[ ]`
-            // glyphs and BOLD carry the cue, not ink.
-            if let Some(button) = follow_index {
-                let active = app.follow_up_focus == Some(*button)
-                    || hovered == Some(start + offset)
-                    || app
-                        .selection
-                        .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
-                return followup_line(line, active, t);
-            }
-            let (style, glyph) = style_for(*role);
-            let selected = app
-                .selection
-                .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
-            // A blank separator row carries no glyph: the space is the whole
-            // of its ink. A thinking header carries its own marker, and its
-            // body runs down a rail under it.
-            if line.width() == 0 {
-                return Line::from("");
-            }
-            // The rail is what makes reasoning impossible to mistake for the
-            // answer, in a dark theme or a light one. Three marks stack: the
-            // header wears the accent in bold, the body is the muted token
-            // in italic faint under an accent gutter, and the body indents
-            // one level deeper than any answer text. Any one of the three is
-            // subtle; together they are unmistakable.
-            let style = if *role == EntryRole::Thinking {
-                if *header {
-                    Style::default()
-                        .fg(t.accent)
-                        .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-                } else {
-                    Style::default()
-                        .fg(t.muted)
-                        .add_modifier(Modifier::ITALIC | Modifier::DIM)
+                    );
+                if clickable && let Some(entry) = entry_index {
+                    detail_rows.push((inner.y + offset as u16, *entry));
                 }
-            } else {
-                style
-            };
-            let (glyph, mut glyph_style) = match (*role, *header) {
-                (EntryRole::Thinking, true) => ("", style),
-                (EntryRole::User, _) => (
-                    glyph,
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.accent)),
-                _ => (glyph, style.add_modifier(Modifier::BOLD)),
-            };
-            if selected {
-                glyph_style = mouse_selection_style(glyph_style, t);
-            }
-            let mut spans = vec![Span::styled(glyph, glyph_style)];
-            for span in &line.spans {
-                // The row's colour belongs to the row; a span that named one
-                // (inline code, say) keeps it, and every span keeps its weight.
-                let mut patched = style.add_modifier(span.style.add_modifier);
-                if let Some(fg) = span.style.fg {
-                    patched = patched.fg(fg);
+                let mut drawn = Line::from(spans);
+                if clickable
+                    && hovered == Some(start + offset)
+                    && let Some(text) = drawn.spans.get_mut(1)
+                {
+                    text.content.to_mut().push_str(" · click");
                 }
-                if selected {
-                    patched = mouse_selection_style(patched, t);
-                }
-                spans.push(Span::styled(span.content.clone(), patched));
-            }
-            let mut drawn = Line::from(spans);
-            if hovered == Some(start + offset)
-                && latest_detail == Some(start + offset)
-                && *header
-                && let Some(text) = drawn.spans.get_mut(1)
-            {
-                text.content.to_mut().push_str(" · ctrl-r");
-            }
-            drawn
-        })
+                drawn
+            },
+        )
         .collect();
+    app.detail_rows = detail_rows;
     // Record where each button landed so a click can be mapped back to its
     // prompt without guessing from text. The fourth tuple field is set only on
     // follow-up rows by `visual_lines`, so this can never capture a normal row.
     let mut follow_rows = Vec::new();
     let mut follow_line_indices = Vec::new();
-    for (offset, (_, _, _, follow_index)) in visual[start..end].iter().enumerate() {
+    for (offset, (_, _, _, follow_index, _)) in visual[start..end].iter().enumerate() {
         if let Some(button) = follow_index {
             if let Some(prompt) = app
                 .follow_ups

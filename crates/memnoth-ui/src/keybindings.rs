@@ -261,6 +261,16 @@ pub fn default_memnoth_help() -> KeyBindingHelp {
         "line start / end",
         "move to the start or end of the line",
     ));
+    session.add_binding(KeyBinding::new(
+        "Ctrl+R",
+        "newest detail",
+        "open or close the newest reasoning/tool block",
+    ));
+    session.add_binding(KeyBinding::new(
+        "Alt+E",
+        "all details",
+        "expand or collapse every reasoning/tool block",
+    ));
     help.add_group(session);
 
     let mut panels = KeyBindingGroup::new("panels");

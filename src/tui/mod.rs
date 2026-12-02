@@ -369,6 +369,9 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             memnoth_harness_api::ApiEvent::ReasoningDelta { delta, .. } => {
                                 app.append_reasoning_delta(&delta);
                             }
+                            memnoth_harness_api::ApiEvent::ReasoningDone { .. } => {
+                                app.finish_reasoning();
+                            }
                             memnoth_harness_api::ApiEvent::ToolStart { call_id, name, .. } => {
                                 tools_from.get_or_insert(app.entries.len());
                                 let scoped_id = format!("{}:{call_id}", current.turn_id);
@@ -681,7 +684,17 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             // with that prompt as an editable draft and focuses
                             // it. Nothing is sent, and `scroll`/`follow` are not
                             // touched — the view stays exactly where it was.
-                            if let Some(prompt) = app
+                            if let Some(index) = app
+                                .detail_rows
+                                .iter()
+                                .find(|(row, _)| *row == mouse.row)
+                                .map(|(_, index)| *index)
+                            {
+                                // A historical reasoning/tool header opens
+                                // itself; `ctrl-r` remains the newest-row
+                                // shortcut for keyboard-only use.
+                                app.toggle_detail(index);
+                            } else if let Some(prompt) = app
                                 .follow_up_rows
                                 .iter()
                                 .find(|(row, _)| *row == mouse.row)
@@ -1253,6 +1266,7 @@ fn restore_console_output_code_page(_: Option<u32>) {}
 
 fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     // The composer advertises Shift+Tab even when empty, so this chord owns
     // mode switching whenever no overlay or running turn has focus.
@@ -1576,6 +1590,9 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Char('e') if ctrl => app.move_end(),
         // The newest thinking block, opened or tucked away.
         KeyCode::Char('r') if ctrl => app.toggle_thinking(),
+        // Every detail in the transcript. This is the keyboard path to
+        // historical reasoning and tool output that `ctrl-r` cannot reach.
+        KeyCode::Char('e') if alt => app.toggle_all_details(),
         KeyCode::F(1) => {
             app.overlay_stack.push(crate::tui::overlays::create_overlay(
                 crate::tui::overlays::OverlayKind::Help,
