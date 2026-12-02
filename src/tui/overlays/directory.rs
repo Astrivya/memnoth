@@ -170,6 +170,60 @@ pub(crate) fn render_footer(frame: &mut Frame, area: Rect, text: &str) {
     );
 }
 
+/// One line for the focused filter and the actions that act on the highlighted
+/// row. The filter keeps the left edge; actions are secondary and disappear
+/// before the filter is squeezed on a narrow terminal.
+pub(crate) fn render_command_bar(
+    frame: &mut Frame,
+    area: Rect,
+    placeholder: &str,
+    filter: &str,
+    actions: &str,
+) {
+    if area.width < 12 {
+        return;
+    }
+    let t = tokens();
+    let mut left = area;
+    if !actions.is_empty() {
+        let actions_width = u16::try_from(actions.chars().count()).unwrap_or(u16::MAX);
+        if area.width >= actions_width.saturating_add(24) {
+            let row = Layout::horizontal([Constraint::Min(0), Constraint::Length(actions_width)])
+                .split(area);
+            left = row[0];
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    actions.to_string(),
+                    Style::default().fg(t.muted),
+                )))
+                .alignment(Alignment::Right),
+                row[1],
+            );
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "/ ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if filter.is_empty() {
+                    placeholder.to_string()
+                } else {
+                    filter.to_string()
+                },
+                if filter.is_empty() {
+                    Style::default().fg(t.muted)
+                } else {
+                    Style::default().fg(t.text)
+                },
+            ),
+        ])),
+        left,
+    );
+}
+
 /// The tabbed directory. The three member overlays keep their existing fetch,
 /// detail and filter logic; this type owns which one is on screen and how their
 /// chrome is named.

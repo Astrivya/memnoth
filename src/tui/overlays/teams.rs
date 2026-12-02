@@ -668,13 +668,9 @@ impl Overlay for TeamsOverlay {
             self.selected.min(shown - 1) + 1
         };
         let count = if self.filter.is_empty() {
-            format!("{position}/{shown} teams{demo} · {}", self.sort_context())
+            format!("{position}/{shown} teams{demo}")
         } else {
-            format!(
-                "{position}/{shown} of {}{demo} · {}",
-                self.loaded_count(),
-                self.sort_context()
-            )
+            format!("{position}/{shown} of {}{demo}", self.loaded_count())
         };
         let body = directory::render_header(frame, area, DirectoryTab::Teams, &count);
         if body.height < 4 || body.width < 8 {
@@ -697,37 +693,39 @@ impl Overlay for TeamsOverlay {
             return;
         }
 
-        let filter_area = Rect::new(body.x, body.y, body.width, 1);
         let body_area = Rect::new(
             body.x,
             body.y + 2,
             body.width,
             body.height.saturating_sub(2),
         );
-
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    "/ ",
-                    Style::default()
-                        .fg(tokens().accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    if self.filter.is_empty() {
-                        "filter teams…".to_string()
-                    } else {
-                        self.filter.clone()
-                    },
-                    if self.filter.is_empty() {
-                        Style::default().fg(tokens().muted)
-                    } else {
-                        Style::default().fg(tokens().text)
-                    },
-                ),
-            ])),
-            filter_area,
+        let actions = if body.width >= 100 {
+            format!(
+                "{} · Alt+S sort · Alt+R reverse · Alt+Y id · Alt+O console",
+                self.sort_context()
+            )
+        } else if body.width >= 76 {
+            format!("{} · Alt+S · Alt+Y · Alt+O", self.sort_context())
+        } else {
+            String::new()
+        };
+        directory::render_command_bar(
+            frame,
+            Rect::new(body.x, body.y, body.width, 1),
+            "filter teams…",
+            &self.filter,
+            &actions,
         );
+        if let Some(note) = &self.sort_note {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    note.clone(),
+                    Style::default().fg(t.warning),
+                )))
+                .alignment(Alignment::Right),
+                Rect::new(body.x, body.y + 1, body.width, 1),
+            );
+        }
 
         if let Some(text) = self.state_text() {
             frame.render_widget(
@@ -845,16 +843,12 @@ impl Overlay for TeamsOverlay {
             }
         }
 
-        let mut footer = if area.width >= 100 {
-            "↑↓ move · Enter inspect · Alt+S sort · Alt+R reverse · Tab tabs · Esc chat".to_string()
+        let footer = if area.width >= 100 {
+            "↑↓ move · Enter inspect · Tab tabs · Esc chat"
         } else {
-            "Enter inspect · Alt+S sort · Esc chat".to_string()
+            "Enter inspect · Esc chat"
         };
-        if let Some(note) = &self.sort_note {
-            footer.push_str(" · ");
-            footer.push_str(note);
-        }
-        directory::render_footer(frame, area, &footer);
+        directory::render_footer(frame, area, footer);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -902,7 +896,11 @@ mod tests {
     }
 
     fn drawn(overlay: &mut TeamsOverlay) -> String {
-        let backend = TestBackend::new(120, 20);
+        drawn_at(overlay, 120)
+    }
+
+    fn drawn_at(overlay: &mut TeamsOverlay, width: u16) -> String {
+        let backend = TestBackend::new(width, 20);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
@@ -916,6 +914,23 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn command_bar_keeps_filter_and_actions_on_one_line_and_drops_actions_first() {
+        let mut wide = ready(vec![team("platform", "id-platform", 4, 2)]);
+        let text = drawn(&mut wide);
+        assert!(text.contains("filter teams…"), "{text}");
+        assert!(text.contains("Alt+S sort"), "{text}");
+        assert!(text.contains("Alt+O console"), "{text}");
+
+        let mut narrow = ready(vec![team("platform", "id-platform", 4, 2)]);
+        let text = drawn_at(&mut narrow, 72);
+        assert!(text.contains("filter teams…"), "{text}");
+        assert!(
+            !text.contains("Alt+S sort"),
+            "actions go before the filter is squeezed: {text}"
+        );
     }
 
     #[test]

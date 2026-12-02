@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -513,39 +513,21 @@ impl Overlay for ProjectBrowserOverlay {
             self.selected.min(shown - 1) + 1
         };
         let context = if self.filter.is_empty() {
-            format!(
-                "{position}/{} listed · {}",
-                self.projects.len(),
-                self.sort_context()
-            )
+            format!("{position}/{} listed", self.projects.len())
         } else {
-            format!(
-                "{position}/{shown} of {} listed · {}",
-                self.projects.len(),
-                self.sort_context()
-            )
+            format!("{position}/{shown} of {} listed", self.projects.len())
         };
         let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
 
         let footer = if self.detail {
             "Alt+Y copy id · Alt+O console · Ctrl+Enter use · Esc projects".to_string()
         } else if area.width >= 100 {
-            let mut footer = format!(
-                "↑↓ move · Enter inspect · Alt+S sort · Alt+R reverse · Ctrl+Enter use · Tab tabs · Esc {}",
-                self.esc_label
-            );
-            if let Some(note) = &self.sort_note {
-                footer.push_str(" · ");
-                footer.push_str(note);
-            }
-            footer
-        } else {
-            // Keep the escape path on screen: the full key vocabulary lives in
-            // help, and a clipped footer is worse than a shorter one.
             format!(
-                "Enter inspect · Alt+S sort · Ctrl+Enter use · Esc {}",
+                "↑↓ move · Enter inspect · Ctrl+Enter use · Tab tabs · Esc {}",
                 self.esc_label
             )
+        } else {
+            format!("Enter inspect · Esc {}", self.esc_label)
         };
         directory::render_footer(frame, area, &footer);
 
@@ -559,27 +541,33 @@ impl Overlay for ProjectBrowserOverlay {
             return;
         }
 
-        let query_line = Line::from(vec![
-            // The filter is the focused actionable item; its `/` prompt gets
-            // the accent, but the prompt glyph stays in both palettes.
-            Span::styled("/ ", Style::default().fg(t.accent)),
-            Span::styled(
-                if self.filter.is_empty() {
-                    "filter projects…"
-                } else {
-                    &self.filter
-                },
-                if self.filter.is_empty() {
-                    Style::default().fg(t.muted)
-                } else {
-                    Style::default().fg(t.text)
-                },
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(query_line),
+        let actions = if body.width >= 100 {
+            format!(
+                "{} · Alt+S sort · Alt+R reverse · Alt+Y id · Alt+O console",
+                self.sort_context()
+            )
+        } else if body.width >= 76 {
+            format!("{} · Alt+S · Alt+Y · Alt+O", self.sort_context())
+        } else {
+            String::new()
+        };
+        directory::render_command_bar(
+            frame,
             Rect::new(body.x, body.y, body.width, 1),
+            "filter projects…",
+            &self.filter,
+            &actions,
         );
+        if let Some(note) = &self.sort_note {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    note.clone(),
+                    Style::default().fg(t.warning),
+                )))
+                .alignment(Alignment::Right),
+                Rect::new(body.x, body.y + 1, body.width, 1),
+            );
+        }
         let body_area = Rect::new(
             body.x,
             body.y + 2,
@@ -933,6 +921,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("effective access"), "{text}");
+        assert!(text.contains("filter projects…"), "{text}");
+        assert!(text.contains("Alt+S sort"), "{text}");
+        assert!(text.contains("Alt+O console"), "{text}");
 
         let mut narrow = Terminal::new(TestBackend::new(70, 20)).unwrap();
         narrow
@@ -948,6 +939,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!text.contains("effective access"), "{text}");
+        assert!(text.contains("filter projects…"), "{text}");
+        assert!(
+            !text.contains("Alt+S sort"),
+            "the command bar drops actions before squeezing the filter: {text}"
+        );
     }
 
     #[test]
