@@ -737,7 +737,10 @@ fn apply(ctx: &AppContext, fix: &Fix, yes: bool) -> Result<Applied> {
             )))
         }
         Fix::Graph => {
-            let mut progress = |msg: &str| eprintln!("{msg}");
+            // Same rule as the verbs: a repair run from `/doctor` sits inside the
+            // session screen, so its stages go to the host rather than to a
+            // stderr line that paints over the composer.
+            let mut progress = |msg: &str| ctx.progress(msg);
             kg::index(ctx, false, false, &mut progress)?;
             Ok(Applied::Done("indexed the code graph".to_string()))
         }

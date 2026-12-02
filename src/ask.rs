@@ -54,8 +54,10 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
     let mut on_note = |line: &str| {
         if streaming {
             println!("{}", json!({ "type": "note", "text": line }));
-        } else if !ctx.quiet {
-            eprintln!("· {line}");
+        } else {
+            // A session screen hands out a channel; printing here would write
+            // through its frame.
+            ctx.progress(format!("· {line}"));
         }
     };
 

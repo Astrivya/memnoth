@@ -327,6 +327,23 @@ pub struct AppContext {
 }
 
 impl AppContext {
+    /// Report one line of progress from a verb that takes a while.
+    ///
+    /// A session screen owns the terminal. A line written straight to stderr
+    /// lands wherever the cursor happens to be — mid-frame, over the composer —
+    /// and stays there until the next draw. When a host installed a channel the
+    /// line goes there and is drawn deliberately; only a plain shell keeps
+    /// printing. `/kg viz` and `/doctor` used to bypass this and scribbled over
+    /// the prompt.
+    pub fn progress(&self, line: impl Into<String>) {
+        let line = line.into();
+        if let Some(tx) = &self.progress_tx {
+            let _ = tx.send(line);
+        } else if !self.quiet && !self.json {
+            eprintln!("{line}");
+        }
+    }
+
     /// Resolve every path for this invocation.
     pub fn resolve(cli: &Cli) -> Result<Self> {
         let root = match &cli.root {
