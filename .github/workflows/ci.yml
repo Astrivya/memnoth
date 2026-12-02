@@ -4,7 +4,7 @@ name: CI
 # The site and the control plane live elsewhere with their own pipelines, so
 # every gate here is about this workspace and nothing else.
 #
-# Shape: 21 checks in five domains. The previous pipeline split test builds
+# Shape: 22 checks in five domains. The previous pipeline split test builds
 # from test execution (39 archive legs + 43 execution legs) because that made
 # every per-package Windows scope small. It also made one push report 101
 # checks, raced 39 runners to restore and save the same cache, and turned an
@@ -217,7 +217,7 @@ jobs:
             scope: windows-cli-1
             cache_key: windows-cli
             coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:1/4
+            args: -p memnoth --all-targets --partition slice:1/4 -E 'not binary(bench_mcp)'
             cli: true
             slice: 1
             saver: true
@@ -225,21 +225,21 @@ jobs:
             scope: windows-cli-2
             cache_key: windows-cli
             coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:2/4
+            args: -p memnoth --all-targets --partition slice:2/4 -E 'not binary(bench_mcp)'
             cli: true
             slice: 2
           - os: windows-latest
             scope: windows-cli-3
             cache_key: windows-cli
             coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:3/4
+            args: -p memnoth --all-targets --partition slice:3/4 -E 'not binary(bench_mcp)'
             cli: true
             slice: 3
           - os: windows-latest
             scope: windows-cli-4
             cache_key: windows-cli
             coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:4/4
+            args: -p memnoth --all-targets --partition slice:4/4 -E 'not binary(bench_mcp)'
             cli: true
             slice: 4
     steps:
@@ -264,21 +264,13 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      # tests/bench_mcp.rs spawns the real server. A workspace build produces
-      # it, but the root-only scope does not, so build it explicitly here.
-      - name: Build memnoth-mcp for live MCP tests
-        if: matrix.cli
-        run: cargo build --locked -p memnoth-mcp
-
-      - name: Point live MCP tests at the built server
-        if: matrix.cli
-        shell: bash
-        run: echo "MEMNOTH_MCP_BIN=${{ github.workspace }}/target/debug/memnoth-mcp.exe" >> "$GITHUB_ENV"
-
+      # tests/bench_mcp.rs spawns the real server. Building it once for all
+      # four slices cost 30-54s on every slice, so it now runs in its own job
+      # (windows-mcp) and the slices exclude that binary with -E.
       # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
       # test executes it. Parse it on Windows so syntax stays a required check.
       - name: Windows installer parses
-        if: matrix.cli
+        if: matrix.cli && matrix.slice == 1
         shell: pwsh
         run: |
           $errors = $null
@@ -303,6 +295,41 @@ jobs:
       - name: Run workspace doctests
         if: matrix.doctests
         run: cargo test --workspace --doc --locked
+
+  # The live MCP diagnostic spawns the real server. It used to rebuild that
+  # server on all four root-package slices (30-54s each); running it once here
+  # keeps the gate and removes that cost from the critical path.
+  windows-mcp:
+    name: live MCP tests (windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-mcp
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Build memnoth-mcp
+        run: cargo build --locked -p memnoth-mcp
+
+      - name: Point the live tests at the built server
+        shell: bash
+        run: echo "MEMNOTH_MCP_BIN=${{ github.workspace }}/target/debug/memnoth-mcp.exe" >> "$GITHUB_ENV"
+
+      - name: Run live MCP tests
+        shell: bash
+        run: >-
+          cargo nextest run --locked -p memnoth --test bench_mcp
+          --no-tests=fail --status-level fail --final-status-level fail
 
   # ======================================================================= #
   # Domain 3 — native compilation, supply chain and abuse
@@ -428,10 +455,17 @@ jobs:
     # Release budgets and model evaluations do not change between the commits
     # of a pull request; they run on the branch that produces the artifact.
     if: ${{ github.event_name != 'pull_request' }}
+    env:
+      # Cloud-backed compiler cache. No secret is needed on github.com: the
+      # action uses the job's ephemeral Actions cache credentials.
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - uses: Swatinem/rust-cache@v2
         with:

@@ -2,7 +2,9 @@
 //! targets. The installers must not grow a second list.
 
 use std::collections::BTreeSet;
+#[cfg(not(windows))]
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::Command;
 
 const MANIFEST: &str = r#"
@@ -82,6 +84,7 @@ fn release_manifest_and_consumers_agree_on_five_targets() {
     }
 }
 
+#[cfg(not(windows))]
 fn find_sh() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("/bin/sh"),
@@ -96,6 +99,7 @@ fn find_sh() -> Option<PathBuf> {
 /// trusted comment contains real TABs. If `json_string()` leaves either a
 /// control byte or a double-escaped newline behind, the manifest cannot be
 /// parsed (or `mn update` cannot decode the signature).
+#[cfg(not(windows))]
 #[test]
 fn dist_json_string_escapes_minisign_signature() {
     let Some(sh) = find_sh() else {
