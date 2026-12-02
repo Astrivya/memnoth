@@ -1114,6 +1114,17 @@ pub enum SubagentKind {
     Failed,
 }
 
+/// What one child spent. `estimated` is true when the executor produced no
+/// provider receipt, so the Deck can say `~` instead of inventing precision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubagentUsage {
+    pub tokens: u64,
+    pub usd: f64,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub estimated: bool,
+}
+
 /// One child event sent to the host so the Deck and the transcript can show
 /// the same run the model is waiting on.
 #[derive(Debug, Clone)]
@@ -1124,6 +1135,10 @@ pub struct SubagentEvent {
     pub kind: SubagentKind,
     /// A step name while running, or the returned/failure line when settled.
     pub detail: String,
+    /// Measured or estimated spend; `None` until the child reports.
+    pub usage: Option<SubagentUsage>,
+    /// Recorded at the event boundary; the Deck derives active time from it.
+    pub at_ms: i64,
 }
 
 /// Called for every delegated child event. A host without a screen can leave
@@ -1247,6 +1262,7 @@ impl<'a> Toolbox<'a> {
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
         let name = text_arg("delegate", input, "name")?;
         let task = text_arg("delegate", input, "task")?;
+        let spec = self.delegate_spec(&name);
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
@@ -1256,17 +1272,20 @@ impl<'a> Toolbox<'a> {
             task: task.clone(),
             kind: SubagentKind::Started,
             detail: "delegated".to_string(),
+            usage: None,
+            at_ms: memnoth_engine::now_ms(),
         });
-        let steps = vec![
-            memnoth_agent::Step::with_detail("read_file", task.clone()),
-            memnoth_agent::Step::with_detail("grep", task.clone()),
-        ];
+        // A named spec decides the read-only steps this child records. An
+        // unknown name (an ad-hoc `scout-a`) stays generic instead of failing.
+        let steps = self.delegate_steps(spec.as_ref(), &task);
         self.observe_subagent(SubagentEvent {
             run_id: child.agent_id.clone(),
             name: name.clone(),
             task: task.clone(),
             kind: SubagentKind::Progress,
             detail: "reading and searching".to_string(),
+            usage: None,
+            at_ms: memnoth_engine::now_ms(),
         });
         let task_owned = task.clone();
         let agent_name = name.clone();
@@ -1322,18 +1341,98 @@ impl<'a> Toolbox<'a> {
             ),
             Err(error) => (SubagentKind::Failed, error.to_string()),
         };
+        // The scripted executor reports no provider receipt, so its `cost` is
+        // zero. Do not render that as a measured zero: estimate the text the
+        // child processed and carry the `estimated` flag to the Deck.
+        let usage = match &run_result {
+            Ok(result) => {
+                let measured = result.cost.tokens > 0;
+                let rough = ((task.chars().count() + result.summary.chars().count()) / 4) as u64
+                    + 160
+                    + (steps.len() as u64 * 120);
+                Some(SubagentUsage {
+                    tokens: if measured { result.cost.tokens } else { rough },
+                    usd: result.cost.usd,
+                    turns: result.turns,
+                    tool_calls: steps.len() as u32,
+                    estimated: !measured,
+                })
+            }
+            Err(_) => None,
+        };
         self.observe_subagent(SubagentEvent {
             run_id: child.agent_id.clone(),
             name: name.clone(),
             task: task.clone(),
             kind,
             detail,
+            usage,
+            at_ms: memnoth_engine::now_ms(),
         });
         Ok(format!(
             "{summary}\nrun {} · log {} · {accepted} proposal(s) staged in the vault (they need approval before they are facts)",
             child.agent_id,
             child.log.display()
         ))
+    }
+
+    /// The resolved spec for a delegated name, if one exists. Built-ins are
+    /// always available; project and user specs override them by precedence.
+    fn delegate_spec(&self, name: &str) -> Option<memnoth_agent::AgentSpec> {
+        use memnoth_agent::spec::SpecSet;
+        let mut set = SpecSet::discover(None, Some(&self.ctx.root))
+            .unwrap_or_else(|_| SpecSet::with_builtins());
+        let _ = set.load_dir(&self.ctx.home.join("agents"), memnoth_agent::Layer::User);
+        set.get(name).cloned()
+    }
+
+    /// Turn a spec's tool allowlist into the bounded plan the scripted child
+    /// records. Only known read-only tools are selected; writing remains the
+    /// parent's job until the child runtime owns a model loop.
+    fn delegate_steps(
+        &self,
+        spec: Option<&memnoth_agent::AgentSpec>,
+        task: &str,
+    ) -> Vec<memnoth_agent::Step> {
+        use memnoth_agent::ToolPattern;
+        let allowed = |tool: &str| {
+            matches!(
+                tool,
+                "read_file"
+                    | "grep"
+                    | "code_search"
+                    | "glob_search"
+                    | "kg_search"
+                    | "kg_impact"
+                    | "kg_callers"
+                    | "kg_callees"
+                    | "vault_recall"
+                    | "vault_history"
+                    | "vault_asof"
+                    | "vault_contradictions"
+                    | "git_log"
+                    | "git_diff"
+            )
+        };
+        let mut steps: Vec<memnoth_agent::Step> = spec
+            .into_iter()
+            .flat_map(|spec| spec.tools.iter())
+            .filter_map(|pattern| match pattern {
+                ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => {
+                    allowed(name).then(|| name.clone())
+                }
+                ToolPattern::Mcp { .. } => None,
+            })
+            .take(4)
+            .map(|tool| memnoth_agent::Step::with_detail(tool, task.to_string()))
+            .collect();
+        if steps.is_empty() {
+            steps = vec![
+                memnoth_agent::Step::with_detail("read_file", task.to_string()),
+                memnoth_agent::Step::with_detail("grep", task.to_string()),
+            ];
+        }
+        steps
     }
 
     fn kg_index(&mut self, input: &Value) -> Result<String> {
@@ -1971,11 +2070,11 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "delegate",
-            "Spawn a scoped subagent for a task that is worth parallel or independent work: a second pass over the codebase, a research slice, a check that is independent of yours. The child runs read-only against a scoped slice and its result comes back here as proposals, which need approval before they become vault facts. Use it for independent work, not for a question you can answer with one search yourself.",
+            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs read-only against a scoped slice and its result returns as proposals that need approval before they become vault facts. Use it for independent work, not for a question one search answers.",
             json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Who to delegate to, e.g. scout, reviewer, indexer." },
+                    "name": { "type": "string", "description": "A built-in role name, or a project agent from .memnoth/agents." },
                     "task": { "type": "string", "description": "What the subagent should do, in one or two sentences." }
                 },
                 "required": ["name", "task"]

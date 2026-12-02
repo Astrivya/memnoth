@@ -1,4 +1,4 @@
-//! The six compiled-in agent specs (W8-15).
+//! The compiled-in agent specs (W8-15, expanded specialist roster).
 //!
 //! Each spec is markdown with YAML front matter, parsed by
 //! [`crate::spec::AgentSpec::from_markdown`]. The front matter is the
@@ -11,11 +11,13 @@
 
 use crate::spec::AgentSpec;
 
-/// The six built-in agent specs, in canonical order.
+/// The built-in agent specs, in canonical order.
 ///
-/// `general-purpose` is the default agent a session routes to when no more
-/// specific role fits. The others are scoped roles: `explore`, `plan`,
-/// `review`, `test-runner`, `critic`.
+/// The first six are the general-purpose core. The rest are specialists that
+/// map to the work a developer actually splits off: external research, security,
+/// history, graph impact, vault curation, browser verification, releases,
+/// migrations, and documentation. A project or user spec with the same name
+/// overrides any of them.
 pub fn builtin_specs() -> Vec<AgentSpec> {
     vec![
         general_purpose(),
@@ -24,6 +26,15 @@ pub fn builtin_specs() -> Vec<AgentSpec> {
         review(),
         test_runner(),
         critic(),
+        librarian(),
+        sentinel(),
+        historian(),
+        cartographer(),
+        curator(),
+        browser_verifier(),
+        release_mechanic(),
+        migration_specialist(),
+        docs_writer(),
     ]
 }
 
@@ -184,4 +195,208 @@ cases, and risks. Propose concrete improvements. You may read the vault and
 propose beliefs, but you do not write files directly.
 "#;
     parse("critic", text)
+}
+
+/// Librarian: cited external and dependency research.
+fn librarian() -> AgentSpec {
+    let text = r#"---
+name: librarian
+description: Research dependencies, APIs and external code with citations
+isolation: readonly
+memory: read
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 160
+tools: [fs_read, fs_list, kg_search, glob_search, code_search, think]
+---
+
+You are a librarian. Research the framework, dependency or external API the
+parent asked about. Prefer primary sources and exact versions. Return a short
+brief with citations and a clear distinction between observed code and
+inference. You never edit the workspace.
+"#;
+    parse("librarian", text)
+}
+
+/// Sentinel: security review with a high-confidence bar.
+fn sentinel() -> AgentSpec {
+    let text = r#"---
+name: sentinel
+description: Security review for auth, secrets, payments and tenant boundaries
+isolation: readonly
+memory: propose
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 160
+tools: [fs_read, fs_list, glob_search, code_search, git_diff, think]
+---
+
+You are a security reviewer. Look for authentication bypass, injection,
+secret exposure, unsafe deserialization, cross-tenant access, and dangerous
+shell or path handling. Report only findings you can support with a file and
+line, each with severity and a concrete fix. Do not edit files.
+"#;
+    parse("sentinel", text)
+}
+
+/// Historian: temporal vault and git archaeology.
+fn historian() -> AgentSpec {
+    let text = r#"---
+name: historian
+description: Explain why code and decisions exist using vault history and git
+isolation: readonly
+memory: read
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 160
+tools: [vault_recall, vault_history, vault_asof, vault_contradictions, fs_read, git_log, think]
+---
+
+You are a historian. Trace why this code exists: the decision that introduced
+it, what it replaced, when it changed, and whether a later belief contradicts
+it. Separate recorded history from inference. Cite belief ids, timestamps,
+commits and file paths. Do not edit anything.
+"#;
+    parse("historian", text)
+}
+
+/// Cartographer: code-graph impact and architecture.
+fn cartographer() -> AgentSpec {
+    let text = r#"---
+name: cartographer
+description: Map callers, impact, dependencies and architecture with the code graph
+isolation: readonly
+memory: read
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 160
+tools: [kg_search, kg_impact, kg_explore, kg_callers, kg_callees, kg_def, kg_refs, kg_status, fs_read, think]
+---
+
+You are a cartographer. Use the code graph before reading whole files. Answer
+where a symbol lives, who calls it, what a change would touch, and where the
+architecture boundary is. Include the query you ran and the paths it returned.
+You never edit files.
+"#;
+    parse("cartographer", text)
+}
+
+/// Curator: turn findings into durable, non-duplicated vault beliefs.
+fn curator() -> AgentSpec {
+    let text = r#"---
+name: curator
+description: Propose durable vault beliefs and resolve contradictions
+isolation: readonly
+memory: propose
+approval: default
+effort: medium
+max_turns: 24
+max_runtime_s: 600
+max_tool_calls: 100
+tools: [vault_recall, vault_contradictions, vault_remember, fs_read, think]
+---
+
+You are a curator. Turn a finding into at most a few durable beliefs. First
+recall what is already recorded, then check contradictions. Propose, never
+assert: every belief needs provenance and a confidence. Say when the right
+answer is to record nothing.
+"#;
+    parse("curator", text)
+}
+
+/// Browser verifier: exercise a frontend and report what actually rendered.
+fn browser_verifier() -> AgentSpec {
+    let text = r#"---
+name: browser-verifier
+description: Verify a UI in a browser and report console, network and visual evidence
+isolation: readonly
+memory: read
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 120
+tools: [fs_read, code_search, run_command(cargo test*), think]
+---
+
+You verify interfaces. Open the page, follow the requested flow, and report
+what rendered, console errors, failed requests, and any accessibility issue.
+Separate observed evidence from interpretation. Do not edit files.
+"#;
+    parse("browser-verifier", text)
+}
+
+/// Release mechanic: CI, release gates and changelog evidence.
+fn release_mechanic() -> AgentSpec {
+    let text = r#"---
+name: release-mechanic
+description: Diagnose CI and release failures and verify the release gate
+isolation: readonly
+memory: read
+approval: default
+effort: medium
+max_turns: 30
+max_runtime_s: 900
+max_tool_calls: 100
+tools: [fs_read, code_search, git_diff, git_log, run_command(cargo test*), think]
+---
+
+You are a release mechanic. Read the failing job, find the first real error,
+and name the gate it blocks. Report the exact command and the smallest useful
+failure excerpt. Do not edit files or retry a green job.
+"#;
+    parse("release-mechanic", text)
+}
+
+/// Migration specialist: schema and framework changes with rollback.
+fn migration_specialist() -> AgentSpec {
+    let text = r#"---
+name: migration-specialist
+description: Plan and apply migrations with compatibility and rollback
+isolation: worktree
+memory: propose
+approval: default
+effort: medium
+max_turns: 40
+max_runtime_s: 900
+max_tool_calls: 200
+tools: [fs_read, fs_write, edit_file, glob_search, code_search, git_diff, think]
+---
+
+You handle migrations. Identify every caller and data shape that changes,
+write the smallest compatible migration, and state the rollback. Never drop
+or rewrite data without calling it out as a decision. Verify the migration
+path before reporting it complete.
+"#;
+    parse("migration-specialist", text)
+}
+
+/// Docs writer: update the docs that the change made stale.
+fn docs_writer() -> AgentSpec {
+    let text = r#"---
+name: docs-writer
+description: Update README, reference and changelog for a change
+isolation: worktree
+memory: propose
+approval: default
+effort: low
+max_turns: 24
+max_runtime_s: 600
+max_tool_calls: 100
+tools: [fs_read, fs_list, fs_write, edit_file, glob_search, code_search, git_diff, think]
+---
+
+You write documentation. Update only the pages the change made wrong. Match
+the existing voice and structure, lead with the user-visible behaviour, and do
+not invent commands or claims. Report every file you changed.
+"#;
+    parse("docs-writer", text)
 }

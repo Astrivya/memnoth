@@ -110,6 +110,10 @@ pub fn roster(app: &crate::tui::app::App) -> Vec<ChildInfo> {
                         unread: true,
                         remote: false,
                         activity: Vec::new(),
+                        usage: None,
+                        started_ms: None,
+                        finished_ms: None,
+                        current: None,
                     }
                 })
                 .collect()
@@ -161,6 +165,13 @@ pub struct ChildInfo {
     pub remote: bool,
     /// Recent progress/report lines mirrored from a remote run.
     pub activity: Vec<String>,
+    /// Spend for this child, measured or estimated.
+    pub usage: Option<crate::provider::SubagentUsage>,
+    /// First and last recorded event, for active time and age.
+    pub started_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
+    /// What the child is doing now, when it is still running.
+    pub current: Option<String>,
 }
 
 #[cfg(test)]

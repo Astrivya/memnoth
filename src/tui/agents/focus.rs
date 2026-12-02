@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::tui::agents::ChildInfo;
 use crate::tui::app::App;
@@ -78,8 +78,22 @@ impl AgentFocus {
         self.transcript.clear();
         let rows = crate::tui::agents::roster(app);
         self.child = rows.into_iter().find(|child| child.agent_id == id);
-        let stored = self.scrolls.get(id).copied();
-        self.scroll = stored.unwrap_or(usize::MAX);
+        self.scroll = self.scrolls.get(id).copied().unwrap_or_default();
+        let Some(child) = self.child.as_ref() else {
+            self.transcript
+                .push("this run is no longer in the roster".to_string());
+            return;
+        };
+        if child.remote {
+            // The provider owns this run; the mirrored activity is its
+            // transcript on this side. Never print "no delegator" here.
+            self.transcript = child.activity.clone();
+            if self.transcript.is_empty() {
+                self.transcript
+                    .push("waiting for the child's first report".to_string());
+            }
+            return;
+        }
         let Some(delegator) = app.delegator.as_ref() else {
             self.transcript.push("no delegator".to_string());
             return;
@@ -88,7 +102,7 @@ impl AgentFocus {
             Ok(events) => {
                 for event in &events {
                     self.transcript
-                        .push(format!("{:<14} {}", event.event, event.detail));
+                        .push(format!("{}\t{}", event.event, event.detail));
                 }
             }
             Err(error) => self.transcript.push(format!("cannot read log: {error}")),
@@ -96,9 +110,6 @@ impl AgentFocus {
         if self.transcript.is_empty() {
             self.transcript
                 .push("no events yet — the run is pending, no executor has driven it".to_string());
-        }
-        if self.scroll >= self.transcript.len() {
-            self.scroll = self.transcript.len().saturating_sub(1);
         }
     }
 
@@ -201,6 +212,19 @@ impl Overlay for AgentFocus {
         self.load(app, &id);
     }
 
+    fn on_tick(&mut self, app: &mut App) {
+        let Some(id) = self.child.as_ref().map(|child| child.agent_id.clone()) else {
+            return;
+        };
+        // A live child updates in place; a settled one only needs a reload when
+        // its status or usage changed.
+        let before = self.child.as_ref().map(|child| (child.status, child.usage));
+        let scroll = self.scroll;
+        self.load(app, &id);
+        let after = self.child.as_ref().map(|child| (child.status, child.usage));
+        self.scroll = if before == after { scroll } else { 0 };
+    }
+
     fn hide(&mut self) {
         self.visible = false;
     }
@@ -218,7 +242,10 @@ impl Overlay for AgentFocus {
                 // log, and the draft clears for the next one.
                 let draft = self.draft();
                 let trimmed = draft.trim().to_string();
-                if !trimmed.is_empty()
+                if !trimmed.is_empty() && self.child.as_ref().is_some_and(|child| child.remote) {
+                    self.transcript
+                        .push("read-only run · its provider owns the child".to_string());
+                } else if !trimmed.is_empty()
                     && let Some(child) = self.child.clone()
                     && let Some(delegator) = app.delegator.as_mut()
                 {
@@ -267,11 +294,12 @@ impl Overlay for AgentFocus {
                 OverlayAction::None
             }
             KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
+                // Scroll is an offset from the bottom: up walks into history.
+                self.scroll += 1;
                 OverlayAction::None
             }
             KeyCode::Down => {
-                self.scroll += 1;
+                self.scroll = self.scroll.saturating_sub(1);
                 OverlayAction::None
             }
             KeyCode::Char('x') if !ctrl => {
@@ -337,37 +365,143 @@ impl Overlay for AgentFocus {
 
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         frame.render_widget(Clear, area);
-        let block = Block::default().title("Focus").borders(Borders::ALL);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let chunks: Vec<Rect> = Layout::default()
+        let t = crate::tui::theme::tokens();
+        let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(3)])
-            .split(inner)
-            .to_vec();
+            .constraints([
+                Constraint::Length(5),
+                Constraint::Min(3),
+                Constraint::Length(3),
+            ])
+            .split(area);
 
-        let mut lines = vec![self.title_line()];
-        if self.transcript.is_empty() {
-            lines.push(Line::from("no events yet"));
-        } else {
-            let start = self.scroll.min(self.transcript.len() - 1);
-            for line in &self.transcript[start..] {
-                lines.push(Line::from(line.clone()));
+        let status_color = match self.child.as_ref().map(|child| child.status) {
+            Some(crate::tui::agents::AgentStatus::Done) => t.success,
+            Some(crate::tui::agents::AgentStatus::Failed) => t.error,
+            Some(crate::tui::agents::AgentStatus::Running) => t.accent,
+            Some(crate::tui::agents::AgentStatus::Waiting) => t.warning,
+            _ => t.muted,
+        };
+        let mut header = vec![Line::from(vec![
+            Span::styled(
+                "◆ ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                self.child
+                    .as_ref()
+                    .map(|child| child.role.clone())
+                    .unwrap_or_else(|| "agent".to_string()),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  {} {}",
+                    self.child
+                        .as_ref()
+                        .map(|child| child.status.glyph())
+                        .unwrap_or("·"),
+                    self.child
+                        .as_ref()
+                        .map(|child| child.status.label())
+                        .unwrap_or("idle")
+                ),
+                Style::default().fg(status_color),
+            ),
+            Span::styled(
+                format!("  ·  {}", self.usage_text()),
+                Style::default().fg(t.muted),
+            ),
+        ])];
+        if let Some(child) = &self.child {
+            header.push(Line::from(Span::styled(
+                child.task.clone(),
+                Style::default().fg(t.muted),
+            )));
+            if let Some(current) = &child.current {
+                header.push(Line::from(vec![
+                    Span::styled("now  ", Style::default().fg(t.muted)),
+                    Span::styled(current.clone(), Style::default().fg(t.text)),
+                ]));
             }
         }
-        let paragraph = Paragraph::new(lines);
-        frame.render_widget(paragraph, chunks[0]);
+        frame.render_widget(
+            Paragraph::new(header).wrap(ratatui::widgets::Wrap { trim: true }),
+            chunks[0],
+        );
 
-        let composer = Paragraph::new(vec![
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if let Some(child) = &self.child {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "› ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("assignment", Style::default().fg(t.muted)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                child.task.clone(),
+                Style::default().fg(t.text),
+            )));
+            lines.push(Line::from(""));
+        }
+        for line in &self.transcript {
+            let (head, body) = line.split_once('\t').unwrap_or(("", line.as_str()));
+            if head.is_empty() {
+                let color = if line.starts_with("returned:") {
+                    t.success
+                } else if line.starts_with("failed:") {
+                    t.error
+                } else {
+                    t.muted
+                };
+                lines.push(Line::from(Span::styled(
+                    line.clone(),
+                    Style::default().fg(color),
+                )));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("· ", Style::default().fg(t.muted)),
+                    Span::styled(format!("{head}  "), Style::default().fg(t.accent)),
+                    Span::styled(body.to_string(), Style::default().fg(t.muted)),
+                ]));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "no activity yet",
+                Style::default().fg(t.muted),
+            )));
+        }
+        let viewport = chunks[1].height as usize;
+        let start = lines
+            .len()
+            .saturating_sub(viewport + self.scroll.min(lines.len()));
+        frame.render_widget(
+            Paragraph::new(lines.into_iter().skip(start).collect::<Vec<_>>())
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            chunks[1],
+        );
+
+        let composer = vec![
             Line::from(Span::styled(
-                self.composer_chip(),
-                Style::default().add_modifier(Modifier::BOLD),
+                "─".repeat(area.width as usize),
+                Style::default().fg(t.border),
             )),
-            Line::from(format!("draft: {}", self.draft())),
-        ])
-        .block(Block::default().title("composer").borders(Borders::ALL));
-        frame.render_widget(composer, chunks[1]);
+            Line::from(vec![
+                Span::styled(
+                    "↳ ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(self.composer_chip(), Style::default().fg(t.muted)),
+            ]),
+            Line::from(vec![
+                Span::styled("› ", Style::default().fg(t.accent)),
+                Span::styled(self.draft(), Style::default().fg(t.text)),
+                Span::styled("▏", Style::default().fg(t.accent)),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(composer), chunks[2]);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -385,23 +519,52 @@ impl Overlay for AgentFocus {
 }
 
 impl AgentFocus {
-    fn title_line(&self) -> Line<'static> {
-        match &self.child {
-            Some(child) => Line::from(vec![
-                Span::styled(
-                    format!("{} — ", child.agent_id),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(child.task.clone()),
-            ]),
-            None => Line::from("Focus"),
+    /// One line for the header: measured or estimated tokens, turns, tools and
+    /// active time. A missing value is `—`, never a fabricated zero.
+    fn usage_text(&self) -> String {
+        let Some(child) = &self.child else {
+            return "usage —".to_string();
+        };
+        let mut parts = Vec::new();
+        if let Some(usage) = child.usage {
+            parts.push(format!(
+                "{}{} tok",
+                if usage.estimated { "~" } else { "" },
+                crate::tui::app::compact_tokens(usage.tokens)
+            ));
+            parts.push(format!("{} turns", usage.turns));
+            parts.push(format!("{} tools", usage.tool_calls));
+        }
+        if let Some(started) = child.started_ms {
+            let end = child.finished_ms.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                    .unwrap_or(started)
+            });
+            let ms = end.saturating_sub(started).max(0);
+            parts.push(if ms < 1_000 {
+                format!("{ms}ms")
+            } else if ms < 60_000 {
+                format!("{:.1}s", ms as f64 / 1_000.0)
+            } else {
+                format!("{}m {:02}s", ms / 60_000, (ms / 1_000) % 60)
+            });
+        }
+        if parts.is_empty() {
+            "usage —".to_string()
+        } else {
+            parts.join(" · ")
         }
     }
 
     fn composer_chip(&self) -> String {
         match &self.child {
-            Some(child) => format!("composer → {}", child.role),
-            None => "composer → (no child)".to_string(),
+            Some(child) if child.remote => {
+                format!("read-only · {} · enter disabled · esc deck", child.role)
+            }
+            Some(child) => format!("message {} · enter steer · esc deck", child.role),
+            None => "no child selected · esc deck".to_string(),
         }
     }
 
@@ -488,5 +651,57 @@ mod tests {
 
         assert!(app.focus_attention.is_none());
         assert_eq!(app.delegator.as_ref().unwrap().attention(), &[request]);
+    }
+
+    #[test]
+    fn focus_reads_like_a_chat_and_names_the_child_spend() {
+        let mut child = ChildInfo {
+            agent_id: "run-1".to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: None,
+            role: "scout".to_string(),
+            task: "map the session endpoints".to_string(),
+            status: crate::tui::agents::AgentStatus::Done,
+            spawn_seq: 1,
+            depth: 1,
+            model: None,
+            worktree: None,
+            unread: true,
+            remote: true,
+            activity: vec!["returned: mapped 4 endpoints".to_string()],
+            usage: Some(crate::provider::SubagentUsage {
+                tokens: 2_140,
+                usd: 0.0,
+                turns: 2,
+                tool_calls: 2,
+                estimated: true,
+            }),
+            started_ms: Some(1_000),
+            finished_ms: Some(2_800),
+            current: None,
+        };
+        child.status = crate::tui::agents::AgentStatus::Done;
+        let mut focus = AgentFocus::new().with_child(child);
+        focus.transcript = vec!["returned: mapped 4 endpoints".to_string()];
+        let app = App::new("s", false);
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| focus.render(frame, frame.area(), &app))
+            .expect("draw child chat");
+        let text = (0..30)
+            .map(|y| {
+                (0..120)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("◆ scout"), "{text}");
+        assert!(text.contains("assignment"), "{text}");
+        assert!(text.contains("~2.1k tok"), "{text}");
+        assert!(text.contains("read-only"), "{text}");
+        assert!(text.contains("mapped 4 endpoints"), "{text}");
     }
 }

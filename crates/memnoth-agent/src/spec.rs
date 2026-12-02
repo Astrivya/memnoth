@@ -1684,7 +1684,7 @@ impl SpecSet {
         Self::default()
     }
 
-    /// A set holding the six built-ins (W8-15).
+    /// A set holding every compiled-in spec (W8-15 and the specialist roster).
     pub fn with_builtins() -> Self {
         let mut set = Self::new();
         for spec in crate::builtin::builtin_specs() {

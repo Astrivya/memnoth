@@ -4,7 +4,7 @@
 //! `/agents` stays the definition library and does not become the live
 //! roster — the deck is the live roster.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -86,6 +86,9 @@ pub struct AgentDeck {
     steer_open: bool,
     /// Honest feedback after an allow-once or deny decision.
     review_notice: Option<String>,
+    /// Screen row to filtered-roster index from the last draw, so a click opens
+    /// exactly the run under the pointer.
+    row_hits: Vec<(u16, usize)>,
 }
 
 impl AgentDeck {
@@ -112,6 +115,7 @@ impl AgentDeck {
             steer: SteerComposer::default(),
             steer_open: false,
             review_notice: None,
+            row_hits: Vec::new(),
         }
     }
 
@@ -343,8 +347,9 @@ impl AgentDeck {
             .map(|request| request.id.clone());
     }
 
-    /// Inspector lines for the selected child: status, task, lineage, model,
-    /// worktree, cost, recent event names, and any explicitly peeked detail.
+    /// The inspector is the engineering dossier for one run: identity, task,
+    /// current work, spend, lineage, outputs, and recent activity. Sections are
+    /// headings so the eye can jump without reading every line.
     fn inspector_lines(&self, app: &App) -> Vec<String> {
         let Some(child) = self.selected_child() else {
             return vec!["nothing selected".to_string()];
@@ -353,64 +358,188 @@ impl AgentDeck {
             .delegator
             .as_ref()
             .map(|delegator| delegator.read_log(&child.agent_id));
+        let usage = child.usage.or_else(|| {
+            events
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|events| Self::usage_from_events(events))
+        });
+        let duration = self.active_duration(child);
         let mut lines = vec![
-            child.role.clone(),
+            format!("{}  ·  {}", child.role, child.status.label()),
+            format!(
+                "{}  ·  #{}",
+                truncate_row(&child.agent_id, 24),
+                child.spawn_seq
+            ),
+            String::new(),
+            "TASK".to_string(),
             child.task.clone(),
-            format!("state: {} {}", child.status.glyph(), child.status.label()),
-            format!("depth: {}", child.depth),
-            format!("lineage: {}", self.lineage(child)),
+            String::new(),
+            "CURRENT".to_string(),
+            child
+                .current
+                .clone()
+                .unwrap_or_else(|| child.status.label().to_string()),
+            String::new(),
+            "USAGE".to_string(),
         ];
+        match usage {
+            Some(usage) => {
+                lines.push(format!(
+                    "{}{} tokens{}",
+                    if usage.estimated { "~" } else { "" },
+                    crate::tui::app::compact_tokens(usage.tokens),
+                    if usage.estimated {
+                        "  ·  estimated"
+                    } else {
+                        ""
+                    }
+                ));
+                lines.push(Self::token_bar(usage.tokens, self.fleet_peak_tokens()));
+                lines.push(format!(
+                    "{}  ·  {} turns  ·  {} tools{}",
+                    duration.as_deref().unwrap_or("—"),
+                    usage.turns,
+                    usage.tool_calls,
+                    if usage.usd > 0.0 {
+                        format!("  ·  ${:.4}", usage.usd)
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            None => {
+                lines.push("usage —".to_string());
+                lines.push(Self::token_bar(0, self.fleet_peak_tokens()));
+                lines.push(duration.unwrap_or_else(|| "—".to_string()));
+            }
+        }
+        lines.push(String::new());
+        lines.push("LINEAGE".to_string());
+        lines.push(format!("depth {}  ·  {}", child.depth, self.lineage(child)));
+        if let Some(model) = &child.model {
+            lines.push(format!("model {model}"));
+        }
+        if let Some(worktree) = &child.worktree {
+            lines.push(format!("worktree {worktree}"));
+        }
         if let Some(error) = app
             .delegator
             .as_ref()
             .and_then(|delegator| delegator.registry().get(&child.agent_id))
             .and_then(|entry| entry.error.as_deref())
         {
-            lines.push(format!("failure: {error}"));
+            lines.push(String::new());
+            lines.push("FAILURE".to_string());
+            lines.push(error.to_string());
         }
         if child.status == AgentStatus::Orphaned {
             lines.push("process disappeared; revive to retry this run".to_string());
         }
-        if let Some(model) = &child.model {
-            lines.push(format!("model: {model}"));
-        }
-        if let Some(worktree) = &child.worktree {
-            lines.push(format!("worktree: {worktree}"));
-        }
+        lines.push(String::new());
+        lines.push("OUTPUT".to_string());
         if child.remote {
-            // This run belongs to the main agent's tool, not this delegator:
-            // its log cannot be read from here. The mirrored activity is the
-            // honest source for the Deck, not an "unavailable" dead end.
             lines.push("source: main agent · delegate tool".to_string());
-            lines.push(String::new());
-            lines.push("recent activity".to_string());
+        }
+        lines.push(if child.worktree.is_some() {
+            "isolated worktree · merge from the footer".to_string()
+        } else {
+            "read-only run · no workspace writes".to_string()
+        });
+        lines.push(String::new());
+        lines.push("RECENT ACTIVITY".to_string());
+        if child.remote {
             if child.activity.is_empty() {
                 lines.push("waiting for the child's first report".to_string());
             } else {
-                lines.extend(child.activity.iter().rev().take(6).rev().cloned());
+                lines.extend(child.activity.iter().rev().take(7).rev().cloned());
             }
-            return lines;
-        }
-        if let Some(cost) = events
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .and_then(|events| Self::cost_from_events(events))
-        {
-            lines.push(format!("cost: {cost}"));
-        }
-        if let Some(peeked) = &self.peeked {
-            lines.push("---".to_string());
-            lines.extend(peeked.lines().map(str::to_string));
         } else {
-            lines.push(String::new());
-            lines.push("recent activity".to_string());
             lines.extend(match events.as_ref() {
                 None => vec!["no activity yet".to_string()],
                 Some(Err(_)) => vec!["activity unavailable".to_string()],
                 Some(Ok(events)) => Self::activity_lines(events),
             });
         }
+        if let Some(peeked) = &self.peeked {
+            lines.push(String::new());
+            lines.push("INSPECT".to_string());
+            lines.extend(peeked.lines().map(str::to_string));
+        }
         lines
+    }
+
+    /// Tokens across the fleet, for a comparison bar rather than a lone number.
+    fn fleet_peak_tokens(&self) -> u64 {
+        self.children
+            .iter()
+            .filter_map(|child| child.usage.map(|usage| usage.tokens))
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Ten-cell meter. A run with no measured usage gets an empty bar, never a
+    /// fabricated percentage.
+    fn token_bar(tokens: u64, peak: u64) -> String {
+        if peak == 0 {
+            return "░░░░░░░░░░".to_string();
+        }
+        let filled = ((tokens.min(peak) as f64 / peak as f64) * 10.0).round() as usize;
+        format!(
+            "{}{}",
+            "█".repeat(filled),
+            "░".repeat(10usize.saturating_sub(filled))
+        )
+    }
+
+    /// Active time: finished minus started, or now minus started for a live run.
+    fn active_duration(&self, child: &ChildInfo) -> Option<String> {
+        let started = child.started_ms.or_else(|| {
+            self.children
+                .iter()
+                .find(|row| row.agent_id == child.agent_id)
+                .and_then(|row| row.started_ms)
+        })?;
+        let end = child.finished_ms.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(started)
+        });
+        let ms = end.saturating_sub(started).max(0);
+        Some(if ms < 1_000 {
+            format!("{}ms", ms)
+        } else if ms < 60_000 {
+            format!("{:.1}s", ms as f64 / 1_000.0)
+        } else {
+            format!("{}m {:02}s", ms / 60_000, (ms / 1_000) % 60)
+        })
+    }
+
+    fn usage_from_events(
+        events: &[memnoth_agent::ChildEvent],
+    ) -> Option<crate::provider::SubagentUsage> {
+        let done = events.iter().find(|event| event.event == "run.done")?;
+        let value: serde_json::Value = serde_json::from_str(&done.detail).ok()?;
+        let cost = value.get("cost")?;
+        let tokens = cost.get("tokens")?.as_u64()?;
+        // The scripted executor reports zero because it made no provider call;
+        // that is "unmeasured", not a measured zero.
+        if tokens == 0 {
+            return None;
+        }
+        Some(crate::provider::SubagentUsage {
+            tokens,
+            usd: cost.get("usd")?.as_f64()?,
+            turns: value.get("turns")?.as_u64()? as u32,
+            tool_calls: value
+                .get("receipts")
+                .and_then(|receipts| receipts.as_array())
+                .map(|receipts| receipts.len() as u32)
+                .unwrap_or_default(),
+            estimated: false,
+        })
     }
 
     /// Show recent event kinds without their payloads. Payloads can contain
@@ -458,15 +587,6 @@ impl AgentDeck {
         }
         names.reverse();
         names.join(" → ")
-    }
-
-    /// Cost from the child's `run.done` receipt, when it has one.
-    fn cost_from_events(events: &[memnoth_agent::ChildEvent]) -> Option<String> {
-        let done = events.iter().find(|e| e.event == "run.done")?;
-        let value: serde_json::Value = serde_json::from_str(&done.detail).ok()?;
-        let tokens = value.get("cost")?.get("tokens")?.as_u64()?;
-        let usd = value.get("cost")?.get("usd")?.as_f64()?;
-        Some(format!("{tokens} tokens · ${usd:.4}"))
     }
 
     /// Receipt text (the `run.done` payload) for the peek, or a line saying
@@ -1118,9 +1238,18 @@ impl Overlay for AgentDeck {
                     }
                     return OverlayAction::None;
                 }
-                // Enter inspects: open the read-only run detail page. Steering
-                // is a separate, explicit action on `s`, so looking at a run
-                // can never send it a direction by accident.
+                // Enter opens the child as a real conversation, matching the
+                // main agent's interface. `d` keeps the tabbed audit page for
+                // when the job is evidence, not a chat.
+                if let Some(child) = self.selected_child() {
+                    app.focus_agent = Some(child.agent_id.clone());
+                    return OverlayAction::Push(OverlayKind::Focus);
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('d')
+                if self.mode == Mode::Roster && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 self.open_detail();
                 OverlayAction::None
             }
@@ -1254,6 +1383,30 @@ impl Overlay for AgentDeck {
         }
     }
 
+    fn handle_mouse(&mut self, mouse: MouseEvent, app: &mut App) -> OverlayAction {
+        if self.detail_open || self.steer_open || self.searching {
+            return OverlayAction::None;
+        }
+        if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return OverlayAction::None;
+        }
+        let row = self
+            .row_hits
+            .iter()
+            .find(|(top, _)| mouse.row == *top || mouse.row == top.saturating_add(1))
+            .map(|(_, index)| *index);
+        let Some(index) = row else {
+            return OverlayAction::None;
+        };
+        self.selected = index;
+        self.peeked = None;
+        if let Some(child) = self.selected_child() {
+            app.focus_agent = Some(child.agent_id.clone());
+            return OverlayAction::Push(OverlayKind::Focus);
+        }
+        OverlayAction::None
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         self.refresh_attention_filter(app);
         let t = tokens();
@@ -1299,8 +1452,33 @@ impl Overlay for AgentDeck {
             ])
             .split(area);
 
+        let tokens: u64 = self
+            .children
+            .iter()
+            .filter_map(|child| child.usage.map(|usage| usage.tokens))
+            .sum();
+        let estimated = self
+            .children
+            .iter()
+            .filter_map(|child| child.usage)
+            .any(|usage| usage.estimated);
+        let measured = self
+            .children
+            .iter()
+            .filter(|child| child.usage.is_some_and(|usage| !usage.estimated))
+            .count();
+        let usage = if tokens > 0 {
+            format!(
+                "  ·  {}{} tok",
+                if estimated { "~" } else { "" },
+                crate::tui::app::compact_tokens(tokens)
+            )
+        } else {
+            "  ·  usage —".to_string()
+        };
         let summary = format!(
-            "{} runs  ·  {active} active  ·  {waiting} waiting  ·  {completed} completed",
+            "{} runs  ·  {active} active  ·  {waiting} waiting  ·  {completed} completed{usage}  ·  {measured}/{} measured",
+            self.children.len(),
             self.children.len()
         );
         let heading = if self.searching {
@@ -1375,11 +1553,10 @@ impl Overlay for AgentDeck {
             .as_ref()
             .map(|delegator| delegator.attention().len())
             .unwrap_or(0);
-        let row_height = if self.mode == Mode::Roster && list_area.width < 72 {
-            2
-        } else {
-            1
-        };
+        // Two lines per run: identity and spend on the first, the assigned task
+        // or current activity on the second. One dense line hid the thing the
+        // roster exists to answer: what each agent is costing and doing.
+        let row_height = if self.mode == Mode::Roster { 2 } else { 1 };
         let viewport = list_area.height.saturating_sub(1) as usize / row_height;
         let roster_window = Self::row_window(roster_total, self.selected, viewport);
         let inbox_window = Self::row_window(visible_attention.len(), self.inbox_selected, viewport);
@@ -1436,7 +1613,7 @@ impl Overlay for AgentDeck {
                         String::new()
                     };
                     let marker = Span::styled(
-                        if selected { "› " } else { "  " },
+                        if selected { "▌ " } else { "  " },
                         Style::default().fg(t.accent),
                     );
                     let glyph = Span::styled(
@@ -1446,47 +1623,48 @@ impl Overlay for AgentDeck {
                     let role = Span::styled(
                         format!("{indent}{}", child.role),
                         Style::default()
-                            .fg(if selected { t.text } else { t.muted })
-                            .add_modifier(if selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
+                            .fg(if selected { t.accent } else { t.text })
+                            .add_modifier(Modifier::BOLD),
                     );
-                    if list_area.width < 72 {
-                        ListItem::new(vec![
-                            Line::from(vec![marker, glyph, role]),
-                            Line::from(vec![
-                                Span::raw("    "),
-                                Span::styled(
-                                    truncate_row(
-                                        &child.task,
-                                        list_area.width.saturating_sub(5) as usize,
-                                    ),
-                                    Style::default().fg(t.muted),
-                                ),
-                            ]),
-                        ])
+                    let usage = child
+                        .usage
+                        .map(|usage| {
+                            format!(
+                                "{}{} tok",
+                                if usage.estimated { "~" } else { "" },
+                                crate::tui::app::compact_tokens(usage.tokens)
+                            )
+                        })
+                        .unwrap_or_else(|| "usage —".to_string());
+                    let duration = self.active_duration(child).unwrap_or_default();
+                    let metrics = if duration.is_empty() {
+                        usage
                     } else {
-                        ListItem::new(Line::from(vec![
-                            marker,
-                            glyph,
-                            role,
-                            Span::styled(
-                                format!(
-                                    "   {}",
-                                    truncate_row(
-                                        &child.task,
-                                        list_area
-                                            .width
-                                            .saturating_sub(child.role.chars().count() as u16 + 7)
-                                            as usize,
-                                    )
-                                ),
-                                Style::default().fg(t.muted),
-                            ),
-                        ]))
-                    }
+                        format!("{usage} · {duration}")
+                    };
+                    // Right-align metrics without a table widget: the roster is
+                    // a list of cards, not a spreadsheet, and a wide terminal
+                    // should not leave the number stranded beside the name.
+                    let left_width = 2 + 2 + indent.chars().count() + child.role.chars().count();
+                    let gap = (list_area.width as usize)
+                        .saturating_sub(left_width + metrics.chars().count() + 2)
+                        .max(1);
+                    let line_one = Line::from(vec![
+                        marker,
+                        glyph,
+                        role,
+                        Span::raw(" ".repeat(gap)),
+                        Span::styled(metrics, Style::default().fg(t.muted)),
+                    ]);
+                    let activity = child.current.as_deref().unwrap_or(&child.task);
+                    let line_two = Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            truncate_row(activity, list_area.width.saturating_sub(5) as usize),
+                            Style::default().fg(t.muted),
+                        ),
+                    ]);
+                    ListItem::new(vec![line_one, line_two])
                 })
                 .collect()
         };
@@ -1557,6 +1735,17 @@ impl Overlay for AgentDeck {
             _ => None,
         };
         list_state.select(selected_in_window);
+        self.row_hits = if self.mode == Mode::Roster {
+            self.visible_window(roster_window.clone())
+                .enumerate()
+                .filter_map(|(visible, (index, _))| {
+                    let top = content_area.y.saturating_add((visible * row_height) as u16);
+                    (top < content_area.bottom()).then_some((top, index))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         frame.render_stateful_widget(list, content_area, &mut list_state);
 
         if show_rail || compact_detail_area.is_some() {
@@ -1583,12 +1772,24 @@ impl Overlay for AgentDeck {
                 height: 1.min(detail_area.height),
             };
             frame.render_widget(
-                Paragraph::new(if self.mode == Mode::Inbox {
-                    "REQUEST"
-                } else {
-                    "SELECTED RUN"
-                })
-                .style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD)),
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        if self.mode == Mode::Inbox {
+                            "REQUEST"
+                        } else {
+                            "INSPECTOR"
+                        },
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if self.mode == Mode::Inbox {
+                            "  ·  needs your decision"
+                        } else {
+                            "  ·  run dossier"
+                        },
+                        Style::default().fg(t.muted),
+                    ),
+                ])),
                 detail_title,
             );
             let detail = if self.mode == Mode::Inbox {
@@ -1596,6 +1797,42 @@ impl Overlay for AgentDeck {
             } else {
                 self.inspector_lines(app)
             };
+            let headings = [
+                "TASK",
+                "CURRENT",
+                "USAGE",
+                "LINEAGE",
+                "FAILURE",
+                "OUTPUT",
+                "RECENT ACTIVITY",
+                "INSPECT",
+            ];
+            let styled: Vec<Line<'static>> = detail
+                .into_iter()
+                .map(|line| {
+                    if headings.contains(&line.as_str()) {
+                        Line::from(vec![
+                            Span::styled("▍", Style::default().fg(t.accent)),
+                            Span::styled(
+                                line,
+                                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                    } else if line.starts_with('█') || line.starts_with('░') {
+                        Line::from(Span::styled(
+                            line,
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        ))
+                    } else if line.starts_with('~') {
+                        Line::from(Span::styled(
+                            line,
+                            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                        ))
+                    } else {
+                        Line::from(Span::styled(line, Style::default().fg(t.muted)))
+                    }
+                })
+                .collect();
             let detail_content = Rect {
                 x: content_x,
                 y: detail_area.y.saturating_add(1),
@@ -1603,7 +1840,7 @@ impl Overlay for AgentDeck {
                 height: detail_area.height.saturating_sub(1),
             };
             frame.render_widget(
-                Paragraph::new(detail.join("\n"))
+                Paragraph::new(styled)
                     .style(Style::default().fg(t.muted))
                     .wrap(ratatui::widgets::Wrap { trim: true }),
                 detail_content,
@@ -1623,11 +1860,11 @@ impl Overlay for AgentDeck {
                 if self.searching {
                     "type to filter  ·  Enter finish  ·  Esc clear  ·  Ctrl+U clear"
                 } else if !self.query.is_empty() {
-                    "↑↓ move  ·  Enter detail  ·  / search  ·  Esc clear"
+                    "↑↓ move  ·  Enter open  ·  d detail  ·  / search  ·  Esc clear"
                 } else if area.width < 72 {
-                    "↑↓ move  ·  Enter detail  ·  s steer  ·  Esc close"
+                    "↑↓ move  ·  Enter open  ·  d detail  ·  Esc close"
                 } else {
-                    "↑↓ move  ·  Enter detail  ·  s steer  ·  F5 refresh  ·  r revive  ·  x stop  ·  Tab inbox  ·  Esc close"
+                    "↑↓ move  ·  Enter open  ·  d detail  ·  s steer  ·  F5 refresh  ·  r revive  ·  x stop  ·  Tab inbox  ·  Esc close"
                 }
             })
             .style(Style::default().fg(t.muted)),
@@ -1642,7 +1879,8 @@ impl Overlay for AgentDeck {
             ("PgUp/PgDn", "move by page"),
             ("F5", "refresh roster"),
             ("/", "search runs or requests"),
-            ("Enter", "open run detail / open the reviewed run"),
+            ("Enter", "open the child run as a conversation"),
+            ("d", "open the read-only run detail page"),
             ("Tab", "runs ⇄ needs you; page detail tabs"),
             ("Space", "peek recent events"),
             ("m", "show worktree merge instructions"),
@@ -1739,14 +1977,15 @@ mod tests {
         deck.refresh(&app);
 
         let details = deck.inspector_lines(&app).join("\n");
-        assert!(details.contains("state: ? waiting"), "{details}");
-        assert!(details.contains("depth: 0"), "{details}");
-        assert!(details.contains("recent activity"), "{details}");
+        assert!(details.contains("waiting"), "{details}");
+        assert!(details.contains("depth 0"), "{details}");
+        assert!(details.contains("RECENT ACTIVITY"), "{details}");
+        assert!(details.contains("USAGE"), "{details}");
 
         deck.peeked = Some("{\"summary\": \"receipt visible\"}".to_string());
         let peek = deck.inspector_lines(&app).join("\n");
         assert!(peek.contains("receipt visible"), "{peek}");
-        assert!(!peek.contains("recent activity"), "{peek}");
+        assert!(peek.contains("INSPECT"), "{peek}");
     }
 
     #[test]
@@ -1855,7 +2094,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_opens_the_selected_run_detail_without_changing_the_parent_draft() {
+    fn enter_opens_the_selected_run_as_a_conversation_without_touching_the_draft() {
         let temp = tempfile::tempdir().expect("temporary agent directory");
         let mut delegator = memnoth_agent::Delegator::new(temp.path().join("agents"));
         let _first = delegator.root(None, "first", "first task").unwrap();
@@ -1873,18 +2112,20 @@ mod tests {
 
         let action = deck.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
 
-        assert_eq!(action, OverlayAction::None);
+        assert_eq!(action, OverlayAction::Push(OverlayKind::Focus));
+        assert_eq!(app.focus_agent.as_deref(), Some(second.agent_id.as_str()));
+        assert_eq!(app.input, "preserve this parent draft");
+
+        // `d` remains the read-only audit page for the same run.
+        deck.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut app,
+        );
         assert!(deck.detail_open);
         assert_eq!(
             deck.detail_run_id.as_deref(),
             Some(second.agent_id.as_str())
         );
-        assert_eq!(deck.detail_page, DetailPage::Overview);
-        assert_eq!(app.input, "preserve this parent draft");
-        assert!(app.focus_agent.is_none(), "inspecting never steals focus");
-
-        // Esc returns to the roster, and `s` opens the real composer for the
-        // same run — looking and steering are separate, explicit actions.
         deck.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
         assert!(!deck.detail_open);
         deck.handle_key(
@@ -1953,7 +2194,7 @@ mod tests {
             text.contains("inspect the narrow terminal layout"),
             "{text}"
         );
-        assert!(text.contains("recent activity"), "{text}");
+        assert!(text.contains("TASK"), "{text}");
     }
 
     #[test]
@@ -1984,8 +2225,8 @@ mod tests {
             .join("\n");
 
         assert!(text.contains("Agent Deck"), "{text}");
-        assert!(text.contains("SELECTED RUN"), "{text}");
-        assert!(text.contains("recent activity"), "{text}");
+        assert!(text.contains("INSPECTOR"), "{text}");
+        assert!(text.contains("RECENT ACTIVITY"), "{text}");
         assert!(!text.contains('┌') && !text.contains('┐'), "{text}");
         assert!(text.contains("1 runs  ·  0 active  ·  1 waiting"), "{text}");
     }
@@ -2030,6 +2271,10 @@ mod tests {
                 unread: false,
                 remote: false,
                 activity: Vec::new(),
+                usage: None,
+                started_ms: None,
+                finished_ms: None,
+                current: None,
             })
             .collect();
         deck.rebuild_order();
@@ -2469,7 +2714,10 @@ mod tests {
         app.delegator = Some(delegator);
         let mut deck = AgentDeck::new();
         deck.refresh(&app);
-        deck.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        deck.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &mut app,
+        );
 
         let overview = deck.detail_lines(&app).join("\n");
         assert!(overview.contains("map the endpoints"), "{overview}");
@@ -2639,6 +2887,10 @@ mod tests {
             unread: true,
             remote: false,
             activity: Vec::new(),
+            usage: None,
+            started_ms: None,
+            finished_ms: None,
+            current: None,
         }];
         deck.rebuild_order();
         deck.rebuild_filter();
@@ -2679,6 +2931,56 @@ mod tests {
     }
 
     #[test]
+    fn roster_and_inspector_show_usage_and_current_activity() {
+        use crate::provider::SubagentUsage;
+        let mut row = ChildInfo {
+            agent_id: "run-usage".to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: None,
+            role: "scout".to_string(),
+            task: "map the session endpoints".to_string(),
+            status: AgentStatus::Done,
+            spawn_seq: 1,
+            depth: 1,
+            model: Some("test-model".to_string()),
+            worktree: None,
+            unread: true,
+            remote: true,
+            activity: vec!["returned: mapped 4 endpoints".to_string()],
+            usage: Some(SubagentUsage {
+                tokens: 2_140,
+                usd: 0.0,
+                turns: 2,
+                tool_calls: 2,
+                estimated: true,
+            }),
+            started_ms: Some(1_000),
+            finished_ms: Some(2_800),
+            current: None,
+        };
+        row.status = AgentStatus::Running;
+        row.current = Some("reading src/tui/app.rs".to_string());
+        let mut deck = AgentDeck::new();
+        deck.children = vec![row];
+        deck.rebuild_order();
+        deck.rebuild_filter();
+
+        let app = App::new("s", false);
+        let backend = ratatui::backend::TestBackend::new(120, 32);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| deck.render(frame, frame.area(), &app))
+            .expect("draw usage deck");
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("~2.1k tok"), "{text}");
+        assert!(text.contains("reading src/tui/app.rs"), "{text}");
+        assert!(text.contains("USAGE"), "{text}");
+        assert!(text.contains("test-model"), "{text}");
+        assert!(!text.contains("▒"), "the meter uses the documented blocks");
+    }
+
+    #[test]
     fn roster_status_glyphs_and_focus_marker_use_semantic_tokens() {
         let t = tokens();
         let child = |id: &str, status: AgentStatus| ChildInfo {
@@ -2696,6 +2998,10 @@ mod tests {
             unread: false,
             remote: false,
             activity: Vec::new(),
+            usage: None,
+            started_ms: None,
+            finished_ms: None,
+            current: None,
         };
         let mut deck = AgentDeck::new();
         deck.children = vec![
@@ -2718,13 +3024,13 @@ mod tests {
 
         // Colour is decoration: the glyphs still name the phase, and only the
         // focused row's marker reaches for the accent role.
-        assert_eq!(first_cell_fg(buffer, "›"), Some(t.accent));
+        assert_eq!(first_cell_fg(buffer, "▌"), Some(t.accent));
         assert_eq!(first_cell_fg(buffer, "✓"), Some(t.success));
         assert_eq!(first_cell_fg(buffer, "✗"), Some(t.error));
         assert_eq!(first_cell_fg(buffer, "?"), Some(t.warning));
         assert_eq!(first_cell_fg(buffer, "│"), Some(t.border));
         let text = buffer_text(buffer);
-        assert!(text.contains("state: ▌ running"), "{text}");
-        assert!(text.contains("SELECTED RUN"), "{text}");
+        assert!(text.contains("running"), "{text}");
+        assert!(text.contains("INSPECTOR"), "{text}");
     }
 }

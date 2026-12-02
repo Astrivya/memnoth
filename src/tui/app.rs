@@ -1228,6 +1228,17 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
     crate::output::ellipsize(&parts.join(" · "), width)
 }
 
+/// Compact token count for a single row: `840`, `2.1k`, `1.3m`.
+pub(crate) fn compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}m", tokens as f64 / 1_000_000.0)
+    }
+}
+
 fn plural(count: usize, singular: &str) -> String {
     if count == 1 {
         singular.to_string()
@@ -1693,6 +1704,10 @@ impl App {
                         unread: true,
                         remote: true,
                         activity: vec![format!("delegated: {}", event.task)],
+                        usage: event.usage,
+                        started_ms: Some(event.at_ms),
+                        finished_ms: None,
+                        current: Some("delegated".to_string()),
                     });
                 }
                 // The tool row already names the child and the task
@@ -1703,6 +1718,7 @@ impl App {
                 if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
                     child.status = AgentStatus::Running;
                     if !detail.is_empty() {
+                        child.current = Some(detail.clone());
                         child.activity.push(detail);
                     }
                 }
@@ -1715,11 +1731,28 @@ impl App {
                 };
                 if let Some(child) = known.and_then(|index| self.subagents.get_mut(index)) {
                     child.status = status;
+                    child.usage = event.usage;
+                    child.finished_ms = Some(event.at_ms);
+                    child.current = None;
                     child.activity.push(format!("{label}: {detail}"));
                 }
+                let spent = event
+                    .usage
+                    .map(|usage| {
+                        format!(
+                            " · {}{} tok",
+                            if usage.estimated { "~" } else { "" },
+                            compact_tokens(usage.tokens)
+                        )
+                    })
+                    .unwrap_or_default();
                 self.push(
                     EntryRole::Agent,
-                    format!("{} {label} · {}", event.name, clip_plain(&detail, 110)),
+                    format!(
+                        "{} {label} · {}{spent}",
+                        event.name,
+                        clip_plain(&detail, 110)
+                    ),
                 );
                 if let Some(row) = self.entries.len().checked_sub(1) {
                     self.entries[row].tool_call_id = Some(event.run_id.clone());
@@ -6859,6 +6892,8 @@ mod tests {
                 task: "map the session endpoints".into(),
                 kind: SubagentKind::Started,
                 detail: "delegated".into(),
+                usage: None,
+                at_ms: 1,
             },
             "session-1",
         );
@@ -6880,6 +6915,14 @@ mod tests {
                 task: "map the session endpoints".into(),
                 kind: SubagentKind::Returned,
                 detail: "read 2 files · 1 proposal".into(),
+                usage: Some(crate::provider::SubagentUsage {
+                    tokens: 2_100,
+                    usd: 0.0,
+                    turns: 2,
+                    tool_calls: 2,
+                    estimated: true,
+                }),
+                at_ms: 50,
             },
             "session-1",
         );
@@ -6894,6 +6937,11 @@ mod tests {
         assert_eq!(report.role, EntryRole::Agent);
         assert!(report.text.contains("scout returned"), "{}", report.text);
         assert!(report.text.contains("1 proposal"));
+        assert!(report.text.contains("~2.1k tok"), "{}", report.text);
+        assert_eq!(
+            app.subagents[0].usage.map(|usage| usage.tokens),
+            Some(2_100)
+        );
 
         let roster = crate::tui::agents::roster(&app);
         assert_eq!(roster.len(), 1, "the child is visible in the Deck");

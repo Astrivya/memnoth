@@ -269,6 +269,10 @@ mod tests {
             unread: true,
             remote: false,
             activity: Vec::new(),
+            usage: None,
+            started_ms: None,
+            finished_ms: None,
+            current: None,
         }
     }
 
