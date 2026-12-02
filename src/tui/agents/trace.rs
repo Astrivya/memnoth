@@ -4,13 +4,14 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use crate::tui::agents::{AgentStatus, ChildInfo};
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::{Tokens, tokens};
 
 /// Timeline filter: all events, tool calls, or system events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,24 +153,19 @@ impl AgentTrace {
         }
     }
 
-    fn rows(&self) -> Vec<ListItem<'static>> {
+    fn rows(&self, t: Tokens, selected_row: Style) -> Vec<ListItem<'static>> {
         let active = self.active_path();
         self.ordered()
             .iter()
             .enumerate()
             .map(|(i, child)| {
                 let glyph = child.status.glyph();
-                let style = if i == self.selected {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
+                let selected = i == self.selected;
                 let status_color = match child.status {
-                    AgentStatus::Running => Color::Cyan,
-                    AgentStatus::Done => Color::Green,
-                    AgentStatus::Failed => Color::Red,
-                    AgentStatus::Waiting => Color::Yellow,
-                    _ => Color::DarkGray,
+                    AgentStatus::Starting | AgentStatus::Running => t.accent,
+                    AgentStatus::Waiting | AgentStatus::Parked => t.warning,
+                    AgentStatus::Done => t.success,
+                    AgentStatus::Failed | AgentStatus::Killed | AgentStatus::Orphaned => t.error,
                 };
                 let bullet = if active.contains(&child.agent_id) {
                     "● "
@@ -177,11 +173,31 @@ impl AgentTrace {
                     "○ "
                 };
                 let indent = "  ".repeat(child.depth);
+                let ink = if selected { t.selected_fg } else { t.text };
+                let glyph_ink = if selected {
+                    t.selected_fg
+                } else {
+                    status_color
+                };
+                let bullet_ink = if selected { t.selected_fg } else { t.muted };
                 ListItem::new(Line::from(vec![
-                    Span::raw(format!("{}{}", indent, bullet)),
-                    Span::styled(format!(" {} ", glyph), Style::default().fg(status_color)),
-                    Span::styled(format!("{} — {}", child.role, child.task), style),
+                    Span::styled(
+                        format!("{}{}", indent, bullet),
+                        Style::default().fg(bullet_ink),
+                    ),
+                    Span::styled(
+                        format!(" {} ", glyph),
+                        Style::default().fg(glyph_ink).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{} — {}", child.role, child.task), {
+                        Style::default().fg(ink)
+                    }),
                 ]))
+                .style(if selected {
+                    selected_row
+                } else {
+                    Style::default()
+                })
             })
             .collect()
     }
@@ -252,14 +268,27 @@ impl Overlay for AgentTrace {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
+        let t = tokens();
+        let block_style = Style::default().bg(t.surface).fg(t.text);
+        let selected_row = if t.colored() {
+            Style::default().fg(t.selected_fg).bg(t.selected_bg)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        };
         frame.render_widget(Clear, area);
 
         if self.children.is_empty() {
-            let block = Block::default().title("Agent Trace").borders(Borders::ALL);
+            let block = Block::default()
+                .title("Agent Trace")
+                .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border))
+                .style(Style::default().bg(t.surface));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(
-                Paragraph::new("no child runs — /delegate <agent> <task> spawns one"),
+                Paragraph::new("no child runs — /delegate <agent> <task> spawns one")
+                    .style(Style::default().fg(t.muted)),
                 inner,
             );
             return;
@@ -267,7 +296,10 @@ impl Overlay for AgentTrace {
 
         let block = Block::default()
             .title(format!("Agent Trace — filter: {}", self.filter.label()))
-            .borders(Borders::ALL);
+            .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -277,12 +309,24 @@ impl Overlay for AgentTrace {
             .split(inner)
             .to_vec();
 
-        let list =
-            List::new(self.rows()).block(Block::default().title("tree").borders(Borders::ALL));
+        let list = List::new(self.rows(t, selected_row)).block(
+            Block::default()
+                .title("tree")
+                .title_style(Style::default().fg(t.muted))
+                .borders(Borders::ALL)
+                .style(block_style),
+        );
         frame.render_stateful_widget(list, chunks[0], &mut self.list_state);
 
         let timeline = Paragraph::new(self.timeline.join("\n"))
-            .block(Block::default().title("timeline").borders(Borders::ALL));
+            .style(Style::default().fg(t.text))
+            .block(
+                Block::default()
+                    .title("timeline")
+                    .title_style(Style::default().fg(t.muted))
+                    .borders(Borders::ALL)
+                    .style(block_style),
+            );
         frame.render_widget(timeline, chunks[1]);
     }
 

@@ -7,9 +7,11 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+
+use crate::tui::theme::{Tokens, tokens};
 
 /// One row of rail state.
 #[derive(Debug, Clone)]
@@ -43,11 +45,11 @@ impl RailState {
             RailState::Warning => "!",
         }
     }
-    fn color(self) -> Color {
+    fn color(self, t: Tokens) -> ratatui::style::Color {
         match self {
-            RailState::Ok => Color::Green,
-            RailState::Waiting => Color::Yellow,
-            RailState::Warning => Color::Red,
+            RailState::Ok => t.success,
+            RailState::Waiting => t.warning,
+            RailState::Warning => t.error,
         }
     }
 }
@@ -102,10 +104,13 @@ impl Rail {
             height: area.height,
         };
 
+        let t = tokens();
         let block = Block::default()
             .title(" rail ")
             .borders(Borders::LEFT)
-            .border_style(Style::default().fg(Color::DarkGray));
+            .title_style(Style::default().fg(t.muted))
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface));
         frame.render_widget(block, rail_area);
         let mut lines: Vec<Line> = Vec::new();
 
@@ -115,11 +120,10 @@ impl Rail {
             }
             let state_span = Span::styled(
                 format!(" {} ", row.state.glyph()),
-                Style::default().fg(row.state.color()),
+                Style::default().fg(row.state.color(t)),
             );
-            let label_span =
-                Span::styled(format!("{}: ", row.label), Style::default().fg(Color::Gray));
-            let value_span = Span::raw(row.value.clone());
+            let label_span = Span::styled(format!("{}: ", row.label), Style::default().fg(t.muted));
+            let value_span = Span::styled(row.value.clone(), Style::default().fg(t.text));
             lines.push(Line::from(vec![state_span, label_span, value_span]));
         }
 

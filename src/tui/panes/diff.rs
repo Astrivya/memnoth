@@ -3,11 +3,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::tui::app::App;
+use crate::tui::theme::tokens;
 
 /// A diff hunk for inline display
 #[derive(Debug, Clone)]
@@ -258,9 +259,16 @@ impl DiffPane {
         }
 
         if self.hunks.is_empty() {
+            let t = tokens();
             let empty = Paragraph::new("No diff loaded")
-                .style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title(" Diff "))
+                .style(Style::default().fg(t.muted))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.border))
+                        .title_style(Style::default().fg(t.text))
+                        .title(" Diff "),
+                )
                 .alignment(ratatui::layout::Alignment::Center);
             frame.render_widget(empty, area);
             return;
@@ -291,31 +299,30 @@ impl DiffPane {
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
         if let Some(hunk) = self.hunks.get(self.current_hunk) {
+            let t = tokens();
             let status = match hunk.accepted {
                 Some(true) => "✓ ACCEPTED",
                 Some(false) => "✗ REJECTED",
                 None => "⏳ PENDING",
             };
             let status_color = match hunk.accepted {
-                Some(true) => Color::Green,
-                Some(false) => Color::Red,
-                None => Color::Yellow,
+                Some(true) => t.success,
+                Some(false) => t.error,
+                None => t.warning,
             };
 
             let header = Paragraph::new(vec![
                 Line::from(vec![
-                    Span::styled("Diff: ", Style::default().fg(Color::Cyan)),
+                    Span::styled("Diff: ", Style::default().fg(t.accent)),
                     Span::styled(
                         &hunk.file_path,
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
                     Span::styled(
                         format!("Hunk {}/{}  ", self.current_hunk + 1, self.hunks.len()),
-                        Style::default().fg(Color::Gray),
+                        Style::default().fg(t.muted),
                     ),
                     Span::styled(
                         status,
@@ -325,30 +332,33 @@ impl DiffPane {
                     ),
                     Span::styled(
                         format!("  (-{} +{})", hunk.old_lines, hunk.new_lines),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(t.muted),
                     ),
                 ]),
             ])
             .block(
                 Block::default()
                     .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border))
+                    .title_style(Style::default().fg(t.text))
                     .title(" Inline Diff "),
             )
-            .style(Style::default().fg(Color::White));
+            .style(Style::default().bg(t.surface).fg(t.text));
             frame.render_widget(header, area);
         }
     }
 
     fn render_hunk_list(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(hunk) = self.hunks.get(self.current_hunk) {
+            let t = tokens();
             let mut items = Vec::new();
 
             // Show context lines before
             for line in &hunk.lines {
                 let (prefix, color) = match line {
-                    DiffLine::Context(_) => ("  ", Color::DarkGray),
-                    DiffLine::Added(_) => ("+ ", Color::Green),
-                    DiffLine::Removed(_) => ("- ", Color::Red),
+                    DiffLine::Context(_) => ("  ", t.muted),
+                    DiffLine::Added(_) => ("+ ", t.success),
+                    DiffLine::Removed(_) => ("- ", t.error),
                 };
 
                 let line_text = match line {
@@ -373,30 +383,40 @@ impl DiffPane {
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.border))
+                        .title_style(Style::default().fg(t.text))
                         .title(" Hunk Content "),
                 )
-                .style(Style::default().fg(Color::White));
+                .style(Style::default().bg(t.surface).fg(t.text));
             frame.render_widget(list, area);
         }
     }
 
     fn render_detail(&self, frame: &mut Frame, area: Rect) {
+        let t = tokens();
         let detail = Paragraph::new(self.detail_content.as_str())
             .block(
                 Block::default()
                     .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border))
+                    .title_style(Style::default().fg(t.text))
                     .title(" Hunk Detail "),
             )
             .wrap(Wrap { trim: false })
-            .style(Style::default().fg(Color::White));
+            .style(Style::default().bg(t.surface).fg(t.text));
         frame.render_widget(detail, area);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let t = tokens();
         let footer_text = "↑↓: hunk · PgUp/PgDn: jump · a: accept · r: reject · A/R: all · n/N: next/prev pending · L: line nums · S: side-by-side · W: whitespace · Enter: detail · Esc: close";
         let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(Color::DarkGray))
-            .block(Block::default().borders(Borders::ALL));
+            .style(Style::default().fg(t.muted))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border)),
+            );
         frame.render_widget(footer, area);
     }
 }

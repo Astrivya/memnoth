@@ -7,12 +7,13 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::{Tokens, tokens};
 
 /// `/plan`: read-only plan mode, showing the plan artifact for the session.
 #[derive(Debug)]
@@ -39,25 +40,38 @@ impl PlanOverlay {
         self
     }
 
-    fn plan_lines(&self) -> Vec<ListItem<'_>> {
+    fn plan_lines(&self, t: Tokens) -> Vec<ListItem<'_>> {
         let mut items: Vec<ListItem> = vec![ListItem::new(Line::from(vec![
-            Span::styled("plan", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" — "),
+            Span::styled(
+                "plan",
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" — ", Style::default().fg(t.muted)),
             if self.task.is_empty() {
-                Span::raw("no task specified; plan mode is active")
+                Span::styled(
+                    "no task specified; plan mode is active",
+                    Style::default().fg(t.muted),
+                )
             } else {
                 Span::styled(
                     format!("task: {}", self.task),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                 )
             },
         ]))];
-        items.push(ListItem::new(Line::from(Span::raw("  mode: read-only"))));
-        items.push(ListItem::new(Line::from(Span::raw(
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  mode: read-only",
+            Style::default().fg(t.muted),
+        ))));
+        items.push(ListItem::new(Line::from(Span::styled(
             "  artifact: session plan",
+            Style::default().fg(t.muted),
         ))));
         for line in &self.lines {
-            items.push(ListItem::new(Line::from(Span::raw(line))));
+            items.push(ListItem::new(Line::from(Span::styled(
+                line.clone(),
+                Style::default().fg(t.text),
+            ))));
         }
         items
     }
@@ -100,12 +114,16 @@ impl Overlay for PlanOverlay {
             return;
         }
 
+        let t = tokens();
         frame.render_widget(Clear, area);
 
         let block = Block::default()
             .title(" Plan ")
             .borders(Borders::ALL)
-            .title_alignment(Alignment::Center);
+            .title_alignment(Alignment::Center)
+            .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD))
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface));
         frame.render_widget(block.clone(), area);
 
         let inner = area.inner(ratatui::layout::Margin {
@@ -116,12 +134,12 @@ impl Overlay for PlanOverlay {
             return;
         }
 
-        let items = self.plan_lines();
+        let items = self.plan_lines(t);
         let list = List::new(items);
         frame.render_stateful_widget(list, inner, &mut std::default::Default::default());
 
         let footer = Paragraph::new("Esc: close  ·  read-only: nothing is written")
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(t.muted))
             .alignment(Alignment::Right)
             .block(Block::default().borders(Borders::NONE));
         let footer_area = ratatui::layout::Rect {

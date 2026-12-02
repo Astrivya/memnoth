@@ -310,6 +310,22 @@ impl Palette {
 }
 
 /// Audited semantic colours for one palette. Ratios are in the research doc.
+///
+/// The TUI spends these roles as follows; a renderer that reaches for a raw
+/// `Color::` is a palette switch that will look wrong on some other theme.
+///
+/// | Token | Where it is allowed |
+/// |---|---|
+/// | `canvas` | terminal/page background; never used as a text colour |
+/// | `surface` | overlays, cards, rails and the prompt box |
+/// | `text` | answers, file names, values, primary labels |
+/// | `muted` | metadata, timestamps, captions, reasoning, placeholders |
+/// | `border` | panel edges, rules, dividers, unfilled meters |
+/// | `accent` | focus, user prompt, live tool, links, titles, active tab |
+/// | `success` | completed work, checks, diff additions |
+/// | `warning` | pending work, attention, plan mode, diff pending |
+/// | `error` | failed work, destructive state, diff removals |
+/// | `selected_bg` / `selected_fg` | selection fill and its readable ink only |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tokens {
     pub canvas: Color,
@@ -757,6 +773,28 @@ mod token_tests {
             if p != Palette::HighContrast {
                 assert_ne!(t.text, t.border, "{p:?}: border must be a lighter step");
             }
+        }
+    }
+
+    #[test]
+    fn production_panes_never_pick_raw_colours() {
+        // The transcript, Deck, Focus, markdown and card renderers already have
+        // this guard. These are the surfaces that shipped with ANSI constants
+        // and silently ignored every palette; keep them on the same role map.
+        let sources = [
+            ("rail.rs", include_str!("rail.rs")),
+            ("agents/goal.rs", include_str!("agents/goal.rs")),
+            ("agents/plan.rs", include_str!("agents/plan.rs")),
+            ("agents/trace.rs", include_str!("agents/trace.rs")),
+            ("panes/tasks.rs", include_str!("panes/tasks.rs")),
+            ("panes/diff.rs", include_str!("panes/diff.rs")),
+        ];
+        for (name, source) in sources {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            assert!(
+                !production.contains("Color::"),
+                "{name} must use semantic tokens, not raw Color::"
+            );
         }
     }
 

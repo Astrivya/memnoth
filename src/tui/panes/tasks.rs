@@ -3,11 +3,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::tui::app::App;
+use crate::tui::theme::tokens;
 
 /// Background task status
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +304,7 @@ impl TasksPane {
     }
 
     fn render_tabs(&self, frame: &mut Frame, area: Rect) {
+        let t = tokens();
         let titles = ["All", "Running", "Completed", "Failed"];
         let counts = [
             self.tasks.len(),
@@ -323,31 +325,48 @@ impl TasksPane {
         let tabs = titles
             .iter()
             .enumerate()
-            .map(|(i, t)| {
+            .map(|(i, title)| {
                 let style = if i == self.active_tab {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::DarkGray)
+                    Style::default().fg(t.muted)
                 };
-                Span::styled(format!(" {} ({}) ", t, counts[i]), style)
+                Span::styled(format!(" {} ({}) ", title, counts[i]), style)
             })
             .collect::<Vec<_>>();
 
         let tabs_widget = Paragraph::new(Line::from(tabs))
-            .block(Block::default().borders(Borders::BOTTOM))
-            .style(Style::default().fg(Color::White));
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(t.border)),
+            )
+            .style(Style::default().fg(t.text));
         frame.render_widget(tabs_widget, area);
     }
 
     fn render_task_list(&mut self, frame: &mut Frame, area: Rect) {
+        let t = tokens();
         let filtered = self.filtered_tasks();
+        let selected_style = if t.colored() {
+            Style::default()
+                .bg(t.selected_bg)
+                .fg(t.selected_fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        };
 
         if filtered.is_empty() {
             let empty = Paragraph::new("No tasks")
-                .style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title(" Tasks "))
+                .style(Style::default().fg(t.muted))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.border))
+                        .title_style(Style::default().fg(t.text))
+                        .title(" Tasks "),
+                )
                 .alignment(ratatui::layout::Alignment::Center);
             frame.render_widget(empty, area);
             return;
@@ -359,20 +378,34 @@ impl TasksPane {
             .map(|(i, task)| {
                 let selected = i == self.selected;
                 let style = if selected {
-                    Style::default()
-                        .bg(Color::Blue)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
+                    selected_style
                 } else {
-                    Style::default()
+                    Style::default().fg(t.text)
+                };
+                let meta_style = if selected {
+                    selected_style
+                } else {
+                    Style::default().fg(t.muted)
+                };
+                let status_color = match task.status {
+                    TaskStatus::Pending => t.warning,
+                    TaskStatus::Running => t.accent,
+                    TaskStatus::Completed => t.success,
+                    TaskStatus::Failed => t.error,
+                    TaskStatus::Cancelled => t.muted,
+                };
+                let status_style = if selected {
+                    selected_style
+                } else {
+                    Style::default().fg(status_color)
                 };
 
-                let (status_char, status_color) = match task.status {
-                    TaskStatus::Pending => ("⏳", Color::Yellow),
-                    TaskStatus::Running => ("⟳", Color::Cyan),
-                    TaskStatus::Completed => ("✓", Color::Green),
-                    TaskStatus::Failed => ("✗", Color::Red),
-                    TaskStatus::Cancelled => ("○", Color::DarkGray),
+                let status_char = match task.status {
+                    TaskStatus::Pending => "⏳",
+                    TaskStatus::Running => "⟳",
+                    TaskStatus::Completed => "✓",
+                    TaskStatus::Failed => "✗",
+                    TaskStatus::Cancelled => "○",
                 };
 
                 let progress_bar = if task.status == TaskStatus::Running {
@@ -383,20 +416,17 @@ impl TasksPane {
 
                 let lines = vec![
                     Line::from(vec![
-                        Span::styled(
-                            format!("{} ", status_char),
-                            Style::default().fg(status_color),
-                        ),
+                        Span::styled(format!("{} ", status_char), status_style),
                         Span::styled(task.name.clone(), style),
-                        Span::styled(progress_bar, style.fg(Color::DarkGray)),
-                        Span::styled(format!("  {}", task.started_at), style.fg(Color::DarkGray)),
+                        Span::styled(progress_bar, meta_style),
+                        Span::styled(format!("  {}", task.started_at), meta_style),
                     ]),
                     Line::from(vec![
-                        Span::styled("    ", Style::default()),
-                        Span::styled(task.description.clone(), style.fg(Color::Gray)),
+                        Span::raw("    "),
+                        Span::styled(task.description.clone(), meta_style),
                     ]),
                 ];
-                ListItem::new(lines).style(style)
+                ListItem::new(lines).style(if selected { selected_style } else { style })
             })
             .collect();
 
@@ -404,9 +434,11 @@ impl TasksPane {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border))
+                    .title_style(Style::default().fg(t.text))
                     .title(" Background Tasks "),
             )
-            .highlight_style(Style::default().bg(Color::Blue).fg(Color::White));
+            .highlight_style(selected_style);
         let mut state = std::mem::take(&mut self.list_state);
         frame.render_stateful_widget(list, area, &mut state);
         self.list_state = state;
@@ -418,9 +450,14 @@ impl TasksPane {
             "Tab: switch · ↑↓: navigate · Enter: detail · Ctrl+R: retry · Ctrl+X: cancel · Ctrl+C: clear done · A: auto-refresh [{}] · Esc: close detail",
             auto_text
         );
+        let t = tokens();
         let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(Color::DarkGray))
-            .block(Block::default().borders(Borders::ALL));
+            .style(Style::default().fg(t.muted))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border)),
+            );
         frame.render_widget(footer, area);
     }
 }

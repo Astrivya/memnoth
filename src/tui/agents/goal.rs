@@ -8,12 +8,13 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
 use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::{Tokens, tokens};
 
 /// `/goal`: persistent completion condition, shown as an overlay.
 #[derive(Debug)]
@@ -36,23 +37,31 @@ impl GoalOverlay {
         self
     }
 
-    fn goal_lines(&self) -> Vec<ListItem<'static>> {
+    fn goal_lines(&self, t: Tokens) -> Vec<ListItem<'static>> {
         let mut items: Vec<ListItem> = vec![ListItem::new(Line::from(vec![
-            Span::styled("goal", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" — "),
+            Span::styled(
+                "goal",
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" — ", Style::default().fg(t.muted)),
             match &self.condition {
-                None => Span::raw("no condition set"),
-                Some(c) if c == "clear" => Span::raw("goal cleared"),
-                Some(c) => {
-                    Span::styled(format!("condition: {c}"), Style::default().fg(Color::Cyan))
+                None => Span::styled("no condition set", Style::default().fg(t.muted)),
+                Some(c) if c == "clear" => {
+                    Span::styled("goal cleared", Style::default().fg(t.muted))
                 }
+                Some(c) => Span::styled(
+                    format!("condition: {c}"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
             },
         ]))];
-        items.push(ListItem::new(Line::from(Span::raw(
+        items.push(ListItem::new(Line::from(Span::styled(
             "  evaluator: runs after each turn",
+            Style::default().fg(t.muted),
         ))));
-        items.push(ListItem::new(Line::from(Span::raw(
+        items.push(ListItem::new(Line::from(Span::styled(
             "  scope: session state only",
+            Style::default().fg(t.muted),
         ))));
         items
     }
@@ -95,12 +104,16 @@ impl Overlay for GoalOverlay {
             return;
         }
 
+        let t = tokens();
         frame.render_widget(Clear, area);
 
         let block = Block::default()
             .title(" Goal ")
             .borders(Borders::ALL)
-            .title_alignment(Alignment::Center);
+            .title_alignment(Alignment::Center)
+            .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD))
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface));
         frame.render_widget(block.clone(), area);
 
         let inner = area.inner(ratatui::layout::Margin {
@@ -111,12 +124,12 @@ impl Overlay for GoalOverlay {
             return;
         }
 
-        let items = self.goal_lines();
+        let items = self.goal_lines(t);
         let list = List::new(items);
         frame.render_stateful_widget(list, inner, &mut std::default::Default::default());
 
         let footer = Paragraph::new("Esc: close  ·  condition checked each turn")
-            .style(Style::default().fg(Color::DarkGray))
+            .style(Style::default().fg(t.muted))
             .alignment(Alignment::Right)
             .block(Block::default().borders(Borders::NONE));
         let footer_area = ratatui::layout::Rect {
