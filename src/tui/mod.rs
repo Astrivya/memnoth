@@ -938,11 +938,35 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
             app.slash.record(&app.input);
             let _ = crate::tui::slash::save_usage(&store.usage_path(), &app.slash.usage());
             if busy.is_some() {
-                // Queue the command instead of rejecting it
-                let line = app.take_input();
-                if !line.is_empty() {
-                    app.push(EntryRole::Info, format!("queued: {line}"));
-                    app.command_queue.push_back(line);
+                if app.steer_next {
+                    app.steer_next = false;
+                    // The in-flight worker is detached by dropping its
+                    // receiver: its answer is discarded, exactly like a
+                    // cancellation, and the new line starts this pass.
+                    if let Some(current) = busy.take() {
+                        app.interrupt_tool_calls();
+                        drop(current);
+                        app.busy = false;
+                        app.approval = None;
+                        approval = None;
+                        app.push(
+                            EntryRole::Info,
+                            "steering — previous turn discarded".to_string(),
+                        );
+                    }
+                    let line = app.take_input();
+                    if !line.is_empty() {
+                        app.input = line;
+                        busy = submit(&mut app, ctx, &store, &mut session);
+                        refresh(ctx, &mut app, &session);
+                    }
+                } else {
+                    // Queue the command instead of rejecting it
+                    let line = app.take_input();
+                    if !line.is_empty() {
+                        app.push(EntryRole::Info, format!("queued: {line}"));
+                        app.command_queue.push_back(line);
+                    }
                 }
             } else {
                 busy = submit(&mut app, ctx, &store, &mut session);
@@ -1734,6 +1758,12 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Enter => {
             if !app.input.trim().is_empty() {
                 app.pending_submit = true;
+                // Alt+Enter is the deliberate version of typing while busy:
+                // stop the current turn and run this line now. Plain Enter
+                // keeps the quieter queue-and-wait behaviour.
+                if app.busy && alt {
+                    app.steer_next = true;
+                }
             }
         }
         KeyCode::Esc => {

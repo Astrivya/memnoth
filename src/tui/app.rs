@@ -1010,6 +1010,9 @@ pub struct App {
     pub mentions: MentionState,
     /// Commands typed while a turn is in flight (queued instead of rejected).
     pub command_queue: VecDeque<String>,
+    /// The next submitted line should interrupt the running turn and start
+    /// immediately instead of waiting behind the answer.
+    pub steer_next: bool,
     /// Pending shell command (`!cmd`) awaiting sandbox policy confirmation.
     pub pending_shell: Option<PendingShell>,
     /// Whether the "not confined" line has been printed this session. Said
@@ -1565,6 +1568,7 @@ impl App {
             completion: CompletionState::default(),
             mentions: MentionState::default(),
             command_queue: VecDeque::new(),
+            steer_next: false,
             pending_shell: None,
             sandbox_notice_shown: false,
             surface: crate::tui::surface::Surface::Chat,

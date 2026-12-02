@@ -240,6 +240,11 @@ pub fn default_memnoth_help() -> KeyBindingHelp {
     let mut session = KeyBindingGroup::new("session");
     session.add_binding(KeyBinding::new("Enter", "run", "submit the current line"));
     session.add_binding(KeyBinding::new(
+        "Alt+Enter",
+        "steer",
+        "interrupt the running turn and send this line now",
+    ));
+    session.add_binding(KeyBinding::new(
         "Esc",
         "back",
         "close overlay, cancel the turn, then clear the line",

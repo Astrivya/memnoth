@@ -1674,8 +1674,10 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
     spans.push(Span::styled(
         if phase == crate::tui::app::TurnPhase::WaitingForApproval {
             " · y approve · n reject".to_string()
-        } else {
+        } else if app.input.trim().is_empty() {
             " · esc cancel".to_string()
+        } else {
+            " · enter queue · alt+enter steer · esc cancel".to_string()
         },
         Style::default().fg(t.muted),
     ));
