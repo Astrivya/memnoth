@@ -3211,6 +3211,7 @@ fn start_turn(
             &history,
             &asked_on_worker,
             &attachments,
+            None,
             &mut tools,
             &mut on_note,
             &session_id,
@@ -3246,6 +3247,8 @@ fn settle(
     tools: usize,
     result: TurnOutcome,
 ) {
+    // The session file is the resume path for the Deck too.
+    app.sync_subagents(session);
     match result {
         Ok((answer, writes, approvals)) => {
             // Collect the turn's real facts BEFORE the receipts are moved into

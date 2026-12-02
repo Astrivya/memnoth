@@ -1636,6 +1636,13 @@ impl App {
     /// file cannot disagree about what was said.
     pub fn seed(&mut self, session: &Session) {
         self.clear_follow_ups();
+        // The Deck is part of the conversation, not the process: a resumed
+        // session gets its delegated fleet back with the messages.
+        self.subagents = session
+            .subagents
+            .iter()
+            .map(crate::tui::agents::from_record)
+            .collect();
         for message in &session.messages {
             let role = match message.role {
                 Role::User => EntryRole::User,
@@ -1759,6 +1766,16 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Write the live fleet back into the session before it is saved. This is
+    /// the only bridge between the Deck's mirror and the file a resume reads.
+    pub fn sync_subagents(&mut self, session: &mut Session) {
+        session.subagents = self
+            .subagents
+            .iter()
+            .map(crate::tui::agents::to_record)
+            .collect();
     }
 
     /// The turn ended. A child that never reported cannot keep claiming to be
@@ -7418,6 +7435,62 @@ mod tests {
         assert_eq!(app.entries.len(), 2);
         assert_eq!(app.entries[0].role, EntryRole::User);
         assert_eq!(app.entries[1].text, "second");
+    }
+
+    #[test]
+    fn a_resumed_session_restores_the_delegated_fleet() {
+        let mut session = Session::from_rows(
+            "payments",
+            "memnoth-local",
+            [(Role::User, "audit auth".to_string())],
+        );
+        session.subagents.push(memnoth_session::SubagentRecord {
+            record: memnoth_session::SubagentRecord::KIND.to_string(),
+            agent_id: "run-1".to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: Some("payments".to_string()),
+            role: "sentinel".to_string(),
+            task: "audit auth".to_string(),
+            status: "running".to_string(),
+            spawn_seq: 1,
+            depth: 1,
+            model: Some("m".to_string()),
+            worktree: None,
+            unread: true,
+            remote: true,
+            activity: vec!["tool: read_file src/auth.rs".to_string()],
+            usage: Some(memnoth_session::SubagentUsageRecord {
+                tokens: 1_200,
+                usd: 0.0,
+                turns: 1,
+                tool_calls: 1,
+                estimated: false,
+            }),
+            started_ms: Some(1_000),
+            finished_ms: None,
+            current: Some("reading src/auth.rs".to_string()),
+        });
+
+        let mut app = App::new("payments", true);
+        app.seed(&session);
+
+        assert_eq!(app.subagents.len(), 1);
+        assert_eq!(app.subagents[0].role, "sentinel");
+        // This process cannot own a run it did not start, so it is shown
+        // honestly as orphaned instead of spinning forever.
+        assert_eq!(
+            app.subagents[0].status,
+            crate::tui::agents::AgentStatus::Orphaned
+        );
+        assert_eq!(app.subagents[0].usage.unwrap().tokens, 1_200);
+
+        app.subagents[0]
+            .activity
+            .push("returned: no findings".to_string());
+        app.sync_subagents(&mut session);
+        assert_eq!(session.subagents[0].activity.len(), 2);
+        assert_eq!(session.subagents[0].status, "orphaned");
     }
 
     #[test]

@@ -33,6 +33,7 @@
 //! in the instructions.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -1114,8 +1115,8 @@ pub enum SubagentKind {
     Failed,
 }
 
-/// What one child spent. `estimated` is true when the executor produced no
-/// provider receipt, so the Deck can say `~` instead of inventing precision.
+/// What one child spent. `estimated` is true when the provider returned no
+/// usage receipt, so the Deck can say `~` instead of inventing precision.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubagentUsage {
     pub tokens: u64,
@@ -1160,8 +1161,10 @@ pub struct Toolbox<'a> {
     /// Why the hook file could not be read, kept so the first tool call refuses
     /// loudly instead of running with the policy silently switched off.
     hooks_error: Option<String>,
-    /// Host-side mirror of the delegated children this turn creates.
-    subagent_observer: Option<SubagentObserver<'a>>,
+    /// Host-side mirror of the delegated children this turn creates. Shared so
+    /// a running child can report each tool call while it still holds the
+    /// toolbox.
+    subagent_observer: Option<Arc<Mutex<SubagentObserver<'a>>>>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -1181,12 +1184,14 @@ impl<'a> Toolbox<'a> {
 
     /// Report delegated child lifecycle to the host that owns the Deck.
     pub fn with_subagent_observer(mut self, observer: SubagentObserver<'a>) -> Self {
-        self.subagent_observer = Some(observer);
+        self.subagent_observer = Some(Arc::new(Mutex::new(observer)));
         self
     }
 
     fn observe_subagent(&mut self, event: SubagentEvent) {
-        if let Some(observer) = self.subagent_observer.as_mut() {
+        if let Some(observer) = self.subagent_observer.as_ref()
+            && let Ok(mut observer) = observer.lock()
+        {
             observer(event);
         }
     }
@@ -1253,12 +1258,13 @@ impl<'a> Toolbox<'a> {
         record
     }
 
-    /// Spawn one scoped subagent and run its read-only plan, the same shape
-    /// the chat screen's `/delegate` uses: a child under a session root, two
-    /// read steps, and the slice it staged accepted into vault proposals.
+    /// Spawn one scoped subagent and run a real model/tool loop for it.
     ///
-    /// The result is text for the model, not a promise: proposals are not
-    /// facts until the person approves them, and the run says so.
+    /// The child gets its own provider turn with the spec's prompt and tool
+    /// allowlist, under the same approval gate as the parent. Its tool calls
+    /// stream to the Deck as progress and its measured usage goes back in the
+    /// return event. A child with no configured model fails honestly rather
+    /// than pretending a scripted read was an answer.
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
         let name = text_arg("delegate", input, "name")?;
         let task = text_arg("delegate", input, "task")?;
@@ -1266,114 +1272,149 @@ impl<'a> Toolbox<'a> {
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
+        let run_id = child.agent_id.clone();
+        let started = memnoth_engine::now_ms();
         self.observe_subagent(SubagentEvent {
-            run_id: child.agent_id.clone(),
+            run_id: run_id.clone(),
             name: name.clone(),
             task: task.clone(),
             kind: SubagentKind::Started,
             detail: "delegated".to_string(),
             usage: None,
-            at_ms: memnoth_engine::now_ms(),
+            at_ms: started,
         });
-        // A named spec decides the read-only steps this child records. An
-        // unknown name (an ad-hoc `scout-a`) stays generic instead of failing.
-        let steps = self.delegate_steps(spec.as_ref(), &task);
+        let mut settings = match Settings::load(&self.ctx.config) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let detail =
+                    format!("the subagent's provider settings could not be resolved: {error:#}");
+                self.observe_subagent(SubagentEvent {
+                    run_id,
+                    name,
+                    task,
+                    kind: SubagentKind::Failed,
+                    detail: detail.clone(),
+                    usage: None,
+                    at_ms: memnoth_engine::now_ms(),
+                });
+                bail!("{detail}");
+            }
+        };
+        if let Some(model) = spec.as_ref().and_then(|spec| spec.model.as_str()) {
+            settings.model = model.to_string();
+        }
+        if !settings.ready() {
+            let error = format!(
+                "no model is configured for the `{name}` subagent ({})",
+                settings.key_hint()
+            );
+            self.observe_subagent(SubagentEvent {
+                run_id,
+                name,
+                task,
+                kind: SubagentKind::Failed,
+                detail: error.clone(),
+                usage: None,
+                at_ms: memnoth_engine::now_ms(),
+            });
+            bail!("{error}");
+        }
+        let allowed = self.delegate_tools(spec.as_ref());
+        let prompt = child_prompt(&name, spec.as_ref(), &task);
         self.observe_subagent(SubagentEvent {
-            run_id: child.agent_id.clone(),
+            run_id: run_id.clone(),
             name: name.clone(),
             task: task.clone(),
             kind: SubagentKind::Progress,
-            detail: "reading and searching".to_string(),
+            detail: "reasoning over the assignment".to_string(),
             usage: None,
             at_ms: memnoth_engine::now_ms(),
         });
-        let task_owned = task.clone();
-        let agent_name = name.clone();
-        let mut executor = memnoth_agent::Executor::without_hooks(&mut delegator);
-        let run_result = executor.run(&child.agent_id, &steps, |step, slice| {
-            slice.propose(
-                &agent_name,
-                &format!("delegated task: {task_owned}"),
-                "fact",
-                0.5,
-                &step.detail,
-                1,
-            );
-            Ok(())
-        });
-        let proposals: Vec<memnoth_engine::ProposedBelief> = executor
-            .slice(&child.agent_id)
-            .map(|slice| slice.proposals().to_vec())
-            .unwrap_or_default();
-        let mut accepted = 0;
-        if let Ok(engine) = self.ctx.open_vault() {
-            let now = memnoth_engine::now_ms();
-            for proposal in &proposals {
-                let provenance = proposal.provenance.to_json();
-                if engine
-                    .propose_belief(
-                        &proposal.entity,
-                        memnoth_engine::EntityKind::Concept,
-                        &proposal.content,
-                        &proposal.kind,
-                        proposal.confidence,
-                        &provenance,
-                        now,
-                    )
-                    .is_ok()
-                {
-                    accepted += 1;
-                }
-            }
-        }
-        drop(executor);
-        let summary = match &run_result {
-            Ok(result) => format!(
-                "child {} ({name}) finished: {}",
-                child.agent_id, result.summary
-            ),
-            Err(error) => format!("child {} ({name}) failed: {error}", child.agent_id),
-        };
-        let (kind, detail) = match &run_result {
-            Ok(result) => (
-                SubagentKind::Returned,
-                format!("{} · {accepted} proposal(s)", result.summary.trim()),
-            ),
-            Err(error) => (SubagentKind::Failed, error.to_string()),
-        };
-        // The scripted executor reports no provider receipt, so its `cost` is
-        // zero. Do not render that as a measured zero: estimate the text the
-        // child processed and carry the `estimated` flag to the Deck.
-        let usage = match &run_result {
-            Ok(result) => {
-                let measured = result.cost.tokens > 0;
-                let rough = ((task.chars().count() + result.summary.chars().count()) / 4) as u64
-                    + 160
-                    + (steps.len() as u64 * 120);
-                Some(SubagentUsage {
-                    tokens: if measured { result.cost.tokens } else { rough },
-                    usd: result.cost.usd,
-                    turns: result.turns,
-                    tool_calls: steps.len() as u32,
-                    estimated: !measured,
-                })
-            }
-            Err(_) => None,
-        };
-        self.observe_subagent(SubagentEvent {
-            run_id: child.agent_id.clone(),
+        let observer = self.subagent_observer.clone();
+        let max_calls = spec.as_ref().map(|spec| spec.max_tool_calls).unwrap_or(80);
+        let root = self.ctx.root.clone();
+        let wire_tools = allowed.clone();
+        let mut child_tools = ChildTools {
+            inner: self,
+            run_id: run_id.clone(),
             name: name.clone(),
             task: task.clone(),
-            kind,
-            detail,
-            usage,
-            at_ms: memnoth_engine::now_ms(),
-        });
-        Ok(format!(
-            "{summary}\nrun {} · log {} · {accepted} proposal(s) staged in the vault (they need approval before they are facts)",
-            child.agent_id,
-            child.log.display()
-        ))
+            allowed,
+            calls: 0,
+            max_calls,
+            observer,
+        };
+        let mut silent = |_line: &str| {};
+        let result = run_turn_scoped(
+            &settings,
+            &root,
+            &[],
+            &prompt,
+            &mut child_tools,
+            &mut silent,
+            &run_id,
+            &mut |_event| {},
+            &wire_tools,
+        );
+        let tool_calls = child_tools.calls;
+        drop(child_tools);
+        match result {
+            Ok(answer) => {
+                let measured = answer.input_usage_reported || answer.output_usage_reported;
+                let tokens = if measured {
+                    answer.input_tokens.saturating_add(answer.output_tokens)
+                } else {
+                    // No receipt: estimate the bytes the child actually saw and
+                    // wrote, and say so. Never report a measured zero.
+                    ((prompt.chars().count() + answer.text.chars().count()) / 4) as u64
+                        + 160
+                        + (tool_calls as u64 * 120)
+                };
+                let usd = settings
+                    .cost_micros(answer.input_tokens, answer.output_tokens)
+                    .map(|micros| micros as f64 / 1_000_000.0)
+                    .unwrap_or(0.0);
+                let usage = Some(SubagentUsage {
+                    tokens,
+                    usd,
+                    turns: (answer.rounds as u32).saturating_add(1),
+                    tool_calls,
+                    estimated: !measured,
+                });
+                self.observe_subagent(SubagentEvent {
+                    run_id: run_id.clone(),
+                    name: name.clone(),
+                    task: task.clone(),
+                    kind: SubagentKind::Returned,
+                    detail: answer.text.clone(),
+                    usage,
+                    at_ms: memnoth_engine::now_ms(),
+                });
+                Ok(format!(
+                    "child {run_id} ({name}) returned:\n\n{}\n\nusage: {}{} tokens · {tool_calls} tool call(s) · log {}",
+                    answer.text.trim(),
+                    if usage.is_some_and(|usage| usage.estimated) {
+                        "~"
+                    } else {
+                        ""
+                    },
+                    tokens,
+                    child.log.display()
+                ))
+            }
+            Err(error) => {
+                self.observe_subagent(SubagentEvent {
+                    run_id: run_id.clone(),
+                    name: name.clone(),
+                    task: task.clone(),
+                    kind: SubagentKind::Failed,
+                    detail: format!("{error:#}"),
+                    usage: None,
+                    at_ms: memnoth_engine::now_ms(),
+                });
+                Err(error).with_context(|| format!("child {run_id} ({name}) failed"))
+            }
+        }
     }
 
     /// The resolved spec for a delegated name, if one exists. Built-ins are
@@ -1386,53 +1427,51 @@ impl<'a> Toolbox<'a> {
         set.get(name).cloned()
     }
 
-    /// Turn a spec's tool allowlist into the bounded plan the scripted child
-    /// records. Only known read-only tools are selected; writing remains the
-    /// parent's job until the child runtime owns a model loop.
-    fn delegate_steps(
-        &self,
-        spec: Option<&memnoth_agent::AgentSpec>,
-        task: &str,
-    ) -> Vec<memnoth_agent::Step> {
+    /// Resolve a spec's tool names onto the tools this runtime actually
+    /// exposes. Specs speak the portable vocabulary (`fs_read`, `code_search`);
+    /// the model sees the wire names (`read_file`, `kg_search`). Anything with
+    /// no runtime equivalent is omitted rather than faked.
+    fn delegate_tools(&self, spec: Option<&memnoth_agent::AgentSpec>) -> Vec<String> {
         use memnoth_agent::ToolPattern;
-        let allowed = |tool: &str| {
-            matches!(
-                tool,
-                "read_file"
-                    | "grep"
-                    | "code_search"
-                    | "glob_search"
-                    | "kg_search"
-                    | "kg_impact"
-                    | "kg_callers"
-                    | "kg_callees"
-                    | "vault_recall"
-                    | "vault_history"
-                    | "vault_asof"
-                    | "vault_contradictions"
-                    | "git_log"
-                    | "git_diff"
-            )
+        let runtime = |tool: &str| -> Option<&'static str> {
+            match tool {
+                "fs_read" | "read_file" => Some("read_file"),
+                "fs_write" | "edit_file" => Some("edit_file"),
+                "code_search" | "grep" | "glob_search" => Some("kg_search"),
+                "kg_search" => Some("kg_search"),
+                "kg_impact" => Some("kg_impact"),
+                "kg_explore" => Some("kg_explore"),
+                "kg_callers" => Some("kg_callers"),
+                "kg_callees" => Some("kg_callees"),
+                "kg_def" => Some("kg_def"),
+                "kg_refs" => Some("kg_refs"),
+                "kg_status" => Some("kg_status"),
+                "kg_index" => Some("kg_index"),
+                "vault_recall" => Some("vault_recall"),
+                "vault_history" => Some("vault_history"),
+                "vault_asof" => Some("vault_asof"),
+                "vault_contradictions" => Some("vault_contradictions"),
+                "vault_remember" => Some("vault_remember"),
+                _ => None,
+            }
         };
-        let mut steps: Vec<memnoth_agent::Step> = spec
+        let mut allowed: Vec<String> = spec
             .into_iter()
             .flat_map(|spec| spec.tools.iter())
             .filter_map(|pattern| match pattern {
                 ToolPattern::Bare { name } | ToolPattern::Scoped { name, .. } => {
-                    allowed(name).then(|| name.clone())
+                    runtime(name).map(str::to_string)
                 }
                 ToolPattern::Mcp { .. } => None,
             })
-            .take(4)
-            .map(|tool| memnoth_agent::Step::with_detail(tool, task.to_string()))
             .collect();
-        if steps.is_empty() {
-            steps = vec![
-                memnoth_agent::Step::with_detail("read_file", task.to_string()),
-                memnoth_agent::Step::with_detail("grep", task.to_string()),
-            ];
+        allowed.sort();
+        allowed.dedup();
+        if allowed.is_empty() {
+            allowed = vec!["kg_search".to_string(), "read_file".to_string()];
         }
-        steps
+        allowed.sort();
+        allowed
     }
 
     fn kg_index(&mut self, input: &Value) -> Result<String> {
@@ -1577,6 +1616,67 @@ impl<'a> Toolbox<'a> {
             ));
         }
         Ok(outcome.text)
+    }
+}
+
+/// A child's view of the parent toolbox: the same files, graph, vault and
+/// approval gate, narrowed to the spec's allowlist and bounded by its tool
+/// budget. Every call is reported to the Deck as it happens.
+struct ChildTools<'a, 'b> {
+    inner: &'a mut Toolbox<'b>,
+    run_id: String,
+    name: String,
+    task: String,
+    allowed: Vec<String>,
+    calls: u32,
+    max_calls: u32,
+    observer: Option<Arc<Mutex<SubagentObserver<'b>>>>,
+}
+
+impl ChildTools<'_, '_> {
+    fn report(&self, detail: impl Into<String>) {
+        let Some(observer) = self.observer.as_ref() else {
+            return;
+        };
+        if let Ok(mut observer) = observer.lock() {
+            observer(SubagentEvent {
+                run_id: self.run_id.clone(),
+                name: self.name.clone(),
+                task: self.task.clone(),
+                kind: SubagentKind::Progress,
+                detail: detail.into(),
+                usage: None,
+                at_ms: memnoth_engine::now_ms(),
+            });
+        }
+    }
+}
+
+impl Tools for ChildTools<'_, '_> {
+    fn call(&mut self, name: &str, input: &Value) -> Result<String> {
+        if !self.allowed.iter().any(|allowed| allowed == name) {
+            bail!(
+                "tool `{name}` is not allowed for this subagent; allowed: {}",
+                self.allowed.join(", ")
+            );
+        }
+        self.calls = self.calls.saturating_add(1);
+        if self.calls > self.max_calls {
+            bail!(
+                "the subagent used its {} tool calls; return what you have instead of calling again",
+                self.max_calls
+            );
+        }
+        self.report(format!("tool: {}", describe_call(name, input)));
+        let result = self.inner.call(name, input);
+        match &result {
+            Ok(output) => self.report(format!(
+                "done: {name} · {}",
+                clip(output.lines().next().unwrap_or_default(), 120)
+            )),
+            Err(error) => self.report(format!("error: {name} · {error:#}")),
+        }
+        result
     }
 }
 
@@ -2070,7 +2170,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "delegate",
-            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs read-only against a scoped slice and its result returns as proposals that need approval before they become vault facts. Use it for independent work, not for a question one search answers.",
+            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; writes still need your approval. Its result returns here. Use it for independent work, not for a question one search answers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2096,9 +2196,17 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
     ]
 }
 
+#[cfg(test)]
 fn wire_tools(kind: Kind) -> Value {
+    wire_tools_filtered(kind, None)
+}
+
+fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
+        .filter(|(name, _, _)| {
+            allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+        })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
                 "name": name,
@@ -2134,13 +2242,13 @@ fn identity_prompt(root: &Path) -> String {
          first; if they decline, do not retry it, do not repeat it in different words, and say \
          what you would have changed. Never claim a change a tool did not make, and never claim to \
          have run a command — those tools are the only actions you have.\n\n\
-         You have a subagent: `delegate` spawns a scoped child agent that works a task on its own \
-         and reports back here with proposals. Reach for it when a task is parallel or independent \
-         — a second pass over the codebase, a research slice, a check that does not depend on your \
-         own search. The child is read-only; what it stages becomes vault proposals, not facts, \
-         until the person approves them. If the person asks what subagents you have or whether you \
-         can delegate, you can: say so, name `delegate`, and use it when the task fits. Never say \
-         you have no subagents — you do, and the tool is how you reach them.\n\n\
+         You have subagents: `delegate` spawns a scoped child that runs its own model/tool loop \
+         with that role's prompt and allowlist, then reports back here. Reach for it when a task is \
+         parallel or independent — a second pass over the codebase, a research slice, a security \
+         review, a check that does not depend on your own search. A child's writes still come \
+         through the person's approval gate. If the person asks what subagents you have or whether \
+         you can delegate, you can: say so, name `delegate`, and use it when the task fits. Never \
+         say you have no subagents — you do, and the tool is how you reach them.\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
          snippet.\n\n\
@@ -2148,6 +2256,30 @@ fn identity_prompt(root: &Path) -> String {
          preamble about what you are about to do. If the question is ambiguous in a way that \
          changes the answer, ask one specific question.",
         root.display()
+    )
+}
+
+/// The task prompt for a scoped child. The spec's own instructions come first;
+/// the assignment and the runtime rules follow, so a specialist knows both its
+/// role and that it cannot delegate again.
+fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str) -> String {
+    let role = spec
+        .map(|spec| spec.prompt.trim())
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(
+            "You are a scoped subagent. Investigate the assignment with the tools you have and return a concise, evidence-backed result.",
+        );
+    let description = spec
+        .map(|spec| spec.description.trim())
+        .filter(|description| !description.is_empty())
+        .map(|description| format!("Your role: {name} — {description}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{description}{role}\n\n\
+         Assignment from the main agent:\n{task}\n\n\
+         Work autonomously. Use tools before guessing; cite file paths and line numbers. You cannot \
+         delegate to another agent, and tools outside your allowlist are refused. Return the result \
+         itself, not a description of what you would do."
     )
 }
 
@@ -2341,6 +2473,35 @@ pub fn run_turn(
     )
 }
 
+/// Run one scoped child turn. The parent's tool loop, narrowed to the child's
+/// spec: the provider sees only the allowlisted schemas, and the dispatcher
+/// refuses anything else even if a compatible endpoint calls it anyway.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_scoped(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    allowed_tools: &[String],
+) -> Result<Answer> {
+    run_turn_attached(
+        settings,
+        root,
+        history,
+        prompt,
+        &[],
+        Some(allowed_tools),
+        tools,
+        on_note,
+        session_id,
+        emit,
+    )
+}
+
 /// Run one turn, emitting the harness API's lifecycle events.
 ///
 /// The event stream is the contract every other surface reads — the TUI, the
@@ -2363,6 +2524,7 @@ pub fn run_turn_with(
         history,
         prompt,
         &[],
+        None,
         tools,
         on_note,
         session_id,
@@ -2377,6 +2539,7 @@ pub fn run_turn_attached(
     history: &[Exchange],
     prompt: &str,
     attachments: &[Attachment],
+    allowed_tools: Option<&[String]>,
     tools: &mut dyn Tools,
     on_note: &mut dyn FnMut(&str),
     session_id: &str,
@@ -2413,7 +2576,8 @@ pub fn run_turn_attached(
         .build()
         .context("cannot build the HTTP client")?;
 
-    let mut conversation = Conversation::new_with(settings, root, &history, prompt, attachments);
+    let mut conversation =
+        Conversation::new_with(settings, root, &history, prompt, attachments, allowed_tools);
     // What the model has said so far. A turn that spends its whole tool budget
     // still owes the person anything the model already wrote, so this is kept
     // beside the loop rather than dropped when the loop runs out.
@@ -2873,6 +3037,8 @@ struct Conversation<'a> {
     receipt: Receipt,
     /// Images and PDFs sent with this turn's prompt.
     attachments: &'a [Attachment],
+    /// A child's allowlist. `None` is the parent's complete tool surface.
+    allowed_tools: Option<Vec<String>>,
 }
 
 impl<'a> Conversation<'a> {
@@ -2883,7 +3049,7 @@ impl<'a> Conversation<'a> {
         history: &'a [Exchange],
         prompt: &'a str,
     ) -> Self {
-        Self::new_with(settings, root, history, prompt, &[])
+        Self::new_with(settings, root, history, prompt, &[], None)
     }
 
     fn new_with(
@@ -2892,6 +3058,7 @@ impl<'a> Conversation<'a> {
         history: &'a [Exchange],
         prompt: &'a str,
         attachments: &'a [Attachment],
+        allowed_tools: Option<&[String]>,
     ) -> Self {
         let assembly = assemble_system_prompt_for(root, Some(settings.prompt_budget()));
         let receipt = assembly.receipt.clone();
@@ -2914,6 +3081,7 @@ impl<'a> Conversation<'a> {
             tool_results: Vec::new(),
             receipt,
             attachments,
+            allowed_tools: allowed_tools.map(<[String]>::to_vec),
         };
         conversation.seed();
         conversation
@@ -3013,7 +3181,7 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools(Kind::Anthropic),
+                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
                 }));
                 let url = format!("{}/v1/messages", self.settings.base_url);
                 let headers = vec![
@@ -3030,7 +3198,7 @@ impl<'a> Conversation<'a> {
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
                     "messages": self.messages,
-                    "tools": wire_tools(Kind::OpenAi),
+                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
@@ -3048,7 +3216,7 @@ impl<'a> Conversation<'a> {
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
                     "messages": self.messages,
-                    "tools": wire_tools(Kind::OpenAi),
+                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
@@ -4111,6 +4279,82 @@ mod tests {
                 .collect();
             assert_eq!(names, tool_names());
         }
+    }
+
+    #[test]
+    fn a_child_turn_only_advertises_its_allowlist() {
+        let allowed = vec!["read_file".to_string(), "kg_search".to_string()];
+        for kind in [Kind::Anthropic, Kind::OpenAi] {
+            let tools = wire_tools_filtered(kind, Some(&allowed));
+            let mut names: Vec<&str> = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| match kind {
+                    Kind::Anthropic => tool["name"].as_str().unwrap(),
+                    _ => tool["function"]["name"].as_str().unwrap(),
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["kg_search", "read_file"]);
+            assert!(
+                !names.contains(&"delegate"),
+                "no recursion through the child"
+            );
+        }
+    }
+
+    #[test]
+    fn a_child_spec_maps_portable_tools_onto_runtime_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let toolbox = Toolbox::new(&ctx);
+        let sentinel = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "sentinel")
+            .expect("sentinel spec");
+        let allowed = toolbox.delegate_tools(Some(&sentinel));
+        assert!(allowed.contains(&"read_file".to_string()), "{allowed:?}");
+        assert!(allowed.contains(&"kg_search".to_string()), "{allowed:?}");
+        assert!(!allowed.contains(&"delegate".to_string()), "{allowed:?}");
+        assert!(!allowed.contains(&"edit_file".to_string()), "{allowed:?}");
+
+        let generic = toolbox.delegate_tools(None);
+        assert_eq!(generic, vec!["kg_search", "read_file"]);
+    }
+
+    #[test]
+    fn a_child_cannot_reach_the_delegate_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut toolbox = Toolbox::new(&ctx);
+        let mut child = ChildTools {
+            inner: &mut toolbox,
+            run_id: "run-1".into(),
+            name: "sentinel".into(),
+            task: "audit auth".into(),
+            allowed: vec!["read_file".into()],
+            calls: 0,
+            max_calls: 4,
+            observer: None,
+        };
+        let error = child
+            .call("delegate", &json!({ "name": "explore", "task": "x" }))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("not allowed"), "{error:#}");
+        assert_eq!(child.calls, 0, "a refused call is not a used tool call");
+    }
+
+    #[test]
+    fn a_child_prompt_carries_the_spec_role_and_the_assignment() {
+        let spec = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "sentinel")
+            .expect("sentinel spec");
+        let prompt = child_prompt("sentinel", Some(&spec), "audit the auth middleware");
+        assert!(prompt.contains("security reviewer"), "{prompt}");
+        assert!(prompt.contains("audit the auth middleware"), "{prompt}");
+        assert!(prompt.contains("cannot delegate"), "{prompt}");
     }
 
     #[test]

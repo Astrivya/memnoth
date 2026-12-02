@@ -216,6 +216,68 @@ pub struct ApprovalRecord {
     pub turn_id: Option<usize>,
 }
 
+/// One delegated child, as the Deck needs it after a restart.
+///
+/// This is deliberately the display record, not a replay of the child's log:
+/// the log already lives in the agent directory, and a session that resumed
+/// without its fleet would make the Deck look empty after every restart.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    /// Discriminator for the session-file classifier.
+    #[serde(default = "subagent_kind")]
+    pub record: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub role: String,
+    pub task: String,
+    pub status: String,
+    pub spawn_seq: u64,
+    #[serde(default)]
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub remote: bool,
+    #[serde(default)]
+    pub activity: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SubagentUsageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+fn subagent_kind() -> String {
+    SubagentRecord::KIND.to_string()
+}
+
+impl SubagentRecord {
+    /// The discriminator value written on every subagent row.
+    pub const KIND: &'static str = "subagent";
+}
+
+/// Spend recorded for one delegated child.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubagentUsageRecord {
+    pub tokens: u64,
+    pub usd: f64,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub estimated: bool,
+}
+
 impl ApprovalRecord {
     /// The discriminator value written on every approval row.
     pub const KIND: &'static str = "approval";
@@ -244,10 +306,11 @@ impl ApprovalRecord {
 /// The version this build writes, and the newest it can read.
 ///
 /// 1 → messages only, 2 → `TurnReceipt` rows, 3 → `WriteReceipt` rows,
-/// 4 → checkpoints, 5 → `ApprovalRecord` rows. Reading is additive: an
-/// older file has fewer row kinds and needs no migration. A *newer* file is refused by name rather
-/// than by a parse error halfway through, which is the difference between "upgrade" and "corrupt".
-pub const FORMAT_VERSION: u32 = 5;
+/// 4 → checkpoints, 5 → `ApprovalRecord` rows, 6 → `SubagentRecord` rows.
+/// Reading is additive: an older file has fewer row kinds and needs no
+/// migration. A *newer* file is refused by name rather than by a parse error
+/// halfway through, which is the difference between "upgrade" and "corrupt".
+pub const FORMAT_VERSION: u32 = 6;
 
 /// A conversation with the model, plus the two counters the status bar shows.
 #[derive(Clone, Debug)]
@@ -265,6 +328,9 @@ pub struct Session {
     /// One row per approval decision, so `mn receipt` can answer "who allowed
     /// this" from the session file rather than from a screenshot.
     pub approvals: Vec<ApprovalRecord>,
+    /// The delegated fleet this conversation spawned. A resumed session gets
+    /// its Deck back from this row set, not from a process-local mirror.
+    pub subagents: Vec<SubagentRecord>,
     /// Totals reported by the provider; zero until a transport is wired.
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -289,6 +355,7 @@ impl Session {
             writes: Vec::new(),
             checkpoints: Vec::new(),
             approvals: Vec::new(),
+            subagents: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             project_id: None,
@@ -412,6 +479,7 @@ impl Session {
             writes: Vec::new(),
             checkpoints: Vec::new(),
             approvals: Vec::new(),
+            subagents: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             project_id: None,
@@ -552,6 +620,10 @@ impl Session {
             out.push_str(&serde_json::to_string(approval)?);
             out.push('\n');
         }
+        for subagent in &self.subagents {
+            out.push_str(&serde_json::to_string(subagent)?);
+            out.push('\n');
+        }
         // Write-then-rename: a crash mid-save leaves the previous session intact rather
         // than a half-written file that reads as a short conversation.
         let tmp = path.with_extension("jsonl.tmp");
@@ -588,17 +660,25 @@ impl Session {
         let mut writes = Vec::new();
         let mut checkpoints = Vec::new();
         let mut approvals = Vec::new();
+        let mut subagents = Vec::new();
         for line in lines {
-            // Four row kinds, told apart by shape rather than by a `kind` field: a message has a
-            // `role`, a turn receipt has a `prefix_hash`, a write receipt has both sides, a
-            // checkpoint has `turn_id` and `label`. That is what keeps files written before either
-            // receipt existed readable without a migration.
+            // Rows are told apart by shape (and by the `record` marker for the
+            // two that share fields): a message has a `role`, a turn receipt has
+            // a `prefix_hash`, a write receipt has both sides, a checkpoint has
+            // `turn_id` and `label`. That keeps older files readable without a
+            // migration.
             let value: Value = serde_json::from_str(line)
                 .with_context(|| format!("malformed line in {}", path.display()))?;
             if value.get("record").and_then(Value::as_str) == Some(ApprovalRecord::KIND) {
                 approvals.push(
                     serde_json::from_value(value).with_context(|| {
                         format!("malformed approval line in {}", path.display())
+                    })?,
+                );
+            } else if value.get("record").and_then(Value::as_str) == Some(SubagentRecord::KIND) {
+                subagents.push(
+                    serde_json::from_value(value).with_context(|| {
+                        format!("malformed subagent line in {}", path.display())
                     })?,
                 );
             } else if value.get("before").is_some() && value.get("after").is_some() {
@@ -638,6 +718,7 @@ impl Session {
             writes,
             checkpoints,
             approvals,
+            subagents,
             input_tokens,
             output_tokens,
         })
@@ -1116,5 +1197,47 @@ mod tests {
         assert_eq!(back.writes[0].path, "src/a.rs");
         assert_eq!(back.writes[0].before, "one\n");
         assert_eq!(back.writes[0].after, "two\n");
+    }
+
+    #[test]
+    fn a_delegated_fleet_round_trips_with_its_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("m");
+        session.subagents.push(SubagentRecord {
+            record: SubagentRecord::KIND.to_string(),
+            agent_id: "run-1".into(),
+            parent_id: None,
+            root_id: None,
+            session_id: Some("payments".into()),
+            role: "sentinel".into(),
+            task: "audit auth".into(),
+            status: "done".into(),
+            spawn_seq: 1,
+            depth: 1,
+            model: Some("m".into()),
+            worktree: None,
+            unread: true,
+            remote: true,
+            activity: vec!["returned: no findings".into()],
+            usage: Some(SubagentUsageRecord {
+                tokens: 2_100,
+                usd: 0.004,
+                turns: 2,
+                tool_calls: 3,
+                estimated: false,
+            }),
+            started_ms: Some(1_000),
+            finished_ms: Some(2_000),
+            current: None,
+        });
+
+        let path = session.save(dir.path()).unwrap();
+        let back = Session::load(&path).unwrap();
+
+        assert_eq!(back.subagents.len(), 1);
+        assert_eq!(back.subagents[0].role, "sentinel");
+        assert_eq!(back.subagents[0].status, "done");
+        assert_eq!(back.subagents[0].usage.unwrap().tokens, 2_100);
+        assert_eq!(back.messages.len(), 0, "a subagent row is not a message");
     }
 }

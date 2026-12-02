@@ -66,6 +66,35 @@ impl AgentStatus {
         }
     }
 
+    /// Stable spelling in the session file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentStatus::Starting => "starting",
+            AgentStatus::Running => "running",
+            AgentStatus::Waiting => "waiting",
+            AgentStatus::Done => "done",
+            AgentStatus::Failed => "failed",
+            AgentStatus::Killed => "killed",
+            AgentStatus::Orphaned => "orphaned",
+            AgentStatus::Parked => "parked",
+        }
+    }
+
+    /// Read a status written by [`AgentStatus::as_str`]. An unknown value is
+    /// orphaned rather than running: a stale record must not look alive.
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "starting" => AgentStatus::Starting,
+            "running" => AgentStatus::Running,
+            "waiting" => AgentStatus::Waiting,
+            "done" => AgentStatus::Done,
+            "failed" => AgentStatus::Failed,
+            "killed" => AgentStatus::Killed,
+            "parked" => AgentStatus::Parked,
+            _ => AgentStatus::Orphaned,
+        }
+    }
+
     /// Whether the child can accept new input.
     pub fn accepting_input(self) -> bool {
         matches!(self, AgentStatus::Running | AgentStatus::Waiting)
@@ -172,6 +201,75 @@ pub struct ChildInfo {
     pub finished_ms: Option<i64>,
     /// What the child is doing now, when it is still running.
     pub current: Option<String>,
+}
+
+/// Convert the live row to the session-file row.
+pub fn to_record(child: &ChildInfo) -> memnoth_session::SubagentRecord {
+    memnoth_session::SubagentRecord {
+        record: memnoth_session::SubagentRecord::KIND.to_string(),
+        agent_id: child.agent_id.clone(),
+        parent_id: child.parent_id.clone(),
+        root_id: child.root_id.clone(),
+        session_id: child.session_id.clone(),
+        role: child.role.clone(),
+        task: child.task.clone(),
+        status: child.status.as_str().to_string(),
+        spawn_seq: child.spawn_seq,
+        depth: child.depth,
+        model: child.model.clone(),
+        worktree: child.worktree.clone(),
+        unread: child.unread,
+        remote: child.remote,
+        activity: child.activity.clone(),
+        usage: child
+            .usage
+            .map(|usage| memnoth_session::SubagentUsageRecord {
+                tokens: usage.tokens,
+                usd: usage.usd,
+                turns: usage.turns,
+                tool_calls: usage.tool_calls,
+                estimated: usage.estimated,
+            }),
+        started_ms: child.started_ms,
+        finished_ms: child.finished_ms,
+        current: child.current.clone(),
+    }
+}
+
+/// Rebuild the live row from a resumed session. An unfinished run is shown as
+/// orphaned: this process did not parent it, so it cannot honestly spin.
+pub fn from_record(record: &memnoth_session::SubagentRecord) -> ChildInfo {
+    let status = AgentStatus::parse(&record.status);
+    ChildInfo {
+        agent_id: record.agent_id.clone(),
+        parent_id: record.parent_id.clone(),
+        root_id: record.root_id.clone(),
+        session_id: record.session_id.clone(),
+        role: record.role.clone(),
+        task: record.task.clone(),
+        status: if matches!(status, AgentStatus::Running | AgentStatus::Waiting) {
+            AgentStatus::Orphaned
+        } else {
+            status
+        },
+        spawn_seq: record.spawn_seq,
+        depth: record.depth,
+        model: record.model.clone(),
+        worktree: record.worktree.clone(),
+        unread: record.unread,
+        remote: record.remote,
+        activity: record.activity.clone(),
+        usage: record.usage.map(|usage| crate::provider::SubagentUsage {
+            tokens: usage.tokens,
+            usd: usage.usd,
+            turns: usage.turns,
+            tool_calls: usage.tool_calls,
+            estimated: usage.estimated,
+        }),
+        started_ms: record.started_ms,
+        finished_ms: record.finished_ms,
+        current: record.current.clone(),
+    }
 }
 
 #[cfg(test)]
