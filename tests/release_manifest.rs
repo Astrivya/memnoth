@@ -2,6 +2,8 @@
 //! targets. The installers must not grow a second list.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const MANIFEST: &str = r#"
 {
@@ -78,4 +80,62 @@ fn release_manifest_and_consumers_agree_on_five_targets() {
     for field in ["\"targets\"", "\"filename\"", "\"sha256\""] {
         assert!(dist.contains(field), "dist.sh no longer writes {field}");
     }
+}
+
+fn find_sh() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("/bin/sh"),
+        PathBuf::from(r"C:\Program Files\Git\bin\sh.exe"),
+        PathBuf::from(r"C:\Program Files\Git\usr\bin\sh.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Git\bin\sh.exe"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// The minisign signature in a published manifest is multi-line and its
+/// trusted comment contains real TABs. If `json_string()` leaves either a
+/// control byte or a double-escaped newline behind, the manifest cannot be
+/// parsed (or `mn update` cannot decode the signature).
+#[test]
+fn dist_json_string_escapes_minisign_signature() {
+    let Some(sh) = find_sh() else {
+        panic!("no POSIX sh found to exercise scripts/dist.sh");
+    };
+
+    let dist = include_str!("../scripts/dist.sh");
+    let start = dist
+        .find("json_string() {")
+        .expect("dist.sh must define json_string()");
+    let end = dist[start..]
+        .find("\n}\n")
+        .expect("dist.sh json_string() must have a closing brace");
+    let function = &dist[start..start + end + 2];
+
+    // Mirrors the four lines of a real `.minisig` file, including the TABs
+    // in the trusted comment.
+    let script = format!(
+        r#"{function}
+input=$(printf '%b' 'untrusted comment: memnoth v0.1.3\nRUSDhmQUkjBxUYq1DlNa3BJFOxAvo1X9S2lg2IGwLiIh/x7Dbc\ntrusted comment: timestamp:1796191040\tfile:SHA256SUMS\thashed\ndclcsIvk30bIedXdbPcHcpsTmFTJdpHxEt1gbvBhgEhmuqc2/eNC+6S+x6NJDMIdSd5p+MaHMI')
+json_string "$input"
+"#
+    );
+    let output = Command::new(&sh)
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .expect("run json_string() in sh");
+    assert!(
+        output.status.success(),
+        "json_string failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json = String::from_utf8(output.stdout).expect("json_string output is UTF-8");
+    let decoded: String =
+        serde_json::from_str(json.trim()).expect("manifest signature string must be valid JSON");
+    let expected = "untrusted comment: memnoth v0.1.3\n\
+                    RUSDhmQUkjBxUYq1DlNa3BJFOxAvo1X9S2lg2IGwLiIh/x7Dbc\n\
+                    trusted comment: timestamp:1796191040\tfile:SHA256SUMS\thashed\n\
+                    dclcsIvk30bIedXdbPcHcpsTmFTJdpHxEt1gbvBhgEhmuqc2/eNC+6S+x6NJDMIdSd5p+MaHMI";
+    assert_eq!(decoded, expected);
 }

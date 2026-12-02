@@ -224,7 +224,34 @@ json_string() {
         printf 'null'
         return 0
     fi
-    escaped=$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 {printf "\\\\n"} {printf "%s", $0}')
+    # A minisign signature is multi-line and its trusted comment contains real
+    # TABs. Escape every C0 control byte, and write one JSON `\n` per line
+    # break: the old sed+awk pipeline left TABs raw (invalid JSON) and emitted
+    # `\\n`, which decodes to a literal backslash-and-n instead of a newline
+    # and makes `mn update` reject the signature.
+    escaped=$(printf '%s' "$1" | awk '
+        BEGIN { for (i = 1; i < 32; i++) ctrl = ctrl sprintf("%c", i) }
+        function esc(s,    i, c, out, p) {
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\"") out = out "\\\""
+                else {
+                    p = index(ctrl, c)
+                    if (p == 8) out = out "\\b"
+                    else if (p == 9) out = out "\\t"
+                    else if (p == 10) out = out "\\n"
+                    else if (p == 12) out = out "\\f"
+                    else if (p == 13) out = out "\\r"
+                    else if (p > 0) out = out sprintf("\\u%04x", p)
+                    else out = out c
+                }
+            }
+            return out
+        }
+        { if (NR > 1) printf "\\n"; printf "%s", esc($0) }
+    ')
     printf '"%s"' "$escaped"
 }
 

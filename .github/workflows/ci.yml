@@ -4,14 +4,17 @@ name: CI
 # The site and the control plane live elsewhere with their own pipelines, so
 # every gate here is about this workspace and nothing else.
 #
-# Shape: 15 checks in five domains. The previous pipeline split test builds
+# Shape: 21 checks in five domains. The previous pipeline split test builds
 # from test execution (39 archive legs + 43 execution legs) because that made
 # every per-package Windows scope small. It also made one push report 101
 # checks, raced 39 runners to restore and save the same cache, and turned an
 # empty archive into a green job. Here one matrix entry builds and runs its own
 # scope: a scope that selects nothing fails (`--no-tests=fail`), dependencies
 # compile once per group instead of once per package, and no test artifact is
-# uploaded or downloaded. Static coverage is still proved by
+# uploaded or downloaded. The two slowest scopes (macOS and the root package on
+# Windows) are split into four nextest slices each; every slice restores the
+# same cache the first slice of its group saves, so the split adds runners but
+# no new cache entries. Static coverage is still proved by
 # scripts/check-ci-coverage.py, which reads this file's `test` matrix.
 on:
   push:
@@ -142,10 +145,33 @@ jobs:
             scope: linux
             args: --workspace
             doctests: true
+            saver: true
+
+          # macOS runs the same workspace on a 3-vCPU runner and used to be the
+          # critical path at ~6 minutes. Four nextest slices cut execution to
+          # ~40s each; all four restore the cache the first slice saves, so the
+          # warm-cache compile happens once for the group, not four times.
           - os: macos-latest
-            scope: macos
-            args: --workspace
-            doctests: false
+            scope: macos-1
+            cache_key: macos
+            args: --workspace --partition slice:1/4
+            slice: 1
+            saver: true
+          - os: macos-latest
+            scope: macos-2
+            cache_key: macos
+            args: --workspace --partition slice:2/4
+            slice: 2
+          - os: macos-latest
+            scope: macos-3
+            cache_key: macos
+            args: --workspace --partition slice:3/4
+            slice: 3
+          - os: macos-latest
+            scope: macos-4
+            cache_key: macos
+            args: --workspace --partition slice:4/4
+            slice: 4
 
           # Foundation: auth, capability, config, command registry, session,
           # transport. Mostly small crates, but they are the dependency floor
@@ -158,6 +184,7 @@ jobs:
               -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config
               -p memnoth-provider-registry -p memnoth-protocol-v2
               -p memnoth-session -p memnoth-transport
+            saver: true
 
           # Knowledge: graph, embeddings, retrieval, skills, worktree and the
           # sandbox corpus. This is the data-plane half of the product.
@@ -168,6 +195,7 @@ jobs:
               -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext
               -p memnoth-ingest -p memnoth-search -p memnoth-skills
               -p memnoth-sandbox -p memnoth-worktree
+            saver: true
 
           # Runtime: agent loop, MCP server and clients, LSP, TUI, updater.
           # The heaviest group, kept on its own runner so a slow server suite
@@ -178,14 +206,42 @@ jobs:
               -p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api
               -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client
               -p memnoth-ui -p memnoth-update
+            saver: true
 
           # The root package: library, binaries, benches and all 82 integration
           # test files. `--all-targets` is deliberately whole-package so the
           # coverage checker can prove every tests/*.rs file runs exactly once.
+          # Four nextest slices share one cache and count as one logical scope
+          # in the checker (`coverage_of`), so the gates stay as strict as before.
           - os: windows-latest
-            scope: windows-cli
-            args: -p memnoth --all-targets
+            scope: windows-cli-1
+            cache_key: windows-cli
+            coverage_of: windows-cli
+            args: -p memnoth --all-targets --partition slice:1/4
             cli: true
+            slice: 1
+            saver: true
+          - os: windows-latest
+            scope: windows-cli-2
+            cache_key: windows-cli
+            coverage_of: windows-cli
+            args: -p memnoth --all-targets --partition slice:2/4
+            cli: true
+            slice: 2
+          - os: windows-latest
+            scope: windows-cli-3
+            cache_key: windows-cli
+            coverage_of: windows-cli
+            args: -p memnoth --all-targets --partition slice:3/4
+            cli: true
+            slice: 3
+          - os: windows-latest
+            scope: windows-cli-4
+            cache_key: windows-cli
+            coverage_of: windows-cli
+            args: -p memnoth --all-targets --partition slice:4/4
+            cli: true
+            slice: 4
     steps:
       - uses: actions/checkout@v4
 
@@ -194,13 +250,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
-          # One cache per scope: six runners share no target directory, and a
-          # shared key would make them race to save the same entry.
-          key: test-${{ matrix.scope }}
+          # Slices of one scope share that scope's cache (cache_key) so the
+          # split adds runners but no new cache entries and no save race: only
+          # the entry marked saver writes it, and only on main.
+          key: test-${{ matrix.cache_key || matrix.scope }}
           # Pull requests only read the caches main produced. Saving from every
           # PR both thrashes the quota and spends a minute per job uploading
           # an entry the next PR will miss anyway.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.saver }}
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2

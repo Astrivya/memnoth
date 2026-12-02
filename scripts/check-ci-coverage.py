@@ -228,6 +228,9 @@ class Scope:
     name: str
     os: str
     args: str
+    # Several nextest slices can stand in for one logical scope. C3/C4 count
+    # coverage by this name so slicing does not look like duplicate coverage.
+    coverage_of: str = ""
     explicit: set[str] = field(default_factory=set)
     excluded: set[str] = field(default_factory=set)
     workspace: bool = False
@@ -247,7 +250,12 @@ class Scope:
 
 def parse_scope(entry: dict) -> Scope:
     args = str(entry.get("args", ""))
-    scope = Scope(str(entry.get("scope", "")), str(entry.get("os", "")), args)
+    scope = Scope(
+        str(entry.get("scope", "")),
+        str(entry.get("os", "")),
+        args,
+        coverage_of=str(entry.get("coverage_of", "") or ""),
+    )
     try:
         tokens = shlex.split(args)
     except ValueError:
@@ -357,6 +365,10 @@ def analyze(
     scopes = [parse_scope(e) for e in matrix_entries if isinstance(e, dict)]
     windows = [s for s in scopes if WINDOWS_MARKER in s.os.lower()]
 
+    def logical_name(scope: Scope) -> str:
+        """The one scope several nextest slices stand in for."""
+        return scope.coverage_of or scope.name
+
     # C1 -- authoritative member set.
     c1_rows = []
     if not root_name:
@@ -384,17 +396,21 @@ def analyze(
     wholesale_tests = {pkg: [] for pkg in authoritative}
     extra_packages: dict[str, list[str]] = {}
     for scope in windows:
+        name = logical_name(scope)
         for pkg in scope.covered_packages(authoritative):
             if pkg not in cover:
-                extra_packages.setdefault(pkg, []).append(scope.name)
+                if name not in extra_packages.setdefault(pkg, []):
+                    extra_packages[pkg].append(name)
                 continue
             for kind in scope.kinds:
-                cover[pkg][kind].append(scope.name)
+                if name not in cover[pkg][kind]:
+                    cover[pkg][kind].append(name)
             # A scope with --test targets covers only those named tests; C4
             # checks them individually. A scope covering "all tests" (no
             # target selector, or --all-targets) may not be doubled up.
             if "tests" in scope.kinds and not scope.test_targets:
-                wholesale_tests[pkg].append(scope.name)
+                if name not in wholesale_tests[pkg]:
+                    wholesale_tests[pkg].append(name)
     c3_rows = []
     for pkg in sorted(authoritative):
         by_kind = cover[pkg]
@@ -430,11 +446,13 @@ def analyze(
     tests_by_scope: dict[str, list[str]] = {}
     for scope in windows:
         for test in scope.test_targets:
-            tests_by_scope.setdefault(test, []).append(scope.name)
+            tests_by_scope.setdefault(test, []).append(logical_name(scope))
     implicit_scopes = sorted(
-        s.name
-        for s in windows
-        if root_name in s.covered_packages(authoritative) and s.is_whole_package
+        {
+            logical_name(s)
+            for s in windows
+            if root_name in s.covered_packages(authoritative) and s.is_whole_package
+        }
     )
     c4_rows = []
     for test in test_names:
@@ -474,6 +492,45 @@ def analyze(
     windows_names = [s.name for s in windows]
     for name in sorted({n for n in windows_names if windows_names.count(n) > 1}):
         c5_rows.append(row("windows/" + name, "FAIL", "duplicate Windows scope name"))
+
+    # Slices of one logical scope must be a complete, disjoint 1..N partition:
+    # no test may fall through the split or run twice.
+    slice_groups: dict[str, list[Scope]] = {}
+    for scope in scopes:
+        if scope.coverage_of:
+            slice_groups.setdefault(scope.coverage_of, []).append(scope)
+    for logical, group in sorted(slice_groups.items()):
+        key = "partition/" + logical
+        if len(group) < 2:
+            c5_rows.append(row(key, "FAIL", "coverage_of set on a single scope"))
+            continue
+        indices: list[int] = []
+        totals: set[int] = set()
+        bad = False
+        if len({s.os for s in group}) != 1:
+            c5_rows.append(row(key, "FAIL", "slices span more than one OS"))
+            bad = True
+        for scope in group:
+            match = re.search(r"--partition\s+slice:(\d+)/(\d+)", scope.args)
+            if not match:
+                c5_rows.append(
+                    row(f"{key}/{scope.name}", "FAIL", "missing --partition slice:i/N")
+                )
+                bad = True
+                continue
+            indices.append(int(match.group(1)))
+            totals.add(int(match.group(2)))
+        if not bad:
+            if len(totals) != 1:
+                c5_rows.append(row(key, "FAIL", f"inconsistent slice totals {sorted(totals)}"))
+            elif sorted(indices) != list(range(1, totals.pop() + 1)):
+                c5_rows.append(
+                    row(key, "FAIL", f"slices {sorted(indices)} are not a complete 1..N partition")
+                )
+            else:
+                c5_rows.append(
+                    row(key, "PASS", f"{len(group)} slices cover 1..{len(group)} exactly once")
+                )
 
     if not matrix_entries:
         c5_rows.append(row("test matrix", "FAIL", "no execution matrix entries"))
