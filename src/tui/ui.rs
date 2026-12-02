@@ -103,13 +103,9 @@ fn footer_hint(app: &App) -> String {
         });
         parts.join(" · ")
     } else if app.busy {
-        let elapsed = ((crate::session::now_ms() - app.turn_started_ms).max(0) / 1000) as u64;
-        let age = if elapsed < 60 {
-            format!("{elapsed}s")
-        } else {
-            format!("{}m {:02}s", elapsed / 60, elapsed % 60)
-        };
-        format!("working {age} · ↓ activity · esc cancel")
+        // The live turn owns the row above; the footer only names the two
+        // things still available to the person while it runs.
+        "↓ activity · / commands".to_string()
     } else if let Some(running) = &app.running_verb {
         // A verb on its own thread: the screen stays live, so this line is what
         // says the silence is work and not a hang.
@@ -169,6 +165,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // question used to wrap into one clipped row — the text past the right edge
     // was simply not drawn — and a pasted page must not take the whole frame.
     let composer = composer_rows(&app.input, area.width);
+    // One row above the composer is the live turn. It is reserved only while
+    // a turn runs, so an idle screen keeps the space it had; the footer below
+    // the composer is chrome and stays one row tall.
+    let live_row = u16::from(app.busy && !splash && !work_docked);
     let band = if work_docked {
         // The panel needs room for filters, the list, a detail block and a
         // footer. Cap it so the transcript above always keeps a few rows.
@@ -180,7 +180,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // Top rule, a breathing row above the draft, the draft, one below it,
         // the bottom rule, then the one key row. The two breathing rows are
         // what keep the caret from sitting on a frame edge.
-        composer + u16::from(!app.attachments.is_empty()) + 5
+        composer + u16::from(!app.attachments.is_empty()) + 5 + live_row
     };
     let rows = Layout::vertical([
         Constraint::Length(if splash { 0 } else { 1 }),
@@ -200,22 +200,35 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_body(frame, rows[1], app);
 
     if !work_docked {
+        let footer_band = Rect::new(
+            rows[2].x,
+            rows[2].y.saturating_add(live_row),
+            rows[2].width,
+            rows[2].height.saturating_sub(live_row),
+        );
+        if live_row == 1 {
+            draw_turn_status(
+                frame,
+                Rect::new(area.x + 2, rows[2].y, area.width.saturating_sub(4), 1),
+                app,
+            );
+        }
         // A pending sign-in keeps its code and link directly above the prompt,
         // on the same rows a hint list would use: the transcript's copy can be
         // cleared or scrolled past, and the one thing the wait needs must not be.
-        draw_signin(frame, area, rows[2], app);
+        draw_signin(frame, area, footer_band, app);
 
         // The list sits directly above the prompt it belongs to and is drawn
         // before the prompt, so the prompt can carry the position in it. It
         // covers transcript rows, never the line being typed.
-        let position = draw_completions(frame, area, rows[2], app);
+        let position = draw_completions(frame, area, footer_band, app);
         // An open overlay owns the frame, and that includes the caret. The
         // prompt line still exists underneath, so its cursor used to blink on
         // top of the overlay's footer — a stray block sitting on the status
         // text, looking like a broken pointer. An overlay that wants a caret
         // sets its own position.
         let caret = !app.overlay_stack.has_overlay();
-        draw_footer(frame, rows[2], app, position, caret);
+        draw_footer(frame, footer_band, app, position, caret);
     }
 
     // Progress is a transient, dismissible layer over the finished frame —
@@ -1586,6 +1599,89 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// The live turn, directly above the composer.
+///
+/// The motion policy decides whether there is a moving frame; the words and
+/// the elapsed clock stay either way, so a reduced-motion or screen-reader
+/// screen still knows what is happening. Nothing here advances a timer: the
+/// frame is a pure function of the turn's elapsed time.
+fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+    let t = tokens();
+    let elapsed_ms = (crate::session::now_ms() - app.turn_started_ms).max(0) as u64;
+    let elapsed = std::time::Duration::from_millis(elapsed_ms);
+    let phase = app.turn_phase();
+    let seconds = if elapsed_ms < 60_000 {
+        format!("{}s", elapsed_ms / 1000)
+    } else {
+        format!("{}m {:02}s", elapsed_ms / 60_000, (elapsed_ms / 1000) % 60)
+    };
+
+    let (glyph, glyph_style) = if phase == crate::tui::app::TurnPhase::WaitingForApproval {
+        (
+            "!",
+            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        let frame = if app.motion.should_show_spinner(elapsed) {
+            app.motion.spinner_frame(elapsed)
+        } else {
+            ""
+        };
+        if frame.is_empty() {
+            ("·", Style::default().fg(t.muted))
+        } else {
+            (frame, Style::default().fg(t.accent))
+        }
+    };
+
+    let mut spans = vec![
+        Span::styled(format!("{glyph} "), glyph_style),
+        Span::styled(
+            phase.label().to_string(),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · {seconds}"), Style::default().fg(t.muted)),
+    ];
+    if matches!(
+        phase,
+        crate::tui::app::TurnPhase::Thinking | crate::tui::app::TurnPhase::Streaming
+    ) {
+        let tokens = app.live_output_tokens();
+        if tokens > 0 {
+            spans.push(Span::styled(
+                format!(" · ~{tokens} tok"),
+                Style::default().fg(t.muted),
+            ));
+        }
+    }
+    if phase == crate::tui::app::TurnPhase::RunningTools
+        && let Some(name) = app.live_tool_name()
+    {
+        spans.push(Span::styled(
+            format!(" · {name}"),
+            Style::default().fg(t.muted),
+        ));
+    }
+    if !app.command_queue.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {} queued", app.command_queue.len()),
+            Style::default().fg(t.muted),
+        ));
+    }
+    spans.push(Span::styled(
+        if phase == crate::tui::app::TurnPhase::WaitingForApproval {
+            " · y approve · n reject".to_string()
+        } else {
+            " · esc cancel".to_string()
+        },
+        Style::default().fg(t.muted),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
 fn draw_footer(
     frame: &mut Frame,
     area: Rect,
@@ -2701,6 +2797,61 @@ mod tests {
         for span in spans {
             assert_eq!(span.style.bg, None, "no fill spends raw colour: {span:?}");
         }
+    }
+
+    #[test]
+    fn a_live_turn_names_its_phase_elapsed_tokens_and_exit() {
+        let mut app = App::new("s", false);
+        app.busy = true;
+        app.turn_started_ms = crate::session::now_ms() - 4_200;
+        app.motion = crate::motion::MotionPolicy::from_signals(crate::motion::MotionSignals {
+            is_tty: true,
+            screen_reader: false,
+            ci: false,
+            term_dumb: false,
+            no_color: false,
+            no_motion: false,
+            motion_opt_in: false,
+        });
+        app.append_reasoning_delta("I should inspect the transcript state machine");
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Thinking"), "{text}");
+        assert!(text.contains("4s"), "{text}");
+        assert!(text.contains(" tok"), "the count is approximate: {text}");
+        assert!(text.contains("esc cancel"), "{text}");
+        assert!(
+            crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| text.contains(frame)),
+            "motion on must animate: {text}"
+        );
+
+        app.start_tool_call("call-1", "read_file");
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Running tools"), "{text}");
+        assert!(text.contains("read_file"), "{text}");
+
+        app.approval = Some("write src/lib.rs".to_string());
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Waiting for approval"), "{text}");
+        assert!(text.contains("y approve"), "{text}");
+    }
+
+    #[test]
+    fn reduced_motion_keeps_the_same_words_without_the_spinner() {
+        let mut app = App::new("s", false);
+        app.busy = true;
+        app.turn_started_ms = crate::session::now_ms() - 2_000;
+        app.motion = crate::motion::MotionPolicy::default();
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Waiting for model"), "{text}");
+        assert!(text.contains("2s"), "{text}");
+        assert!(
+            !crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| text.contains(frame)),
+            "reduced motion must not draw a braille frame: {text}"
+        );
     }
 
     #[test]

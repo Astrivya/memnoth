@@ -239,6 +239,7 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
             app.screen_reader = crate::tui::app::ScreenReaderMode::parse(mode).unwrap_or_default();
         }
     }
+    app.refresh_motion();
     // `NO_COLOR` and `TERM=dumb` are requests about *this* terminal, so they
     // outrank a stored preference: a theme written on a desktop machine must not
     // follow a person into a pipe or a screen reader.
@@ -2757,6 +2758,7 @@ fn run_verb(app: &mut App, ctx: &AppContext, prompt: &str, verb: Verb) {
         }
         Verb::SetScreenReader(mode) => {
             app.screen_reader = *mode;
+            app.refresh_motion();
             app.config.ui.get_or_insert_default().screen_reader = Some(mode.as_str().to_string());
             let saved = app.config.save(&app.config_path).is_ok();
             app.push(

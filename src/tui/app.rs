@@ -453,6 +453,30 @@ pub enum EntryRole {
     Thinking,
 }
 
+/// The live state of a turn, derived rather than stored so it cannot disagree
+/// with the transcript. The status row names this state; the footer no longer
+/// has to say "working" and leave the person to guess what is happening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnPhase {
+    Waiting,
+    Thinking,
+    Streaming,
+    RunningTools,
+    WaitingForApproval,
+}
+
+impl TurnPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting for model",
+            Self::Thinking => "Thinking",
+            Self::Streaming => "Streaming",
+            Self::RunningTools => "Running tools",
+            Self::WaitingForApproval => "Waiting for approval",
+        }
+    }
+}
+
 /// What a home fact is worth: the colour, and whether the eye should go there.
 ///
 /// This is the closed vocabulary of §11 of the design: `missing` and `stale`
@@ -972,6 +996,10 @@ pub struct App {
     pub theme: Theme,
     /// Screen reader mode
     pub screen_reader: ScreenReaderMode,
+    /// Motion policy for live rows. Resolved from the terminal and the stored
+    /// accessibility preferences, then read by every draw; no spinner is
+    /// advanced by a timer of its own.
+    pub motion: crate::motion::MotionPolicy,
     /// Transcript pane
     pub transcript_pane: TranscriptPane,
     /// Tasks pane
@@ -1242,6 +1270,67 @@ impl App {
         self.notification = Some((message.into(), std::time::Instant::now() + duration));
     }
 
+    /// Re-resolve motion after the screen-reader preference changed. The TUI
+    /// always has a terminal; the environment variables and the preference are
+    /// what decide whether it may animate.
+    pub fn refresh_motion(&mut self) {
+        self.motion = crate::motion::from_env(true, self.screen_reader != ScreenReaderMode::Off);
+    }
+
+    /// What the current turn is doing, inferred from the same entries the
+    /// transcript draws. Approval outranks a tool, a live tool outranks text:
+    /// the row names the thing the person is waiting on.
+    pub fn turn_phase(&self) -> TurnPhase {
+        if self.approval.is_some() || self.pending_shell.is_some() {
+            TurnPhase::WaitingForApproval
+        } else if self.entries.iter().any(|entry| {
+            entry.live
+                && matches!(
+                    entry.role,
+                    EntryRole::Tool
+                        | EntryRole::ToolDone
+                        | EntryRole::ToolFailed
+                        | EntryRole::ToolInterrupted
+                )
+        }) {
+            TurnPhase::RunningTools
+        } else if self.stream_answer.is_some() {
+            TurnPhase::Streaming
+        } else if self.stream_think.is_some() {
+            TurnPhase::Thinking
+        } else {
+            TurnPhase::Waiting
+        }
+    }
+
+    /// The name of the tool the turn is waiting on, when there is exactly one
+    /// useful answer. The row text starts with the provider's tool name.
+    pub fn live_tool_name(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.live && entry.role == EntryRole::Tool)
+            .and_then(|entry| entry.text.split(" · ").next())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Approximate output tokens for the turn in flight: streamed answer and
+    /// reasoning characters divided by four. It is labelled with `~` where it
+    /// is shown, because a character count is not a provider token count.
+    pub fn live_output_tokens(&self) -> u64 {
+        let chars: usize = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.at_ms >= self.turn_started_ms
+                    && matches!(entry.role, EntryRole::Answer | EntryRole::Thinking)
+            })
+            .map(|entry| entry.text.chars().count())
+            .sum();
+        (chars.div_ceil(4)) as u64
+    }
+
     /// A fresh screen.
     pub fn new(name: &str, resumed: bool) -> Self {
         let (provider_test_tx, provider_test_rx) = mpsc::channel();
@@ -1330,6 +1419,7 @@ impl App {
             surface_keymap: crate::tui::keymap::Keymap::new(),
             theme: Theme::Default,
             screen_reader: ScreenReaderMode::Off,
+            motion: crate::motion::MotionPolicy::default(),
             transcript_pane: TranscriptPane::new(),
             tasks_pane: TasksPane::new(),
             jobs: Jobs::new(),
