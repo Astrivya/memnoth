@@ -234,6 +234,16 @@ pub enum Palette {
     TokyoNight,
     /// Gruvbox, a warm retro dark theme.
     Gruvbox,
+    /// Rosé Pine Dawn, a soft warm light theme for long reading.
+    RosePineDawn,
+    /// Rosé Pine Moon, a muted twilight dark theme.
+    RosePineMoon,
+    /// Solarized Light, the low-glare daylight scheme.
+    SolarizedLight,
+    /// Solarized Dark, the precision dark scheme.
+    SolarizedDark,
+    /// Kanagawa, an ink-wash dark theme.
+    Kanagawa,
     /// Maximal contrast; keeps meaning but removes subtlety.
     HighContrast,
     /// No colour at all; modifiers and glyphs still carry meaning.
@@ -316,7 +326,7 @@ struct PaletteDef {
 
 /// The registry. Its index is exactly the `u8` held in `ACTIVE_PALETTE`, so a
 /// live `/set-theme` switch is visible on the next draw with no OnceLock.
-static PALETTES: [PaletteDef; 10] = [
+static PALETTES: [PaletteDef; 15] = [
     PaletteDef {
         id: "cream",
         tokens: Tokens {
@@ -446,6 +456,86 @@ static PALETTES: [PaletteDef; 10] = [
         },
     },
     PaletteDef {
+        id: "rose-pine-dawn",
+        tokens: Tokens {
+            canvas: Color::Rgb(250, 244, 237),      // #faf4ed base
+            surface: Color::Rgb(255, 250, 243),     // #fffaf3 surface
+            text: Color::Rgb(87, 82, 121),          // #575279 text
+            muted: Color::Rgb(111, 106, 138),       // #6f6a8a subtle ink
+            border: Color::Rgb(142, 135, 158),      // #8e879e border
+            accent: Color::Rgb(40, 105, 131),       // #286983 pine
+            success: Color::Rgb(58, 112, 95),       // #3a705f leaf
+            warning: Color::Rgb(138, 95, 0),        // #8a5f00 gold ink
+            error: Color::Rgb(169, 79, 103),        // #a94f67 love ink
+            selected_bg: Color::Rgb(40, 105, 131),  // #286983 pine
+            selected_fg: Color::Rgb(255, 250, 243), // #fffaf3
+        },
+    },
+    PaletteDef {
+        id: "rose-pine-moon",
+        tokens: Tokens {
+            canvas: Color::Rgb(35, 33, 54),         // #232136 base
+            surface: Color::Rgb(42, 39, 63),        // #2a273f surface
+            text: Color::Rgb(224, 222, 244),        // #e0def4 text
+            muted: Color::Rgb(144, 140, 170),       // #908caa subtle
+            border: Color::Rgb(115, 115, 143),      // #73738f border
+            accent: Color::Rgb(196, 167, 231),      // #c4a7e7 iris
+            success: Color::Rgb(156, 207, 216),     // #9ccfd8 foam
+            warning: Color::Rgb(246, 193, 119),     // #f6c177 gold
+            error: Color::Rgb(235, 111, 146),       // #eb6f92 love
+            selected_bg: Color::Rgb(196, 167, 231), // #c4a7e7 iris
+            selected_fg: Color::Rgb(35, 33, 54),    // #232136
+        },
+    },
+    PaletteDef {
+        id: "solarized-light",
+        tokens: Tokens {
+            canvas: Color::Rgb(253, 246, 227),      // #fdf6e3 base3
+            surface: Color::Rgb(238, 232, 213),     // #eee8d5 base2
+            text: Color::Rgb(88, 110, 117),         // #586e75 base01
+            muted: Color::Rgb(95, 116, 123),        // #5f747b quiet ink
+            border: Color::Rgb(127, 144, 146),      // #7f9092 border
+            accent: Color::Rgb(31, 111, 159),       // #1f6f9f readable blue
+            success: Color::Rgb(95, 116, 0),        // #5f7400 green ink
+            warning: Color::Rgb(138, 95, 0),        // #8a5f00 yellow ink
+            error: Color::Rgb(194, 47, 44),         // #c22f2c red ink
+            selected_bg: Color::Rgb(31, 111, 159),  // #1f6f9f
+            selected_fg: Color::Rgb(253, 246, 227), // #fdf6e3
+        },
+    },
+    PaletteDef {
+        id: "solarized-dark",
+        tokens: Tokens {
+            canvas: Color::Rgb(0, 43, 54),         // #002b36 base03
+            surface: Color::Rgb(7, 54, 66),        // #073642 base02
+            text: Color::Rgb(147, 161, 161),       // #93a1a1 base1
+            muted: Color::Rgb(122, 149, 153),      // #7a9599 quiet content
+            border: Color::Rgb(58, 127, 141),      // #3a7f8d border
+            accent: Color::Rgb(63, 159, 232),      // #3f9fe8 readable blue
+            success: Color::Rgb(133, 153, 0),      // #859900 green
+            warning: Color::Rgb(181, 137, 0),      // #b58900 yellow
+            error: Color::Rgb(232, 107, 95),       // #e86b5f readable red
+            selected_bg: Color::Rgb(38, 139, 210), // #268bd2 blue
+            selected_fg: Color::Rgb(0, 43, 54),    // #002b36
+        },
+    },
+    PaletteDef {
+        id: "kanagawa",
+        tokens: Tokens {
+            canvas: Color::Rgb(31, 31, 40),         // #1f1f28 sumiInk3
+            surface: Color::Rgb(42, 42, 55),        // #2a2a37 sumiInk4
+            text: Color::Rgb(220, 215, 186),        // #dcd7ba fujiWhite
+            muted: Color::Rgb(166, 166, 156),       // #a6a69c dragonGray
+            border: Color::Rgb(107, 107, 133),      // #6b6b85 border
+            accent: Color::Rgb(126, 156, 216),      // #7e9cd8 crystalBlue
+            success: Color::Rgb(152, 187, 108),     // #98bb6c springGreen
+            warning: Color::Rgb(230, 195, 132),     // #e6c384 carpYellow
+            error: Color::Rgb(228, 104, 118),       // #e46876 waveRed
+            selected_bg: Color::Rgb(126, 156, 216), // #7e9cd8 crystalBlue
+            selected_fg: Color::Rgb(31, 31, 40),    // #1f1f28
+        },
+    },
+    PaletteDef {
         id: "high-contrast",
         tokens: Tokens {
             canvas: Color::Black,
@@ -482,7 +572,7 @@ static PALETTES: [PaletteDef; 10] = [
 /// Variant order paired one-to-one with `PALETTES`. Keeping the mapping here
 /// makes `all()`, `palette_index`, `parse_id` and `palette()` agree by
 /// construction instead of by four hand-maintained match arms.
-static PALETTE_ORDER: [Palette; 10] = [
+static PALETTE_ORDER: [Palette; 15] = [
     Palette::Cream,
     Palette::Dark,
     Palette::CatppuccinMocha,
@@ -491,12 +581,17 @@ static PALETTE_ORDER: [Palette; 10] = [
     Palette::Everforest,
     Palette::TokyoNight,
     Palette::Gruvbox,
+    Palette::RosePineDawn,
+    Palette::RosePineMoon,
+    Palette::SolarizedLight,
+    Palette::SolarizedDark,
+    Palette::Kanagawa,
     Palette::HighContrast,
     Palette::NoColor,
 ];
 
 /// Picker display names, in the same order as `PALETTE_ORDER`.
-static PALETTE_LABELS: [&str; 10] = [
+static PALETTE_LABELS: [&str; 15] = [
     "Cream",
     "Dark",
     "Catppuccin Mocha",
@@ -505,6 +600,11 @@ static PALETTE_LABELS: [&str; 10] = [
     "Everforest",
     "Tokyo Night",
     "Gruvbox",
+    "Rosé Pine Dawn",
+    "Rosé Pine Moon",
+    "Solarized Light",
+    "Solarized Dark",
+    "Kanagawa",
     "High Contrast",
     "No Color",
 ];
@@ -598,7 +698,7 @@ mod token_tests {
     fn verified_hex_values_are_locked_in() {
         // A snapshot of the researched values: changing a swatch must be a
         // deliberate edit to this test as well as to the registry.
-        let expected: [(Palette, Tokens); 10] = [
+        let expected: [(Palette, Tokens); 15] = [
             (
                 Palette::Cream,
                 Tokens {
@@ -725,6 +825,86 @@ mod token_tests {
                     error: rgb(251, 73, 52),
                     selected_bg: rgb(254, 128, 25),
                     selected_fg: rgb(40, 40, 40),
+                },
+            ),
+            (
+                Palette::RosePineDawn,
+                Tokens {
+                    canvas: rgb(250, 244, 237),
+                    surface: rgb(255, 250, 243),
+                    text: rgb(87, 82, 121),
+                    muted: rgb(111, 106, 138),
+                    border: rgb(142, 135, 158),
+                    accent: rgb(40, 105, 131),
+                    success: rgb(58, 112, 95),
+                    warning: rgb(138, 95, 0),
+                    error: rgb(169, 79, 103),
+                    selected_bg: rgb(40, 105, 131),
+                    selected_fg: rgb(255, 250, 243),
+                },
+            ),
+            (
+                Palette::RosePineMoon,
+                Tokens {
+                    canvas: rgb(35, 33, 54),
+                    surface: rgb(42, 39, 63),
+                    text: rgb(224, 222, 244),
+                    muted: rgb(144, 140, 170),
+                    border: rgb(115, 115, 143),
+                    accent: rgb(196, 167, 231),
+                    success: rgb(156, 207, 216),
+                    warning: rgb(246, 193, 119),
+                    error: rgb(235, 111, 146),
+                    selected_bg: rgb(196, 167, 231),
+                    selected_fg: rgb(35, 33, 54),
+                },
+            ),
+            (
+                Palette::SolarizedLight,
+                Tokens {
+                    canvas: rgb(253, 246, 227),
+                    surface: rgb(238, 232, 213),
+                    text: rgb(88, 110, 117),
+                    muted: rgb(95, 116, 123),
+                    border: rgb(127, 144, 146),
+                    accent: rgb(31, 111, 159),
+                    success: rgb(95, 116, 0),
+                    warning: rgb(138, 95, 0),
+                    error: rgb(194, 47, 44),
+                    selected_bg: rgb(31, 111, 159),
+                    selected_fg: rgb(253, 246, 227),
+                },
+            ),
+            (
+                Palette::SolarizedDark,
+                Tokens {
+                    canvas: rgb(0, 43, 54),
+                    surface: rgb(7, 54, 66),
+                    text: rgb(147, 161, 161),
+                    muted: rgb(122, 149, 153),
+                    border: rgb(58, 127, 141),
+                    accent: rgb(63, 159, 232),
+                    success: rgb(133, 153, 0),
+                    warning: rgb(181, 137, 0),
+                    error: rgb(232, 107, 95),
+                    selected_bg: rgb(38, 139, 210),
+                    selected_fg: rgb(0, 43, 54),
+                },
+            ),
+            (
+                Palette::Kanagawa,
+                Tokens {
+                    canvas: rgb(31, 31, 40),
+                    surface: rgb(42, 42, 55),
+                    text: rgb(220, 215, 186),
+                    muted: rgb(166, 166, 156),
+                    border: rgb(107, 107, 133),
+                    accent: rgb(126, 156, 216),
+                    success: rgb(152, 187, 108),
+                    warning: rgb(230, 195, 132),
+                    error: rgb(228, 104, 118),
+                    selected_bg: rgb(126, 156, 216),
+                    selected_fg: rgb(31, 31, 40),
                 },
             ),
             (

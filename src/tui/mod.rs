@@ -2575,6 +2575,29 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::ThemePicker);
             None
         }
+        Parsed::ThemePalette(palette) => {
+            crate::tui::theme::init_palette(palette);
+            app.theme = match palette {
+                crate::tui::theme::Palette::NoColor => crate::tui::app::Theme::NoColor,
+                crate::tui::theme::Palette::HighContrast => crate::tui::app::Theme::HighContrast,
+                _ => crate::tui::app::Theme::Default,
+            };
+            app.config.ui.get_or_insert_default().theme = Some(palette.id().to_string());
+            let saved = app.config.save(&app.config_path).is_ok();
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Theme set to {}{}",
+                    palette.label(),
+                    if saved {
+                        " · saved"
+                    } else {
+                        " · this session only"
+                    }
+                ),
+            );
+            None
+        }
         Parsed::Tasks(command) => {
             run_tasks(app, ctx, command);
             None

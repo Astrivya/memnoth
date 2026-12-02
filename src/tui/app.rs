@@ -357,6 +357,8 @@ pub enum Parsed {
     McpsOverlay,
     /// `/theme` with no argument: live preview picker for every palette.
     ThemePicker,
+    /// `/theme <id>`: apply one palette directly and save it.
+    ThemePalette(crate::tui::theme::Palette),
     /// `/tasks`: the background-task rail and the jobs behind it.
     Tasks(TasksCommand),
     /// `/connect`: open provider connections overlay.
@@ -3713,28 +3715,24 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         },
         "init" => Parsed::Init,
         "memory" => Parsed::Memory,
-        "theme" | "set-theme" => {
+        "theme" | "themes" | "set-theme" => {
             if args.is_empty() {
-                // Bare /theme opens the live preview picker; explicit names still
-                // work for scripts and for the legacy three-theme surface.
+                // Bare /theme opens the live preview picker.
                 Parsed::ThemePicker
-            } else if crate::tui::theme::Palette::parse_id(&args[0]).is_some() {
-                // A concrete palette id (e.g. /theme nord) sets it directly: the
-                // picker commits by writing the same id to [ui] theme.
-                Parsed::ThemePicker
+            } else if let Some(palette) = crate::tui::theme::Palette::parse_id(&args[0]) {
+                // A concrete palette id applies directly, so `/theme kanagawa`
+                // is a command rather than a picker that ignores the argument.
+                Parsed::ThemePalette(palette)
             } else {
-                match args[0].as_str() {
-                    "default" => Parsed::Run(Verb::SetTheme(crate::tui::app::Theme::Default)),
-                    "high-contrast" => {
-                        Parsed::Run(Verb::SetTheme(crate::tui::app::Theme::HighContrast))
-                    }
-                    "no-color" | "nocolor" => {
-                        Parsed::Run(Verb::SetTheme(crate::tui::app::Theme::NoColor))
-                    }
-                    other => Parsed::Unknown(format!(
-                        "unknown theme: {other} — use default, high-contrast, or no-color"
-                    )),
-                }
+                Parsed::Unknown(format!(
+                    "unknown theme: {} — run /theme to pick from {}",
+                    args[0],
+                    crate::tui::theme::Palette::all()
+                        .iter()
+                        .map(|palette| palette.id())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
             }
         }
         "screen-reader" | "set-screen-reader" => {
@@ -7491,6 +7489,19 @@ mod tests {
         app.sync_subagents(&mut session);
         assert_eq!(session.subagents[0].activity.len(), 2);
         assert_eq!(session.subagents[0].status, "orphaned");
+    }
+
+    #[test]
+    fn a_named_theme_applies_instead_of_opening_the_picker() {
+        assert!(matches!(
+            parse_line("/theme kanagawa"),
+            Parsed::ThemePalette(crate::tui::theme::Palette::Kanagawa)
+        ));
+        assert!(matches!(
+            parse_line("/themes rose-pine-dawn"),
+            Parsed::ThemePalette(crate::tui::theme::Palette::RosePineDawn)
+        ));
+        assert!(matches!(parse_line("/theme"), Parsed::ThemePicker));
     }
 
     #[test]

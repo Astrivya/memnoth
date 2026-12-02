@@ -546,8 +546,8 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         ("/init", "Generate AGENTS.md", "runs here", "writes"),
         (
-            "/theme default",
-            "Switch the palette",
+            "/theme",
+            "Preview and pick from every palette",
             "runs here",
             "writes",
         ),
