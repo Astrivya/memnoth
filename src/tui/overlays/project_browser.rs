@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
 
 use crate::tui::app::App;
+use crate::tui::overlays::directory::{self, DirectoryTab};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::{Tokens, tokens};
 
@@ -330,41 +331,22 @@ impl Overlay for ProjectBrowserOverlay {
         frame.render_widget(Clear, area);
         frame.render_widget(Block::default().borders(Borders::NONE), area);
         let t = tokens();
-        let title = if self.detail { "project" } else { "projects" };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("memnoth / ", Style::default().fg(t.muted)),
-                Span::styled(
-                    title,
-                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("   {} listed", self.projects.len()),
-                    Style::default().fg(t.muted),
-                ),
-            ])),
-            Rect::new(area.x + 2, area.y, area.width.saturating_sub(4), 1),
+        let body = directory::render_header(
+            frame,
+            area,
+            DirectoryTab::Projects,
+            &format!("{} listed", self.projects.len()),
         );
 
-        let footer_y = area.bottom().saturating_sub(1);
         let footer = if self.detail {
-            "Ctrl+Enter use for this chat · Esc projects".to_string()
+            "Ctrl+Enter use for this chat · Tab switch tabs · Esc projects".to_string()
         } else {
             format!(
-                "search · ↑↓ move · Enter inspect · Ctrl+Enter use · Ctrl+T teams · Esc {}",
+                "↑↓ move · Enter inspect · Ctrl+Enter use · Tab switch tabs · Esc {}",
                 self.esc_label
             )
         };
-        frame.render_widget(
-            Paragraph::new(Span::styled(footer, Style::default().fg(t.muted))),
-            Rect::new(area.x + 2, footer_y, area.width.saturating_sub(4), 1),
-        );
-        let body = Rect::new(
-            area.x + 2,
-            area.y + 2,
-            area.width.saturating_sub(4),
-            area.height.saturating_sub(4),
-        );
+        directory::render_footer(frame, area, &footer);
 
         if self.detail {
             if let Some(project) = self.selected_project() {

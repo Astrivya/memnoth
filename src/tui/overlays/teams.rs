@@ -22,8 +22,9 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
+use crate::tui::overlays::directory::{self, DirectoryTab};
 use crate::tui::theme::tokens;
 
 /// What the worker thread answers: the team list, and whether more pages exist.
@@ -434,21 +435,16 @@ impl Overlay for TeamsOverlay {
         let t = tokens();
         // Use the full content area: browsing teams is a page in the TUI, not a
         // small dialog that hides the list and leaves an unusable prompt behind.
-        let popup = area;
-        frame.render_widget(Clear, popup);
+        frame.render_widget(Clear, area);
 
-        let block = Block::default()
-            .title(" teams — pick one ")
-            .title_style(
-                Style::default()
-                    .fg(tokens().accent)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .borders(Borders::NONE)
-            .border_style(Style::default().fg(tokens().muted));
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
-        if inner.height < 4 || inner.width < 8 {
+        let demo = if self.demo { " · demo" } else { "" };
+        let count = if self.filter.is_empty() {
+            format!("{} teams{demo}", self.total())
+        } else {
+            format!("{} of {}{demo}", self.total(), self.loaded_count())
+        };
+        let body = directory::render_header(frame, area, DirectoryTab::Teams, &count);
+        if body.height < 4 || body.width < 8 {
             return;
         }
 
@@ -458,46 +454,35 @@ impl Overlay for TeamsOverlay {
                 Paragraph::new(content)
                     .wrap(Wrap { trim: true })
                     .scroll((self.detail_scroll, 0)),
-                Rect::new(
-                    inner.x,
-                    inner.y + 2,
-                    inner.width,
-                    inner.height.saturating_sub(3),
-                ),
+                Rect::new(body.x, body.y, body.width, body.height.saturating_sub(1)),
             );
-            frame.render_widget(
-                Paragraph::new("Esc back to teams"),
-                Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            directory::render_footer(
+                frame,
+                area,
+                "↑/↓ scroll · Esc back to teams · Tab switch tabs",
             );
             return;
         }
 
-        let filter_area = Rect::new(inner.x, inner.y + 2, inner.width, 1);
-        let hint_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+        let filter_area = Rect::new(body.x, body.y, body.width, 1);
         let body_area = Rect::new(
-            inner.x,
-            inner.y + 3,
-            inner.width,
-            inner.height.saturating_sub(4),
+            body.x,
+            body.y + 2,
+            body.width,
+            body.height.saturating_sub(2),
         );
 
-        let count = if self.filter.is_empty() {
-            format!(" {} teams", self.total())
-        } else {
-            format!(" {} of {}", self.total(), self.loaded_count())
-        };
-        let demo = if self.demo { " · demo" } else { "" };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    " > ",
+                    "/ ",
                     Style::default()
                         .fg(tokens().accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     if self.filter.is_empty() {
-                        "type to filter".to_string()
+                        "filter teams…".to_string()
                     } else {
                         self.filter.clone()
                     },
@@ -506,10 +491,6 @@ impl Overlay for TeamsOverlay {
                     } else {
                         Style::default().fg(tokens().text)
                     },
-                ),
-                Span::styled(
-                    format!("{count}{demo}"),
-                    Style::default().fg(tokens().muted),
                 ),
             ])),
             filter_area,
@@ -531,46 +512,48 @@ impl Overlay for TeamsOverlay {
                 body_area,
             );
         } else {
-            let header = Row::new(vec![
-                Cell::from("team"),
-                Cell::from("access"),
-                Cell::from(format!("{:>7}", "members")),
-                Cell::from(format!("{:>8}", "projects")),
-                Cell::from("id"),
-            ])
-            .style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
-
+            let id_width = if body_area.width >= 80 { 36 } else { 0 };
             let rows: Vec<Row> = self
                 .matches()
                 .iter()
                 .enumerate()
                 .map(|(index, team)| {
                     let selected = index == self.selected;
-                    let mut markers = Vec::new();
+                    let mut facts = Vec::new();
                     if team.is_member {
-                        markers.push("yours");
+                        facts.push("yours".to_string());
                     }
                     if team.can_manage {
-                        markers.push("can manage");
+                        facts.push("can manage".to_string());
                     }
-                    let access = if markers.is_empty() {
-                        "—".to_string()
-                    } else {
-                        markers.join(" · ")
-                    };
-                    let style = if selected {
+                    facts.push(format!("{} members", team.member_count));
+                    facts.push(format!("{} projects", team.project_count));
+                    let name_style = if selected {
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(t.text)
                     };
+                    let pointer_style = if selected {
+                        name_style
+                    } else {
+                        Style::default().fg(t.muted)
+                    };
                     Row::new(vec![
-                        Cell::from(team.name.clone()),
-                        Cell::from(access).style(Style::default().fg(t.muted)),
-                        Cell::from(format!("{:>7}", team.member_count)),
-                        Cell::from(format!("{:>8}", team.project_count)),
-                        Cell::from(team.id.clone()).style(Style::default().fg(t.muted)),
+                        Cell::from(Line::from(vec![
+                            Span::styled(if selected { "› " } else { "  " }, pointer_style),
+                            Span::styled(team.name.clone(), name_style),
+                            Span::styled(
+                                format!("   {}", facts.join(" · ")),
+                                Style::default().fg(t.muted),
+                            ),
+                        ])),
+                        Cell::from(if id_width > 0 {
+                            team.id.clone()
+                        } else {
+                            String::new()
+                        })
+                        .style(Style::default().fg(t.muted)),
                     ])
-                    .style(style)
                 })
                 .collect();
 
@@ -580,27 +563,15 @@ impl Overlay for TeamsOverlay {
             } else {
                 Some(self.selected)
             });
-            let table = Table::new(
-                rows,
-                [
-                    Constraint::Min(14),
-                    Constraint::Length(18),
-                    Constraint::Length(7),
-                    Constraint::Length(8),
-                    Constraint::Min(12),
-                ],
-            )
-            .header(header)
-            .column_spacing(2);
+            let table = Table::new(rows, [Constraint::Min(24), Constraint::Length(id_width)])
+                .column_spacing(2);
             frame.render_stateful_widget(table, body_area, &mut state);
         }
 
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "↑/↓ scroll  ·  PgUp/PgDn page  ·  Ctrl+O org  ·  Esc back",
-                Style::default().fg(tokens().muted),
-            ))),
-            hint_area,
+        directory::render_footer(
+            frame,
+            area,
+            "↑↓ move · Enter inspect · Tab switch tabs · Esc chat",
         );
     }
 
@@ -610,6 +581,8 @@ impl Overlay for TeamsOverlay {
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
             ("ctrl+r", "read the list again"),
+            ("tab / shift-tab", "switch directory tab"),
+            ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
             ("ctrl+o", "open the organization overview (read only)"),
             ("esc", "close"),
         ]

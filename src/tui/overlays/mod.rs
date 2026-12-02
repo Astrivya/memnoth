@@ -315,8 +315,8 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Commands => Box::new(CommandsOverlay::new()),
         OverlayKind::Connect => Box::new(ConnectOverlay::new()),
         OverlayKind::Permissions => Box::new(PermissionsOverlay::new()),
-        OverlayKind::Teams => Box::new(TeamsOverlay::new()),
-        OverlayKind::Organization => Box::new(organization::OrganizationOverlay::new()),
+        OverlayKind::Teams => Box::new(DirectoryOverlay::teams()),
+        OverlayKind::Organization => Box::new(DirectoryOverlay::organization()),
         OverlayKind::KeyCreate => Box::new(KeyCreateOverlay::new()),
         OverlayKind::Invite => Box::new(InviteOverlay::new()),
         // Opened with a spec, never bare: `present` is the door for this one.
@@ -349,6 +349,7 @@ mod commands;
 mod connect;
 mod context;
 mod diff;
+mod directory;
 mod evidence;
 mod help;
 mod mcps;
@@ -376,6 +377,7 @@ pub use commands::CommandsOverlay;
 pub use connect::ConnectOverlay;
 pub use context::ContextOverlay;
 pub use diff::DiffOverlay;
+pub(crate) use directory::DirectoryOverlay;
 pub use evidence::EvidenceOverlay;
 pub use help::HelpOverlay;
 pub use models::ModelsOverlay;

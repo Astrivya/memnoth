@@ -2832,7 +2832,12 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
                 .flatten();
             match project_browser {
                 Some(overlay) => {
-                    crate::tui::overlays::present(app, Box::new(overlay));
+                    crate::tui::overlays::present(
+                        app,
+                        Box::new(crate::tui::overlays::DirectoryOverlay::with_projects(
+                            overlay,
+                        )),
+                    );
                     app.push(
                         EntryRole::Answer,
                         "projects · browse and inspect; Ctrl+Enter uses a project for this chat\n  full-screen browser opened · esc returns to chat".to_string(),

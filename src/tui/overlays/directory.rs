@@ -1,0 +1,567 @@
+//! One shell for the cloud directory: Projects, Teams and Organization.
+//!
+//! The three screens are tabs of the same place, not three dialogs that happen
+//! to know about each other. The active tab is bracketed, so the state is legible
+//! without colour; `Tab` / `Shift+Tab` cycle and `1` / `2` / `3` jump. The
+//! per-tab filter and cursor live on this overlay, so switching tabs never
+//! throws away where the person was.
+//!
+//! Each tab keeps its own fetch and detail state. A hidden tab still drains its
+//! worker reply in `on_tick`; the answer belongs to the request that started it.
+
+use std::sync::mpsc::{self, Receiver};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use memnoth_cloud_client::ProjectsResponse;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::context::AppContext;
+use crate::tui::app::App;
+use crate::tui::overlays::organization::OrganizationOverlay;
+use crate::tui::overlays::project_browser::ProjectBrowserOverlay;
+use crate::tui::overlays::teams::TeamsOverlay;
+use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
+
+type ProjectsReply = Result<ProjectsResponse, String>;
+
+/// The three views of one cloud directory, in tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryTab {
+    Projects,
+    Teams,
+    Organization,
+}
+
+impl DirectoryTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Projects, Self::Teams, Self::Organization];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Projects => "Projects",
+            Self::Teams => "Teams",
+            Self::Organization => "Organization",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Projects => 0,
+            Self::Teams => 1,
+            Self::Organization => 2,
+        }
+    }
+
+    fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    fn previous(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// A key that changes tabs, or `None` when the key belongs to the tab.
+    ///
+    /// Bare letters stay free for the filter. `Ctrl+T` and `Ctrl+O` are the
+    /// aliases people already have in their hands; `Ctrl+P` names the remaining
+    /// sibling.
+    fn from_key(key: KeyEvent, current: Self) -> Option<Self> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Tab if !ctrl && !alt => Some(current.next()),
+            KeyCode::BackTab => Some(current.previous()),
+            // Bare digits belong to the filter: team and project ids contain
+            // them. Alt keeps a direct jump without stealing a typed character.
+            KeyCode::Char('1') if alt => Some(Self::Projects),
+            KeyCode::Char('2') if alt => Some(Self::Teams),
+            KeyCode::Char('3') if alt => Some(Self::Organization),
+            KeyCode::Char('p') if ctrl => Some(Self::Projects),
+            KeyCode::Char('t') if ctrl => Some(Self::Teams),
+            KeyCode::Char('o') if ctrl => Some(Self::Organization),
+            _ => None,
+        }
+    }
+}
+
+/// Shared chrome: the breadcrumb and the tab strip. Returns the area the body
+/// may use; the footer stays on the last line of `area`.
+pub(crate) fn render_header(
+    frame: &mut Frame,
+    area: Rect,
+    active: DirectoryTab,
+    right: &str,
+) -> Rect {
+    if area.width < 24 || area.height < 7 {
+        return Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+    }
+    let x = area.x.saturating_add(2);
+    let width = area.width.saturating_sub(4);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "memnoth / directory",
+            Style::default().fg(tokens().muted),
+        ))),
+        Rect::new(x, area.y, width, 1),
+    );
+
+    let mut spans = Vec::new();
+    for (index, tab) in DirectoryTab::ALL.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        if *tab == active {
+            spans.push(Span::styled(
+                format!("[ {} ]", tab.label()),
+                Style::default()
+                    .fg(tokens().accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {} ", tab.label()),
+                Style::default().fg(tokens().muted),
+            ));
+        }
+    }
+    let tab_width = spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum::<usize>();
+    let right_width = right
+        .chars()
+        .count()
+        .min(usize::from(width).saturating_sub(tab_width + 2));
+    let row = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(u16::try_from(right_width).unwrap_or(u16::MAX)),
+    ])
+    .split(Rect::new(x, area.y + 1, width, 1));
+    frame.render_widget(Paragraph::new(Line::from(spans)), row[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            right.to_string(),
+            Style::default().fg(tokens().muted),
+        )))
+        .alignment(Alignment::Right),
+        row[1],
+    );
+
+    Rect::new(x, area.y + 3, width, area.height.saturating_sub(4))
+}
+
+/// The one footer grammar, so a tab never invents its own key vocabulary.
+pub(crate) fn render_footer(frame: &mut Frame, area: Rect, text: &str) {
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            text.to_string(),
+            Style::default().fg(tokens().muted),
+        ))),
+        Rect::new(
+            area.x.saturating_add(2),
+            area.bottom().saturating_sub(1),
+            area.width.saturating_sub(4),
+            1,
+        ),
+    );
+}
+
+/// The tabbed directory. The three member overlays keep their existing fetch,
+/// detail and filter logic; this type owns which one is on screen and how their
+/// chrome is named.
+#[derive(Debug)]
+pub(crate) struct DirectoryOverlay {
+    visible: bool,
+    tab: DirectoryTab,
+    ctx: Option<AppContext>,
+    projects: Option<ProjectBrowserOverlay>,
+    projects_rx: Option<Receiver<ProjectsReply>>,
+    projects_error: Option<String>,
+    teams: Option<TeamsOverlay>,
+    organization: Option<OrganizationOverlay>,
+}
+
+impl DirectoryOverlay {
+    /// Open `/projects` on the answer already authorized by the command.
+    pub(crate) fn with_projects(projects: ProjectBrowserOverlay) -> Self {
+        Self {
+            visible: true,
+            tab: DirectoryTab::Projects,
+            ctx: None,
+            projects: Some(projects),
+            projects_rx: None,
+            projects_error: None,
+            teams: None,
+            organization: None,
+        }
+    }
+
+    /// Open `/teams` on its tab; Projects and Organization load on first visit.
+    pub(crate) fn teams() -> Self {
+        Self::new(DirectoryTab::Teams)
+    }
+
+    /// Open `/org` on its tab; Projects and Teams load on first visit.
+    pub(crate) fn organization() -> Self {
+        Self::new(DirectoryTab::Organization)
+    }
+
+    fn new(tab: DirectoryTab) -> Self {
+        Self {
+            visible: false,
+            tab,
+            ctx: None,
+            projects: None,
+            projects_rx: None,
+            projects_error: None,
+            teams: None,
+            organization: None,
+        }
+    }
+
+    fn load_projects(&mut self) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.projects_error = Some("No session cloud context is available.".to_string());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.projects_rx = Some(rx);
+        self.projects_error = None;
+        std::thread::spawn(move || {
+            let answer = match crate::cloud::signed_in_client(&ctx) {
+                Ok(client) => client.projects().map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = tx.send(answer);
+        });
+    }
+
+    /// Make `tab` the visible one, building its overlay the first time.
+    fn ensure(&mut self, tab: DirectoryTab, app: &mut App) {
+        self.tab = tab;
+        match tab {
+            DirectoryTab::Projects => {
+                if self.projects.is_none() && self.projects_rx.is_none() {
+                    self.load_projects();
+                }
+            }
+            DirectoryTab::Teams => {
+                if self.teams.is_none() {
+                    let mut teams = TeamsOverlay::new();
+                    teams.show();
+                    teams.on_open(app);
+                    self.teams = Some(teams);
+                }
+            }
+            DirectoryTab::Organization => {
+                if self.organization.is_none() {
+                    let mut org = OrganizationOverlay::new();
+                    org.show();
+                    org.on_open(app);
+                    self.organization = Some(org);
+                }
+            }
+        }
+    }
+
+    fn active_placeholder(&self) -> Option<String> {
+        if self.tab != DirectoryTab::Projects || self.projects.is_some() {
+            return None;
+        }
+        if let Some(error) = &self.projects_error {
+            return Some(format!(
+                "Projects unavailable\n\n{error}\n\nCtrl+R to try again"
+            ));
+        }
+        Some("reading the org's projects…".to_string())
+    }
+}
+
+impl Overlay for DirectoryOverlay {
+    fn kind(&self) -> OverlayKind {
+        match self.tab {
+            DirectoryTab::Projects => OverlayKind::Popover,
+            DirectoryTab::Teams => OverlayKind::Teams,
+            DirectoryTab::Organization => OverlayKind::Organization,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn show(&mut self) {
+        self.visible = true;
+    }
+
+    fn on_open(&mut self, app: &mut App) {
+        self.ctx = app.ctx.clone();
+        self.ensure(self.tab, app);
+    }
+
+    fn on_tick(&mut self, app: &mut App) {
+        if let Some(rx) = self.projects_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(response)) => {
+                    let answer = serde_json::to_value(response)
+                        .map_err(|error| format!("could not read the projects answer: {error:#}"));
+                    match answer
+                        .ok()
+                        .and_then(|value| ProjectBrowserOverlay::from_answer(&value))
+                    {
+                        Some(browser) => self.projects = Some(browser),
+                        None => {
+                            self.projects_error =
+                                Some("The cloud API returned no project rows.".to_string());
+                        }
+                    }
+                }
+                Ok(Err(error)) => self.projects_error = Some(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.projects_error =
+                        Some("The project request ended without a response.".to_string());
+                }
+                Err(mpsc::TryRecvError::Empty) => self.projects_rx = Some(rx),
+            }
+        }
+        if let Some(teams) = self.teams.as_mut() {
+            teams.on_tick(app);
+        }
+        if let Some(org) = self.organization.as_mut() {
+            org.on_tick(app);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.visible = false;
+        if let Some(projects) = self.projects.as_mut() {
+            projects.hide();
+        }
+        if let Some(teams) = self.teams.as_mut() {
+            teams.hide();
+        }
+        if let Some(org) = self.organization.as_mut() {
+            org.hide();
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
+        if !self.visible {
+            return OverlayAction::None;
+        }
+        if let Some(tab) = DirectoryTab::from_key(key, self.tab) {
+            if tab != self.tab {
+                self.ensure(tab, app);
+            }
+            return OverlayAction::None;
+        }
+
+        match self.tab {
+            DirectoryTab::Projects => match self.projects.as_mut() {
+                Some(projects) => match projects.handle_key(key, app) {
+                    OverlayAction::Close => OverlayAction::Close,
+                    other => other,
+                },
+                None => match key.code {
+                    KeyCode::Esc => OverlayAction::Close,
+                    KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        self.projects_error = None;
+                        self.load_projects();
+                        OverlayAction::None
+                    }
+                    _ => OverlayAction::None,
+                },
+            },
+            DirectoryTab::Teams => match self.teams.as_mut() {
+                Some(teams) => match teams.handle_key(key, app) {
+                    OverlayAction::Close => OverlayAction::Close,
+                    other => other,
+                },
+                None => OverlayAction::None,
+            },
+            DirectoryTab::Organization => match self.organization.as_mut() {
+                Some(org) => match org.handle_key(key, app) {
+                    OverlayAction::Close => OverlayAction::Close,
+                    other => other,
+                },
+                None => OverlayAction::None,
+            },
+        }
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
+        if !self.visible || area.width < 24 || area.height < 7 {
+            return;
+        }
+        let active = match self.tab {
+            DirectoryTab::Projects => self.projects.as_mut().map(|projects| {
+                projects.render(frame, area, app);
+            }),
+            DirectoryTab::Teams => self.teams.as_mut().map(|teams| {
+                teams.render(frame, area, app);
+            }),
+            DirectoryTab::Organization => self.organization.as_mut().map(|org| {
+                org.render(frame, area, app);
+            }),
+        };
+        if active.is_some() {
+            return;
+        }
+
+        let right = match self.tab {
+            DirectoryTab::Projects if self.projects_rx.is_some() => "loading",
+            DirectoryTab::Projects if self.projects_error.is_some() => "unavailable",
+            _ => "read only",
+        };
+        let body = render_header(frame, area, self.tab, right);
+        if let Some(text) = self.active_placeholder() {
+            frame.render_widget(
+                Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }),
+                body,
+            );
+        }
+        render_footer(frame, area, "Ctrl+R retry · Tab switch tabs · Esc chat");
+    }
+
+    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        let mut help = match self.tab {
+            DirectoryTab::Projects => self
+                .projects
+                .as_ref()
+                .map(|projects| projects.help_text())
+                .unwrap_or_default(),
+            DirectoryTab::Teams => self
+                .teams
+                .as_ref()
+                .map(|teams| teams.help_text())
+                .unwrap_or_default(),
+            DirectoryTab::Organization => self
+                .organization
+                .as_ref()
+                .map(|org| org.help_text())
+                .unwrap_or_default(),
+        };
+        help.push(("tab / shift-tab", "switch directory tab"));
+        help.push(("alt+1 / 2 / 3", "jump to projects, teams, organization"));
+        help
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn directory() -> DirectoryOverlay {
+        let browser = ProjectBrowserOverlay::from_answer(&json!({"projects": [
+            {"id": "p-1", "name": "Alpha", "visibility": "org", "access_level": "read", "repos": 2, "member_count": 5}
+        ]}))
+        .expect("project list");
+        DirectoryOverlay::with_projects(browser)
+    }
+
+    fn drawn(directory: &mut DirectoryOverlay) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
+        terminal
+            .draw(|frame| directory.render(frame, frame.area(), &App::new("s", false)))
+            .expect("draw directory");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_the_three_tabs_and_wrap() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+
+        assert_eq!(directory.tab, DirectoryTab::Projects);
+        assert_eq!(
+            directory.handle_key(KeyEvent::from(KeyCode::Tab), &mut app),
+            OverlayAction::None
+        );
+        assert_eq!(directory.tab, DirectoryTab::Teams);
+        directory.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        assert_eq!(directory.tab, DirectoryTab::Organization);
+        directory.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        assert_eq!(directory.tab, DirectoryTab::Projects);
+        directory.handle_key(KeyEvent::from(KeyCode::BackTab), &mut app);
+        assert_eq!(directory.tab, DirectoryTab::Organization);
+    }
+
+    #[test]
+    fn digits_stay_in_the_filter_and_alt_letters_do_not() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+
+        for ch in "1p-1".chars() {
+            directory.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
+        }
+        assert_eq!(
+            directory.tab,
+            DirectoryTab::Projects,
+            "a typed id must never switch tabs"
+        );
+
+        assert_eq!(
+            directory.handle_key(
+                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+                &mut app
+            ),
+            OverlayAction::None
+        );
+        assert_eq!(directory.tab, DirectoryTab::Teams);
+    }
+
+    #[test]
+    fn switching_tabs_keeps_each_tabs_filter_and_cursor() {
+        let mut app = App::new("s", false);
+        let mut directory = directory();
+        for ch in "Al".chars() {
+            directory.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
+        }
+        let before = drawn(&mut directory);
+
+        directory.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        directory.handle_key(KeyEvent::from(KeyCode::BackTab), &mut app);
+        let after = drawn(&mut directory);
+
+        assert_eq!(before, after, "the projects tab kept its filter and rows");
+    }
+
+    #[test]
+    fn every_tab_names_itself_in_the_strip_without_colour() {
+        let mut directory = directory();
+        let text = drawn(&mut directory);
+        assert!(text.contains("memnoth / directory"), "{text}");
+        assert!(text.contains("[ Projects ]"), "{text}");
+        assert!(text.contains("Teams"), "{text}");
+        assert!(text.contains("Organization"), "{text}");
+        assert!(text.contains("Alpha"), "{text}");
+    }
+
+    #[test]
+    fn escape_closes_the_directory_without_touching_the_chat_draft() {
+        let mut app = App::new("s", false);
+        app.input = "keep me".into();
+        let mut directory = directory();
+        assert_eq!(
+            directory.handle_key(KeyEvent::from(KeyCode::Esc), &mut app),
+            OverlayAction::Close
+        );
+        assert_eq!(app.input, "keep me");
+    }
+}

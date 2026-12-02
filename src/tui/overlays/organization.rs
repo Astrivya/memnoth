@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::context::AppContext;
 use crate::tui::app::App;
+use crate::tui::overlays::directory::{self, DirectoryTab};
 use crate::tui::overlays::project_browser::ProjectBrowserOverlay;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
@@ -286,9 +287,7 @@ impl Overlay for OrganizationOverlay {
                 self.reload();
                 OverlayAction::None
             }
-            // Connected navigation. Teams uses the surface stack; the chat
-            // draft and transcript are untouched by either route.
-            KeyCode::Char('t') if !ctrl => OverlayAction::Push(OverlayKind::Teams),
+            // Teams is a sibling tab; the directory chrome owns that move.
             KeyCode::Char('p') if !ctrl => {
                 self.load_projects();
                 OverlayAction::None
@@ -309,24 +308,12 @@ impl Overlay for OrganizationOverlay {
             return;
         }
 
-        let title = match &self.state {
-            OrgState::Loading => {
-                "memnoth / Organization                                      loading"
-            }
-            OrgState::Ready(_) => {
-                "memnoth / Organization                                      read only"
-            }
-            OrgState::Failed(_) => {
-                "memnoth / Organization                                      unavailable"
-            }
+        let right = match &self.state {
+            OrgState::Loading => "loading",
+            OrgState::Ready(_) => "read only",
+            OrgState::Failed(_) => "unavailable",
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                title,
-                Style::default().fg(tokens().muted),
-            ))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
+        let body_area = directory::render_header(frame, area, DirectoryTab::Organization, right);
 
         let body = if self.projects_rx.is_some() {
             vec![Line::from(Span::styled(
@@ -367,23 +354,12 @@ impl Overlay for OrganizationOverlay {
                 ],
             }
         };
-        let body_area = Rect::new(
-            area.x.saturating_add(2),
-            area.y.saturating_add(2),
-            area.width.saturating_sub(4),
-            area.height.saturating_sub(5),
-        );
         frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), body_area);
 
-        let footer = " p projects   t teams   ·   Ctrl+R refresh   ·   Esc chat";
-        frame.render_widget(
-            Paragraph::new(Span::styled(footer, Style::default().fg(tokens().muted))),
-            Rect::new(
-                area.x,
-                area.y + area.height.saturating_sub(1),
-                area.width,
-                1,
-            ),
+        directory::render_footer(
+            frame,
+            area,
+            "p projects · Tab switch tabs · Ctrl+R refresh · Esc chat",
         );
     }
 
@@ -398,7 +374,8 @@ impl Overlay for OrganizationOverlay {
         }
         vec![
             ("p", "browse the organization's projects (read only)"),
-            ("t", "browse the organization's teams (read only)"),
+            ("tab / shift-tab", "switch directory tab"),
+            ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
             ("ctrl+r", "refresh organization facts"),
             ("esc", "return to chat"),
         ]
@@ -551,16 +528,18 @@ mod tests {
     }
 
     #[test]
-    fn t_key_pushes_teams_without_touching_chat_state() {
+    fn t_is_not_a_second_stack_entry() {
         let mut overlay = OrganizationOverlay::new();
         overlay.show();
         overlay.state = OrgState::Ready(org());
         let mut app = chat_app();
         let entries = app.entries.clone();
 
+        // Teams is a tab now. A bare letter must not push a second overlay on
+        // top of the directory, which would make Esc unwind two screens.
         assert_eq!(
             overlay.handle_key(KeyEvent::from(KeyCode::Char('t')), &mut app),
-            OverlayAction::Push(OverlayKind::Teams)
+            OverlayAction::None
         );
         assert_chat_intact(&app, &entries);
     }
