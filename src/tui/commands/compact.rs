@@ -34,7 +34,7 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
     let settings = provider::Settings::load(&ctx.config)?;
     if !settings.ready() {
         bail!(
-            "no model configured — compaction needs a summariser; export {} or run `mn connect add`",
+            "no model configured ({}) — compaction needs a summariser; /models connects a provider",
             settings.key_hint()
         );
     }

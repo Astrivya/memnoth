@@ -23,7 +23,7 @@ fn btw(ctx: &AppContext, question: &str) -> Result<Outcome> {
     let settings = provider::Settings::load(&ctx.config)?;
     if !settings.ready() {
         bail!(
-            "no model configured — /btw needs one; export {} or run `mn connect add`",
+            "no model configured ({}) — /btw needs one; /models connects a provider",
             settings.key_hint()
         );
     }

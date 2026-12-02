@@ -3156,9 +3156,12 @@ fn ask(
         Ok(settings) => {
             app.push(
                 EntryRole::Info,
+                // The session screen has the fix on a key: `/models` lists the
+                // providers, and entering a model on one with no key asks for
+                // it right there. A shell command is for the shell.
                 format!(
                     "no model key ({}): answering from the vault and the code graph.\n  \
-                     export it, then ask again — /connect (or /models) shows what this session would use.",
+                     /models connects one — enter on a model and paste its key; alt+p lists providers.",
                     settings.key_hint()
                 ),
             );
