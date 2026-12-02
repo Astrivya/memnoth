@@ -244,6 +244,8 @@ pub enum Palette {
     SolarizedDark,
     /// Kanagawa, an ink-wash dark theme.
     Kanagawa,
+    /// Ayu Mirage, a gold-on-blue-gray agent theme.
+    AyuMirage,
     /// Maximal contrast; keeps meaning but removes subtlety.
     HighContrast,
     /// No colour at all; modifiers and glyphs still carry meaning.
@@ -326,7 +328,7 @@ struct PaletteDef {
 
 /// The registry. Its index is exactly the `u8` held in `ACTIVE_PALETTE`, so a
 /// live `/set-theme` switch is visible on the next draw with no OnceLock.
-static PALETTES: [PaletteDef; 15] = [
+static PALETTES: [PaletteDef; 16] = [
     PaletteDef {
         id: "cream",
         tokens: Tokens {
@@ -397,8 +399,8 @@ static PALETTES: [PaletteDef; 15] = [
             canvas: Color::Rgb(46, 52, 64),         // #2e3440
             surface: Color::Rgb(59, 66, 82),        // #3b4252
             text: Color::Rgb(216, 222, 233),        // #d8dee9
-            muted: Color::Rgb(76, 86, 106),         // #4c566a
-            border: Color::Rgb(59, 66, 82),         // #3b4252
+            muted: Color::Rgb(139, 149, 167),       // #8b95a7 readable muted
+            border: Color::Rgb(94, 106, 130),       // #5e6a82 border
             accent: Color::Rgb(136, 192, 208),      // #88c0d0
             success: Color::Rgb(163, 190, 140),     // #a3be8c
             warning: Color::Rgb(235, 203, 139),     // #ebcb8b
@@ -414,7 +416,7 @@ static PALETTES: [PaletteDef; 15] = [
             surface: Color::Rgb(52, 63, 68),        // #343f44
             text: Color::Rgb(211, 198, 170),        // #d3c6aa
             muted: Color::Rgb(133, 146, 137),       // #859289
-            border: Color::Rgb(61, 72, 77),         // #3d484d
+            border: Color::Rgb(85, 99, 90),         // #55635a border
             accent: Color::Rgb(167, 192, 128),      // #a7c080
             success: Color::Rgb(131, 192, 146),     // #83c092
             warning: Color::Rgb(219, 188, 127),     // #dbbc7f
@@ -429,8 +431,8 @@ static PALETTES: [PaletteDef; 15] = [
             canvas: Color::Rgb(26, 27, 38),         // #1a1b26
             surface: Color::Rgb(36, 40, 59),        // #24283b
             text: Color::Rgb(192, 202, 245),        // #c0caf5
-            muted: Color::Rgb(86, 95, 137),         // #565f89
-            border: Color::Rgb(59, 66, 97),         // #3b4261
+            muted: Color::Rgb(122, 130, 168),       // #7a82a8 readable muted
+            border: Color::Rgb(79, 87, 130),        // #4f5782 border
             accent: Color::Rgb(122, 162, 247),      // #7aa2f7
             success: Color::Rgb(158, 206, 106),     // #9ece6a
             warning: Color::Rgb(224, 175, 104),     // #e0af68
@@ -446,7 +448,7 @@ static PALETTES: [PaletteDef; 15] = [
             surface: Color::Rgb(50, 48, 47),       // #32302f
             text: Color::Rgb(235, 219, 178),       // #ebdbb2
             muted: Color::Rgb(168, 153, 132),      // #a89984
-            border: Color::Rgb(80, 73, 69),        // #504945
+            border: Color::Rgb(102, 92, 84),       // #665c54 border
             accent: Color::Rgb(254, 128, 25),      // #fe8019
             success: Color::Rgb(184, 187, 38),     // #b8bb26
             warning: Color::Rgb(250, 189, 47),     // #fabd2f
@@ -536,6 +538,22 @@ static PALETTES: [PaletteDef; 15] = [
         },
     },
     PaletteDef {
+        id: "ayu-mirage",
+        tokens: Tokens {
+            canvas: Color::Rgb(31, 36, 48),         // #1f2430 background
+            surface: Color::Rgb(40, 46, 59),        // #282e3b panel
+            text: Color::Rgb(204, 202, 194),        // #cccac2 text
+            muted: Color::Rgb(154, 154, 152),       // #9a9a98 muted
+            border: Color::Rgb(82, 96, 113),        // #526071 border
+            accent: Color::Rgb(255, 204, 102),      // #ffcc66 accent
+            success: Color::Rgb(166, 204, 112),     // #a6cc70 green
+            warning: Color::Rgb(255, 143, 64),      // #ff8f40 orange, distinct from accent
+            error: Color::Rgb(242, 135, 121),       // #f28779 red
+            selected_bg: Color::Rgb(255, 204, 102), // #ffcc66 accent
+            selected_fg: Color::Rgb(31, 36, 48),    // #1f2430
+        },
+    },
+    PaletteDef {
         id: "high-contrast",
         tokens: Tokens {
             canvas: Color::Black,
@@ -572,7 +590,7 @@ static PALETTES: [PaletteDef; 15] = [
 /// Variant order paired one-to-one with `PALETTES`. Keeping the mapping here
 /// makes `all()`, `palette_index`, `parse_id` and `palette()` agree by
 /// construction instead of by four hand-maintained match arms.
-static PALETTE_ORDER: [Palette; 15] = [
+static PALETTE_ORDER: [Palette; 16] = [
     Palette::Cream,
     Palette::Dark,
     Palette::CatppuccinMocha,
@@ -586,12 +604,13 @@ static PALETTE_ORDER: [Palette; 15] = [
     Palette::SolarizedLight,
     Palette::SolarizedDark,
     Palette::Kanagawa,
+    Palette::AyuMirage,
     Palette::HighContrast,
     Palette::NoColor,
 ];
 
 /// Picker display names, in the same order as `PALETTE_ORDER`.
-static PALETTE_LABELS: [&str; 15] = [
+static PALETTE_LABELS: [&str; 16] = [
     "Cream",
     "Dark",
     "Catppuccin Mocha",
@@ -605,6 +624,7 @@ static PALETTE_LABELS: [&str; 15] = [
     "Solarized Light",
     "Solarized Dark",
     "Kanagawa",
+    "Ayu Mirage",
     "High Contrast",
     "No Color",
 ];
@@ -698,7 +718,7 @@ mod token_tests {
     fn verified_hex_values_are_locked_in() {
         // A snapshot of the researched values: changing a swatch must be a
         // deliberate edit to this test as well as to the registry.
-        let expected: [(Palette, Tokens); 15] = [
+        let expected: [(Palette, Tokens); 16] = [
             (
                 Palette::Cream,
                 Tokens {
@@ -769,8 +789,8 @@ mod token_tests {
                     canvas: rgb(46, 52, 64),
                     surface: rgb(59, 66, 82),
                     text: rgb(216, 222, 233),
-                    muted: rgb(76, 86, 106),
-                    border: rgb(59, 66, 82),
+                    muted: rgb(139, 149, 167),
+                    border: rgb(94, 106, 130),
                     accent: rgb(136, 192, 208),
                     success: rgb(163, 190, 140),
                     warning: rgb(235, 203, 139),
@@ -786,7 +806,7 @@ mod token_tests {
                     surface: rgb(52, 63, 68),
                     text: rgb(211, 198, 170),
                     muted: rgb(133, 146, 137),
-                    border: rgb(61, 72, 77),
+                    border: rgb(85, 99, 90),
                     accent: rgb(167, 192, 128),
                     success: rgb(131, 192, 146),
                     warning: rgb(219, 188, 127),
@@ -801,8 +821,8 @@ mod token_tests {
                     canvas: rgb(26, 27, 38),
                     surface: rgb(36, 40, 59),
                     text: rgb(192, 202, 245),
-                    muted: rgb(86, 95, 137),
-                    border: rgb(59, 66, 97),
+                    muted: rgb(122, 130, 168),
+                    border: rgb(79, 87, 130),
                     accent: rgb(122, 162, 247),
                     success: rgb(158, 206, 106),
                     warning: rgb(224, 175, 104),
@@ -818,7 +838,7 @@ mod token_tests {
                     surface: rgb(50, 48, 47),
                     text: rgb(235, 219, 178),
                     muted: rgb(168, 153, 132),
-                    border: rgb(80, 73, 69),
+                    border: rgb(102, 92, 84),
                     accent: rgb(254, 128, 25),
                     success: rgb(184, 187, 38),
                     warning: rgb(250, 189, 47),
@@ -905,6 +925,22 @@ mod token_tests {
                     error: rgb(228, 104, 118),
                     selected_bg: rgb(126, 156, 216),
                     selected_fg: rgb(31, 31, 40),
+                },
+            ),
+            (
+                Palette::AyuMirage,
+                Tokens {
+                    canvas: rgb(31, 36, 48),
+                    surface: rgb(40, 46, 59),
+                    text: rgb(204, 202, 194),
+                    muted: rgb(154, 154, 152),
+                    border: rgb(82, 96, 113),
+                    accent: rgb(255, 204, 102),
+                    success: rgb(166, 204, 112),
+                    warning: rgb(255, 143, 64),
+                    error: rgb(242, 135, 121),
+                    selected_bg: rgb(255, 204, 102),
+                    selected_fg: rgb(31, 36, 48),
                 },
             ),
             (
