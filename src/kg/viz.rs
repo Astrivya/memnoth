@@ -80,14 +80,11 @@ pub fn viz(ctx: &AppContext, limit: usize) -> Result<GraphVizReport> {
     };
 
     let index_update = if let Some(reason) = refresh_reason {
-        if !ctx.quiet && !ctx.json {
-            eprintln!("kg viz: {reason}; indexing this workspace locally");
-        }
-        let mut progress = |line: &str| {
-            if !ctx.quiet && !ctx.json {
-                eprintln!("kg viz: {line}");
-            }
-        };
+        // Through the host's channel, never straight to stderr: this runs inside
+        // the session screen, where an `eprintln!` lands in the middle of a
+        // frame and leaves the prompt carrying the tail of a progress line.
+        ctx.progress(format!("kg viz: {reason}; indexing this workspace locally"));
+        let mut progress = |line: &str| ctx.progress(format!("kg viz: {line}"));
         let report = super::index(ctx, false, true, &mut progress)?;
         Some(IndexUpdate {
             reason,
@@ -267,7 +264,20 @@ fn render_html(data: &VizData) -> Result<String> {
 fn file_url(path: &Path) -> Result<String> {
     let absolute = std::fs::canonicalize(path)
         .with_context(|| format!("cannot resolve {}", path.display()))?;
-    let path = absolute.to_string_lossy().replace('\\', "/");
+    // Windows canonicalises to a verbatim path — `\\?\E:\…`, or
+    // `\\?\UNC\server\share` for a network share. Encoding that `?` produced
+    // `file:///%3F/E:/…`, which names a file called `%3F` in a directory `?`: the
+    // browser was handed a URL that could not exist, and `cmd` printed "cannot
+    // find the file" over the session screen.
+    let resolved = absolute.to_string_lossy();
+    let stripped = match resolved.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!("//{rest}"),
+        None => resolved
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| resolved.to_string()),
+    };
+    let path = stripped.replace('\\', "/");
     let mut encoded = String::with_capacity(path.len());
     for byte in path.bytes() {
         match byte {
@@ -335,3 +345,29 @@ document.addEventListener('keydown',e=>{if(e.key==='/'&&document.activeElement!=
 const notice=document.getElementById('notice');notice.innerHTML=`Index ${escapeHtml(DATA.built_at)}${DATA.total_symbols>nodes.length?` · <strong>${(DATA.total_symbols-nodes.length).toLocaleString()} lower-connected symbols omitted</strong>`:''}${DATA.total_references>=60000?' · link sample capped':''}`;
 if(nodes.length){const best=nodes.reduce((a,b)=>b.degree>a.degree?b:a,nodes[0]);document.getElementById('inspector-title').textContent='Explore the workspace';document.getElementById('inspector').innerHTML=`<div class="empty"><div class="glyph">◌</div>${nodes.length.toLocaleString()} symbols arranged by source folder.<br>Search, filter, then select a node.</div><div class="section"><h2>Most connected</h2><button class="neighbor" id="hub">${escapeHtml(best.name)} · ${best.degree} links</button></div><div class="section"><h2>Snapshot</h2><div class="path">${escapeHtml(DATA.total_symbols.toLocaleString())} declarations<br>${escapeHtml(DATA.total_references.toLocaleString())} mention rows sampled<br>${escapeHtml(DATA.built_at)}</div></div>`;document.getElementById('hub').onclick=()=>select(best.id)}
 </script></body></html>"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The URL has to name the file that was just written. Windows canonicalises
+    /// to a verbatim path beginning `\\?\`, and encoding that `?` produced
+    /// `file:///%3F/E:/…`, which the browser reported as a missing file — over
+    /// the session screen, because `cmd` inherited the terminal.
+    #[test]
+    fn the_graph_url_has_no_encoded_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("graph.html");
+        std::fs::write(&file, b"<!doctype html>").unwrap();
+
+        let url = file_url(&file).expect("a URL for a file that exists");
+
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(
+            !url.contains("%3F"),
+            "the verbatim prefix leaked into the URL: {url}"
+        );
+        assert!(!url.contains('\\'), "a backslash survived: {url}");
+        assert!(url.ends_with("/graph.html"), "{url}");
+    }
+}

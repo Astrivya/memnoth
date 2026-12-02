@@ -937,14 +937,30 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
     // One statement per platform and a single `Ok(())` at the end: a `return`
     // inside the block that happens to be last on this host is a needless
     // return there, and clippy says so on that host only.
+    // The launcher's own output is not ours to show: a session screen owns the
+    // terminal, and `cmd /C start` printing "cannot find the file" landed in the
+    // middle of the frame. Its stdio goes nowhere.
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open").arg(url).spawn()?;
+    std::process::Command::new("open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
     #[cfg(target_os = "windows")]
     std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()?;
     #[cfg(target_os = "linux")]
-    std::process::Command::new("xdg-open").arg(url).spawn()?;
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         anyhow::bail!("unsupported platform for opening browser");
