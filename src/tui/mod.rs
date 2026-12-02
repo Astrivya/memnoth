@@ -377,6 +377,14 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                                 let scoped_id = format!("{}:{call_id}", current.turn_id);
                                 app.start_tool_call(&scoped_id, &name);
                             }
+                            memnoth_harness_api::ApiEvent::ToolInputDelta {
+                                call_id,
+                                delta,
+                                ..
+                            } => {
+                                let scoped_id = format!("{}:{call_id}", current.turn_id);
+                                app.append_tool_input(&scoped_id, &delta);
+                            }
                             memnoth_harness_api::ApiEvent::ToolDone {
                                 call_id,
                                 output,

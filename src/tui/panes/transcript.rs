@@ -596,6 +596,7 @@ mod tests {
             stats: None,
             tool_call_id: None,
             tool_detail: None,
+            tool_name: None,
             follow_ups: Vec::new(),
         }
     }

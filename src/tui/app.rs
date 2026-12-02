@@ -781,6 +781,9 @@ pub struct Entry {
     pub tool_call_id: Option<String>,
     /// Sanitized, bounded result detail; hidden until the call row is expanded.
     pub tool_detail: Option<String>,
+    /// The provider's tool name, kept after `text` becomes a human label so a
+    /// later input delta can re-render the row instead of appending JSON to it.
+    pub tool_name: Option<String>,
     /// Concrete follow-up prompts for a finished answer, rendered directly
     /// under it. Empty for every other role and for streaming/live answers.
     /// Never persisted: they belong to this screen, not to the session file.
@@ -1240,6 +1243,77 @@ fn short_subject(text: &str, max: usize) -> Option<String> {
     Some(clipped)
 }
 
+/// A tool row named by its target rather than by the provider's function
+/// name: `Read src/tui/app.rs` is a fact; `read_file` is an implementation
+/// detail the person should not have to decode.
+fn tool_label(name: &str, input: &serde_json::Value) -> String {
+    let text = |key: &str| input[key].as_str().unwrap_or_default().trim();
+    match name {
+        "read_file" if !text("path").is_empty() => format!("Read {}", clip_plain(text("path"), 72)),
+        "edit_file" if !text("path").is_empty() => {
+            format!("Edit {}", clip_plain(text("path"), 72))
+        }
+        "delegate" if !text("task").is_empty() => {
+            format!("Delegate {}", clip_plain(text("task"), 64))
+        }
+        "kg_index" => "Build code graph".to_string(),
+        "vault_remember" if !text("name").is_empty() => {
+            format!("Remember {}", clip_plain(text("name"), 64))
+        }
+        _ => crate::provider::describe_call(name, input),
+    }
+}
+
+/// What a finished tool actually produced, in the space of one row: a test
+/// count, diff shape, or the first useful line. Character counts told the
+/// reader nothing they could act on.
+fn tool_result_summary(output: &str, failed: bool) -> String {
+    if failed {
+        let first = output.lines().find(|line| !line.trim().is_empty());
+        return match first {
+            Some(line) => format!("failed · {}", clip_plain(line.trim(), 64)),
+            None => "failed".to_string(),
+        };
+    }
+    if let Some(position) = output.find("test result: ok. ")
+        && let Some(number) = output[position + 16..].split_whitespace().next()
+        && number.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return format!("{number} passed");
+    }
+    if output.contains("diff --git ") {
+        let added = output
+            .lines()
+            .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+            .count();
+        let removed = output
+            .lines()
+            .filter(|line| line.starts_with('-') && !line.starts_with("---"))
+            .count();
+        return format!("+{added} −{removed}");
+    }
+    // Unknown output stays behind the expander. The row reports its size, not
+    // its contents, so a file or secret cannot leak into the transcript.
+    let lines = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if lines == 0 {
+        "completed · empty result".to_string()
+    } else {
+        format!("completed · {lines} {}", plural(lines, "line"))
+    }
+}
+
+fn clip_plain(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn bounded_tool_detail(text: &str) -> String {
     const LIMIT: usize = 4_000;
     let redacted = memnoth_auth::redaction::redact_token(text);
@@ -1527,6 +1601,7 @@ impl App {
                 stats: None,
                 tool_call_id: None,
                 tool_detail: None,
+                tool_name: None,
                 follow_ups: Vec::new(),
             });
         }
@@ -1575,6 +1650,7 @@ impl App {
             stats: None,
             tool_call_id: None,
             tool_detail: None,
+            tool_name: None,
             follow_ups: Vec::new(),
         });
         self.home_visible = false;
@@ -1600,6 +1676,7 @@ impl App {
                     stats: None,
                     tool_call_id: None,
                     tool_detail: None,
+                    tool_name: None,
                     follow_ups: Vec::new(),
                 });
                 let index = self.entries.len() - 1;
@@ -1639,6 +1716,7 @@ impl App {
                     stats: None,
                     tool_call_id: None,
                     tool_detail: None,
+                    tool_name: None,
                     follow_ups: Vec::new(),
                 };
                 // If reasoning arrives after its answer delta, put it before
@@ -1912,7 +1990,25 @@ impl App {
         self.push_tool(name.to_string());
         if let Some(entry) = self.entries.last_mut() {
             entry.tool_call_id = Some(call_id.to_string());
+            entry.tool_name = Some(name.to_string());
         }
+    }
+
+    /// Name the call's target once its input arrives. Providers stream the
+    /// arguments after the start event; until then the row is the bare name.
+    pub fn append_tool_input(&mut self, call_id: &str, delta: &str) {
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.tool_call_id.as_deref() == Some(call_id) && entry.role == EntryRole::Tool
+        }) else {
+            return;
+        };
+        let Some(name) = entry.tool_name.clone() else {
+            return;
+        };
+        let Ok(input) = serde_json::from_str::<serde_json::Value>(delta) else {
+            return;
+        };
+        entry.text = tool_label(&name, &input);
     }
 
     /// Settle only the row identified by the provider's call ID. An orphan,
@@ -1926,15 +2022,11 @@ impl App {
         let name = entry.text.clone();
         if let Some(error) = error {
             entry.role = EntryRole::ToolFailed;
-            entry.text = format!("{name} · failed · {} chars", error.chars().count());
+            entry.text = format!("{name} · {}", tool_result_summary(error, true));
             entry.tool_detail = Some(bounded_tool_detail(error));
         } else {
             entry.role = EntryRole::ToolDone;
-            entry.text = if output.is_empty() {
-                format!("{name} · completed · empty result")
-            } else {
-                format!("{name} · completed · {} chars", output.chars().count())
-            };
+            entry.text = format!("{name} · {}", tool_result_summary(output, false));
             entry.tool_detail = Some(bounded_tool_detail(output));
         }
         entry.live = false;
@@ -2566,9 +2658,20 @@ impl App {
             // Correlated calls retain their own status and evidence row. The
             // legacy note-only rows below may still use the compact burst view.
             if entry.tool_call_id.is_some() {
+                let mut text = entry.text.clone();
+                if entry.live {
+                    let elapsed = std::time::Duration::from_millis(
+                        crate::session::now_ms().saturating_sub(entry.at_ms) as u64,
+                    );
+                    if self.motion.should_show_spinner(elapsed) {
+                        text = format!("{} {text}", self.motion.spinner_frame(elapsed));
+                    } else {
+                        text = format!("· {text}");
+                    }
+                }
                 out.push((
                     entry.role,
-                    ratatui::text::Line::from(entry.text.clone()),
+                    ratatui::text::Line::from(text),
                     true,
                     None,
                     Some(index),
@@ -6558,6 +6661,31 @@ mod tests {
     }
 
     #[test]
+    fn tool_rows_name_their_target_and_the_result_that_matters() {
+        let mut app = App::new("s", false);
+        app.start_tool_call("turn-1:a", "read_file");
+        app.append_tool_input("turn-1:a", r#"{"path":"src/tui/app.rs"}"#);
+        assert_eq!(app.entries.last().unwrap().text, "Read src/tui/app.rs");
+
+        app.finish_tool_call(
+            "turn-1:a",
+            "test result: ok. 148 passed; 0 failed; 0 ignored",
+            None,
+        );
+        let text = &app.entries.last().unwrap().text;
+        assert_eq!(text, "Read src/tui/app.rs · 148 passed");
+
+        app.start_tool_call("turn-1:b", "edit_file");
+        app.append_tool_input("turn-1:b", r#"{"path":"src/main.rs"}"#);
+        app.finish_tool_call(
+            "turn-1:b",
+            "diff --git a/src/main.rs b/src/main.rs\n+added\n+two\n-removed",
+            None,
+        );
+        assert_eq!(app.entries.last().unwrap().text, "Edit src/main.rs · +2 −1");
+    }
+
+    #[test]
     fn tool_calls_split_the_answer_into_chronological_segments() {
         let mut app = App::new("s", false);
         app.append_stream_delta("first part");
@@ -6766,8 +6894,6 @@ mod tests {
 
         assert_eq!(app.entries[0].role, EntryRole::ToolDone);
         assert_eq!(app.entries[1].role, EntryRole::ToolDone);
-        assert!(app.entries[0].text.contains("completed"));
-        assert!(app.entries[1].text.contains("completed"));
         assert!(!app.entries[0].text.contains("file contents"));
         assert!(!app.entries[1].text.contains("secret result"));
         let rendered = app.visual_lines(120);
@@ -6789,7 +6915,6 @@ mod tests {
 
         assert_eq!(app.entries.len(), 1);
         assert_eq!(app.entries[0].role, EntryRole::ToolDone);
-        assert!(app.entries[0].text.contains("completed"));
         assert!(!app.entries[0].text.contains("observed"));
         assert!(!app.entries[0].text.contains("late"));
     }

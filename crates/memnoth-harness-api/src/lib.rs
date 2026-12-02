@@ -138,6 +138,9 @@ pub enum ApiEvent {
     /// Tool input delta.
     ToolInputDelta {
         session_id: String,
+        /// The same lifecycle ID as `ToolStart`, so parallel calls keep their
+        /// own labels.
+        call_id: String,
         name: String,
         delta: String,
     },

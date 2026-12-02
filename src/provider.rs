@@ -2363,6 +2363,14 @@ pub fn run_turn_attached(
                 call_id: event_call_id.clone(),
                 name: call.name.clone(),
             });
+            // The validated input is what turns a bare tool name into a row a
+            // person can read: `Read src/tui/app.rs`, not `read_file`.
+            emit(ApiEvent::ToolInputDelta {
+                session_id: session_id.to_string(),
+                call_id: event_call_id.clone(),
+                name: call.name.clone(),
+                delta: call.input.to_string(),
+            });
             emit(ApiEvent::ToolExec {
                 session_id: session_id.to_string(),
                 call_id: event_call_id.clone(),
