@@ -499,19 +499,32 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # Name the five build artifacts explicitly. Downloading everything used
-      # to pick up the previous `memnoth-dist-<tag>` bundle on a re-run, so the
-      # "exactly five directories" assertion and dist.sh's recursive find saw
-      # stale archives beside the real ones.
+      # Fetch the five build artifacts by name. `pattern` takes exactly one
+      # glob: a newline-separated list is treated as one literal pattern that
+      # matches nothing, which made this job fail with an empty `artifacts/`
+      # while reporting all five uploads. Downloading everything would instead
+      # pick up the previous `memnoth-dist-<tag>` bundle on a re-run, so each
+      # archive is named here.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: artifacts
-          pattern: |
-            x86_64-unknown-linux-gnu
-            aarch64-unknown-linux-gnu
-            x86_64-apple-darwin
-            aarch64-apple-darwin
-            x86_64-pc-windows-msvc
+          name: x86_64-unknown-linux-gnu
+          path: artifacts/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aarch64-unknown-linux-gnu
+          path: artifacts/aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: x86_64-apple-darwin
+          path: artifacts/x86_64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aarch64-apple-darwin
+          path: artifacts/aarch64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: x86_64-pc-windows-msvc
+          path: artifacts/x86_64-pc-windows-msvc
 
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1.
       # Disable setup-node's package-manager cache in this publishing job so
