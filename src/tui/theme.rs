@@ -246,6 +246,12 @@ pub enum Palette {
     Kanagawa,
     /// Ayu Mirage, a gold-on-blue-gray agent theme.
     AyuMirage,
+    /// Flexoki Light, warm paper for reading and writing.
+    FlexokiLight,
+    /// Flexoki Dark, warm ink for low-light reading and writing.
+    FlexokiDark,
+    /// GitHub Dark Dimmed, a restrained palette for dense diffs and logs.
+    GithubDarkDimmed,
     /// Maximal contrast; keeps meaning but removes subtlety.
     HighContrast,
     /// No colour at all; modifiers and glyphs still carry meaning.
@@ -328,7 +334,7 @@ struct PaletteDef {
 
 /// The registry. Its index is exactly the `u8` held in `ACTIVE_PALETTE`, so a
 /// live `/set-theme` switch is visible on the next draw with no OnceLock.
-static PALETTES: [PaletteDef; 16] = [
+static PALETTES: [PaletteDef; 19] = [
     PaletteDef {
         id: "cream",
         tokens: Tokens {
@@ -554,6 +560,54 @@ static PALETTES: [PaletteDef; 16] = [
         },
     },
     PaletteDef {
+        id: "flexoki-light",
+        tokens: Tokens {
+            canvas: Color::Rgb(255, 252, 240),      // #fffcf0 paper
+            surface: Color::Rgb(242, 240, 229),     // #f2f0e5 base-50
+            text: Color::Rgb(16, 15, 15),           // #100f0f black
+            muted: Color::Rgb(111, 110, 105),       // #6f6e69 base-600
+            border: Color::Rgb(183, 181, 172),      // #b7b5ac base-300
+            accent: Color::Rgb(32, 94, 166),        // #205ea6 blue-600
+            success: Color::Rgb(102, 128, 11),      // #66800b green-600
+            warning: Color::Rgb(188, 82, 21),       // #bc5215 orange-600
+            error: Color::Rgb(175, 48, 41),         // #af3029 red-600
+            selected_bg: Color::Rgb(32, 94, 166),   // #205ea6 blue-600
+            selected_fg: Color::Rgb(255, 252, 240), // #fffcf0 paper
+        },
+    },
+    PaletteDef {
+        id: "flexoki-dark",
+        tokens: Tokens {
+            canvas: Color::Rgb(16, 15, 15),        // #100f0f black
+            surface: Color::Rgb(28, 27, 26),       // #1c1b1a base-950
+            text: Color::Rgb(206, 205, 195),       // #cecdc3 base-200
+            muted: Color::Rgb(135, 133, 128),      // #878580 base-500
+            border: Color::Rgb(87, 86, 83),        // #575653 base-700
+            accent: Color::Rgb(67, 133, 190),      // #4385be blue-400
+            success: Color::Rgb(135, 154, 57),     // #879a39 green-400
+            warning: Color::Rgb(208, 162, 21),     // #d0a215 yellow-400
+            error: Color::Rgb(209, 77, 65),        // #d14d41 red-400
+            selected_bg: Color::Rgb(67, 133, 190), // #4385be blue-400
+            selected_fg: Color::Rgb(16, 15, 15),   // #100f0f black
+        },
+    },
+    PaletteDef {
+        id: "github-dark-dimmed",
+        tokens: Tokens {
+            canvas: Color::Rgb(34, 39, 46),        // #22272e canvas.default
+            surface: Color::Rgb(45, 51, 59),       // #2d333b canvas.overlay
+            text: Color::Rgb(173, 186, 199),       // #adbac7 fg.default
+            muted: Color::Rgb(139, 148, 158),      // #8b949e readable muted
+            border: Color::Rgb(84, 93, 104),       // #545d68 visible border
+            accent: Color::Rgb(83, 155, 245),      // #539bf5 accent.fg
+            success: Color::Rgb(87, 171, 90),      // #57ab5a success.fg
+            warning: Color::Rgb(198, 144, 38),     // #c69026 attention.fg
+            error: Color::Rgb(229, 83, 75),        // #e5534b danger.fg
+            selected_bg: Color::Rgb(83, 155, 245), // #539bf5 accent.fg
+            selected_fg: Color::Rgb(34, 39, 46),   // #22272e canvas.default
+        },
+    },
+    PaletteDef {
         id: "high-contrast",
         tokens: Tokens {
             canvas: Color::Black,
@@ -590,7 +644,7 @@ static PALETTES: [PaletteDef; 16] = [
 /// Variant order paired one-to-one with `PALETTES`. Keeping the mapping here
 /// makes `all()`, `palette_index`, `parse_id` and `palette()` agree by
 /// construction instead of by four hand-maintained match arms.
-static PALETTE_ORDER: [Palette; 16] = [
+static PALETTE_ORDER: [Palette; 19] = [
     Palette::Cream,
     Palette::Dark,
     Palette::CatppuccinMocha,
@@ -605,12 +659,15 @@ static PALETTE_ORDER: [Palette; 16] = [
     Palette::SolarizedDark,
     Palette::Kanagawa,
     Palette::AyuMirage,
+    Palette::FlexokiLight,
+    Palette::FlexokiDark,
+    Palette::GithubDarkDimmed,
     Palette::HighContrast,
     Palette::NoColor,
 ];
 
 /// Picker display names, in the same order as `PALETTE_ORDER`.
-static PALETTE_LABELS: [&str; 16] = [
+static PALETTE_LABELS: [&str; 19] = [
     "Cream",
     "Dark",
     "Catppuccin Mocha",
@@ -625,6 +682,9 @@ static PALETTE_LABELS: [&str; 16] = [
     "Solarized Dark",
     "Kanagawa",
     "Ayu Mirage",
+    "Flexoki Light",
+    "Flexoki Dark",
+    "GitHub Dark Dimmed",
     "High Contrast",
     "No Color",
 ];
@@ -718,7 +778,7 @@ mod token_tests {
     fn verified_hex_values_are_locked_in() {
         // A snapshot of the researched values: changing a swatch must be a
         // deliberate edit to this test as well as to the registry.
-        let expected: [(Palette, Tokens); 16] = [
+        let expected: [(Palette, Tokens); 19] = [
             (
                 Palette::Cream,
                 Tokens {
@@ -941,6 +1001,54 @@ mod token_tests {
                     error: rgb(242, 135, 121),
                     selected_bg: rgb(255, 204, 102),
                     selected_fg: rgb(31, 36, 48),
+                },
+            ),
+            (
+                Palette::FlexokiLight,
+                Tokens {
+                    canvas: rgb(255, 252, 240),
+                    surface: rgb(242, 240, 229),
+                    text: rgb(16, 15, 15),
+                    muted: rgb(111, 110, 105),
+                    border: rgb(183, 181, 172),
+                    accent: rgb(32, 94, 166),
+                    success: rgb(102, 128, 11),
+                    warning: rgb(188, 82, 21),
+                    error: rgb(175, 48, 41),
+                    selected_bg: rgb(32, 94, 166),
+                    selected_fg: rgb(255, 252, 240),
+                },
+            ),
+            (
+                Palette::FlexokiDark,
+                Tokens {
+                    canvas: rgb(16, 15, 15),
+                    surface: rgb(28, 27, 26),
+                    text: rgb(206, 205, 195),
+                    muted: rgb(135, 133, 128),
+                    border: rgb(87, 86, 83),
+                    accent: rgb(67, 133, 190),
+                    success: rgb(135, 154, 57),
+                    warning: rgb(208, 162, 21),
+                    error: rgb(209, 77, 65),
+                    selected_bg: rgb(67, 133, 190),
+                    selected_fg: rgb(16, 15, 15),
+                },
+            ),
+            (
+                Palette::GithubDarkDimmed,
+                Tokens {
+                    canvas: rgb(34, 39, 46),
+                    surface: rgb(45, 51, 59),
+                    text: rgb(173, 186, 199),
+                    muted: rgb(139, 148, 158),
+                    border: rgb(84, 93, 104),
+                    accent: rgb(83, 155, 245),
+                    success: rgb(87, 171, 90),
+                    warning: rgb(198, 144, 38),
+                    error: rgb(229, 83, 75),
+                    selected_bg: rgb(83, 155, 245),
+                    selected_fg: rgb(34, 39, 46),
                 },
             ),
             (
