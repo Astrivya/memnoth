@@ -113,10 +113,19 @@ fn dist_json_string_escapes_minisign_signature() {
     let function = &dist[start..start + end + 2];
 
     // Mirrors the four lines of a real `.minisig` file, including the TABs
-    // in the trusted comment.
+    // in the trusted comment. Write the bytes from Rust instead of relying on
+    // the shell's printf %b, which differs between MSYS and POSIX shells.
+    let fixture = "untrusted comment: memnoth v0.1.3\n\
+                   RUSDhmQUkjBxUYq1DlNa3BJFOxAvo1X9S2lg2IGwLiIh/x7Dbc\n\
+                   trusted comment: timestamp:1796191040\tfile:SHA256SUMS\thashed\n\
+                   dclcsIvk30bIedXdbPcHcpsTmFTJdpHxEt1gbvBhgEhmuqc2/eNC+6S+x6NJDMIdSd5p+MaHMI";
+    let fixture_file =
+        std::env::temp_dir().join(format!("memnoth-dist-json-{}.txt", std::process::id()));
+    std::fs::write(&fixture_file, fixture).expect("write minisign fixture");
+    let fixture_path = fixture_file.to_string_lossy().replace('\\', "/");
     let script = format!(
         r#"{function}
-input=$(printf '%b' 'untrusted comment: memnoth v0.1.3\nRUSDhmQUkjBxUYq1DlNa3BJFOxAvo1X9S2lg2IGwLiIh/x7Dbc\ntrusted comment: timestamp:1796191040\tfile:SHA256SUMS\thashed\ndclcsIvk30bIedXdbPcHcpsTmFTJdpHxEt1gbvBhgEhmuqc2/eNC+6S+x6NJDMIdSd5p+MaHMI')
+input=$(cat '{fixture_path}')
 json_string "$input"
 "#
     );
@@ -139,4 +148,5 @@ json_string "$input"
                     trusted comment: timestamp:1796191040\tfile:SHA256SUMS\thashed\n\
                     dclcsIvk30bIedXdbPcHcpsTmFTJdpHxEt1gbvBhgEhmuqc2/eNC+6S+x6NJDMIdSd5p+MaHMI";
     assert_eq!(decoded, expected);
+    let _ = std::fs::remove_file(&fixture_file);
 }
