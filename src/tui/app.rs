@@ -769,6 +769,10 @@ pub struct Entry {
     pub live: bool,
     /// Expanded state for reasoning and correlated tool details.
     pub expanded: bool,
+    /// Whether a finished run of tool calls has been unfolded. Kept apart from
+    /// `expanded`: the summary opens the individual rows, and only a second
+    /// click on a row opens that row's evidence.
+    pub group_expanded: bool,
     /// How long reasoning took, once it settled. `None` for every other role
     /// and for reasoning that is still streaming; the header reads it as
     /// `Thought for 4s` instead of inventing a duration.
@@ -1305,6 +1309,42 @@ fn tool_result_summary(output: &str, failed: bool) -> String {
     }
 }
 
+/// The one row a finished run of calls folds into. It counts what happened,
+/// not how many lines each tool happened to print.
+fn finished_tool_summary(run: &[Entry]) -> String {
+    let count = |prefix: &str| {
+        run.iter()
+            .filter(|entry| entry.text.starts_with(prefix))
+            .count()
+    };
+    let reads = count("Read ");
+    let edits = count("Edit ");
+    let searches = count("Search ");
+    let mut parts = vec![format!("{} steps", run.len())];
+    if reads > 0 {
+        parts.push(if reads == 1 {
+            "1 read".to_string()
+        } else {
+            format!("{reads} reads")
+        });
+    }
+    if edits > 0 {
+        parts.push(if edits == 1 {
+            "1 edit".to_string()
+        } else {
+            format!("{edits} edits")
+        });
+    }
+    if searches > 0 {
+        parts.push(if searches == 1 {
+            "1 search".to_string()
+        } else {
+            format!("{searches} searches")
+        });
+    }
+    format!("▸ {}", parts.join(" · "))
+}
+
 fn clip_plain(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -1597,6 +1637,7 @@ impl App {
                 at_ms: message.at_ms,
                 live: false,
                 expanded: false,
+                group_expanded: false,
                 duration_ms: None,
                 stats: None,
                 tool_call_id: None,
@@ -1646,6 +1687,7 @@ impl App {
             at_ms: crate::session::now_ms(),
             live: false,
             expanded: false,
+            group_expanded: false,
             duration_ms: None,
             stats: None,
             tool_call_id: None,
@@ -1672,6 +1714,7 @@ impl App {
                     at_ms: crate::session::now_ms(),
                     live: true,
                     expanded: false,
+                    group_expanded: false,
                     duration_ms: None,
                     stats: None,
                     tool_call_id: None,
@@ -1712,6 +1755,7 @@ impl App {
                     at_ms: crate::session::now_ms(),
                     live: true,
                     expanded: false,
+                    group_expanded: false,
                     duration_ms: None,
                     stats: None,
                     tool_call_id: None,
@@ -1766,10 +1810,40 @@ impl App {
                 ))
     }
 
+    /// How many finished calls a summary at `index` stands for. A live call or
+    /// a lone call is one row, not a group.
+    fn finished_group_len(&self, index: usize) -> usize {
+        let run: Vec<&Entry> = self.entries[index..]
+            .iter()
+            .take_while(|candidate| {
+                candidate.tool_call_id.is_some()
+                    && matches!(
+                        candidate.role,
+                        EntryRole::Tool
+                            | EntryRole::ToolDone
+                            | EntryRole::ToolFailed
+                            | EntryRole::ToolInterrupted
+                    )
+            })
+            .collect();
+        if run.len() > 1 && run.iter().all(|item| item.role != EntryRole::Tool) {
+            run.len()
+        } else {
+            1
+        }
+    }
+
     /// Expand or collapse one row, addressed by its transcript index. This is
     /// what a click on a historical header uses; `toggle_thinking` is only the
     /// keyboard shortcut for the newest one.
     pub fn toggle_detail(&mut self, index: usize) -> bool {
+        if self.finished_group_len(index) > 1 {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.group_expanded = !entry.group_expanded;
+                return true;
+            }
+            return false;
+        }
         let Some(entry) = self
             .entries
             .get_mut(index)
@@ -1809,6 +1883,7 @@ impl App {
         for index in indexes {
             if let Some(entry) = self.entries.get_mut(index) {
                 entry.expanded = !open;
+                entry.group_expanded = !open;
             }
         }
     }
@@ -2655,9 +2730,57 @@ impl App {
                     None,
                 ));
             }
-            // Correlated calls retain their own status and evidence row. The
-            // legacy note-only rows below may still use the compact burst view.
+            // Correlated calls retain their own status and evidence row. Once
+            // a run of them is finished, the whole run folds into one summary
+            // (`▸ 5 steps · 3 reads`); opening it restores the individual rows,
+            // and each of those still opens its own evidence.
             if entry.tool_call_id.is_some() {
+                let end = self.entries[index..]
+                    .iter()
+                    .position(|candidate| {
+                        candidate.tool_call_id.is_none()
+                            || !matches!(
+                                candidate.role,
+                                EntryRole::Tool
+                                    | EntryRole::ToolDone
+                                    | EntryRole::ToolFailed
+                                    | EntryRole::ToolInterrupted
+                            )
+                    })
+                    .map_or(self.entries.len(), |offset| index + offset);
+                let run = &self.entries[index..end];
+                let finished = run.iter().all(|item| item.role != EntryRole::Tool);
+                if run.len() > 1 && finished {
+                    tool_group_end = end;
+                    if !run[0].group_expanded {
+                        out.push((
+                            EntryRole::ToolDone,
+                            ratatui::text::Line::from(finished_tool_summary(run)),
+                            true,
+                            None,
+                            Some(index),
+                        ));
+                        continue;
+                    }
+                    for (offset, item) in run.iter().enumerate() {
+                        out.push((
+                            item.role,
+                            ratatui::text::Line::from(item.text.clone()),
+                            true,
+                            None,
+                            Some(index + offset),
+                        ));
+                        if item.expanded
+                            && let Some(detail) = &item.tool_detail
+                        {
+                            for line in crate::tui::markdown::lines(detail, width.saturating_sub(2))
+                            {
+                                out.push((item.role, line, false, None, Some(index + offset)));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let mut text = entry.text.clone();
                 if entry.live {
                     let elapsed = std::time::Duration::from_millis(
@@ -6897,11 +7020,14 @@ mod tests {
         assert!(!app.entries[0].text.contains("file contents"));
         assert!(!app.entries[1].text.contains("secret result"));
         let rendered = app.visual_lines(120);
-        assert_eq!(
-            rendered.len(),
-            2,
-            "each correlated call remains inspectable"
+        assert_eq!(rendered.len(), 1, "finished work folds into one row");
+        assert!(
+            rendered[0].1.to_string().contains("2 steps"),
+            "{rendered:?}"
         );
+        assert!(app.toggle_detail(0), "the summary is addressable");
+        let opened = app.visual_lines(120);
+        assert_eq!(opened.len(), 2, "opening the summary restores each call");
     }
 
     #[test]

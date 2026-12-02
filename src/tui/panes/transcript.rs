@@ -592,6 +592,7 @@ mod tests {
             at_ms,
             live: false,
             expanded: false,
+            group_expanded: false,
             duration_ms: None,
             stats: None,
             tool_call_id: None,
