@@ -3,7 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -212,7 +212,7 @@ impl ProjectBrowserOverlay {
         // not, so it gets an honest fallback rather than a guess.
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("your access   ", Style::default().fg(t.muted)),
+            Span::styled("effective access   ", Style::default().fg(t.muted)),
             Span::styled(
                 project
                     .access
@@ -327,12 +327,18 @@ impl Overlay for ProjectBrowserOverlay {
         frame.render_widget(Clear, area);
         frame.render_widget(Block::default().borders(Borders::NONE), area);
         let t = tokens();
-        let body = directory::render_header(
-            frame,
-            area,
-            DirectoryTab::Projects,
-            &format!("{} listed", self.projects.len()),
-        );
+        let shown = self.matches().len();
+        let position = if shown == 0 {
+            0
+        } else {
+            self.selected.min(shown - 1) + 1
+        };
+        let context = if self.filter.is_empty() {
+            format!("{position}/{} listed", self.projects.len())
+        } else {
+            format!("{position}/{shown} of {} listed", self.projects.len())
+        };
+        let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
 
         let footer = if self.detail {
             "Ctrl+Enter use for this chat · Tab switch tabs · Esc projects".to_string()
@@ -375,12 +381,45 @@ impl Overlay for ProjectBrowserOverlay {
             Paragraph::new(query_line),
             Rect::new(body.x, body.y, body.width, 1),
         );
-        let list_area = Rect::new(
+        let body_area = Rect::new(
             body.x,
             body.y + 2,
             body.width,
             body.height.saturating_sub(2),
         );
+        // Research on master-detail layouts: a side preview is the highest
+        // leverage when the list has five or fewer important columns and the
+        // detail is small. Below the breakpoint, Enter keeps the drill-down.
+        let split = body_area.width >= 96 && body_area.height >= 5;
+        let (list_area, preview_area) = if split {
+            let chunks = Layout::horizontal([
+                Constraint::Percentage(55),
+                Constraint::Length(1),
+                Constraint::Min(30),
+            ])
+            .split(body_area);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "│",
+                        Style::default().fg(t.muted)
+                    ));
+                    body_area.height as usize
+                ]),
+                chunks[1],
+            );
+            (
+                chunks[0],
+                Some(Rect::new(
+                    chunks[2].x.saturating_add(2),
+                    chunks[2].y,
+                    chunks[2].width.saturating_sub(2),
+                    chunks[2].height,
+                )),
+            )
+        } else {
+            (body_area, None)
+        };
         let matches = self.matches();
         let visible = list_area.height as usize;
         if self.selected < self.scroll {
@@ -398,6 +437,12 @@ impl Overlay for ProjectBrowserOverlay {
                 .style(Style::default().fg(t.muted)),
                 list_area,
             );
+            if let Some(preview) = preview_area {
+                frame.render_widget(
+                    Paragraph::new("No project selected.").style(Style::default().fg(t.muted)),
+                    preview,
+                );
+            }
             return;
         }
         let lines = matches
@@ -418,6 +463,9 @@ impl Overlay for ProjectBrowserOverlay {
                 if let Some(repos) = project.repos {
                     facts.push(format!("{repos} repos"));
                 }
+                if let Some(members) = project.members {
+                    facts.push(format!("{members} members"));
+                }
                 let detail = facts.join(" · ");
                 let mut spans = vec![
                     Span::styled(pointer_glyph(selected), pointer_style(selected, t)),
@@ -433,6 +481,12 @@ impl Overlay for ProjectBrowserOverlay {
             })
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), list_area);
+        if let (Some(preview), Some(project)) = (preview_area, self.selected_project()) {
+            frame.render_widget(
+                Paragraph::new(Self::detail_lines(project)).wrap(Wrap { trim: true }),
+                preview,
+            );
+        }
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -520,7 +574,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(detail.contains("your access"), "{detail}");
+        assert!(detail.contains("effective access"), "{detail}");
         assert!(detail.contains("read"), "{detail}");
         assert!(
             detail.contains("grant source"),
@@ -591,6 +645,39 @@ mod tests {
             );
             assert!(!app.pending_submit);
         }
+    }
+
+    #[test]
+    fn wide_frames_preview_the_selected_project_and_narrow_frames_do_not() {
+        let mut overlay = overlay();
+        let mut wide = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        wide.draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .unwrap();
+        let buffer = wide.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("effective access"), "{text}");
+
+        let mut narrow = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        narrow
+            .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .unwrap();
+        let buffer = narrow.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("effective access"), "{text}");
     }
 
     #[test]

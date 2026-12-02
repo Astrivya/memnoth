@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
@@ -210,6 +210,60 @@ impl TeamsOverlay {
         }
     }
 
+    /// The always-visible side preview. It uses only the list row's own facts:
+    /// opening the full detail is what fetches members and grant levels, so
+    /// moving the highlight never starts a network request.
+    fn preview_lines(team: &Team) -> Vec<Line<'static>> {
+        let t = tokens();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                team.name.clone(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("id  ", Style::default().fg(t.muted)),
+                Span::styled(team.id.clone(), Style::default().fg(t.text)),
+            ]),
+            Line::from(vec![
+                Span::styled("size  ", Style::default().fg(t.muted)),
+                Span::styled(
+                    format!(
+                        "{} members · {} projects",
+                        team.member_count, team.project_count
+                    ),
+                    Style::default().fg(t.text),
+                ),
+            ]),
+        ];
+        let mut access = Vec::new();
+        if team.is_member {
+            access.push("you are a member");
+        }
+        if team.can_manage {
+            access.push("you can manage");
+        }
+        if access.is_empty() {
+            access.push("not a member");
+        }
+        lines.push(Line::from(vec![
+            Span::styled("access  ", Style::default().fg(t.muted)),
+            Span::styled(access.join(" · "), Style::default().fg(t.text)),
+        ]));
+        if let Some(email) = team.created_by_email.as_deref() {
+            lines.push(Line::from(vec![
+                Span::styled("created by  ", Style::default().fg(t.muted)),
+                Span::styled(email.to_string(), Style::default().fg(t.text)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter opens members and project grants.",
+            Style::default().fg(t.muted),
+        )));
+        lines
+    }
+
     fn detail_text(detail: &DetailLoaded) -> String {
         match detail {
             DetailLoaded::Loading => "Loading team detail…".to_string(),
@@ -223,8 +277,13 @@ impl TeamsOverlay {
                         detail.team.member_count, detail.team.project_count
                     ),
                     format!(
-                        "You are a member: {} · You can manage: {}",
-                        detail.team.is_member, detail.can_manage
+                        "Effective access: {}",
+                        match (detail.team.is_member, detail.can_manage) {
+                            (true, true) => "member · can manage".to_string(),
+                            (true, false) => "member · read only".to_string(),
+                            (false, true) => "not a member · can manage".to_string(),
+                            (false, false) => "not a member · read only".to_string(),
+                        }
                     ),
                     // Locality: these are cloud control-plane team-directory
                     // facts, not local coordination/presence data. D28 hides
@@ -434,10 +493,16 @@ impl Overlay for TeamsOverlay {
         frame.render_widget(Clear, area);
 
         let demo = if self.demo { " · demo" } else { "" };
-        let count = if self.filter.is_empty() {
-            format!("{} teams{demo}", self.total())
+        let shown = self.total();
+        let position = if shown == 0 {
+            0
         } else {
-            format!("{} of {}{demo}", self.total(), self.loaded_count())
+            self.selected.min(shown - 1) + 1
+        };
+        let count = if self.filter.is_empty() {
+            format!("{position}/{shown} teams{demo}")
+        } else {
+            format!("{position}/{shown} of {}{demo}", self.loaded_count())
         };
         let body = directory::render_header(frame, area, DirectoryTab::Teams, &count);
         if body.height < 4 || body.width < 8 {
@@ -508,7 +573,37 @@ impl Overlay for TeamsOverlay {
                 body_area,
             );
         } else {
-            let id_width = if body_area.width >= 80 { 36 } else { 0 };
+            let split = body_area.width >= 96 && body_area.height >= 5;
+            let (list_area, preview_area) = if split {
+                let chunks = Layout::horizontal([
+                    Constraint::Percentage(55),
+                    Constraint::Length(1),
+                    Constraint::Min(30),
+                ])
+                .split(body_area);
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(Span::styled(
+                            "│",
+                            Style::default().fg(t.muted)
+                        ));
+                        body_area.height as usize
+                    ]),
+                    chunks[1],
+                );
+                (
+                    chunks[0],
+                    Some(Rect::new(
+                        chunks[2].x.saturating_add(2),
+                        chunks[2].y,
+                        chunks[2].width.saturating_sub(2),
+                        chunks[2].height,
+                    )),
+                )
+            } else {
+                (body_area, None)
+            };
+            let id_width = if list_area.width >= 80 { 36 } else { 0 };
             let rows: Vec<Row> = self
                 .matches()
                 .iter()
@@ -561,7 +656,21 @@ impl Overlay for TeamsOverlay {
             });
             let table = Table::new(rows, [Constraint::Min(24), Constraint::Length(id_width)])
                 .column_spacing(2);
-            frame.render_stateful_widget(table, body_area, &mut state);
+            frame.render_stateful_widget(table, list_area, &mut state);
+
+            if let Some(preview) = preview_area {
+                if let Some(team) = self.matches().get(self.selected).copied() {
+                    frame.render_widget(
+                        Paragraph::new(Self::preview_lines(team)).wrap(Wrap { trim: true }),
+                        preview,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("No team selected.").style(Style::default().fg(t.muted)),
+                        preview,
+                    );
+                }
+            }
         }
 
         directory::render_footer(
@@ -651,6 +760,35 @@ mod tests {
         assert!(
             !text.contains('┌'),
             "the full-screen browser has no box: {text}"
+        );
+    }
+
+    #[test]
+    fn wide_frames_preview_a_team_without_fetching_and_narrow_frames_do_not() {
+        let mut overlay = ready(vec![team("platform", "id-platform", 4, 2)]);
+        let wide = drawn(&mut overlay);
+        assert!(
+            wide.contains("Enter opens members and project grants."),
+            "{wide}"
+        );
+        assert!(wide.contains("4 members · 2 projects"), "{wide}");
+
+        let mut narrow = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        narrow
+            .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .unwrap();
+        let buffer = narrow.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Enter opens members and project grants."),
+            "{text}"
         );
     }
 
