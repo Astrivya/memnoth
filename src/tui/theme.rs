@@ -177,7 +177,7 @@ impl ColorScheme {
             crate::tui::app::EntryRole::ToolDone => (self.success, "✓"),
             crate::tui::app::EntryRole::ToolFailed => (self.error, "✗"),
             crate::tui::app::EntryRole::ToolInterrupted => (self.dim, "·"),
-            crate::tui::app::EntryRole::Thinking => (self.dim, "▸"),
+            crate::tui::app::EntryRole::Thinking => (self.dim, "◇"),
         };
 
         let mut style = Style::default().fg(base_color).add_modifier(Modifier::BOLD);

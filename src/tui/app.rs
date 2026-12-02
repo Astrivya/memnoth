@@ -775,7 +775,7 @@ pub struct Entry {
     pub group_expanded: bool,
     /// How long reasoning took, once it settled. `None` for every other role
     /// and for reasoning that is still streaming; the header reads it as
-    /// `Thought for 4s` instead of inventing a duration.
+    /// `Thought for 4.2s` instead of inventing a duration.
     pub duration_ms: Option<i64>,
     /// The turn's pace, stamped when the answer settles: `17s · 5.5 tps ·
     /// ↑24k ↓8`. Rendered as one dim line under the answer; never persisted,
@@ -1228,28 +1228,6 @@ fn plural(count: usize, singular: &str) -> String {
     }
 }
 
-/// The first meaningful line of reasoning, stripped of markdown decoration
-/// and bounded to the header's remaining width. The full text stays in the
-/// block; this is a label, not a summary the model did not write.
-fn short_subject(text: &str, max: usize) -> Option<String> {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .trim_start_matches(['#', '*', '-', ' '])
-        .trim_matches('*')
-        .trim();
-    if line.is_empty() {
-        return None;
-    }
-    if line.chars().count() <= max {
-        return Some(line.to_string());
-    }
-    let mut clipped: String = line.chars().take(max.saturating_sub(1)).collect();
-    clipped.push('…');
-    Some(clipped)
-}
-
 /// A tool row named by its target rather than by the provider's function
 /// name: `Read src/tui/app.rs` is a fact; `read_file` is an implementation
 /// detail the person should not have to decode.
@@ -1345,7 +1323,7 @@ fn finished_tool_summary(run: &[Entry]) -> String {
             format!("{searches} searches")
         });
     }
-    format!("▸ {}", parts.join(" · "))
+    parts.join(" · ")
 }
 
 fn clip_plain(text: &str, max: usize) -> String {
@@ -2677,8 +2655,10 @@ impl App {
     }
 
     /// The one-row reasoning header: live duration while it streams, then a
-    /// settled `Thought for 4s` with the first meaningful line as subject.
-    fn thinking_header(entry: &Entry, width: usize) -> String {
+    /// settled `Thought for 4.2s`. No transcript of the thought is copied onto
+    /// the header: the full block is one click away, and a preview of the
+    /// model's prompt-reading made a wall of near-identical lines.
+    fn thinking_header(entry: &Entry, _width: usize) -> String {
         let marker = if entry.expanded { "▾" } else { "▸" };
         let elapsed = entry.duration_ms.unwrap_or_else(|| {
             if entry.live {
@@ -2687,7 +2667,11 @@ impl App {
                 0
             }
         });
-        let duration = if elapsed < 60_000 {
+        let duration = if elapsed < 1_000 {
+            "<1s".to_string()
+        } else if elapsed < 10_000 {
+            format!("{:.1}s", elapsed as f64 / 1000.0)
+        } else if elapsed < 60_000 {
             format!("{}s", elapsed / 1000)
         } else {
             format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
@@ -2695,16 +2679,11 @@ impl App {
         if entry.live {
             return format!("{marker} thinking · {duration}");
         }
-        let mut header = if entry.duration_ms.is_some() {
+        if entry.duration_ms.is_some() {
             format!("{marker} Thought for {duration}")
         } else {
             format!("{marker} thinking")
-        };
-        if let Some(subject) = short_subject(&entry.text, width.saturating_sub(18).max(20)) {
-            header.push_str(" · ");
-            header.push_str(&subject);
         }
-        header
     }
 
     /// The transcript plus the entry each row came from, for hit-testing a
@@ -2736,7 +2715,7 @@ impl App {
             }
             // Correlated calls retain their own status and evidence row. Once
             // a run of them is finished, the whole run folds into one summary
-            // (`▸ 5 steps · 3 reads`); opening it restores the individual rows,
+            // (`5 steps · 3 reads`); opening it restores the individual rows,
             // and each of those still opens its own evidence.
             if entry.tool_call_id.is_some() {
                 let end = self.entries[index..]
@@ -6719,7 +6698,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_reasoning_names_its_duration_and_subject() {
+    fn settled_reasoning_names_its_duration_without_repeating_itself() {
         let mut app = App::new("s", false);
         app.append_reasoning_delta("inspect the transcript state machine\nmore detail");
         let index = app.stream_think.expect("a live block");
@@ -6739,8 +6718,11 @@ mod tests {
                     .collect::<String>()
             })
             .expect("the settled header");
-        assert!(header.contains("Thought for 4s"), "{header}");
-        assert!(header.contains("inspect the transcript"), "{header}");
+        assert!(header.contains("Thought for 4.2s"), "{header}");
+        assert!(
+            !header.contains("inspect the transcript"),
+            "the full thought belongs in the block, not the header: {header}"
+        );
         assert!(
             !visual
                 .iter()

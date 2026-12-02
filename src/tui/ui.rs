@@ -1480,32 +1480,58 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 if line.width() == 0 {
                     return Line::from("");
                 }
-                // The rail is what makes reasoning impossible to mistake for the
-                // answer, in a dark theme or a light one. Three marks stack: the
-                // header wears the accent in bold, the body is the muted token
-                // in italic faint under an accent gutter, and the body indents
-                // one level deeper than any answer text. Any one of the three is
-                // subtle; together they are unmistakable.
-                let style = if *role == EntryRole::Thinking {
-                    if *header {
-                        Style::default()
-                            .fg(t.accent)
-                            .add_modifier(Modifier::BOLD | Modifier::ITALIC)
-                    } else {
-                        Style::default()
-                            .fg(t.muted)
-                            .add_modifier(Modifier::ITALIC | Modifier::DIM)
+                // Reasoning is metadata, not a second answer. Only the `◇`
+                // in the gutter carries colour; the words stay muted italic,
+                // and the body runs down a dim rail. A finished tool run folds
+                // into the same quiet weight, with `▸` as its only accent, so
+                // ten thoughts in a row no longer shout over the reply.
+                let first = line
+                    .spans
+                    .first()
+                    .map(|span| span.content.as_ref())
+                    .unwrap_or_default();
+                let tool_summary = *header
+                    && *role == EntryRole::ToolDone
+                    && first.starts_with(|ch: char| ch.is_ascii_digit());
+                let style = match (*role, *header) {
+                    (EntryRole::Thinking, true) => {
+                        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC)
                     }
-                } else {
-                    style
+                    (EntryRole::Thinking, false) => Style::default()
+                        .fg(t.muted)
+                        .add_modifier(Modifier::ITALIC | Modifier::DIM),
+                    (EntryRole::Tool, true) => Style::default().fg(t.text),
+                    (EntryRole::ToolDone, _) | (EntryRole::ToolInterrupted, _) => {
+                        Style::default().fg(t.muted)
+                    }
+                    _ => style,
                 };
                 let (glyph, mut glyph_style) = match (*role, *header) {
-                    (EntryRole::Thinking, true) => ("", style),
+                    (EntryRole::Thinking, true) => (
+                        "◇ ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
                     (EntryRole::User, _) => (
                         glyph,
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.accent)),
+                    (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.muted)),
+                    (EntryRole::ToolDone, true) if tool_summary => (
+                        "▸ ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Tool, true) => (
+                        glyph,
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::ToolDone, _) => (
+                        glyph,
+                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::ToolFailed, _) => (
+                        glyph,
+                        Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+                    ),
                     _ => (glyph, style.add_modifier(Modifier::BOLD)),
                 };
                 if selected {
