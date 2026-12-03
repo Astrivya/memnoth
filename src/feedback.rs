@@ -71,16 +71,6 @@ use crate::tui::app::App;
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 
-/// Which part of the form is taking input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Focus {
-    Category,
-    #[default]
-    Message,
-    Context,
-    Send,
-}
-
 /// Feedback overlay state for TUI.
 #[derive(Debug, Default)]
 pub struct FeedbackOverlay {
@@ -90,7 +80,6 @@ pub struct FeedbackOverlay {
     category: FeedbackCategory,
     include_context: bool,
     status: FeedbackStatus,
-    focus: Focus,
     /// The reply channel of an in-flight POST, drained in [`Overlay::on_tick`]
     /// so the frame never blocks on the network.
     reply: Option<std::sync::mpsc::Receiver<std::result::Result<Value, String>>>,
@@ -175,7 +164,6 @@ impl FeedbackOverlay {
         let message = self.message.trim().to_string();
         if message.is_empty() {
             self.status = FeedbackStatus::Error("Write a sentence first.".to_string());
-            self.focus = Focus::Message;
             return;
         }
         if message.chars().count() > MESSAGE_LIMIT {
@@ -253,15 +241,6 @@ impl FeedbackOverlay {
             && self.include_context
     }
 
-    fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
-            Focus::Message => Focus::Category,
-            Focus::Category => Focus::Context,
-            Focus::Context => Focus::Send,
-            Focus::Send => Focus::Message,
-        };
-    }
-
     fn cycle_category(&mut self, forward: bool) {
         let categories = FeedbackCategory::all();
         let current = categories
@@ -289,7 +268,6 @@ impl Overlay for FeedbackOverlay {
     fn show(&mut self) {
         self.visible = true;
         self.status = FeedbackStatus::Editing;
-        self.focus = Focus::Message;
         self.discard_armed = false;
         self.reply = None;
         self.ticks = 0;
@@ -392,40 +370,20 @@ impl Overlay for FeedbackOverlay {
                 }
                 self.discard_armed = true;
             }
-            KeyCode::Tab => self.cycle_focus(),
-            KeyCode::BackTab => {
-                self.cycle_focus();
-                self.cycle_focus();
-                self.cycle_focus();
-            }
+            // Tab is the category key, not a hidden focus ring: the row is
+            // the only choice on the form, so one press must move it.
+            KeyCode::Tab => self.cycle_category(true),
+            KeyCode::BackTab => self.cycle_category(false),
+            KeyCode::Char('e' | 'E') if ctrl => self.include_context = !self.include_context,
             KeyCode::Enter if alt => self.insert_text("\n"),
             KeyCode::Enter => {
                 // Enter is the send key everywhere: Ctrl+Enter is not
                 // distinguishable on several terminals, and a form whose only
                 // send key silently does nothing is worse than a plain one.
-                if self.focus == Focus::Context {
-                    self.include_context = !self.include_context;
-                } else if self.focus == Focus::Category {
-                    self.focus = Focus::Message;
-                } else {
-                    self.submit_feedback();
-                }
+                self.submit_feedback();
             }
             KeyCode::Char('c' | 'C') if ctrl => {}
-            KeyCode::Char(ch) if !ctrl => {
-                if self.focus == Focus::Category && ch.is_ascii_digit() {
-                    let index = ch as usize - '1' as usize;
-                    if let Some(category) = FeedbackCategory::all().get(index) {
-                        self.category = *category;
-                    }
-                } else if self.focus == Focus::Context && ch == ' ' {
-                    self.include_context = !self.include_context;
-                } else if self.focus == Focus::Send && (ch == ' ' || ch == '\n') {
-                    self.submit_feedback();
-                } else if self.focus != Focus::Category && self.focus != Focus::Context {
-                    self.insert_text(&ch.to_string());
-                }
-            }
+            KeyCode::Char(ch) if !ctrl => self.insert_text(&ch.to_string()),
             KeyCode::Backspace => {
                 if self.cursor > 0 {
                     self.move_left();
@@ -437,12 +395,10 @@ impl Overlay for FeedbackOverlay {
                     self.message.remove(self.cursor);
                 }
             }
-            KeyCode::Left if self.focus == Focus::Category => self.cycle_category(false),
-            KeyCode::Right if self.focus == Focus::Category => self.cycle_category(true),
             KeyCode::Left => self.move_left(),
             KeyCode::Right => self.move_right(),
-            KeyCode::Up if self.focus == Focus::Category => self.cycle_category(false),
-            KeyCode::Down if self.focus == Focus::Category => self.cycle_category(true),
+            KeyCode::Up => self.cycle_category(false),
+            KeyCode::Down => self.cycle_category(true),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.message.len(),
             _ => {}
@@ -540,13 +496,9 @@ impl Overlay for FeedbackOverlay {
         ));
         frame.render_widget(Paragraph::new(Line::from(chips)), category_area);
 
-        // The editor. The border brightens with focus; the counter and the
-        // limit are always visible, not a surprise on submit.
-        let message_border = Style::default().fg(if self.focus == Focus::Message {
-            t.accent
-        } else {
-            t.muted
-        });
+        // The editor. The counter and the limit are always visible, not a
+        // surprise on submit.
+        let message_border = Style::default().fg(t.accent);
         let (before, after) = self
             .message
             .split_at(self.cursor.min(self.message.len()).min(self.message.len()));
@@ -593,11 +545,7 @@ impl Overlay for FeedbackOverlay {
         let context = Line::from(vec![
             Span::styled(
                 format!(" [{mark}] include environment "),
-                if self.focus == Focus::Context {
-                    Style::default().fg(t.accent)
-                } else {
-                    Style::default().fg(t.text)
-                },
+                Style::default().fg(t.text),
             ),
             Span::styled(Self::context_line(), Style::default().fg(t.muted)),
         ]);
@@ -610,8 +558,8 @@ impl Overlay for FeedbackOverlay {
             ),
             FeedbackStatus::Editing => (
                 format!(
-                    " {} / {}   ·   enter send   ·   alt+enter new line   ·   tab moves",
-                    self.focus_label(),
+                    " {} · tab category · ctrl+e context · enter send · alt+enter new line · {} chars",
+                    self.category.as_str(),
                     if self.char_count() > MESSAGE_LIMIT {
                         "over the limit"
                     } else {
@@ -647,24 +595,14 @@ impl Overlay for FeedbackOverlay {
         match &self.status {
             FeedbackStatus::Editing => vec![
                 ("enter", "send"),
-                ("tab", "next field"),
+                ("tab", "category"),
+                ("ctrl+e", "context"),
                 ("alt+enter", "new line"),
                 ("esc", "close (twice if a draft)"),
             ],
             FeedbackStatus::Submitting => vec![("…", "sending")],
             FeedbackStatus::Success(_) => vec![("c", "copy id"), ("esc", "close")],
             FeedbackStatus::Error(_) => vec![("enter", "retry"), ("esc", "edit")],
-        }
-    }
-}
-
-impl FeedbackOverlay {
-    fn focus_label(&self) -> &'static str {
-        match self.focus {
-            Focus::Category => "category",
-            Focus::Message => "message",
-            Focus::Context => "context",
-            Focus::Send => "send",
         }
     }
 }
@@ -795,20 +733,32 @@ mod tests {
     }
 
     #[test]
-    fn a_category_can_be_picked_with_its_number_and_tab_reaches_the_toggle() {
+    fn tab_walks_the_categories_and_backtab_walks_back() {
         let mut app = app();
         let mut overlay = opened();
-        // Tab moves to category without stealing typing from the message.
-        overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
-        assert_eq!(overlay.focus, Focus::Category);
-        overlay.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut app);
-        assert_eq!(overlay.category, FeedbackCategory::Bug);
-        // Typing in category focus must not append digits to the message.
-        assert!(overlay.message.is_empty());
+        overlay.message = "typing keeps working".to_string();
+        overlay.cursor = overlay.message.len();
 
         overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
-        assert_eq!(overlay.focus, Focus::Context);
+        assert_eq!(overlay.category, FeedbackCategory::Bug);
+        overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        assert_eq!(overlay.category, FeedbackCategory::Feature);
+        overlay.handle_key(KeyEvent::from(KeyCode::BackTab), &mut app);
+        assert_eq!(overlay.category, FeedbackCategory::Bug);
+        // Tab must never swallow message text or append to it.
+        assert_eq!(overlay.message, "typing keeps working");
+    }
+
+    #[test]
+    fn ctrl_e_toggles_the_context_line_and_space_stays_a_space() {
+        let mut app = app();
+        let mut overlay = opened();
         overlay.handle_key(KeyEvent::from(KeyCode::Char(' ')), &mut app);
+        assert_eq!(overlay.message, " ");
+        assert!(overlay.include_context, "space is text, not the toggle");
+
+        let toggle = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        overlay.handle_key(toggle, &mut app);
         assert!(!overlay.include_context);
     }
 }
