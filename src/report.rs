@@ -40,6 +40,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// quotation, not a document, and the full text stays in the session file here.
 const QUOTE_LIMIT: usize = 2_000;
 
+/// `open` is the one mode that sends the conversation itself. The limit is a
+/// transport guard, not a privacy one: a session is still bounded so one enormous
+/// paste cannot turn a dashboard row into a multi-megabyte upload.
+const FULL_TRANSCRIPT_MAX_CHARS: usize = 200_000;
+const FULL_TRANSCRIPT_MAX_MESSAGES: usize = 200;
+
 /// One point in a session's life that the plane is told about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
@@ -453,7 +459,7 @@ pub(crate) fn transcript(mode: SyncPrivacyMode, messages: &[(Role, String)]) -> 
         .map(|(_, text)| text.as_str())
         .unwrap_or_default();
 
-    Some(json!({
+    let mut summary = json!({
         // The session's opening ask, reduced to one line: the console renders
         // this as what was asked, never as prose about what happened.
         "summary": one_line(first_user),
@@ -464,7 +470,31 @@ pub(crate) fn transcript(mode: SyncPrivacyMode, messages: &[(Role, String)]) -> 
         },
         "first_user_msg": bounded(first_user),
         "last_assistant_msg": bounded(last_assistant),
-    }))
+    });
+    if mode == SyncPrivacyMode::Full {
+        let mut used = 0usize;
+        let mut truncated = messages.len() > FULL_TRANSCRIPT_MAX_MESSAGES;
+        let mut sent = Vec::new();
+        for (role, content) in messages.iter().take(FULL_TRANSCRIPT_MAX_MESSAGES) {
+            if used + content.len() > FULL_TRANSCRIPT_MAX_CHARS {
+                truncated = true;
+                break;
+            }
+            used += content.len();
+            sent.push(json!({
+                "role": match role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::System => "system",
+                    Role::Tool => "tool",
+                },
+                "content": content,
+            }));
+        }
+        summary["messages"] = Value::Array(sent);
+        summary["messages_truncated"] = json!(truncated);
+    }
+    Some(summary)
 }
 
 /// The first line of `text`, trimmed and capped: a summary is a label.
@@ -723,6 +753,33 @@ mod tests {
     #[test]
     fn metadata_only_sends_no_text() {
         assert!(transcript(SyncPrivacyMode::MetadataOnly, &messages()).is_none());
+    }
+
+    #[test]
+    fn only_open_sends_the_conversation_itself() {
+        let balanced = transcript(SyncPrivacyMode::Balanced, &messages()).expect("summary");
+        assert!(
+            balanced.get("messages").is_none(),
+            "balanced is a summary, not the transcript"
+        );
+        let open = transcript(SyncPrivacyMode::Full, &messages()).expect("transcript");
+        assert_eq!(open["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(open["messages"][0]["role"], "user");
+        assert_eq!(open["messages"][1]["content"], "the guard compares  hosts");
+        assert_eq!(open["messages_truncated"], false);
+    }
+
+    #[test]
+    fn open_transcript_is_bounded() {
+        let long: Vec<(Role, String)> = (0..(FULL_TRANSCRIPT_MAX_MESSAGES + 1))
+            .map(|_| (Role::User, "x".to_string()))
+            .collect();
+        let open = transcript(SyncPrivacyMode::Full, &long).expect("transcript");
+        assert_eq!(
+            open["messages"].as_array().unwrap().len(),
+            FULL_TRANSCRIPT_MAX_MESSAGES
+        );
+        assert_eq!(open["messages_truncated"], true);
     }
 
     /// The summary is the opening ask as a person would recognise it: one line,
