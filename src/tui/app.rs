@@ -275,6 +275,23 @@ pub struct PendingShell {
     pub background: bool,
 }
 
+/// A destructive verb parked until the person answers in the TUI's own box.
+///
+/// `output::confirm()` reads stdin and prints to stdout. From inside the
+/// alternate screen that paints the question over the composer, which is what
+/// `/uninstall` used to do: the prompt appeared inside "Ask Memnoth anything…"
+/// and the y/N answer was read by a screen that was not in line mode.
+#[derive(Debug)]
+pub struct PendingConsent {
+    /// The line the person typed, replayed into the transcript on approval.
+    pub line: String,
+    /// What the box says: what changes, where, and what is kept.
+    pub body: String,
+    /// The verb that runs on `y`. Parked, not rebuilt: the flags typed are the
+    /// flags that execute.
+    pub verb: Verb,
+}
+
 impl PendingShell {
     /// The text the confirmation box shows: what would run, why it is asking,
     /// and — when the policy flagged it — that it can destroy work. The keys
@@ -1021,6 +1038,8 @@ pub struct App {
     pub steer_next: bool,
     /// Pending shell command (`!cmd`) awaiting sandbox policy confirmation.
     pub pending_shell: Option<PendingShell>,
+    /// `install`/`uninstall` parked for a yes/no answer.
+    pub pending_consent: Option<PendingConsent>,
     /// Whether the "not confined" line has been printed this session. Said
     /// once, because it is true of every command and repeating it under each
     /// one would train the reader to skip the line that matters.
@@ -1449,7 +1468,8 @@ impl App {
     /// transcript draws. Approval outranks a tool, a live tool outranks text:
     /// the row names the thing the person is waiting on.
     pub fn turn_phase(&self) -> TurnPhase {
-        if self.approval.is_some() || self.pending_shell.is_some() {
+        if self.approval.is_some() || self.pending_shell.is_some() || self.pending_consent.is_some()
+        {
             TurnPhase::WaitingForApproval
         } else if self.entries.iter().any(|entry| {
             entry.live
@@ -1583,6 +1603,7 @@ impl App {
             command_queue: VecDeque::new(),
             steer_next: false,
             pending_shell: None,
+            pending_consent: None,
             sandbox_notice_shown: false,
             surface: crate::tui::surface::Surface::Chat,
             surface_focus: crate::tui::surface::FocusOwner::Chat,
@@ -2099,6 +2120,7 @@ impl App {
             && !self.mentions.is_open()
             && self.approval.is_none()
             && self.pending_shell.is_none()
+            && self.pending_consent.is_none()
     }
 
     /// Fill the composer with a follow-up prompt as an editable draft.

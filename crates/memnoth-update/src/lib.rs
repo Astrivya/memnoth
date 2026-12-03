@@ -555,14 +555,80 @@ pub fn verify_new_binary(new_exe: &Path, expected_version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Download a file with progress.
+/// Whether `download_file` may draw on stderr.
+///
+/// Off by default: the engine is also called from the TUI, where stderr is the
+/// alternate screen. The CLI turns it on only when a person is watching.
+static PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Allow (or forbid) the download bar for this process. Last writer wins; the
+/// update path runs one download at a time.
+pub fn set_progress(enabled: bool) {
+    PROGRESS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn draw_download(done: u64, total: u64, stderr: &mut std::io::Stderr) {
+    use std::io::Write;
+    let percent = (done.min(total) * 100).checked_div(total).unwrap_or(0) as usize;
+    let filled = percent * 20 / 100;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+    let _ = write!(
+        stderr,
+        "\r  ▕{bar}▏ {percent:>3}%  {} / {}",
+        human_size(done),
+        human_size(total)
+    );
+    let _ = stderr.flush();
+}
+
+/// Download a file, drawing a compact bar on stderr when progress is enabled
+/// and a terminal is watching.
+///
+/// The bar is deliberately stderr: an update's result is stdout's answer, and
+/// redirecting the result must not carry a screenful of carriage returns.
 pub fn download_file(url: &str, dest: &Path) -> Result<()> {
     let client = reqwest::blocking::Client::new();
     let mut response = client.get(url).send()?.error_for_status()?;
+    let total = response.content_length().unwrap_or(0);
 
     let mut file = fs::File::create(dest)?;
-    std::io::copy(&mut response, &mut file)?;
+    let animate = total > 0
+        && PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    if !animate {
+        std::io::copy(&mut response, &mut file)?;
+        return Ok(());
+    }
 
+    use std::io::{Read, Write};
+    let mut stderr = std::io::stderr();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        done += read as u64;
+        draw_download(done, total, &mut stderr);
+    }
+    let _ = writeln!(stderr);
     Ok(())
 }
 

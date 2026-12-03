@@ -230,6 +230,10 @@ pub fn run() -> ExitCode {
     }
 
     if let Some(verb) = cli.verb {
+        // A download bar belongs to a person's terminal. The TUI calls
+        // `commands::execute` directly and never enables this, so an update
+        // started from `/update` cannot paint over the alternate screen.
+        memnoth_update::set_progress(std::io::IsTerminal::is_terminal(&std::io::stderr()));
         match commands::execute(&ctx, &verb) {
             Ok(outcome) => {
                 output::emit(json, &outcome);

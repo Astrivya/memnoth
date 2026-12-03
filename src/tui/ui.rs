@@ -45,8 +45,8 @@ fn footer_hint(app: &App) -> String {
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
         return "/evidence <subject> composes the five-page chain on this surface".to_string();
     }
-    if app.approval.is_some() || app.pending_shell.is_some() {
-        "y approve · n / esc reject · the box names exactly what changes".to_string()
+    if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some() {
+        "y confirm · n / esc cancel · the box names exactly what changes".to_string()
     } else if let Some(needs) = app.slash.needs() {
         // The argument list says what the position is for as well as what is
         // there: a list of files with no word about why is a riddle.
@@ -244,6 +244,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_approval(frame, area, text);
     } else if let Some(pending) = &app.pending_shell {
         draw_approval(frame, area, &pending.prompt());
+    } else if let Some(pending) = &app.pending_consent {
+        draw_approval(frame, area, &pending.body);
     }
 
     // Render overlays on top. The stack is moved out for the call because an

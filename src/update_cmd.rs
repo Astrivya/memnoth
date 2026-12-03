@@ -317,7 +317,7 @@ pub fn execute_install(
 
 /// Where an install goes: the same default both installers use, overridable the
 /// same way they allow.
-fn default_install_dir() -> Result<PathBuf, ErrorOutcome> {
+pub fn default_install_dir() -> Result<PathBuf, ErrorOutcome> {
     if let Some(dir) = env::var_os("MEMNOTH_INSTALL_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
     }

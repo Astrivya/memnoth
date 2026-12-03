@@ -72,8 +72,9 @@ use crate::provider::{self, Tools};
 use crate::session::{SessionStore, validate_name};
 use crate::tui::app::VerbDone;
 use crate::tui::app::{
-    App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingShell, SessionSwitch, Step,
-    TasksCommand, TeamUpdate, combined_search_answer, display_path, parse_line,
+    App, Attention, EntryRole, Fact, Home, HomeState, Parsed, PendingConsent, PendingShell,
+    SessionSwitch, Step, TasksCommand, TeamUpdate, combined_search_answer, display_path,
+    parse_line,
 };
 /// How far one wheel notch moves the transcript.
 ///
@@ -842,7 +843,20 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                 // this one is unreachable, so this must stay the only one.
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     attention = false;
-                    if let Some(pending) = app.pending_shell.take() {
+                    if let Some(pending) = app.pending_consent.take() {
+                        // The parked verb is the verb that runs. A key that is
+                        // not an answer leaves the question standing rather
+                        // than quietly discarding it.
+                        match key.code {
+                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                                run_verb(&mut app, ctx, &pending.line, pending.verb);
+                            }
+                            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                                app.push(EntryRole::Info, "cancelled · nothing was changed");
+                            }
+                            _ => app.pending_consent = Some(pending),
+                        }
+                    } else if let Some(pending) = app.pending_shell.take() {
                         // Three outcomes, not two: a key that is not an answer
                         // must leave the question standing. Only y/n/enter/esc
                         // decide, and the command that was parked is the command
@@ -2476,6 +2490,40 @@ fn submit(
         }
         Parsed::Run(Verb::Plan(args)) => {
             open_plan(app, ctx, args.name.as_deref(), args.step.as_deref());
+            None
+        }
+        // Destructive verbs are answered on the TUI's own surface. The CLI's
+        // prompt would print inside the composer (that is exactly how
+        // `/uninstall` broke), so the verb is parked and the modal asks.
+        Parsed::Run(Verb::Install(args)) if !args.force => {
+            let dir = crate::update_cmd::default_install_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "the default install directory".to_string());
+            app.pending_consent = Some(PendingConsent {
+                line: line.clone(),
+                body: format!(
+                    "Install this build outside the workspace?\n\n  destination  {dir}\n  files        memnoth, mn, memnoth-mcp\n\nVault, sessions and audit logs are not touched.\n\n  y install   ·   n / esc cancel"
+                ),
+                verb: Verb::Install(args),
+            });
+            None
+        }
+        Parsed::Run(Verb::Uninstall(args)) if !args.yes && !args.dry_run => {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.display().to_string()))
+                .unwrap_or_else(|| "the install directory".to_string());
+            app.pending_consent = Some(PendingConsent {
+                line: line.clone(),
+                body: format!(
+                    "Uninstall memnoth from this directory?\n\n  directory  {dir}\n  removes    memnoth, mn, memnoth-mcp, shell completions\n  keeps      your vault, sessions, and audit logs\n\nIf this session is running from there, removal finishes after it exits.\n\n  y uninstall   ·   n / esc cancel"
+                ),
+                // The modal *is* the confirmation. Passing the verb through
+                // with `yes = false` would make `execute_uninstall` ask a
+                // second time, on stdin, over the alternate screen — the
+                // exact bug this box replaces.
+                verb: Verb::Uninstall(crate::cli::UninstallArgs { yes: true, ..args }),
+            });
             None
         }
         Parsed::Run(verb) => {

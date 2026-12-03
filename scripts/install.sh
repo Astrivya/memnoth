@@ -96,6 +96,127 @@ fail() {
     exit 1
 }
 
+# --------------------------------------------------------------- interface
+# Colour and motion only when a person is watching. A pipe, a CI log or
+# `NO_COLOR` gets the same flat lines the tests assert on, because a progress
+# bar written into a file is noise and an escape code in a log is a defect.
+INTERACTIVE=0
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ] \
+    && [ -z "${MEMNOTH_NO_PROGRESS:-}" ]; then
+    INTERACTIVE=1
+fi
+if [ "$INTERACTIVE" -eq 1 ]; then
+    C_RESET=$(printf '\033[0m')
+    C_DIM=$(printf '\033[38;5;244m')
+    C_ACCENT=$(printf '\033[38;5;209m')
+    C_GREEN=$(printf '\033[38;5;114m')
+    C_BOLD=$(printf '\033[1m')
+else
+    C_RESET=''
+    C_DIM=''
+    C_ACCENT=''
+    C_GREEN=''
+    C_BOLD=''
+fi
+
+human_size() {
+    awk -v bytes="$1" 'BEGIN {
+        split("B KB MB GB", unit, " ")
+        index_ = 1
+        while (bytes >= 1024 && index_ < 4) { bytes /= 1024; index_++ }
+        if (index_ == 1) printf "%d %s", bytes, unit[index_]
+        else printf "%.1f %s", bytes, unit[index_]
+    }'
+}
+
+draw_progress() {
+    dp_so_far=$1
+    dp_total=$2
+    if [ "$dp_total" -gt 0 ]; then
+        dp_percent=$((dp_so_far * 100 / dp_total))
+        [ "$dp_percent" -gt 100 ] && dp_percent=100
+        dp_filled=$((dp_percent * 24 / 100))
+        dp_empty=$((24 - dp_filled))
+        dp_bar=$(printf '%*s' "$dp_filled" '' | tr ' ' '\342\226\210')$(printf '%*s' "$dp_empty" '' | tr ' ' '\342\226\221')
+        printf '\r  %s▕%s%s%s▏ %3d%%  %s / %s' "$C_DIM" "$dp_bar" "$C_RESET" "$C_DIM" "$dp_percent" "$(human_size "$dp_so_far")" "$(human_size "$dp_total")"
+    else
+        printf '\r  %s▕%s▏ %s received' "$C_DIM" "$C_RESET" "$(human_size "$dp_so_far")"
+    fi
+}
+
+ui_header() {
+    printf '\n  %s%smemnoth%s %sinstaller%s\n' "$C_BOLD" "$C_ACCENT" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %s%s%s\n  %s%s · %s%s\n' "$C_DIM" "────────────────────────────────────────" "$C_RESET" "$C_DIM" "$TARGET" "$VERSION" "$C_RESET"
+}
+
+ui_ok() {
+    printf '  %s✓%s %-10s %s\n' "$C_GREEN" "$C_RESET" "$1" "$2"
+}
+
+ui_end_progress() {
+    if [ "$INTERACTIVE" -eq 1 ]; then printf '\r\033[K'; fi
+}
+
+# Curl writes the file while this polls its size, so the bar moves with the
+# bytes on disk rather than with curl's own progress format. Content-Length is
+# read from a HEAD request; when a mirror does not send one the bar degrades to
+# a byte counter instead of guessing a total.
+download_http_progress() {
+    dh_url=$1
+    dh_dest=$2
+    dh_total=$(curl -sIL "$dh_url" 2>/dev/null | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); total = $2 } END { print total }')
+    case "$dh_total" in
+        '' | *[!0-9]*) dh_total=0 ;;
+    esac
+    curl -fsSL -o "$dh_dest" --write-out '%{http_code}' "$dh_url" > "$dh_dest.code" 2>/dev/null &
+    dh_pid=$!
+    while kill -0 "$dh_pid" 2>/dev/null; do
+        dh_bytes=$(wc -c < "$dh_dest" 2>/dev/null | tr -d ' ')
+        case "$dh_bytes" in
+            '' | *[!0-9]*) dh_bytes=0 ;;
+        esac
+        draw_progress "$dh_bytes" "$dh_total"
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    wait "$dh_pid"
+    dh_status=$?
+    dh_code=$(cat "$dh_dest.code" 2>/dev/null || true)
+    if [ "$dh_status" -eq 0 ]; then
+        dh_bytes=$(wc -c < "$dh_dest" | tr -d ' ')
+        draw_progress "$dh_bytes" "$dh_bytes"
+        printf '\n'
+        return 0
+    fi
+    ui_end_progress
+    case "$dh_code" in
+        404) return 2 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The animated path is the same two-source policy as `fetch_with_fallback`:
+# primary, then the canonical release host, once, with the switch announced.
+fetch_with_fallback_progress() {
+    fh_url=$1
+    fh_dest=$2
+    fh_fallback=$3
+    if ! command -v curl >/dev/null 2>&1; then
+        fetch_with_fallback "$fh_url" "$fh_dest" "$fh_fallback"
+        return $?
+    fi
+    download_http_progress "$fh_url" "$fh_dest"
+    fh_status=$?
+    if [ "$fh_status" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$fh_fallback" = "$fh_url" ]; then
+        return "$fh_status"
+    fi
+    printf '  %snotice%s source %s failed; retrying from %s\n' "$C_DIM" "$C_RESET" "$fh_url" "$fh_fallback" >&2
+    download_http_progress "$fh_fallback" "$fh_dest"
+    return $?
+}
+
 # --setup is opt-in: without it the installer behaves exactly as before.
 SETUP=0
 SETUP_OK=0
@@ -349,11 +470,20 @@ if [ "$MANIFEST_STATUS" -eq 0 ] && [ -s "$WORK/manifest.json" ]; then
     fi
 fi
 
-printf 'memnoth: downloading %s\n' "$ARCHIVE_URL"
-set +e
-fetch_with_fallback "$ARCHIVE_URL" "$WORK/$ARTIFACT" "$FALLBACK_ARCHIVE_URL"
-FETCH_STATUS=$?
-set -e
+if [ "$INTERACTIVE" -eq 1 ]; then
+    ui_header
+    printf '  %s↓%s %s\n' "$C_ACCENT" "$C_RESET" "$ARTIFACT"
+    set +e
+    fetch_with_fallback_progress "$ARCHIVE_URL" "$WORK/$ARTIFACT" "$FALLBACK_ARCHIVE_URL"
+    FETCH_STATUS=$?
+    set -e
+else
+    printf 'memnoth: downloading %s\n' "$ARCHIVE_URL"
+    set +e
+    fetch_with_fallback "$ARCHIVE_URL" "$WORK/$ARTIFACT" "$FALLBACK_ARCHIVE_URL"
+    FETCH_STATUS=$?
+    set -e
+fi
 
 case "$FETCH_STATUS" in
     0) ;;
@@ -405,7 +535,11 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
     printf 'memnoth: checksum mismatch\n  expected %s\n  actual   %s\n' "$EXPECTED" "$ACTUAL" >&2
     fail "the download was discarded and nothing was installed"
 fi
-printf 'memnoth: checksum ok\n'
+if [ "$INTERACTIVE" -eq 1 ]; then
+    ui_ok "checksum" "sha256 ${ACTUAL%????????????????????????????????????????????????????}"
+else
+    printf 'memnoth: checksum ok\n'
+fi
 
 # ---------------------------------------------------------------- install
 mkdir -p "$WORK/unpack"
@@ -456,7 +590,17 @@ else
     chmod 755 "$MNSHORT"
 fi
 
-printf 'memnoth: installed %s (and %s)\n' "$MNN" "$MNSHORT"
+if [ "$INTERACTIVE" -eq 1 ]; then
+    ui_ok "installed" "$MNN"
+    ui_ok "alias" "$MNSHORT"
+    if [ -f "$INSTALL_DIR/$SERVER_NAME" ]; then
+        ui_ok "mcp server" "$INSTALL_DIR/$SERVER_NAME"
+    fi
+    VERSION_LINE=$("$MNN" --version 2>/dev/null || true)
+    [ -n "$VERSION_LINE" ] && ui_ok "version" "$VERSION_LINE"
+else
+    printf 'memnoth: installed %s (and %s)\n' "$MNN" "$MNSHORT"
+fi
 "$MNN" --version || fail "the installed binary does not run"
 "$MNSHORT" --version > /dev/null || fail "the installed mn alias does not run"
 
@@ -485,12 +629,22 @@ fi
 # ------------------------------------------------------------ next steps
 # Only copyable commands, no prose. The MCP line is printed only when the
 # installed binary actually advertises both flags it needs.
-printf '\nmemnoth: Next:\n'
-printf '  mn doctor\n'
-if [ "$SETUP_OK" -eq 1 ]; then
-    printf '  mn setup --yes  (already ran during install)\n'
+if [ "$INTERACTIVE" -eq 1 ]; then
+    printf '\n  %sNext%s\n' "$C_BOLD" "$C_RESET"
+    printf '  %s$%s mn doctor\n' "$C_DIM" "$C_RESET"
+    if [ "$SETUP_OK" -eq 1 ]; then
+        printf '  %s$%s mn setup --yes  %s(already ran during install)%s\n' "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
+    else
+        printf '  %s$%s mn setup --yes\n' "$C_DIM" "$C_RESET"
+    fi
 else
-    printf '  mn setup --yes\n'
+    printf '\nmemnoth: Next:\n'
+    printf '  mn doctor\n'
+    if [ "$SETUP_OK" -eq 1 ]; then
+        printf '  mn setup --yes  (already ran during install)\n'
+    else
+        printf '  mn setup --yes\n'
+    fi
 fi
 MCP_HELP=$("$MNN" mcp add --help 2> /dev/null || true)
 case "$MCP_HELP" in
