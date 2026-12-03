@@ -133,9 +133,7 @@ impl KeyForm {
     /// column it starts at. Clamped to the row so a long key cannot push the
     /// caret off the screen.
     pub(crate) fn caret(&self, row: Rect, prefix: u16) -> Position {
-        let dots = self
-            .len()
-            .min(row.width.saturating_sub(prefix) as usize) as u16;
+        let dots = self.len().min(row.width.saturating_sub(prefix) as usize) as u16;
         let x = (row.x + prefix + dots).min(row.x + row.width.saturating_sub(1));
         Position::new(x, row.y)
     }
@@ -149,11 +147,7 @@ impl KeyForm {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(
-                Style::default()
-                    .fg(t.accent)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .border_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
             .title(format!(" key for {} ", self.display))
             .title_style(Style::default().fg(t.text).add_modifier(Modifier::BOLD));
         let inner = block.inner(area);
@@ -164,10 +158,7 @@ impl KeyForm {
 
         let mut spans = Vec::new();
         if self.is_empty() {
-            spans.push(Span::styled(
-                "paste the key",
-                Style::default().fg(t.muted),
-            ));
+            spans.push(Span::styled("paste the key", Style::default().fg(t.muted)));
         } else {
             spans.push(Span::styled(self.masked(), Style::default().fg(t.text)));
             spans.push(Span::styled(

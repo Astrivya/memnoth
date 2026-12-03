@@ -13,7 +13,9 @@
 //!   verified against; the detail says the entry has not been scanned. A setup
 //!   that is not known is shown as unknown rather than guessed.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeMap;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -21,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
 use crate::context::AppContext;
-use crate::mcp::clients::ClientKind;
+use crate::mcp::clients::{ClientKind, Registration, Transport as ClientTransport};
 use crate::tui::app::{App, ScreenReaderMode};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
@@ -323,12 +325,15 @@ struct HostRow {
     ok: bool,
     detail: String,
     path: String,
-    /// `stdio` or `http` for a registered entry; `—` when the config does not
-    /// say. Derived from the same detail `mcp list` prints.
-    transport: &'static str,
-    /// `project` when the config sits under the workspace root, `user`
-    /// otherwise. This is the precedence question users hit first.
-    scope: &'static str,
+    /// `stdio` or `http`, taken from the typed [`Registration`] `mcp list`
+    /// returns. `None` means nothing is registered — never inferred from the
+    /// sentence in `detail`.
+    transport: Option<&'static str>,
+    /// `project` when the config sits under the workspace root, `user` when it
+    /// is a user-level config, and `None` when no config path was found at all.
+    /// This is the precedence question users hit first, and it is only stated
+    /// when a path was actually read.
+    scope: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -346,6 +351,21 @@ pub struct McpsOverlay {
     detected: Option<Vec<String>>,
     note: Option<String>,
     show_help: bool,
+    /// Endpoint Memnoth registers, and whether a token was available when the
+    /// configs were last read.
+    endpoint: String,
+    token_present: bool,
+    /// Typed wiring per client, straight from `mcp::list`.
+    registrations: BTreeMap<String, Registration>,
+    /// The help page's own scroll offset.
+    help_scroll: u16,
+    help_max_scroll: u16,
+    /// Last frame's geometry, so a click can be mapped back to a row.
+    tabs_area: Rect,
+    rows_area: Rect,
+    list_offset: u16,
+    /// Screen columns each tab occupies, in draw order.
+    tab_zones: Vec<(u16, u16, Tab)>,
 }
 
 impl McpsOverlay {
@@ -407,7 +427,15 @@ impl McpsOverlay {
                     {
                         return false;
                     }
-                    hit(&[name])
+                    // A host row is searchable by every word it shows, so
+                    // "not linked" and "project" find rows the same way they
+                    // do on the Wired tab.
+                    hit(&[
+                        name,
+                        self.host_state(name),
+                        self.host_scope_text(name),
+                        self.host_path(name).unwrap_or(""),
+                    ])
                 })
                 .map(|kind| kind.name().to_string())
                 .collect(),
@@ -429,23 +457,30 @@ impl McpsOverlay {
         self.note = None;
         match crate::mcp::list(ctx) {
             Ok(report) => {
+                self.endpoint = report.url.clone();
+                self.token_present = report.token_present;
+                self.registrations = report.registrations;
+                let registrations = self.registrations.clone();
                 self.hosts = report
                     .clients
                     .into_iter()
                     .map(|row| {
-                        let transport = if row.detail.contains("local stdio") {
-                            "stdio"
-                        } else if row.registered {
-                            "http"
+                        // The transport is read from the typed registration,
+                        // not from the prose in `detail`: a reworded sentence
+                        // used to relabel every local server as `http`.
+                        let transport =
+                            registrations
+                                .get(&row.client)
+                                .map(|entry| match entry.transport {
+                                    ClientTransport::Stdio => "stdio",
+                                    ClientTransport::Http => "http",
+                                });
+                        let scope = if row.path.is_empty() {
+                            None
+                        } else if std::path::Path::new(&row.path).starts_with(&ctx.root) {
+                            Some("project")
                         } else {
-                            "—"
-                        };
-                        let scope = if !row.path.is_empty()
-                            && std::path::Path::new(&row.path).starts_with(&ctx.root)
-                        {
-                            "project"
-                        } else {
-                            "user"
+                            Some("user")
                         };
                         HostRow {
                             client: row.client,
@@ -462,6 +497,9 @@ impl McpsOverlay {
             Err(error) => {
                 self.note = Some(format!("could not read host configs: {error:#}"));
                 self.hosts.clear();
+                self.registrations.clear();
+                self.endpoint = ctx.mcp_url();
+                self.token_present = ctx.mcp_token().is_some();
             }
         }
         self.detected = crate::mcp::clients::home_dir().map(|home| {
@@ -511,12 +549,18 @@ impl McpsOverlay {
 
     fn host_transport(&self, client: &str) -> &'static str {
         self.host_row(client)
-            .map(|row| row.transport)
+            .and_then(|row| row.transport)
             .unwrap_or("—")
     }
 
-    fn host_scope(&self, client: &str) -> &'static str {
-        self.host_row(client).map(|row| row.scope).unwrap_or("user")
+    /// The scope, or `—` when no config path was found. A host with no config
+    /// has no scope: it is not a user-level config, it is nothing.
+    fn host_scope_text(&self, client: &str) -> &'static str {
+        self.host_scope(client).unwrap_or("—")
+    }
+
+    fn host_scope(&self, client: &str) -> Option<&'static str> {
+        self.host_row(client).and_then(|row| row.scope)
     }
 
     /// The sentence an empty Hosts tab earns. "None detected" and "could not
@@ -562,11 +606,17 @@ impl McpsOverlay {
                 let row = self.host_row(&name)?;
                 Some(DetailView {
                     title: name.clone(),
-                    subtitle: format!("{} · {}", row.transport, row.scope),
+                    subtitle: match (row.transport, row.scope) {
+                        (transport, Some(scope)) => {
+                            format!("{} · {scope} scope", transport.unwrap_or("—"))
+                        }
+                        (Some(transport), None) => format!("{transport} · no config"),
+                        (None, None) => "not registered · no config".to_string(),
+                    },
                     summary: row.detail.clone(),
                     fields: vec![
-                        ("Transport", row.transport.to_string()),
-                        ("Scope", row.scope.to_string()),
+                        ("Transport", row.transport.unwrap_or("—").to_string()),
+                        ("Scope", self.host_scope_text(&name).to_string()),
                         ("State", self.host_state(&name).to_string()),
                         (
                             "Config",
@@ -576,6 +626,7 @@ impl McpsOverlay {
                                 row.path.clone()
                             },
                         ),
+                        ("Endpoint", self.endpoint_line()),
                     ],
                     note: "Memnoth's server in the host's config; this screen cannot start or stop it."
                         .to_string(),
@@ -589,7 +640,7 @@ impl McpsOverlay {
                     "not linked" => "No Memnoth entry in this host's config yet.",
                     _ => "No host config was found on this machine.",
                 };
-                let scope = self.host_scope(&name);
+                let scope = self.host_scope_text(&name);
                 let mut fields = vec![("Scope", scope.to_string()), ("State", state.to_string())];
                 if let Some(path) = self.host_path(&name).filter(|path| !path.is_empty()) {
                     fields.push(("Config", path.to_string()));
@@ -597,7 +648,10 @@ impl McpsOverlay {
                 fields.push(("Command", format!("mn mcp add --local --clients {name}")));
                 Some(DetailView {
                     title: name,
-                    subtitle: format!("host app · {scope}"),
+                    subtitle: match scope {
+                        "—" => "host app · no config found".to_string(),
+                        scope => format!("host app · {scope} scope"),
+                    },
                     summary: summary.to_string(),
                     fields,
                     note: "Local-only command — no account, no key, nothing uploaded.".to_string(),
@@ -655,12 +709,12 @@ impl McpsOverlay {
             Tab::Wired => vec![
                 name.to_string(),
                 self.host_transport(name).to_string(),
-                self.host_scope(name).to_string(),
+                self.host_scope_text(name).to_string(),
                 self.state_cell(name, plain),
             ],
             Tab::Hosts => vec![
                 name.to_string(),
-                self.host_scope(name).to_string(),
+                self.host_scope_text(name).to_string(),
                 self.state_cell(name, plain),
                 self.host_path(name)
                     .filter(|path| !path.is_empty())
@@ -684,14 +738,6 @@ impl McpsOverlay {
     /// still copy the whole thing.
     fn detail_lines(&self, width: usize) -> Vec<Line<'static>> {
         let t = tokens();
-        if self.show_help {
-            return self
-                .help_text()
-                .into_iter()
-                .flat_map(|(key, action)| wrap_text(&format!("{key:<10}  {action}"), width))
-                .map(|line| Line::from(Span::styled(line, Style::default().fg(t.text))))
-                .collect();
-        }
         if let Some(note) = &self.note {
             return note
                 .lines()
@@ -823,8 +869,46 @@ impl McpsOverlay {
         });
     }
 
+    /// Move the selection by `delta` rows, wrapping, and drop the note that
+    /// described the row it was on.
+    fn step(&mut self, delta: isize) {
+        let len = self.rows().len();
+        self.note = None;
+        self.selected = if len == 0 {
+            0
+        } else {
+            (self.selected as isize + delta).rem_euclid(len as isize) as usize
+        };
+    }
+
+    /// Scroll the key page, clamped to the content the last frame measured.
+    fn scroll_help(&mut self, delta: isize) {
+        let max = self.help_max_scroll as isize;
+        self.help_scroll = (self.help_scroll as isize + delta).clamp(0, max) as u16;
+    }
+
+    /// The endpoint and token state in one sentence, for the header and the
+    /// Wired detail block.
+    fn endpoint_line(&self) -> String {
+        let endpoint = if self.endpoint.is_empty() {
+            "no endpoint configured"
+        } else {
+            self.endpoint.as_str()
+        };
+        let token = if self.token_present {
+            "token set"
+        } else {
+            "no token"
+        };
+        format!("{endpoint} · {token}")
+    }
+
     fn copy(&mut self, app: &mut App) {
         let Some((text, message)) = self.copy_target() else {
+            // Enter on an empty list did nothing at all, with no way to tell
+            // the key from a dead screen.
+            self.note =
+                Some("Nothing here to copy. This section is empty; tab switches section.".into());
             return;
         };
         match crate::auth::copy_to_clipboard(&text) {
@@ -870,11 +954,17 @@ impl Overlay for McpsOverlay {
         match key.code {
             KeyCode::Char('?') if !ctrl && !self.searching => {
                 self.show_help = !self.show_help;
+                self.help_scroll = 0;
                 OverlayAction::None
             }
             KeyCode::Esc => {
                 if self.show_help {
                     self.show_help = false;
+                    self.help_scroll = 0;
+                } else if self.note.is_some() {
+                    // Undo the last thing that changed before closing the
+                    // screen: esc dismisses a note, the second press closes.
+                    self.note = None;
                 } else if self.searching {
                     self.searching = false;
                     self.query.clear();
@@ -904,16 +994,19 @@ impl Overlay for McpsOverlay {
                 self.searching = true;
                 self.query.clear();
                 self.selected = 0;
+                self.note = None;
                 OverlayAction::None
             }
             KeyCode::Char(ch) if self.searching && !ctrl => {
                 self.query.push(ch);
                 self.selected = 0;
+                self.note = None;
                 OverlayAction::None
             }
             KeyCode::Backspace if self.searching => {
                 self.query.pop();
                 self.selected = 0;
+                self.note = None;
                 OverlayAction::None
             }
             KeyCode::Enter if self.searching => {
@@ -957,21 +1050,53 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Up | KeyCode::Char('k') if !ctrl => {
-                let len = self.rows().len();
-                self.selected = if len == 0 {
-                    0
+                if self.show_help {
+                    self.scroll_help(-1);
                 } else {
-                    (self.selected + len - 1) % len
-                };
+                    self.step(-1);
+                }
                 OverlayAction::None
             }
             KeyCode::Down | KeyCode::Char('j') if !ctrl => {
-                let len = self.rows().len();
-                self.selected = if len == 0 {
-                    0
+                if self.show_help {
+                    self.scroll_help(1);
                 } else {
-                    (self.selected + 1) % len
-                };
+                    self.step(1);
+                }
+                OverlayAction::None
+            }
+            KeyCode::PageUp => {
+                if self.show_help {
+                    self.scroll_help(-8);
+                } else {
+                    self.step(-8);
+                }
+                OverlayAction::None
+            }
+            KeyCode::PageDown => {
+                if self.show_help {
+                    self.scroll_help(8);
+                } else {
+                    self.step(8);
+                }
+                OverlayAction::None
+            }
+            KeyCode::Home => {
+                if self.show_help {
+                    self.help_scroll = 0;
+                } else {
+                    self.note = None;
+                    self.selected = 0;
+                }
+                OverlayAction::None
+            }
+            KeyCode::End => {
+                if self.show_help {
+                    self.help_scroll = self.help_max_scroll;
+                } else {
+                    self.note = None;
+                    self.selected = self.rows().len().saturating_sub(1);
+                }
                 OverlayAction::None
             }
             KeyCode::Char('r') if !ctrl && !self.searching => {
@@ -982,6 +1107,58 @@ impl Overlay for McpsOverlay {
             }
             _ => OverlayAction::None,
         }
+    }
+
+    /// The same work the keys do: the wheel moves the selection, a click on a
+    /// tab switches section, and a click on a row selects it.
+    fn handle_mouse(&mut self, mouse: MouseEvent, _app: &mut App) -> OverlayAction {
+        if !self.visible {
+            return OverlayAction::None;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.show_help {
+                    self.scroll_help(-1);
+                } else {
+                    self.step(-1);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.show_help {
+                    self.scroll_help(1);
+                } else {
+                    self.step(1);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if mouse.row == self.tabs_area.y
+                    && let Some((_, _, tab)) = self
+                        .tab_zones
+                        .iter()
+                        .find(|(start, end, _)| mouse.column >= *start && mouse.column < *end)
+                        .copied()
+                {
+                    self.tab = tab;
+                    self.selected = 0;
+                    self.note = None;
+                    self.show_help = false;
+                    return OverlayAction::None;
+                }
+                if mouse.row >= self.rows_area.y
+                    && mouse.row < self.rows_area.bottom()
+                    && mouse.column >= self.rows_area.x
+                    && mouse.column < self.rows_area.right()
+                {
+                    let index = self.list_offset as usize + (mouse.row - self.rows_area.y) as usize;
+                    if index < self.rows().len() {
+                        self.selected = index;
+                        self.note = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        OverlayAction::None
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
@@ -1035,24 +1212,107 @@ impl Overlay for McpsOverlay {
             popup.width.saturating_sub(4),
             popup.height.saturating_sub(2),
         );
-        if inner.height < 12 {
+        if inner.height < 13 {
             return;
         }
-        let chunks = Layout::vertical([
-            Constraint::Length(1), // tabs
-            Constraint::Length(1), // context, filter or position
-            Constraint::Length(1), // column headings
-            Constraint::Min(4),    // rows
-            Constraint::Length(1), // rule
-            Constraint::Length(9), // selected entry
-            Constraint::Length(1), // footer
+        // The key page owns the whole panel. Ten keys in a fixed nine-row box
+        // could never show its last line.
+        if self.show_help {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "keys",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  every key /mcps answers", Style::default().fg(t.muted)),
+                ])),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            let mut help_lines = Vec::new();
+            for (key, action) in self.help_text() {
+                let action_width = (inner.width as usize).saturating_sub(14).max(10);
+                for (index, text) in wrap_text(action, action_width).into_iter().enumerate() {
+                    let mut spans = Vec::new();
+                    spans.push(Span::styled(
+                        if index == 0 {
+                            format!("{key:<12}")
+                        } else {
+                            " ".repeat(12)
+                        },
+                        Style::default().fg(t.accent),
+                    ));
+                    spans.push(Span::styled(text, Style::default().fg(t.text)));
+                    help_lines.push(Line::from(spans));
+                }
+            }
+            let body = Rect::new(
+                inner.x,
+                inner.y + 2,
+                inner.width,
+                inner.height.saturating_sub(4),
+            );
+            self.help_max_scroll = (help_lines.len() as u16).saturating_sub(body.height);
+            self.help_scroll = self.help_scroll.min(self.help_max_scroll);
+            frame.render_widget(
+                Paragraph::new(help_lines).scroll((self.help_scroll, 0)),
+                body,
+            );
+            let help_footer = if self.help_max_scroll > 0 {
+                "↑↓ pgup/pgdn scroll   ? or esc closes"
+            } else {
+                "? or esc closes"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    help_footer,
+                    Style::default().fg(t.muted),
+                )))
+                .alignment(Alignment::Center),
+                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+            );
+            return;
+        }
+        // Six fixed rows (tabs, endpoint, context, headings, rule, footer),
+        // a four-row floor for the list, and the rest for the selected entry.
+        let detail_height = (inner.height as usize).saturating_sub(10).clamp(6, 14) as u16;
+        let [
+            tabs_area,
+            endpoint_area,
+            context_area,
+            headings_area,
+            list_chunk,
+            rule_area,
+            detail_area,
+            footer_area,
+        ] = Layout::vertical([
+            Constraint::Length(1),             // tabs and position
+            Constraint::Length(1),             // endpoint and token
+            Constraint::Length(1),             // context, filter
+            Constraint::Length(1),             // column headings
+            Constraint::Min(4),                // rows
+            Constraint::Length(1),             // rule
+            Constraint::Length(detail_height), // selected entry
+            Constraint::Length(1),             // footer
         ])
-        .split(inner);
+        .areas(inner);
+        self.tabs_area = tabs_area;
+        self.rows_area = list_chunk;
+        self.tab_zones.clear();
 
         // The active tab is bold, underlined, and carries its count. In plain
         // mode it also gets an ASCII marker, because colour is not a signal a
         // screen reader can use.
+        let rows = self.rows();
+        let position = if rows.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.selected + 1, rows.len())
+        };
+        let [tab_row, tab_position] =
+            Layout::horizontal([Constraint::Min(30), Constraint::Length(9)]).areas(tabs_area);
         let mut tabs = Vec::new();
+        let mut zones = Vec::new();
+        let mut used: u16 = 0;
         for (index, tab) in Tab::ALL.into_iter().enumerate() {
             let active = tab == self.tab;
             let style = if active {
@@ -1069,22 +1329,62 @@ impl Overlay for McpsOverlay {
             };
             if index > 0 {
                 tabs.push(Span::raw("   "));
+                used += 3;
             }
-            if active && plain {
+            let marker = active && plain;
+            let count = self.rows_for(tab).len();
+            let width = tab.label().chars().count() as u16
+                + 1
+                + count.to_string().len() as u16
+                + if marker { 2 } else { 0 };
+            // A click anywhere on the label or its count switches section.
+            zones.push((tab_row.x + used, tab_row.x + used + width, tab));
+            if marker {
                 tabs.push(Span::styled("> ", count_style));
             }
             tabs.push(Span::styled(tab.label(), style));
-            tabs.push(Span::styled(
-                format!(" {}", self.rows_for(tab).len()),
-                count_style,
-            ));
+            tabs.push(Span::styled(format!(" {count}"), count_style));
+            used += width;
         }
-        frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+        self.tab_zones = zones;
+        frame.render_widget(Paragraph::new(Line::from(tabs)), tab_row);
+        frame.render_widget(
+            Paragraph::new(position)
+                .style(Style::default().fg(t.muted))
+                .alignment(Alignment::Right),
+            tab_position,
+        );
+
+        // The endpoint the rows are compared against, and whether this machine
+        // has a token for it. Both come from the same `mcp list` read.
+        let mut endpoint = vec![Span::styled("endpoint  ", Style::default().fg(t.muted))];
+        endpoint.push(Span::styled(
+            if self.endpoint.is_empty() {
+                "—".to_string()
+            } else {
+                self.endpoint.clone()
+            },
+            Style::default().fg(t.text),
+        ));
+        endpoint.push(Span::styled("   ·   ", Style::default().fg(t.border)));
+        endpoint.push(Span::styled(
+            if self.token_present {
+                "token set"
+            } else {
+                "no token"
+            },
+            Style::default().fg(if self.token_present {
+                t.accent
+            } else {
+                t.warning
+            }),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(endpoint)), endpoint_area);
 
         // One line answers "what am I looking at?" — the section's boundary,
         // the live filter, or the query — with the row position on the right.
-        let [context_area, count_area] =
-            Layout::horizontal([Constraint::Min(24), Constraint::Length(9)]).areas(chunks[1]);
+        let [context_area, hint_area] =
+            Layout::horizontal([Constraint::Min(24), Constraint::Length(12)]).areas(context_area);
         let filtering = self.searching || !self.query.is_empty();
         let context = if self.searching {
             format!("/ {}▏", self.query)
@@ -1105,17 +1405,11 @@ impl Overlay for McpsOverlay {
             })),
             context_area,
         );
-        let rows = self.rows();
-        let position = if rows.is_empty() {
-            "0/0".to_string()
-        } else {
-            format!("{}/{}", self.selected + 1, rows.len())
-        };
         frame.render_widget(
-            Paragraph::new(position)
+            Paragraph::new(if plain { "tab switches" } else { "? keys" })
                 .style(Style::default().fg(t.muted))
                 .alignment(Alignment::Right),
-            count_area,
+            hint_area,
         );
 
         // Column headings and widths. The first column sizes to the longest
@@ -1136,16 +1430,16 @@ impl Overlay for McpsOverlay {
         // or not it is drawn, so filtering a list never changes the column
         // widths under the reader.
         let list_area = Rect::new(
-            chunks[3].x,
-            chunks[3].y,
-            chunks[3].width.saturating_sub(1),
-            chunks[3].height,
+            list_chunk.x,
+            list_chunk.y,
+            list_chunk.width.saturating_sub(1),
+            list_chunk.height,
         );
         let scroll_area = Rect::new(
-            chunks[3].x + chunks[3].width.saturating_sub(1),
-            chunks[3].y,
+            list_chunk.x + list_chunk.width.saturating_sub(1),
+            list_chunk.y,
             1,
-            chunks[3].height,
+            list_chunk.height,
         );
         let fixed = match self.tab {
             Tab::Catalog => 13 + 9 + 12 + 6,
@@ -1178,7 +1472,7 @@ impl Overlay for McpsOverlay {
                 Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
             ));
         }
-        frame.render_widget(Paragraph::new(Line::from(headings)), chunks[2]);
+        frame.render_widget(Paragraph::new(Line::from(headings)), headings_area);
 
         let mut lines = Vec::new();
         for (index, name) in rows.iter().enumerate() {
@@ -1233,6 +1527,7 @@ impl Overlay for McpsOverlay {
                 .saturating_sub(view_height.saturating_sub(1))
                 .min(rows.len() - view_height)
         };
+        self.list_offset = offset as u16;
         frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), list_area);
         if view_height > 0 && rows.len() > view_height {
             let mut state = ScrollbarState::new(rows.len())
@@ -1255,11 +1550,11 @@ impl Overlay for McpsOverlay {
                 "─".repeat(inner.width as usize),
                 Style::default().fg(t.border),
             ))),
-            chunks[4],
+            rule_area,
         );
         frame.render_widget(
             Paragraph::new(self.detail_lines(inner.width as usize)),
-            chunks[5],
+            detail_area,
         );
 
         let footer = if plain {
@@ -1276,7 +1571,7 @@ impl Overlay for McpsOverlay {
             Paragraph::new(footer)
                 .style(Style::default().fg(t.muted))
                 .alignment(Alignment::Center),
-            chunks[6],
+            footer_area,
         );
     }
 
@@ -1367,8 +1662,8 @@ mod tests {
                 "no `memnoth` entry".into()
             },
             path: format!("/home/u/{client}.json"),
-            transport: if registered { "stdio" } else { "—" },
-            scope: "user",
+            transport: registered.then_some("stdio"),
+            scope: Some("user"),
         }
     }
 
@@ -1419,6 +1714,14 @@ mod tests {
             assert!(
                 !entry.note.trim().is_empty(),
                 "{} has no caveat",
+                entry.name
+            );
+            // Keywords are keyed by exact name with a silent `_ => &[]`
+            // fallback, so a renamed row loses its search words without a
+            // failure. This pin makes that loud instead.
+            assert!(
+                !catalog_keywords(entry.name).is_empty(),
+                "{} has no search keywords",
                 entry.name
             );
         }
@@ -1512,8 +1815,8 @@ mod tests {
                 ok: true,
                 detail: "registered (local stdio)".into(),
                 path: "/work/memnoth/opencode.json".into(),
-                transport: "stdio",
-                scope: "project",
+                transport: Some("stdio"),
+                scope: Some("project"),
             }],
             ..Default::default()
         };
@@ -1542,8 +1845,8 @@ mod tests {
                 ok: false,
                 detail: "cannot parse: trailing comma".into(),
                 path: "/home/u/zed/settings.json".into(),
-                transport: "—",
-                scope: "user",
+                transport: None,
+                scope: Some("user"),
             }],
             ..Default::default()
         };
@@ -1682,8 +1985,8 @@ mod tests {
                     ok: false,
                     detail: "cannot parse: trailing comma".into(),
                     path: "/home/u/zed/settings.json".into(),
-                    transport: "—",
-                    scope: "user",
+                    transport: None,
+                    scope: Some("user"),
                 },
                 host("claude", true, true),
                 HostRow {
@@ -1692,8 +1995,8 @@ mod tests {
                     ok: true,
                     detail: "unreadable: access denied".into(),
                     path: "/home/u/cursor/mcp.json".into(),
-                    transport: "—",
-                    scope: "user",
+                    transport: None,
+                    scope: Some("user"),
                 },
             ],
             ..Default::default()
@@ -1758,5 +2061,149 @@ mod tests {
             !text.contains('●'),
             "glyphs must be words in plain mode: {text}"
         );
+    }
+
+    #[test]
+    fn a_host_with_no_config_has_no_scope_to_report() {
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![HostRow {
+                client: "vscode".into(),
+                registered: false,
+                ok: true,
+                detail: "no config file".into(),
+                path: String::new(),
+                transport: None,
+                scope: None,
+            }],
+            detected: Some(vec!["vscode".into()]),
+            ..Default::default()
+        };
+        assert_eq!(overlay.table_cells("vscode", true)[1], "—");
+        let detail = overlay.detail();
+        assert!(!detail.contains("Scope: user"), "{detail}");
+        assert!(detail.contains("Scope: —"), "{detail}");
+    }
+
+    #[test]
+    fn a_note_does_not_outlive_the_row_it_described() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Catalog,
+            note: Some("this sentence used to hide the detail block".into()),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut app);
+        assert!(overlay.note.is_none());
+        assert!(overlay.detail().contains("Transport"));
+    }
+
+    #[test]
+    fn esc_dismisses_a_note_before_it_closes_the_screen() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            note: Some("note".into()),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        let action = overlay.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert!(overlay.note.is_none());
+        let second = overlay.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(matches!(second, OverlayAction::Close));
+    }
+
+    #[test]
+    fn the_key_page_shows_its_last_key_instead_of_clipping_it() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("every key /mcps answers"), "{text}");
+        assert!(text.contains("toggle this help"), "{text}");
+        assert!(
+            text.contains("back"),
+            "the tenth key was cut off by the detail box: {text}"
+        );
+        assert!(overlay.show_help, "help must be open");
+    }
+
+    #[test]
+    fn the_header_names_the_endpoint_and_whether_a_token_exists() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            endpoint: "https://memnoth.astrivya.ai/mcp".into(),
+            token_present: false,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("https://memnoth.astrivya.ai/mcp"), "{text}");
+        assert!(text.contains("no token"), "{text}");
+        overlay.token_present = true;
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("token set"), "{text}");
+    }
+
+    #[test]
+    fn enter_on_an_empty_section_says_so() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Hosts,
+            detected: Some(Vec::new()),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut app);
+        assert!(
+            overlay
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("Nothing here to copy")),
+            "{:?}",
+            overlay.note
+        );
+    }
+
+    #[test]
+    fn a_click_selects_its_row_and_a_tab_click_switches_section() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let _ = frame_text(&mut overlay, &app, 100, 30);
+        let rows_area = overlay.rows_area;
+        let tabs_area = overlay.tabs_area;
+        let mut app = App::new("s", false);
+        overlay.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rows_area.x + 2,
+                row: rows_area.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        );
+        assert_eq!(overlay.selected, 2);
+        let (start, _, tab) = overlay.tab_zones[1];
+        assert_eq!(tab, Tab::Wired);
+        overlay.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start + 1,
+                row: tabs_area.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        );
+        assert_eq!(overlay.tab, Tab::Wired);
     }
 }

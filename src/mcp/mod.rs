@@ -45,7 +45,7 @@ use memnoth_mcp_client::{Client, StdioTransport};
 use crate::context::AppContext;
 
 pub use clients::ClientStatus;
-use clients::{ClientKind, Entry, SERVER_NAME};
+use clients::{ClientKind, Entry, Registration, SERVER_NAME};
 pub use render::{
     render_add, render_call, render_doctor, render_exposes, render_list, render_logs,
     render_profile_set, render_profile_show, render_remove, render_restart, render_selftest,
@@ -185,6 +185,10 @@ pub struct ListReport {
     pub token_present: bool,
     /// Every client config that could be read.
     pub clients: Vec<ClientStatus>,
+    /// Typed wiring per client name, for a reader that should not parse
+    /// [`ClientStatus::detail`].
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub registrations: std::collections::BTreeMap<String, Registration>,
 }
 
 /// What `mcp test` found.
@@ -1922,18 +1926,25 @@ pub fn remove(
 /// `memnoth mcp list`.
 pub fn list(ctx: &AppContext) -> Result<ListReport> {
     let home = clients::home_dir();
-    let clients_vec = match home {
-        Some(home) => ClientKind::ALL
-            .into_iter()
-            .map(|kind| clients::status_for_workspace(kind, &home, Some(&ctx.root), &ctx.mcp_url()))
-            .collect(),
-        None => Vec::new(),
-    };
+    let url = ctx.mcp_url();
+    let mut clients_vec = Vec::new();
+    let mut registrations = std::collections::BTreeMap::new();
+    if let Some(home) = home {
+        for kind in ClientKind::ALL {
+            let (status, registration) =
+                clients::status_with_registration(kind, &home, Some(&ctx.root), &url);
+            if let Some(registration) = registration {
+                registrations.insert(status.client.clone(), registration);
+            }
+            clients_vec.push(status);
+        }
+    }
 
     Ok(ListReport {
-        url: ctx.mcp_url(),
+        url,
         token_present: ctx.mcp_token().is_some(),
         clients: clients_vec,
+        registrations,
     })
 }
 

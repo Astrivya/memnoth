@@ -5025,11 +5025,9 @@ mod tests {
             &mut session,
             VerbDone {
                 prompt: "/projects".to_string(),
-                result: Err(
-                    "memnoth: network error: error sending request for url \
+                result: Err("memnoth: network error: error sending request for url \
                      (http://127.0.0.1:8787/api/v1/projects)"
-                        .to_string(),
-                ),
+                    .to_string()),
                 directory: Some(DirectoryTab::Projects),
             },
         );

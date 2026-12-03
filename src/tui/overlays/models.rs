@@ -1728,8 +1728,14 @@ impl Overlay for ModelsOverlay {
                 "Use this model — or, on a provider with no key, ask for the key here",
             ),
             ("Tab", "Move between the tab bar and the models"),
-            ("Alt+p", "The provider rail: who has a key, and who is active"),
-            ("Enter on the rail", "Filter to that provider, or connect it"),
+            (
+                "Alt+p",
+                "The provider rail: who has a key, and who is active",
+            ),
+            (
+                "Enter on the rail",
+                "Filter to that provider, or connect it",
+            ),
             ("Alt+1..6, Alt+0", "Filter by provider, alt-0 clears"),
             ("Alt+s, Ctrl+s", "Sort field, direction"),
             ("Alt+f", "Favorite (persisted)"),

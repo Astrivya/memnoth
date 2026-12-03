@@ -25,10 +25,10 @@
 //!   esc / q    close
 
 use crate::connect::{get_provider_key, known_providers, probe_provider, remove_provider_key};
-use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings};
 use crate::tui::app::{App, ModelsLoaded, ProviderTestResult};
+use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -1040,10 +1040,7 @@ mod tests {
 
         overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
         assert_eq!(overlay.mode(), Mode::Browse);
-        assert!(
-            overlay.key.is_none(),
-            "escaping forgets what was typed"
-        );
+        assert!(overlay.key.is_none(), "escaping forgets what was typed");
     }
 
     #[test]

@@ -52,7 +52,34 @@ pub struct ClientStatus {
     /// only observes a client is always `true`.
     pub ok: bool,
     /// What was found or done, in one line. Never contains a token.
+    ///
+    /// Display text only: a reader must not parse it for facts. Use
+    /// [`Registration`] for how the entry is wired.
     pub detail: String,
+}
+
+/// How a registered entry reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// The host launches a local process (`command`).
+    Stdio,
+    /// The host connects to a URL.
+    Http,
+}
+
+/// The typed facts behind a `registered` status.
+///
+/// [`ClientStatus::detail`] says the same thing in prose; this is what a
+/// screen, a table or a test should read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    /// How the entry reaches the server.
+    pub transport: Transport,
+    /// The URL the entry names, when it names one.
+    pub url: Option<String>,
+    /// Whether the entry carries an `Authorization` header.
+    pub authorized: bool,
 }
 
 /// A client whose config this build can write.
@@ -417,31 +444,50 @@ pub fn status_for_workspace(
     workspace: Option<&Path>,
     expected_url: &str,
 ) -> ClientStatus {
+    status_with_registration(kind, home, workspace, expected_url).0
+}
+
+/// The status, plus what the registered entry type-checks to.
+///
+/// One parse answers both, so a caller never has to read the prose in
+/// [`ClientStatus::detail`] to learn the transport.
+pub fn status_with_registration(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+) -> (ClientStatus, Option<Registration>) {
     let path = kind.config_path_for(home, workspace);
     let path_text = path.display().to_string();
     if !path.exists() {
-        return ClientStatus {
-            client: kind.name().to_string(),
-            path: path_text,
-            present: false,
-            registered: false,
-            found: false,
-            ok: true,
-            detail: "no config file".to_string(),
-        };
+        return (
+            ClientStatus {
+                client: kind.name().to_string(),
+                path: path_text,
+                present: false,
+                registered: false,
+                found: false,
+                ok: true,
+                detail: "no config file".to_string(),
+            },
+            None,
+        );
     }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) => {
-            return ClientStatus {
-                client: kind.name().to_string(),
-                path: path_text,
-                present: true,
-                registered: false,
-                found: false,
-                ok: true,
-                detail: format!("unreadable: {error}"),
-            };
+            return (
+                ClientStatus {
+                    client: kind.name().to_string(),
+                    path: path_text,
+                    present: true,
+                    registered: false,
+                    found: false,
+                    ok: true,
+                    detail: format!("unreadable: {error}"),
+                },
+                None,
+            );
         }
     };
 
@@ -461,18 +507,21 @@ pub fn status_for_workspace(
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
-            return ClientStatus {
-                client: kind.name().to_string(),
-                path: path_text,
-                present: true,
-                registered: false,
-                found: false,
-                // A file we cannot parse is not a healthy config: doctor's
-                // `!status.ok && detail.contains("cannot parse")` check would
-                // otherwise never fire and a broken file went unreported.
-                ok: false,
-                detail: format!("cannot parse: {error}"),
-            };
+            return (
+                ClientStatus {
+                    client: kind.name().to_string(),
+                    path: path_text,
+                    present: true,
+                    registered: false,
+                    found: false,
+                    // A file we cannot parse is not a healthy config: doctor's
+                    // `!status.ok && detail.contains("cannot parse")` check would
+                    // otherwise never fire and a broken file went unreported.
+                    ok: false,
+                    detail: format!("cannot parse: {error}"),
+                },
+                None,
+            );
         }
     };
     let note = if parsed.jsonc {
@@ -486,46 +535,65 @@ pub fn status_for_workspace(
     };
 
     match parsed.entry {
-        None => ClientStatus {
-            client: kind.name().to_string(),
-            path: path_text,
-            present: true,
-            registered: false,
-            found: false,
-            ok: true,
-            detail: format!("no `{SERVER_NAME}` entry{note}"),
-        },
-        Some(entry) => {
-            let registered = true;
-            let detail = if entry.get("command").is_some_and(|command| {
-                command.is_string() || command.as_array().is_some_and(|args| !args.is_empty())
-            }) {
-                format!("registered (local stdio){note}")
-            } else {
-                let url = entry.get("url").and_then(Value::as_str);
-                let headers = match kind {
-                    ClientKind::Codex => entry.get("http_headers"),
-                    _ => entry.get("headers"),
-                };
-                match url {
-                    Some(url) if url != expected_url => {
-                        format!("registered, but url is {url}{note}")
-                    }
-                    _ => match headers.and_then(|headers| headers.get("Authorization")) {
-                        Some(_) => format!("registered{note}"),
-                        None => format!("registered without an Authorization header{note}"),
-                    },
-                }
-            };
+        None => (
             ClientStatus {
                 client: kind.name().to_string(),
                 path: path_text,
                 present: true,
-                registered,
-                found: registered,
+                registered: false,
+                found: false,
                 ok: true,
-                detail,
-            }
+                detail: format!("no `{SERVER_NAME}` entry{note}"),
+            },
+            None,
+        ),
+        Some(entry) => {
+            let registered = true;
+            let local = entry.get("command").is_some_and(|command| {
+                command.is_string() || command.as_array().is_some_and(|args| !args.is_empty())
+            });
+            let url = entry.get("url").and_then(Value::as_str);
+            let headers = match kind {
+                ClientKind::Codex => entry.get("http_headers"),
+                _ => entry.get("headers"),
+            };
+            let authorized = headers
+                .and_then(|headers| headers.get("Authorization"))
+                .is_some();
+            let detail = if local {
+                format!("registered (local stdio){note}")
+            } else {
+                match url {
+                    Some(url) if url != expected_url => {
+                        format!("registered, but url is {url}{note}")
+                    }
+                    _ => match authorized {
+                        true => format!("registered{note}"),
+                        false => format!("registered without an Authorization header{note}"),
+                    },
+                }
+            };
+            let registration = Registration {
+                transport: if local {
+                    Transport::Stdio
+                } else {
+                    Transport::Http
+                },
+                url: url.map(str::to_string),
+                authorized,
+            };
+            (
+                ClientStatus {
+                    client: kind.name().to_string(),
+                    path: path_text,
+                    present: true,
+                    registered,
+                    found: registered,
+                    ok: true,
+                    detail,
+                },
+                Some(registration),
+            )
         }
     }
 }

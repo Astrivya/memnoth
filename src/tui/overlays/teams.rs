@@ -502,7 +502,10 @@ impl TeamsOverlay {
                     // Locality: these are cloud control-plane team-directory
                     // facts, not local coordination/presence data. D28 hides
                     // team screens until M8; never imply shared local data.
-                    fact("source", "cloud control-plane team directory (/api/v1/teams)"),
+                    fact(
+                        "source",
+                        "cloud control-plane team directory (/api/v1/teams)",
+                    ),
                     Line::from(""),
                     section("Members", detail.team.member_count),
                 ];
@@ -1457,13 +1460,19 @@ mod tests {
         );
         assert!(text.contains("projects    1"), "{text}");
         assert!(text.contains("access      member · can manage"), "{text}");
-        assert!(text.contains("Members  1"), "a heading per section:\n{text}");
+        assert!(
+            text.contains("Members  1"),
+            "a heading per section:\n{text}"
+        );
         assert!(
             text.contains("Amruth Jakku") && text.contains("amruthjakku@gmail.com"),
             "{text}"
         );
         assert!(text.contains("org role owner"), "{text}");
-        assert!(text.contains("Projects · team grants, read only  1"), "{text}");
+        assert!(
+            text.contains("Projects · team grants, read only  1"),
+            "{text}"
+        );
     }
 
     #[test]
