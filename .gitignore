@@ -44,6 +44,12 @@
 Thumbs.db
 .idea/
 .vscode/
+# Project-scoped agent wiring written by scripts/mcp-sync.sh; the dev binary
+# path is machine-local and must never be committed.
+opencode.json
+opencode.jsonc
+.mcp.json
+.cursor/mcp.json
 *.swp
 *.log
 target/
