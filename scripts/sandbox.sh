@@ -61,6 +61,10 @@ case "${1:-}" in
     if [ -f "$cache/release/memnoth.exe" ]; then
       cp "$cache/release/memnoth.exe" "$dir/bin/memnoth.exe"
     fi
+    # `mcp serve` spawns this one; without it the server initialises and fails.
+    if [ -f "$cache/release/memnoth-mcp.exe" ]; then
+      cp "$cache/release/memnoth-mcp.exe" "$dir/bin/memnoth-mcp.exe"
+    fi
     MEMNOTH_HOME="$dir/home" "$dir/bin/mn.exe" --version
     echo "sandbox: installed into $dir/bin (home: $dir/home)"
     ;;
