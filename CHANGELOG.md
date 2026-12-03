@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Progressive detail for public reports.** After the first sentence, `/issue` and `/bug` ask for steps, expected behaviour and what actually happened, one optional field at a time. The preview renders whichever sections were filled.
+- **Structured feedback on the wire.** The TUI sends `surface`, version and OS separately from the message, plus the three optional sections, so the control plane can review and render a report without parsing prose.
+
 ## [0.1.4] - 2026-12-03
 
 ### Fixed

@@ -22,6 +22,21 @@ pub use types::{
 };
 
 /// Response from GET /api/v1/models
+/// Optional structured sections for a feedback report. Every field is omitted
+/// from the wire when it is `None`; an empty section is not evidence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedbackDetails {
+    pub steps: Option<String>,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    /// `cli` | `tui` | `web` | `api`.
+    pub surface: String,
+    pub version: Option<String>,
+    pub os: Option<String>,
+    pub session_id: Option<String>,
+    pub repo: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub id: String,
@@ -937,6 +952,48 @@ impl CloudClient {
             "intent": intent,
             "visibility": visibility,
         });
+        Self::handle_response(self.post("feedback", &body)?)
+    }
+
+    /// POST /api/v1/feedback with the structured fields the reviewer reads.
+    ///
+    /// `feedback` above is kept as the small, stable call; this one names the
+    /// sections explicitly and omits a field the person did not fill instead of
+    /// sending an empty string that looks like an answer.
+    pub fn feedback_with_details(
+        &self,
+        message: &str,
+        intent: &str,
+        visibility: &str,
+        details: &FeedbackDetails,
+    ) -> CloudResult<serde_json::Value> {
+        let mut body = serde_json::json!({
+            "message": message,
+            "intent": intent,
+            "visibility": visibility,
+            "surface": details.surface,
+        });
+        if let Some(value) = &details.steps {
+            body["steps"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.expected {
+            body["expected"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.actual {
+            body["actual"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.version {
+            body["version"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.os {
+            body["os"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.session_id {
+            body["session_id"] = serde_json::json!(value);
+        }
+        if let Some(value) = &details.repo {
+            body["repo"] = serde_json::json!(value);
+        }
         Self::handle_response(self.post("feedback", &body)?)
     }
 

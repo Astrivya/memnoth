@@ -5,7 +5,7 @@
 //! the CLI path is the reference for what a valid submission is.
 
 use anyhow::{Context, Result};
-use memnoth_cloud_client::CloudClient;
+use memnoth_cloud_client::{CloudClient, FeedbackDetails};
 use serde_json::Value;
 
 use crate::cli::{FeedbackArgs, FeedbackCommand, FeedbackSendArgs};
@@ -32,12 +32,32 @@ fn auth_token() -> Option<String> {
 
 /// `mn feedback send <message>` - POST /api/v1/feedback
 pub fn send_feedback(_ctx: &AppContext, args: &FeedbackSendArgs) -> Result<Outcome> {
+    let intent = match args.category.as_str() {
+        "bug" => "bug",
+        "feature" => "feature",
+        _ => "note",
+    };
+    let details = FeedbackDetails {
+        steps: None,
+        expected: None,
+        actual: None,
+        surface: "cli".to_string(),
+        version: args
+            .include_context
+            .then(|| env!("CARGO_PKG_VERSION").to_string()),
+        os: args
+            .include_context
+            .then(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+        session_id: None,
+        repo: None,
+    };
     let data = post_feedback(
         &args.message,
         &args.category,
         args.include_context,
-        "note",
+        intent,
         "private",
+        Some(&details),
     )?;
 
     let text = format!(
@@ -61,15 +81,18 @@ fn post_feedback(
     include_context: bool,
     intent: &str,
     visibility: &str,
+    details: Option<&FeedbackDetails>,
 ) -> Result<Value> {
     let mut client =
         CloudClient::from_env().context("cannot work out which control plane to reach")?;
     if let Some(token) = auth_token() {
         client.set_auth_token(token);
     }
-    client
-        .feedback(message, category, include_context, intent, visibility)
-        .context("the control plane refused the feedback")
+    let result = match details {
+        Some(details) => client.feedback_with_details(message, intent, visibility, details),
+        None => client.feedback(message, category, include_context, intent, visibility),
+    };
+    result.context("the control plane refused the feedback")
 }
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -89,6 +112,15 @@ pub struct FeedbackOverlay {
     visible: bool,
     message: String,
     cursor: usize,
+    /// Optional sections between the first sentence and the public preview.
+    /// They are never required, and an empty section is not sent at all.
+    steps: String,
+    expected: String,
+    actual: String,
+    detail_focus: DetailField,
+    detail_cursors: [usize; 3],
+    /// The progressive detail step, before the preview.
+    details: bool,
     category: FeedbackCategory,
     include_context: bool,
     /// `private` keeps the message with the operators; `public` is the person's
@@ -111,6 +143,40 @@ pub struct FeedbackOverlay {
     discard_armed: bool,
     /// Set after a successful send: `c` copies the ticket id.
     copied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DetailField {
+    #[default]
+    Steps,
+    Expected,
+    Actual,
+}
+
+impl DetailField {
+    fn index(self) -> usize {
+        match self {
+            Self::Steps => 0,
+            Self::Expected => 1,
+            Self::Actual => 2,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Steps => Self::Expected,
+            Self::Expected => Self::Actual,
+            Self::Actual => Self::Actual,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Steps => Self::Steps,
+            Self::Expected => Self::Steps,
+            Self::Actual => Self::Expected,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,6 +290,22 @@ impl FeedbackOverlay {
         self.copied = false;
         self.preview = false;
         let category = self.category.as_str().to_string();
+        let include_context = self.include_context;
+        let optional = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let details = FeedbackDetails {
+            steps: optional(&self.steps),
+            expected: optional(&self.expected),
+            actual: optional(&self.actual),
+            surface: "tui".to_string(),
+            version: include_context.then(|| env!("CARGO_PKG_VERSION").to_string()),
+            os: include_context
+                .then(|| format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+            session_id: None,
+            repo: None,
+        };
         let intent = match self.category {
             FeedbackCategory::Bug => "bug",
             FeedbackCategory::Feature => "feature",
@@ -231,11 +313,17 @@ impl FeedbackOverlay {
         }
         .to_string();
         let visibility = self.visibility.as_str().to_string();
-        let include_context = self.include_context;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = post_feedback(&message, &category, include_context, &intent, &visibility)
-                .map_err(|error| format!("{error:#}"));
+            let result = post_feedback(
+                &message,
+                &category,
+                include_context,
+                &intent,
+                &visibility,
+                Some(&details),
+            )
+            .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
         });
         self.reply = Some(rx);
@@ -255,6 +343,111 @@ impl FeedbackOverlay {
         let at = self.cursor.min(self.message.len());
         self.message.insert_str(at, &accepted);
         self.cursor = at + accepted.len();
+    }
+
+    fn detail_text(&self, field: DetailField) -> &String {
+        match field {
+            DetailField::Steps => &self.steps,
+            DetailField::Expected => &self.expected,
+            DetailField::Actual => &self.actual,
+        }
+    }
+
+    fn detail_text_mut(&mut self, field: DetailField) -> &mut String {
+        match field {
+            DetailField::Steps => &mut self.steps,
+            DetailField::Expected => &mut self.expected,
+            DetailField::Actual => &mut self.actual,
+        }
+    }
+
+    fn insert_detail(&mut self, text: &str) {
+        let field = self.detail_focus;
+        let index = field.index();
+        let current = self.detail_text(field).chars().count();
+        let accepted: String = text
+            .chars()
+            .take(MESSAGE_LIMIT.saturating_sub(current))
+            .collect();
+        if accepted.is_empty() {
+            return;
+        }
+        let at = self.detail_cursors[index].min(self.detail_text(field).len());
+        self.detail_text_mut(field).insert_str(at, &accepted);
+        self.detail_cursors[index] = at + accepted.len();
+    }
+
+    fn detail_move_left(&mut self) {
+        let index = self.detail_focus.index();
+        let mut cursor = self.detail_cursors[index];
+        if cursor > 0 {
+            cursor -= 1;
+            while !self.detail_text(self.detail_focus).is_char_boundary(cursor) {
+                cursor -= 1;
+            }
+        }
+        self.detail_cursors[index] = cursor;
+    }
+
+    fn detail_move_right(&mut self) {
+        let index = self.detail_focus.index();
+        let len = self.detail_text(self.detail_focus).len();
+        let mut cursor = self.detail_cursors[index];
+        if cursor < len {
+            cursor += 1;
+            while !self.detail_text(self.detail_focus).is_char_boundary(cursor) {
+                cursor += 1;
+            }
+        }
+        self.detail_cursors[index] = cursor;
+    }
+
+    fn handle_detail_key(&mut self, key: KeyEvent) -> OverlayAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => self.details = false,
+            KeyCode::Enter if alt => self.insert_detail("\n"),
+            KeyCode::Enter => {
+                if self.detail_focus == DetailField::Actual {
+                    self.details = false;
+                    self.preview = true;
+                } else {
+                    self.detail_focus = self.detail_focus.next();
+                }
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if self.detail_focus != DetailField::Actual {
+                    self.detail_focus = self.detail_focus.next();
+                }
+            }
+            KeyCode::BackTab | KeyCode::Up => self.detail_focus = self.detail_focus.previous(),
+            KeyCode::Char(ch) if !ctrl => self.insert_detail(&ch.to_string()),
+            KeyCode::Backspace => {
+                let index = self.detail_focus.index();
+                if self.detail_cursors[index] > 0 {
+                    self.detail_move_left();
+                    let at = self.detail_cursors[index];
+                    self.detail_text_mut(self.detail_focus).remove(at);
+                }
+            }
+            KeyCode::Delete => {
+                let index = self.detail_focus.index();
+                let at = self.detail_cursors[index];
+                if at < self.detail_text(self.detail_focus).len() {
+                    self.detail_text_mut(self.detail_focus).remove(at);
+                }
+            }
+            KeyCode::Left => self.detail_move_left(),
+            KeyCode::Right => self.detail_move_right(),
+            KeyCode::Home => self.detail_cursors[self.detail_focus.index()] = 0,
+            KeyCode::End => {
+                self.detail_cursors[self.detail_focus.index()] =
+                    self.detail_text(self.detail_focus).len();
+            }
+            _ => {}
+        }
+        OverlayAction::None
     }
 
     fn move_left(&mut self) {
@@ -307,7 +500,12 @@ impl FeedbackOverlay {
     fn draft_is_untouched(&self) -> bool {
         // Category and destination default differently for `/issue`, but an
         // empty card is still an empty card: one Esc leaves it.
-        self.message.is_empty() && self.include_context
+        self.message.is_empty()
+            && self.include_context
+            && self.steps.is_empty()
+            && self.expected.is_empty()
+            && self.actual.is_empty()
+            && !self.details
     }
 
     fn cycle_category(&mut self, forward: bool) {
@@ -347,6 +545,7 @@ impl Overlay for FeedbackOverlay {
         self.status = FeedbackStatus::Editing;
         self.discard_armed = false;
         self.preview = false;
+        self.details = false;
         self.reply = None;
         self.ticks = 0;
         self.copied = false;
@@ -377,7 +576,12 @@ impl Overlay for FeedbackOverlay {
                     .to_string();
                 self.status = FeedbackStatus::Success(id);
                 self.message.clear();
+                self.steps.clear();
+                self.expected.clear();
+                self.actual.clear();
                 self.cursor = 0;
+                self.detail_cursors = [0; 3];
+                self.details = false;
                 self.reply = None;
                 app.notify(
                     "Feedback sent — thank you",
@@ -404,6 +608,10 @@ impl Overlay for FeedbackOverlay {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+        if self.details {
+            return self.handle_detail_key(key);
+        }
+
         // Arming a discard survives exactly one keypress: the second `Esc` is the
         // confirmation, anything else withdraws the question.
         if key.code != KeyCode::Esc {
@@ -421,7 +629,14 @@ impl Overlay for FeedbackOverlay {
                     KeyCode::Char('n' | 'N') => {
                         self.status = FeedbackStatus::Editing;
                         self.message.clear();
+                        self.steps.clear();
+                        self.expected.clear();
+                        self.actual.clear();
                         self.cursor = 0;
+                        self.detail_cursors = [0; 3];
+                        self.detail_focus = DetailField::Steps;
+                        self.details = false;
+                        self.preview = false;
                         self.copied = false;
                         OverlayAction::None
                     }
@@ -490,7 +705,11 @@ impl Overlay for FeedbackOverlay {
                 // distinguishable on several terminals, and a form whose only
                 // send key silently does nothing is worse than a plain one.
                 if self.visibility == Visibility::Public && !self.preview {
-                    self.preview = true;
+                    // Public reports get one calm, optional step between the
+                    // sentence and the preview: what you did, what you expected,
+                    // what happened. Empty sections are skipped, not required.
+                    self.details = true;
+                    self.detail_focus = DetailField::Steps;
                 } else {
                     self.submit_feedback();
                 }
@@ -524,7 +743,11 @@ impl Overlay for FeedbackOverlay {
         if !self.visible || self.status != FeedbackStatus::Editing {
             return false;
         }
-        self.insert_text(text);
+        if self.details {
+            self.insert_detail(text);
+        } else {
+            self.insert_text(text);
+        }
         true
     }
 
@@ -563,6 +786,10 @@ impl Overlay for FeedbackOverlay {
             return;
         }
 
+        if self.details {
+            self.render_details(frame, inner);
+            return;
+        }
         if self.preview {
             self.render_preview(frame, inner);
             return;
@@ -706,7 +933,7 @@ impl Overlay for FeedbackOverlay {
                     " {} · tab category · ctrl+p destination · ctrl+e context · enter {} · {} chars",
                     self.category.as_str(),
                     if self.visibility == Visibility::Public {
-                        "preview"
+                        "details"
                     } else {
                         "send"
                     },
@@ -747,6 +974,13 @@ impl Overlay for FeedbackOverlay {
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        if self.details {
+            return vec![
+                ("enter", "continue / preview"),
+                ("tab", "next section"),
+                ("esc", "back to message"),
+            ];
+        }
         if self.preview {
             return vec![("enter", "publish"), ("esc", "edit")];
         }
@@ -769,6 +1003,86 @@ impl Overlay for FeedbackOverlay {
 }
 
 impl FeedbackOverlay {
+    fn render_details(&mut self, frame: &mut Frame, inner: Rect) {
+        let t = tokens();
+        let [hint_area, steps_area, expected_area, actual_area, foot_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        frame.render_widget(
+            Paragraph::new(
+                "A little more detail helps the report get fixed. All three are optional.",
+            )
+            .style(Style::default().fg(t.muted)),
+            hint_area,
+        );
+        for (field, area, title) in [
+            (DetailField::Steps, steps_area, " steps · what you did "),
+            (
+                DetailField::Expected,
+                expected_area,
+                " expected · what should happen ",
+            ),
+            (DetailField::Actual, actual_area, " actual · what happened "),
+        ] {
+            let active = self.detail_focus == field;
+            let text = self.detail_text(field);
+            let cursor = self.detail_cursors[field.index()].min(text.len());
+            let shown = if active {
+                let (before, after) = text.split_at(cursor);
+                Line::from(vec![
+                    Span::raw(before),
+                    Span::styled(
+                        "▏",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(after),
+                ])
+            } else {
+                Line::from(text.as_str())
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if active { t.accent } else { t.muted }))
+                .title(Line::from(vec![
+                    Span::styled(title, Style::default().fg(t.muted)),
+                    Span::styled(
+                        if text.trim().is_empty() {
+                            ""
+                        } else {
+                            " · added "
+                        },
+                        Style::default().fg(t.success),
+                    ),
+                ]));
+            frame.render_widget(
+                Paragraph::new(shown)
+                    .block(block)
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        let next = if self.detail_focus == DetailField::Actual {
+            "enter previews the issue"
+        } else {
+            "enter continues"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {next} "), Style::default().fg(t.text)),
+                Span::styled(
+                    "· tab next · esc back · empty is fine",
+                    Style::default().fg(t.muted),
+                ),
+            ])),
+            foot_area,
+        );
+    }
+
     fn render_preview(&mut self, frame: &mut Frame, inner: Rect) {
         let t = tokens();
         let [title_area, meta_area, body_area, foot_area] = Layout::vertical([
@@ -795,9 +1109,18 @@ impl FeedbackOverlay {
             ])),
             meta_area,
         );
-        let body = format!(
-            "{}\n\n—\nmemnoth {} · {} {}{}",
-            self.message.trim(),
+        let mut body = self.message.trim().to_string();
+        for (title, text) in [
+            ("Steps to reproduce", &self.steps),
+            ("Expected", &self.expected),
+            ("Actual", &self.actual),
+        ] {
+            if !text.trim().is_empty() {
+                body.push_str(&format!("\n\n## {title}\n\n{}", text.trim()));
+            }
+        }
+        body.push_str(&format!(
+            "\n\n—\nmemnoth {} · {} {}{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -806,7 +1129,7 @@ impl FeedbackOverlay {
             } else {
                 ""
             }
-        );
+        ));
         frame.render_widget(
             Paragraph::new(body)
                 .block(
@@ -967,7 +1290,20 @@ mod tests {
         overlay.message = "the graph forgets macros".to_string();
         overlay.cursor = overlay.message.len();
         overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
-        assert!(overlay.preview, "public must never post on the first enter");
+        assert!(
+            overlay.details,
+            "public reports get the optional detail step first"
+        );
+        assert!(
+            !overlay.preview,
+            "public must never post on the first enter"
+        );
+        assert!(overlay.reply.is_none());
+
+        for _ in 0..3 {
+            overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        }
+        assert!(overlay.preview, "three empty sections lead to the preview");
         assert!(overlay.reply.is_none());
 
         assert_eq!(
@@ -977,6 +1313,37 @@ mod tests {
         );
         assert!(!overlay.preview);
         assert_eq!(overlay.message, "the graph forgets macros");
+    }
+
+    #[test]
+    fn the_optional_detail_step_edits_each_section_and_reaches_the_preview() {
+        let mut app = app();
+        let mut overlay = FeedbackOverlay::for_issue();
+        overlay.show();
+        overlay.message = "the graph forgets macros".to_string();
+        overlay.cursor = overlay.message.len();
+
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        assert!(overlay.details);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('r')), &mut app);
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut app);
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('a')), &mut app);
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+
+        assert_eq!(overlay.steps, "r");
+        assert_eq!(overlay.expected, "e");
+        assert_eq!(overlay.actual, "a");
+        assert!(overlay.preview);
+        assert!(!overlay.details);
+
+        assert_eq!(
+            overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app),
+            OverlayAction::None
+        );
+        assert_eq!(overlay.message, "the graph forgets macros");
+        assert_eq!(overlay.steps, "r");
     }
 
     #[test]
