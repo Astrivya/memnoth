@@ -404,7 +404,7 @@ fn the_deck_focus_round_trip_at_eighty_columns() {
     // Esc back to the roster. `s` opens the steer composer for the same run.
     session.send("\r");
     assert!(
-        session.wait_for_any(&["SELECTED RUN", "scout"], Duration::from_secs(10)),
+        session.wait_for_any(&["INSPECTOR", "scout"], Duration::from_secs(10)),
         "Enter did not open the child's run detail:\n{}",
         session.diagnose()
     );
@@ -661,7 +661,7 @@ fn deck_opens_with_a_seeded_child_at_eighty_columns() {
     // The deck is a run list plus one detail block. Both headings are plain
     // text so they read without colour; the seeded child's task is a row.
     assert!(
-        deck.contains("Runs") && deck.contains("SELECTED RUN"),
+        deck.contains("Runs") && deck.contains("INSPECTOR"),
         "the deck must show its run list and detail block:\n{deck}"
     );
     assert!(
