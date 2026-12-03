@@ -394,6 +394,8 @@ pub enum Parsed {
     Memory,
     /// `/feedback`: open feedback overlay.
     FeedbackOverlay,
+    /// `/issue` (alias `/bug`): the same card, with the public tracker chosen.
+    IssueOverlay,
     /// `/search` with no argument: open the search overlay.
     SearchOverlay,
     /// `/context`: open the context overlay.
@@ -3472,6 +3474,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "checkpoints" => Parsed::CheckpointsOverlay,
         "permissions" => Parsed::PermissionsOverlay,
         "feedback" => Parsed::FeedbackOverlay,
+        "issue" | "bug" => Parsed::IssueOverlay,
         "doctor" => Parsed::Run(Verb::Doctor(DoctorArgs {
             bundle: None,
             fix: false,

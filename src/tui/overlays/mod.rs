@@ -50,6 +50,8 @@ pub enum OverlayKind {
     Permissions,
     Help,
     Feedback,
+    /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
+    Issue,
     Palette,
     /// `/onboarding`: the four-move capability card, replayable without
     /// changing the first-run flag.
@@ -310,6 +312,7 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Mcps => Box::new(mcps::McpsOverlay::new()),
         OverlayKind::Help => Box::new(HelpOverlay::new()),
         OverlayKind::Feedback => Box::new(crate::feedback::FeedbackOverlay::new()),
+        OverlayKind::Issue => Box::new(crate::feedback::FeedbackOverlay::for_issue()),
         OverlayKind::Palette => Box::new(PaletteOverlay::new()),
         OverlayKind::Onboarding => Box::new(OnboardingOverlay::replay()),
         OverlayKind::Commands => Box::new(CommandsOverlay::new()),
@@ -411,6 +414,7 @@ mod reachability {
         OverlayKind::Permissions,
         OverlayKind::Help,
         OverlayKind::Feedback,
+        OverlayKind::Issue,
         OverlayKind::Palette,
         OverlayKind::Onboarding,
         OverlayKind::Commands,

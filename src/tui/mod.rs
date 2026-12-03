@@ -2674,6 +2674,10 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Feedback);
             None
         }
+        Parsed::IssueOverlay => {
+            open_overlay(app, crate::tui::overlays::OverlayKind::Issue);
+            None
+        }
         Parsed::ConnectOverlay => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Connect);
             None

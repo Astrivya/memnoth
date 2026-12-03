@@ -32,7 +32,13 @@ fn auth_token() -> Option<String> {
 
 /// `mn feedback send <message>` - POST /api/v1/feedback
 pub fn send_feedback(_ctx: &AppContext, args: &FeedbackSendArgs) -> Result<Outcome> {
-    let data = post_feedback(&args.message, &args.category, args.include_context)?;
+    let data = post_feedback(
+        &args.message,
+        &args.category,
+        args.include_context,
+        "note",
+        "private",
+    )?;
 
     let text = format!(
         "Feedback sent successfully (ID: {})",
@@ -49,14 +55,20 @@ pub fn send_feedback(_ctx: &AppContext, args: &FeedbackSendArgs) -> Result<Outco
 /// build a request itself instead of inheriting the client's headers. Going
 /// through the client also means `MEMNOTH_CLOUD_URL` is honoured here like
 /// everywhere else, rather than always reaching production.
-fn post_feedback(message: &str, category: &str, include_context: bool) -> Result<Value> {
+fn post_feedback(
+    message: &str,
+    category: &str,
+    include_context: bool,
+    intent: &str,
+    visibility: &str,
+) -> Result<Value> {
     let mut client =
         CloudClient::from_env().context("cannot work out which control plane to reach")?;
     if let Some(token) = auth_token() {
         client.set_auth_token(token);
     }
     client
-        .feedback(message, category, include_context)
+        .feedback(message, category, include_context, intent, visibility)
         .context("the control plane refused the feedback")
 }
 
@@ -79,6 +91,13 @@ pub struct FeedbackOverlay {
     cursor: usize,
     category: FeedbackCategory,
     include_context: bool,
+    /// `private` keeps the message with the operators; `public` is the person's
+    /// request to publish it as a GitHub issue. The server stores the request;
+    /// publication itself is an operator action.
+    visibility: Visibility,
+    /// The preview of what a public issue would contain. No POST happens while
+    /// this is true.
+    preview: bool,
     status: FeedbackStatus,
     /// The reply channel of an in-flight POST, drained in [`Overlay::on_tick`]
     /// so the frame never blocks on the network.
@@ -92,6 +111,22 @@ pub struct FeedbackOverlay {
     discard_armed: bool,
     /// Set after a successful send: `c` copies the ticket id.
     copied: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Visibility {
+    #[default]
+    Private,
+    Public,
+}
+
+impl Visibility {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -157,6 +192,16 @@ impl FeedbackOverlay {
         }
     }
 
+    /// `/issue` and `/bug` open the same card, already pointed at the public
+    /// tracker. Nothing is published until the preview is confirmed.
+    pub fn for_issue() -> Self {
+        Self {
+            category: FeedbackCategory::Bug,
+            visibility: Visibility::Public,
+            ..Self::new()
+        }
+    }
+
     /// Start a POST on its own thread. The overlay keeps drawing; `on_tick`
     /// takes the answer. `post_feedback` is blocking, which is exactly why it
     /// must not run on the frame.
@@ -177,11 +222,19 @@ impl FeedbackOverlay {
         self.status = FeedbackStatus::Submitting;
         self.ticks = 0;
         self.copied = false;
+        self.preview = false;
         let category = self.category.as_str().to_string();
+        let intent = match self.category {
+            FeedbackCategory::Bug => "bug",
+            FeedbackCategory::Feature => "feature",
+            _ => "note",
+        }
+        .to_string();
+        let visibility = self.visibility.as_str().to_string();
         let include_context = self.include_context;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = post_feedback(&message, &category, include_context)
+            let result = post_feedback(&message, &category, include_context, &intent, &visibility)
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result);
         });
@@ -222,6 +275,22 @@ impl FeedbackOverlay {
         }
     }
 
+    /// The title the public preview shows. One line, capped, with the surface
+    /// in front so the tracker can tell a CLI report from a web one.
+    fn issue_title(&self) -> String {
+        let first = self
+            .message
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("feedback");
+        let mut title: String = first.chars().take(78).collect();
+        if title.chars().count() < first.chars().count() {
+            title.push('…');
+        }
+        format!("[CLI] {title}")
+    }
+
     /// The context sentence the toggle promises. It names the facts, not just
     /// a boolean, so "include context" is a decision and not a mystery.
     fn context_line() -> String {
@@ -236,9 +305,9 @@ impl FeedbackOverlay {
     /// Nothing has been written yet, so there is nothing to lose: `Esc` may close
     /// without asking.
     fn draft_is_untouched(&self) -> bool {
-        self.message.is_empty()
-            && self.category == FeedbackCategory::default()
-            && self.include_context
+        // Category and destination default differently for `/issue`, but an
+        // empty card is still an empty card: one Esc leaves it.
+        self.message.is_empty() && self.include_context
     }
 
     fn cycle_category(&mut self, forward: bool) {
@@ -269,6 +338,7 @@ impl Overlay for FeedbackOverlay {
         self.visible = true;
         self.status = FeedbackStatus::Editing;
         self.discard_armed = false;
+        self.preview = false;
         self.reply = None;
         self.ticks = 0;
         self.copied = false;
@@ -375,10 +445,31 @@ impl Overlay for FeedbackOverlay {
 
         match key.code {
             KeyCode::Esc => {
+                if self.preview {
+                    self.preview = false;
+                    return OverlayAction::None;
+                }
                 if self.draft_is_untouched() || self.discard_armed {
                     return OverlayAction::Close;
                 }
                 self.discard_armed = true;
+            }
+            KeyCode::Char('p' | 'P') if ctrl => {
+                self.visibility = match self.visibility {
+                    Visibility::Private => {
+                        // Only a bug or a feature request can become an issue.
+                        // Choosing public from another category moves the
+                        // category rather than lying about it.
+                        if !matches!(
+                            self.category,
+                            FeedbackCategory::Bug | FeedbackCategory::Feature
+                        ) {
+                            self.category = FeedbackCategory::Bug;
+                        }
+                        Visibility::Public
+                    }
+                    Visibility::Public => Visibility::Private,
+                };
             }
             // Tab is the category key, not a hidden focus ring: the row is
             // the only choice on the form, so one press must move it.
@@ -390,7 +481,11 @@ impl Overlay for FeedbackOverlay {
                 // Enter is the send key everywhere: Ctrl+Enter is not
                 // distinguishable on several terminals, and a form whose only
                 // send key silently does nothing is worse than a plain one.
-                self.submit_feedback();
+                if self.visibility == Visibility::Public && !self.preview {
+                    self.preview = true;
+                } else {
+                    self.submit_feedback();
+                }
             }
             KeyCode::Char('c' | 'C') if ctrl => {}
             KeyCode::Char(ch) if !ctrl => self.insert_text(&ch.to_string()),
@@ -460,16 +555,23 @@ impl Overlay for FeedbackOverlay {
             return;
         }
 
+        if self.preview {
+            self.render_preview(frame, inner);
+            return;
+        }
+
         let [
             hint_area,
             category_area,
             message_area,
+            destination_area,
             context_area,
             status_area,
         ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(3),
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -551,6 +653,31 @@ impl Overlay for FeedbackOverlay {
         let scroll = cursor_row.saturating_sub(visible.saturating_sub(1));
         frame.render_widget(message.scroll((scroll, 0)), message_area);
 
+        let destination = match self.visibility {
+            Visibility::Private => Line::from(vec![
+                Span::styled(" destination  ", Style::default().fg(t.muted)),
+                Span::styled(
+                    "(•) private",
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("   ( ) public issue", Style::default().fg(t.muted)),
+                Span::styled("   · ctrl+p", Style::default().fg(t.muted)),
+            ]),
+            Visibility::Public => Line::from(vec![
+                Span::styled(" destination  ", Style::default().fg(t.muted)),
+                Span::styled(" ( ) private", Style::default().fg(t.muted)),
+                Span::styled(
+                    "   (•) public issue",
+                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "   · preview first · needs sign-in",
+                    Style::default().fg(t.muted),
+                ),
+            ]),
+        };
+        frame.render_widget(Paragraph::new(destination), destination_area);
+
         let mark = if self.include_context { "x" } else { " " };
         let context = Line::from(vec![
             Span::styled(
@@ -568,8 +695,13 @@ impl Overlay for FeedbackOverlay {
             ),
             FeedbackStatus::Editing => (
                 format!(
-                    " {} · tab category · ctrl+e context · enter send · alt+enter new line · {} chars",
+                    " {} · tab category · ctrl+p destination · ctrl+e context · enter {} · {} chars",
                     self.category.as_str(),
+                    if self.visibility == Visibility::Public {
+                        "preview"
+                    } else {
+                        "send"
+                    },
                     if self.char_count() > MESSAGE_LIMIT {
                         "over the limit"
                     } else {
@@ -582,14 +714,19 @@ impl Overlay for FeedbackOverlay {
                 format!(" sending{}", ".".repeat((self.ticks / 4) % 4 + 1)),
                 Style::default().fg(t.accent),
             ),
-            FeedbackStatus::Success(id) => (
-                if self.copied {
-                    format!(" sent · id {id} · n writes another · esc closes")
+            FeedbackStatus::Success(id) => {
+                let what = if self.visibility == Visibility::Public {
+                    "sent · public request recorded"
                 } else {
-                    format!(" sent · id {id} · n another · c copies it · esc closes")
-                },
-                Style::default().fg(t.success),
-            ),
+                    "sent"
+                };
+                let line = if self.copied {
+                    format!(" {what} · id {id} · n writes another · esc closes")
+                } else {
+                    format!(" {what} · id {id} · n another · c copies it · esc closes")
+                };
+                (line, Style::default().fg(t.success))
+            }
             FeedbackStatus::Error(error) => (
                 format!(" not sent · {error}   ·   enter retry   ·   esc edit"),
                 Style::default().fg(t.warning),
@@ -602,10 +739,14 @@ impl Overlay for FeedbackOverlay {
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        if self.preview {
+            return vec![("enter", "publish"), ("esc", "edit")];
+        }
         match &self.status {
             FeedbackStatus::Editing => vec![
-                ("enter", "send"),
+                ("enter", "send / preview"),
                 ("tab", "category"),
+                ("ctrl+p", "private / public issue"),
                 ("ctrl+e", "context"),
                 ("alt+enter", "new line"),
                 ("esc", "close (twice if a draft)"),
@@ -616,6 +757,69 @@ impl Overlay for FeedbackOverlay {
             }
             FeedbackStatus::Error(_) => vec![("enter", "retry"), ("esc", "edit")],
         }
+    }
+}
+
+impl FeedbackOverlay {
+    fn render_preview(&mut self, frame: &mut Frame, inner: Rect) {
+        let t = tokens();
+        let [title_area, meta_area, body_area, foot_area] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+
+        frame.render_widget(
+            Paragraph::new(self.issue_title())
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+            title_area,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("labels  ", Style::default().fg(t.muted)),
+                Span::styled(
+                    format!("{}, from-cli, needs-triage", self.category.as_str()),
+                    Style::default().fg(t.muted),
+                ),
+            ])),
+            meta_area,
+        );
+        let body = format!(
+            "{}\n\n—\nmemnoth {} · {} {}{}",
+            self.message.trim(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if self.include_context {
+                " · model and session shape"
+            } else {
+                ""
+            }
+        );
+        frame.render_widget(
+            Paragraph::new(body)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.warning))
+                        .title(" public issue preview "),
+                )
+                .wrap(Wrap { trim: false }),
+            body_area,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " This text becomes public. ",
+                    Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("enter publishes · esc edits", Style::default().fg(t.muted)),
+            ])),
+            foot_area,
+        );
     }
 }
 
@@ -742,6 +946,44 @@ mod tests {
         assert!(text.contains("feedback"), "{text}");
         assert!(text.contains("the form is readable"), "{text}");
         let _ = &mut app;
+    }
+
+    #[test]
+    fn an_issue_review_opens_public_and_previews_before_any_post() {
+        let mut app = app();
+        let mut overlay = FeedbackOverlay::for_issue();
+        overlay.show();
+        assert_eq!(overlay.visibility, Visibility::Public);
+        assert_eq!(overlay.category, FeedbackCategory::Bug);
+
+        overlay.message = "the graph forgets macros".to_string();
+        overlay.cursor = overlay.message.len();
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        assert!(overlay.preview, "public must never post on the first enter");
+        assert!(overlay.reply.is_none());
+
+        assert_eq!(
+            overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app),
+            OverlayAction::None,
+            "esc leaves the preview, not the form"
+        );
+        assert!(!overlay.preview);
+        assert_eq!(overlay.message, "the graph forgets macros");
+    }
+
+    #[test]
+    fn public_is_only_offered_for_bugs_and_features() {
+        let mut app = app();
+        let mut overlay = opened();
+        assert_eq!(overlay.category, FeedbackCategory::General);
+        let toggle = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        overlay.handle_key(toggle, &mut app);
+        assert_eq!(overlay.visibility, Visibility::Public);
+        assert_eq!(
+            overlay.category,
+            FeedbackCategory::Bug,
+            "general cannot be public, so choosing public moves the category"
+        );
     }
 
     #[test]

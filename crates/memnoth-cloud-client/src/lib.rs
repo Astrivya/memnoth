@@ -927,11 +927,15 @@ impl CloudClient {
         message: &str,
         category: &str,
         include_context: bool,
+        intent: &str,
+        visibility: &str,
     ) -> CloudResult<serde_json::Value> {
         let body = serde_json::json!({
             "message": message,
             "category": category,
             "include_context": include_context,
+            "intent": intent,
+            "visibility": visibility,
         });
         Self::handle_response(self.post("feedback", &body)?)
     }

@@ -539,6 +539,12 @@ fn session_actions() -> Vec<CommandRow> {
             "network",
         ),
         (
+            "/issue",
+            "Report a bug or feature for the public tracker",
+            "opens a surface",
+            "network",
+        ),
+        (
             "/memory",
             "Edit this project's memory file",
             "runs here",
