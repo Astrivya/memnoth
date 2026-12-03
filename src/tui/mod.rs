@@ -3408,7 +3408,14 @@ fn settle(
             let cost = busy
                 .pricing
                 .map(|pricing| pricing.cost_micros(input, output));
-            let stats = crate::tui::app::turn_stats(elapsed, input, output, cost, tools);
+            let stats =
+                crate::tui::app::turn_stats(elapsed, input, output, cost, tools).map(|line| {
+                    if answer.truncated {
+                        format!("{line} · cut at token limit")
+                    } else {
+                        line
+                    }
+                });
             // What was read is what was streamed: the finished turn replaces
             // the LAST answer segment with the authoritative answer. Tool and
             // thinking rows stay above it, so the transcript reads in the order

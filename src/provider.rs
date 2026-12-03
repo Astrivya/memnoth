@@ -52,8 +52,9 @@ use crate::context::Config;
 use memnoth_auth::{account_key_sync, get_credential_sync};
 
 /// Tokens a single reply may spend. Enough for a real answer, small enough that
-/// a runaway turn is cheap.
-pub const DEFAULT_MAX_TOKENS: u32 = 1600;
+/// a runaway turn is cheap. Reasoning tokens count against this budget, so the
+/// old 1600 could be spent thinking and leave the reply cut off.
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// Rounds of tool calls before the turn gives up.
 ///
@@ -1032,6 +1033,9 @@ pub struct Answer {
     pub pieces: usize,
     /// Pieces the budget refused, with the reason each was refused.
     pub dropped: Vec<(&'static str, DropReason)>,
+    /// The final reply ended because the provider's token budget ran out.
+    /// Rendered as a quiet line beside the usage stats, never inside the text.
+    pub truncated: bool,
 }
 
 impl Answer {
@@ -2643,6 +2647,7 @@ pub fn run_turn_attached(
                         })
                         .collect(),
                     raw_content: outcome.raw_content,
+                    truncated: outcome.truncated,
                 }
             }
             Err(crate::provider_stream::StreamError::Fallback(_)) => {
@@ -2683,6 +2688,7 @@ pub fn run_turn_attached(
                 layer_tokens: conversation.receipt.layer_tokens,
                 pieces: conversation.receipt.pieces.len(),
                 dropped: conversation.receipt.dropped.clone(),
+                truncated: step.truncated,
             });
         }
 
@@ -2764,6 +2770,7 @@ pub fn run_turn_attached(
             layer_tokens: conversation.receipt.layer_tokens,
             pieces: conversation.receipt.pieces.len(),
             dropped: conversation.receipt.dropped.clone(),
+            truncated: false,
         });
     }
 
@@ -2810,6 +2817,7 @@ pub fn run_turn_attached(
             layer_tokens: conversation.receipt.layer_tokens,
             pieces: conversation.receipt.pieces.len(),
             dropped: conversation.receipt.dropped.clone(),
+            truncated: false,
         });
     }
 
@@ -2834,6 +2842,8 @@ struct Step {
     /// unchanged: Anthropic rejects a tool result whose `tool_use` block was
     /// reconstructed instead of echoed.
     raw_content: Value,
+    /// The provider stopped at the token budget, not because it was done.
+    truncated: bool,
 }
 /// One tool result delivered to the model this turn, stamped when it landed.
 ///
@@ -3352,13 +3362,11 @@ impl<'a> Conversation<'a> {
                         reply["stop_reason"].as_str().unwrap_or("unknown")
                     );
                 }
-                if reply["stop_reason"].as_str() == Some("max_tokens") {
-                    text.push_str("\n\n[stopped at max_tokens — raise provider.max_tokens for a longer answer]");
-                }
                 Ok(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: reply["content"].clone(),
+                    truncated: reply["stop_reason"].as_str() == Some("max_tokens"),
                 })
             }
             Kind::OpenAi | Kind::Kilo => {
@@ -3410,6 +3418,7 @@ impl<'a> Conversation<'a> {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
+                    truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
                 })
             }
             Kind::Memnoth => {
@@ -3459,6 +3468,7 @@ impl<'a> Conversation<'a> {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
+                    truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
                 })
             }
         }

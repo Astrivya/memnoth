@@ -311,7 +311,15 @@ impl FeedbackOverlay {
     }
 
     fn cycle_category(&mut self, forward: bool) {
-        let categories = FeedbackCategory::all();
+        // A public destination only accepts a bug or a feature. Cycling into
+        // `general`, `performance` or `ui` while public used to submit the row
+        // with intent `note`, which the control plane refuses with a 400 after
+        // the preview had already promised to publish.
+        let categories = if self.visibility == Visibility::Public {
+            vec![FeedbackCategory::Bug, FeedbackCategory::Feature]
+        } else {
+            FeedbackCategory::all().to_vec()
+        };
         let current = categories
             .iter()
             .position(|category| *category == self.category)
@@ -984,6 +992,26 @@ mod tests {
             FeedbackCategory::Bug,
             "general cannot be public, so choosing public moves the category"
         );
+    }
+
+    #[test]
+    fn tab_while_public_keeps_the_destination_publishable() {
+        let mut app = app();
+        let mut overlay = FeedbackOverlay::for_issue();
+        overlay.show();
+
+        for _ in 0..4 {
+            overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+            assert_eq!(overlay.visibility, Visibility::Public);
+            assert!(
+                matches!(
+                    overlay.category,
+                    FeedbackCategory::Bug | FeedbackCategory::Feature
+                ),
+                "a public request cannot carry category {:?}",
+                overlay.category
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-03
+
+### Fixed
+
+- **`/issue` no longer fails with a 400 after changing category.** Opening the public tracker and then cycling to a private-only category used to submit `intent: note` with `visibility: public`, which the control plane correctly refused. Category cycling now stays on Bug/Feature while the destination is public.
+- **Token-limit notices stay out of the answer.** A reply that reached the provider budget no longer ends with a bracketed `[stopped at max_tokens …]` paragraph. The turn is marked as truncated and the TUI reports it quietly beside the usage stats; `ask --json` carries `truncated: true`.
+- **A larger default reply budget.** `provider.max_tokens` now defaults to 4096 instead of 1600, so reasoning tokens on a normal turn are less likely to consume the whole answer.
+
 ## [0.1.3] - 2026-12-01
 
 ### Added

@@ -91,6 +91,7 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
             "output_tokens": answer.output_tokens,
         },
         "rounds": answer.rounds,
+        "truncated": answer.truncated,
     });
 
     let text = match format {

@@ -48,6 +48,10 @@ pub(crate) struct StreamOutcome {
     pub reasoning_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    /// The provider stopped because the reply budget ran out. The text is
+    /// whatever arrived; the screen reports this quietly instead of the wire
+    /// error being pasted into the answer.
+    pub truncated: bool,
 }
 
 /// One piece of a stream, as it lands.
@@ -353,11 +357,7 @@ impl OpenAiStream {
                 text.push_str(&format!("(stream ended with {reason})"));
             }
         }
-        if finish_reason.as_deref() == Some("length") {
-            text.push_str(
-                "\n\n[stopped at max_tokens — raise provider.max_tokens for a longer answer]",
-            );
-        }
+        let truncated = finish_reason.as_deref() == Some("length");
 
         let finished: Vec<StreamCall> = calls
             .into_iter()
@@ -393,6 +393,7 @@ impl OpenAiStream {
             reasoning_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            truncated,
         }
     }
 }
@@ -624,11 +625,7 @@ impl AnthropicStream {
                 _ => {}
             }
         }
-        if stop_reason.as_deref() == Some("max_tokens") {
-            text.push_str(
-                "\n\n[stopped at max_tokens — raise provider.max_tokens for a longer answer]",
-            );
-        }
+        let truncated = stop_reason.as_deref() == Some("max_tokens");
 
         StreamOutcome {
             text: text.trim().to_string(),
@@ -642,6 +639,7 @@ impl AnthropicStream {
             reasoning_tokens,
             cache_read_tokens,
             cache_write_tokens,
+            truncated,
         }
     }
 }
@@ -734,6 +732,29 @@ mod tests {
         assert!(!unknown.output_reported);
         assert_eq!(unknown.cache_read_tokens, None);
         assert_eq!(unknown.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn a_length_finish_is_reported_without_pasting_a_notice_into_the_answer() {
+        let mut delta = |_| {};
+        let openai = reduce_openai(
+            &[json!({
+                "choices": [{"delta": {"content": "half an answer"}, "finish_reason": "length"}]
+            })],
+            &mut delta,
+        );
+        assert_eq!(openai.text, "half an answer");
+        assert!(openai.truncated);
+
+        let anthropic = reduce_anthropic(
+            &[json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 4}
+            })],
+            &mut delta,
+        );
+        assert!(anthropic.truncated);
     }
 
     #[test]
