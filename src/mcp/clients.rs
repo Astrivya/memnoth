@@ -80,6 +80,14 @@ pub struct Registration {
     pub url: Option<String>,
     /// Whether the entry carries an `Authorization` header.
     pub authorized: bool,
+    /// Whether the host's own config has the server switched on.
+    ///
+    /// `None` means this host has no config-level switch — the server is
+    /// registered, and turning it off is a host-UI action, not a file edit.
+    /// Reading it from the file is the only way to answer "is it *running*",
+    /// because a registered server that is disabled looks identical to one
+    /// that is enabled in `mcp list`.
+    pub enabled: Option<bool>,
 }
 
 /// A client whose config this build can write.
@@ -581,6 +589,7 @@ pub fn status_with_registration(
                 },
                 url: url.map(str::to_string),
                 authorized,
+                enabled: enabled_state(kind, home, workspace),
             };
             (
                 ClientStatus {
@@ -596,6 +605,213 @@ pub fn status_with_registration(
             )
         }
     }
+}
+
+/// Whether the host's own config switches the Memnoth server off.
+///
+/// Only hosts with a real config-level switch answer; `None` is not "enabled",
+/// it is "this host has no such field" and must render as `—`.
+///
+/// * OpenCode (v2) stores the inverse: `mcp.servers.memnoth.disabled`.
+/// * Claude Code keeps a per-project `disabledMcpServers` list in
+///   `~/.claude.json`, written when a server is toggled off in `/mcp`.
+pub fn enabled_state(kind: ClientKind, home: &Path, workspace: Option<&Path>) -> Option<bool> {
+    match kind {
+        ClientKind::OpenCode => {
+            let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+            let root: Value = serde_json::from_str(&text).ok()?;
+            let disabled = root
+                .pointer("/mcp/servers/memnoth/disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(!disabled)
+        }
+        ClientKind::Codex => {
+            let text = std::fs::read_to_string(kind.config_path(home)).ok()?;
+            codex_enabled(&text)
+        }
+        ClientKind::Claude => {
+            let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+            let root: Value = serde_json::from_str(&text).ok()?;
+            let want = workspace.map(|path| normalize_project_key(&path.display().to_string()))?;
+            let project = root
+                .get("projects")?
+                .as_object()?
+                .iter()
+                .find(|(key, _)| normalize_project_key(key) == want)
+                .map(|(_, value)| value)?;
+            let disabled = project
+                .get("disabledMcpServers")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|name| name.as_str() == Some(SERVER_NAME)));
+            Some(!disabled)
+        }
+        _ => None,
+    }
+}
+
+/// Flip a host's config-level switch, returning the file that changed.
+///
+/// Hosts without a switch refuse rather than pretend: a filesystem edit cannot
+/// stop a server whose enablement lives in the host's own state.
+pub fn set_enabled(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    enabled: bool,
+) -> Result<String> {
+    match kind {
+        ClientKind::OpenCode => {
+            set_opencode_enabled(kind.config_path_for(home, workspace), enabled)
+        }
+        ClientKind::Claude => set_claude_enabled(home, workspace, enabled),
+        ClientKind::Codex => set_codex_enabled(kind.config_path(home), enabled),
+        _ => anyhow::bail!(
+            "{} has no config-level switch for a server; turn it off in the host's own UI",
+            kind.name()
+        ),
+    }
+}
+
+/// Claude keys projects by path with either separator and either case.
+fn normalize_project_key(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn set_opencode_enabled(path: PathBuf, enabled: bool) -> Result<String> {
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "{} is not strict JSON; OpenCode comments are preserved by `opencode mcp add`, so this writer will not rewrite it",
+            path.display()
+        )
+    })?;
+    let server = root
+        .pointer_mut("/mcp/servers/memnoth")
+        .with_context(|| format!("{} has no mcp.servers.memnoth entry", path.display()))?
+        .as_object_mut()
+        .with_context(|| format!("the memnoth entry in {} is not an object", path.display()))?;
+    if enabled {
+        server.remove("disabled");
+    } else {
+        server.insert("disabled".to_string(), json!(true));
+    }
+    let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+/// Codex keeps `enabled = false` inside `[mcp_servers.memnoth]`.
+///
+/// Absent means enabled, and the table must already exist: adding a server is
+/// `mcp add`'s job, not this switch's.
+fn codex_enabled(text: &str) -> Option<bool> {
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = trimmed == "[mcp_servers.memnoth]";
+            continue;
+        }
+        if inside
+            && let Some(value) = trimmed.strip_prefix("enabled")
+            && let Some(value) = value.trim_start().strip_prefix('=')
+        {
+            return Some(value.trim() != "false");
+        }
+    }
+    if text.contains("[mcp_servers.memnoth]") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn set_codex_enabled(path: PathBuf, enabled: bool) -> Result<String> {
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if !text.contains("[mcp_servers.memnoth]") {
+        anyhow::bail!("{} has no [mcp_servers.memnoth] table", path.display());
+    }
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut header = None;
+    let mut end = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed == "[mcp_servers.memnoth]" {
+            header = Some(index);
+        } else if header.is_some() && trimmed.starts_with('[') {
+            end = index;
+            break;
+        }
+    }
+    let header = header.with_context(|| format!("{} lost its memnoth table", path.display()))?;
+    let mut found = None;
+    for (index, line) in lines.iter().enumerate().take(end).skip(header + 1) {
+        if line.trim_start().starts_with("enabled") {
+            found = Some(index);
+            break;
+        }
+    }
+    let value = if enabled { "true" } else { "false" };
+    match found {
+        Some(index) => lines[index] = format!("enabled = {value}"),
+        None => lines.insert(header + 1, format!("enabled = {value}")),
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(&path, out).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path.display().to_string())
+}
+
+fn set_claude_enabled(home: &Path, workspace: Option<&Path>, enabled: bool) -> Result<String> {
+    let workspace =
+        workspace.context("Claude's switch is per project, and no workspace was given")?;
+    let path = home.join(".claude.json");
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value =
+        serde_json::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    let want = normalize_project_key(&workspace.display().to_string());
+    let projects = root
+        .get_mut("projects")
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("{} has no projects map", path.display()))?;
+    let key = projects
+        .keys()
+        .find(|key| normalize_project_key(key) == want)
+        .cloned()
+        .with_context(|| {
+            format!(
+                "Claude has no project entry for {}; open it once in Claude Code first",
+                workspace.display()
+            )
+        })?;
+    let project = projects
+        .get_mut(&key)
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("the Claude project entry {key} is not an object"))?;
+    let list = project
+        .entry("disabledMcpServers".to_string())
+        .or_insert_with(|| json!([]));
+    let list = list
+        .as_array_mut()
+        .context("disabledMcpServers is not an array")?;
+    list.retain(|name| name.as_str() != Some(SERVER_NAME));
+    if !enabled {
+        list.push(json!(SERVER_NAME));
+    }
+    if list.is_empty() {
+        project.remove("disabledMcpServers");
+    }
+    let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    text.push('\n');
+    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(path.display().to_string())
 }
 
 /// What a client's config said, and whether reading it needed JSONC rules.
@@ -1720,6 +1936,85 @@ mod tests {
         assert_eq!(
             ClientKind::OpenCode.config_path_for(dir.path(), None),
             dir.path().join(".config/opencode/opencode.json")
+        );
+    }
+
+    #[test]
+    fn opencode_disabled_round_trips_through_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "mcp": { "servers": { "memnoth": {
+                    "type": "local",
+                    "command": ["mn", "mcp", "serve"],
+                }}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = |kind| enabled_state(kind, dir.path(), Some(dir.path()));
+        assert_eq!(state(ClientKind::OpenCode), Some(true), "absent = enabled");
+
+        let written = set_enabled(ClientKind::OpenCode, dir.path(), Some(dir.path()), false)
+            .expect("disable writes");
+        assert!(written.ends_with("opencode.json"), "{written}");
+        assert_eq!(state(ClientKind::OpenCode), Some(false));
+
+        // OpenCode v2 reads `disabled`, and rewrites it in place rather than
+        // adding an `enabled` field the parser drops.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"disabled\": true"), "{text}");
+        assert!(!text.contains("enabled"), "{text}");
+
+        set_enabled(ClientKind::OpenCode, dir.path(), Some(dir.path()), true).unwrap();
+        assert_eq!(state(ClientKind::OpenCode), Some(true));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("disabled"), "{text}");
+    }
+
+    #[test]
+    fn codex_enabled_flag_round_trips_inside_its_own_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ClientKind::Codex.config_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\n\n[notice]\na = 1\n",
+        )
+        .unwrap();
+
+        let state = || enabled_state(ClientKind::Codex, dir.path(), None);
+        assert_eq!(state(), Some(true), "absent = enabled");
+
+        set_enabled(ClientKind::Codex, dir.path(), None, false).unwrap();
+        assert_eq!(state(), Some(false));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("enabled = false"), "{text}");
+        // Everything that is not the switch survives the edit.
+        assert!(
+            text.contains("url = \"https://example.test/mcp\""),
+            "{text}"
+        );
+        assert!(text.contains("[notice]"), "{text}");
+
+        set_enabled(ClientKind::Codex, dir.path(), None, true).unwrap();
+        assert_eq!(state(), Some(true));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("enabled = false"), "{text}");
+    }
+
+    #[test]
+    fn a_host_without_a_switch_reports_none_and_refuses_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mcp.json"), "{\"mcpServers\":{}}").unwrap();
+        assert_eq!(enabled_state(ClientKind::Cursor, dir.path(), None), None);
+        let error = set_enabled(ClientKind::Cursor, dir.path(), None, false).unwrap_err();
+        assert!(
+            error.to_string().contains("no config-level switch"),
+            "{error}"
         );
     }
 

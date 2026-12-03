@@ -334,6 +334,10 @@ struct HostRow {
     /// This is the precedence question users hit first, and it is only stated
     /// when a path was actually read.
     scope: Option<&'static str>,
+    /// `Some(true)` when the host config has the server switched on,
+    /// `Some(false)` when it is registered but disabled there, and `None` when
+    /// the host has no config-level switch at all.
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -482,6 +486,9 @@ impl McpsOverlay {
                         } else {
                             Some("user")
                         };
+                        let enabled = registrations
+                            .get(&row.client)
+                            .and_then(|entry| entry.enabled);
                         HostRow {
                             client: row.client,
                             registered: row.registered,
@@ -490,6 +497,7 @@ impl McpsOverlay {
                             path: row.path,
                             transport,
                             scope,
+                            enabled,
                         }
                     })
                     .collect();
@@ -642,9 +650,11 @@ impl McpsOverlay {
                 };
                 let scope = self.host_scope_text(&name);
                 let mut fields = vec![("Scope", scope.to_string()), ("State", state.to_string())];
+                fields.push(("Enabled", self.enabled_cell(&name, true)));
                 if let Some(path) = self.host_path(&name).filter(|path| !path.is_empty()) {
                     fields.push(("Config", path.to_string()));
                 }
+                fields.push(("Switch", self.switch_hint(&name)));
                 fields.push(("Command", format!("mn mcp add --local --clients {name}")));
                 Some(DetailView {
                     title: name,
@@ -654,7 +664,7 @@ impl McpsOverlay {
                     },
                     summary: summary.to_string(),
                     fields,
-                    note: "Local-only command — no account, no key, nothing uploaded.".to_string(),
+                    note: "Local-only command — no account, no key, nothing uploaded. space switches a registered host where the host keeps that in its config.".to_string(),
                 })
             }
         }
@@ -716,6 +726,7 @@ impl McpsOverlay {
                 name.to_string(),
                 self.host_scope_text(name).to_string(),
                 self.state_cell(name, plain),
+                self.enabled_cell(name, plain),
                 self.host_path(name)
                     .filter(|path| !path.is_empty())
                     .unwrap_or("—")
@@ -730,6 +741,88 @@ impl McpsOverlay {
             state.to_string()
         } else {
             format!("{} {state}", self.host_glyph(name))
+        }
+    }
+
+    /// On / off / `—`.
+    ///
+    /// A host with no config-level switch is not "on": its enablement lives in
+    /// the host's own state, so the cell says so rather than guessing. Only a
+    /// registered row can be switched, which is why an unregistered host reads
+    /// `—` even on a host that supports the field.
+    fn enabled_cell(&self, name: &str, plain: bool) -> String {
+        let row = self.host_row(name);
+        match row.and_then(|row| row.enabled) {
+            Some(true) if plain => "on".to_string(),
+            Some(false) if plain => "off".to_string(),
+            Some(true) => "● on".to_string(),
+            Some(false) => "○ off".to_string(),
+            None if row.is_some_and(|row| row.registered) => "—".to_string(),
+            None => "·".to_string(),
+        }
+    }
+
+    /// The sentence that explains what `space` would do to this row.
+    fn switch_hint(&self, name: &str) -> String {
+        let Some(row) = self.host_row(name) else {
+            return "—".to_string();
+        };
+        if !row.registered {
+            return "nothing to switch until the host is wired".to_string();
+        }
+        match row.enabled {
+            Some(true) => "space turns it off (writes the host's own disabled field)".to_string(),
+            Some(false) => "space turns it on".to_string(),
+            None => "host-side only: no config field exists to switch".to_string(),
+        }
+    }
+
+    /// Flip the selected host's switch, or say why it cannot be flipped.
+    ///
+    /// The reload after a write is deliberate: the cell has to show what the
+    /// file now says, not what this function hoped it said.
+    fn toggle_enabled(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing to toggle; this section is empty.".into());
+            return;
+        };
+        let Some(kind) = ClientKind::from_name(&name) else {
+            self.note = Some(format!("{name} is not a host this build can edit."));
+            return;
+        };
+        let Some(row) = self.host_row(&name) else {
+            return;
+        };
+        if !row.registered {
+            self.note = Some(format!(
+                "{name} has no Memnoth entry to switch. Enter copies the command that wires it."
+            ));
+            return;
+        }
+        let Some(current) = row.enabled else {
+            self.note = Some(format!(
+                "{name} keeps enablement in its own state, not in a file: use the host's UI. Editing {} would not stop it.",
+                self.host_path(&name).unwrap_or("its config")
+            ));
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so the host config cannot be edited.".into());
+            return;
+        };
+        let Some(home) = crate::mcp::clients::home_dir() else {
+            self.note = Some("No home directory to locate the host config.".into());
+            return;
+        };
+        match crate::mcp::clients::set_enabled(kind, &home, Some(&ctx.root), !current) {
+            Ok(path) => {
+                self.reload();
+                let verb = if current { "disabled" } else { "enabled" };
+                self.note = Some(format!("{name}: {verb}. Wrote {path}."));
+            }
+            Err(error) => {
+                self.note = Some(format!("{name}: could not switch it — {error:#}"));
+            }
         }
     }
 
@@ -794,7 +887,7 @@ impl McpsOverlay {
         let footer = match self.tab {
             Tab::Catalog => "browse only · not scanned by this build",
             Tab::Wired => "enter copies the config path",
-            Tab::Hosts => "enter copies the command",
+            Tab::Hosts => "space toggles · enter copies the command",
         };
         lines.push(Line::from(Span::styled(
             footer,
@@ -855,18 +948,22 @@ impl McpsOverlay {
             .map(str::to_string)
     }
 
-    /// `Space` explains what the selected section can do. It never edits a
-    /// host config and never claims to start or stop a server the host owns.
+    /// `Space` switches a host's own enable flag on the Connect tab, and
+    /// explains the selected section everywhere else.
+    ///
+    /// It writes only the field the host documents, never a second config, and
+    /// never claims to start or stop a process: a running host is restarted by
+    /// its owner, and the note says what was written so the claim is checkable.
     fn space(&mut self) {
-        self.note = Some(match self.tab {
+        match self.tab {
+            Tab::Hosts => self.toggle_enabled(),
             Tab::Catalog => {
-                "Catalog entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into()
+                self.note = Some("Catalog entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into());
             }
             Tab::Wired => {
-                "This screen cannot start or stop a host-owned server. Enter copies its config path.".into()
+                self.note = Some("This screen cannot start or stop a host-owned server. Enter copies its config path.".into());
             }
-            Tab::Hosts => "Press Enter to copy the local-only command that wires a host.".into(),
-        });
+        }
     }
 
     /// Move the selection by `delta` rows, wrapping, and drop the note that
@@ -1418,7 +1515,7 @@ impl Overlay for McpsOverlay {
         let headers: &[&str] = match self.tab {
             Tab::Catalog => &["Name", "Kind", "Transport", "Auth"],
             Tab::Wired => &["Host", "Transport", "Scope", "State"],
-            Tab::Hosts => &["Host", "Scope", "State", "Config"],
+            Tab::Hosts => &["Host", "Scope", "State", "Enabled", "Config"],
         };
         let longest_name = rows
             .iter()
@@ -1444,7 +1541,7 @@ impl Overlay for McpsOverlay {
         let fixed = match self.tab {
             Tab::Catalog => 13 + 9 + 12 + 6,
             Tab::Wired => 9 + 8 + 12 + 6,
-            Tab::Hosts => 8 + 12 + 6,
+            Tab::Hosts => 8 + 12 + 7 + 6,
         };
         let name_width = longest_name
             .clamp(8, 18)
@@ -1453,11 +1550,12 @@ impl Overlay for McpsOverlay {
             Tab::Catalog => vec![name_width, 13, 9, 12],
             Tab::Wired => vec![name_width, 9, 8, 12],
             Tab::Hosts => {
-                let used = name_width + 2 + 8 + 2 + 12 + 2;
+                let used = name_width + 2 + 8 + 2 + 12 + 2 + 7 + 2;
                 vec![
                     name_width,
                     8,
                     12,
+                    7,
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
@@ -1664,6 +1762,7 @@ mod tests {
             path: format!("/home/u/{client}.json"),
             transport: registered.then_some("stdio"),
             scope: Some("user"),
+            enabled: None,
         }
     }
 
@@ -1817,6 +1916,7 @@ mod tests {
                 path: "/work/memnoth/opencode.json".into(),
                 transport: Some("stdio"),
                 scope: Some("project"),
+                enabled: None,
             }],
             ..Default::default()
         };
@@ -1847,6 +1947,7 @@ mod tests {
                 path: "/home/u/zed/settings.json".into(),
                 transport: None,
                 scope: Some("user"),
+                enabled: None,
             }],
             ..Default::default()
         };
@@ -1987,6 +2088,7 @@ mod tests {
                     path: "/home/u/zed/settings.json".into(),
                     transport: None,
                     scope: Some("user"),
+                    enabled: None,
                 },
                 host("claude", true, true),
                 HostRow {
@@ -1997,6 +2099,7 @@ mod tests {
                     path: "/home/u/cursor/mcp.json".into(),
                     transport: None,
                     scope: Some("user"),
+                    enabled: None,
                 },
             ],
             ..Default::default()
@@ -2075,6 +2178,7 @@ mod tests {
                 path: String::new(),
                 transport: None,
                 scope: None,
+                enabled: None,
             }],
             detected: Some(vec!["vscode".into()]),
             ..Default::default()
@@ -2170,6 +2274,37 @@ mod tests {
             "{:?}",
             overlay.note
         );
+    }
+
+    #[test]
+    fn the_enabled_column_separates_on_off_and_host_side_only() {
+        let mut enabled = host("opencode", true, true);
+        enabled.enabled = Some(true);
+        let mut disabled = host("vscode", true, true);
+        disabled.enabled = Some(false);
+        let mut host_side = host("cursor", true, true);
+        host_side.enabled = None;
+        let mut unregistered = host("zed", false, true);
+        unregistered.enabled = None;
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![enabled, disabled, host_side, unregistered],
+            ..Default::default()
+        };
+
+        assert_eq!(overlay.enabled_cell("opencode", true), "on");
+        assert_eq!(overlay.enabled_cell("vscode", true), "off");
+        assert_eq!(overlay.enabled_cell("cursor", true), "—");
+        assert_eq!(overlay.enabled_cell("zed", true), "·");
+        assert!(overlay.enabled_cell("opencode", false).contains("on"));
+        assert!(overlay.enabled_cell("vscode", false).contains("off"));
+
+        // The hint has to say which of the three states the row is in, or the
+        // `—` reads as "off" and space looks broken.
+        assert!(overlay.switch_hint("opencode").contains("turns it off"));
+        assert!(overlay.switch_hint("vscode").contains("turns it on"));
+        assert!(overlay.switch_hint("cursor").contains("host-side only"));
+        assert!(overlay.switch_hint("zed").contains("nothing to switch"));
     }
 
     #[test]
