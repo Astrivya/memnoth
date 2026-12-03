@@ -337,6 +337,16 @@ impl Overlay for FeedbackOverlay {
             FeedbackStatus::Success(id) => {
                 return match key.code {
                     KeyCode::Esc | KeyCode::Enter => OverlayAction::Close,
+                    // Sending one piece of feedback is often the moment a
+                    // second one comes to mind. Start a clean draft in place
+                    // instead of making the person close and reopen the form.
+                    KeyCode::Char('n' | 'N') => {
+                        self.status = FeedbackStatus::Editing;
+                        self.message.clear();
+                        self.cursor = 0;
+                        self.copied = false;
+                        OverlayAction::None
+                    }
                     KeyCode::Char('c' | 'C') => {
                         if crate::auth::copy_to_clipboard(id).is_ok() {
                             self.copied = true;
@@ -574,9 +584,9 @@ impl Overlay for FeedbackOverlay {
             ),
             FeedbackStatus::Success(id) => (
                 if self.copied {
-                    format!(" sent · id {id} · copied")
+                    format!(" sent · id {id} · n writes another · esc closes")
                 } else {
-                    format!(" sent · id {id} · c copies it · esc closes")
+                    format!(" sent · id {id} · n another · c copies it · esc closes")
                 },
                 Style::default().fg(t.success),
             ),
@@ -601,7 +611,9 @@ impl Overlay for FeedbackOverlay {
                 ("esc", "close (twice if a draft)"),
             ],
             FeedbackStatus::Submitting => vec![("…", "sending")],
-            FeedbackStatus::Success(_) => vec![("c", "copy id"), ("esc", "close")],
+            FeedbackStatus::Success(_) => {
+                vec![("n", "write another"), ("c", "copy id"), ("esc", "close")]
+            }
             FeedbackStatus::Error(_) => vec![("enter", "retry"), ("esc", "edit")],
         }
     }
@@ -730,6 +742,24 @@ mod tests {
         assert!(text.contains("feedback"), "{text}");
         assert!(text.contains("the form is readable"), "{text}");
         let _ = &mut app;
+    }
+
+    #[test]
+    fn a_sent_ticket_can_be_followed_by_another_without_closing() {
+        let mut app = app();
+        let mut overlay = opened();
+        overlay.status = FeedbackStatus::Success("fb_123".to_string());
+        overlay.message = "old".to_string();
+        overlay.cursor = 3;
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut app);
+        assert_eq!(action, OverlayAction::None, "n stays in the form");
+        assert_eq!(overlay.status, FeedbackStatus::Editing);
+        assert!(overlay.message.is_empty());
+        assert_eq!(overlay.cursor, 0);
+
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('s')), &mut app);
+        assert_eq!(overlay.message, "s", "the new draft accepts typing");
     }
 
     #[test]
