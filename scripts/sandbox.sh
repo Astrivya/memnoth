@@ -5,6 +5,7 @@
 #   scripts/sandbox.sh env prod       # print the exports that select it
 #   scripts/sandbox.sh install        # put the current build in prod/bin
 #   scripts/sandbox.sh reset prod     # delete prod/home — a brand-new customer
+#   scripts/sandbox.sh stop dev       # stop agents' servers that hold the binary
 #   scripts/sandbox.sh run prod -- --version
 #
 # Isolation is MEMNOTH_HOME: config, vault, sessions and the file credential
@@ -29,6 +30,34 @@ profile_dir() {
     dev)  echo "$sandbox/dev" ;;
     *)    echo "sandbox: unknown profile '$1' (prod|dev)" >&2; exit 2 ;;
   esac
+}
+
+# Replace a binary even while an agent is running it.
+#
+# Windows refuses to overwrite a running image but allows renaming one, so the
+# new build lands under a temporary name and is moved into place. A source that
+# was never built is skipped rather than copied as an empty file.
+install_binary() {
+  src=$1
+  dst=$2
+  [ -f "$src" ] || return 0
+  if cp "$src" "$dst.new" 2>/dev/null && mv -f "$dst.new" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$dst.new"
+  echo "sandbox: cannot replace $dst — an agent is still running it." >&2
+  echo "  close the agent (or run: scripts/sandbox.sh stop) and run install again" >&2
+  return 1
+}
+
+# Stop every process running out of a profile's bin directory.
+stop_profile() {
+  dir=$1
+  # Win32_Process reports Windows paths; `$dir` is an MSYS path, so compare in
+  # the form the process table uses. `-like` is case-insensitive, as the FS is.
+  bin=$(cygpath -w "$dir/bin" 2>/dev/null || printf '%s' "$dir/bin")
+  powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='mn.exe' or Name='memnoth.exe' or Name='memnoth-mcp.exe'\" | Where-Object { \$_.ExecutablePath -like '$bin\\*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" >/dev/null 2>&1 || true
+  echo "sandbox: stopped processes running from $dir/bin"
 }
 
 case "${1:-}" in
@@ -57,16 +86,16 @@ case "${1:-}" in
       echo "  CARGO_TARGET_DIR=$cache cargo build --release --locked --bin mn --bin memnoth" >&2
       exit 2
     fi
-    cp "$cache/release/mn.exe" "$dir/bin/mn.exe"
-    if [ -f "$cache/release/memnoth.exe" ]; then
-      cp "$cache/release/memnoth.exe" "$dir/bin/memnoth.exe"
-    fi
+    install_binary "$cache/release/mn.exe" "$dir/bin/mn.exe"
+    install_binary "$cache/release/memnoth.exe" "$dir/bin/memnoth.exe"
     # `mcp serve` spawns this one; without it the server initialises and fails.
-    if [ -f "$cache/release/memnoth-mcp.exe" ]; then
-      cp "$cache/release/memnoth-mcp.exe" "$dir/bin/memnoth-mcp.exe"
-    fi
+    install_binary "$cache/release/memnoth-mcp.exe" "$dir/bin/memnoth-mcp.exe"
     MEMNOTH_HOME="$dir/home" "$dir/bin/mn.exe" --version
     echo "sandbox: installed into $dir/bin (home: $dir/home)"
+    ;;
+
+  stop)
+    stop_profile "$(profile_dir "${2:-dev}")"
     ;;
 
   reset)
