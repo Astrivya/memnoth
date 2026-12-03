@@ -44,6 +44,7 @@ fn render_telemetry_enabled() -> String {
     for (category, desc) in get_telemetry_categories() {
         out.push_str(&format!("  • {category}: {desc}\n"));
     }
+    out.push_str("\nNot collected: command history, shell output, error traces, feature flags, or file contents.\n");
     out.push_str("\nTo disable: `mn telemetry off`\n");
     out
 }
@@ -56,27 +57,28 @@ fn render_telemetry_disabled() -> String {
     for (category, desc) in get_telemetry_categories() {
         out.push_str(&format!("  • {category}: {desc}\n"));
     }
+    out.push_str("\nNot collected: command history, shell output, error traces, feature flags, or file contents.\n");
     out.push_str("\nTo enable: `mn telemetry on`\n");
     out
 }
 
+/// The real senders behind `privacy.telemetry_enabled`. Keep this list equal to
+/// `report.rs`'s three payloads: a category here that no sender implements is a
+/// false disclosure, and a sender missing here is an undisclosed egress path.
 fn get_telemetry_categories() -> Vec<(&'static str, &'static str)> {
     vec![
         (
-            "command_usage",
-            "Which commands are run and their success/failure",
+            "session_reports",
+            "Session id, name, model, token/file/cost counts, status, start/end time, and project id. The absolute workspace path is included, as is the hostname on the paired heartbeat. In `balanced` mode: the first user line, last assistant message (each capped at 2,000 characters), and message counts. In `open` mode: the conversation itself, capped at 200 messages and 200,000 characters; no file contents or diffs in either mode",
         ),
-        ("performance", "Command latency and memory usage"),
-        ("errors", "Error types and stack traces (sanitized)"),
         (
-            "model_usage",
-            "Model IDs, token counts, latency (no prompt content)",
+            "liveness",
+            "Hostname-derived instance id, surface, version, and live-session count, sent beside each session report",
         ),
         (
             "knowledge_graph_size",
             "After a successful `kg index` or a session finishes: random workspace ID and indexed/file/symbol/reference/stale-file counts; no paths or graph contents",
         ),
-        ("feature_flags", "Which experimental features are enabled"),
     ]
 }
 
@@ -118,4 +120,38 @@ fn set_telemetry(ctx: &AppContext, enabled: bool) -> Result<Outcome> {
 
     let data = json!({ "enabled": enabled });
     Ok(Outcome::new("telemetry.toggle", text.to_string(), data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_telemetry_categories;
+
+    #[test]
+    fn the_status_discloses_the_senders_that_exist_and_no_others() {
+        let names: Vec<&str> = get_telemetry_categories()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            ["session_reports", "liveness", "knowledge_graph_size"]
+        );
+        for absent in ["command_usage", "performance", "errors", "feature_flags"] {
+            assert!(
+                !names.contains(&absent),
+                "{absent} has no sender in report.rs and must not be advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_category_names_the_workspace_path_and_mode_limited_text() {
+        let (_, description) = get_telemetry_categories()
+            .into_iter()
+            .find(|(name, _)| *name == "session_reports")
+            .expect("session category");
+        assert!(description.contains("absolute workspace path"));
+        assert!(description.contains("balanced"));
+        assert!(description.contains("no file contents or diffs"));
+    }
 }

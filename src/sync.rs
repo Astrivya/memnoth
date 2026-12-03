@@ -262,11 +262,15 @@ pub(crate) fn get_sync_privacy_mode(ctx: &AppContext) -> SyncPrivacyMode {
 /// What data to include in sync based on privacy mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncPrivacyMode {
-    /// Only session metadata (id, timestamps, model, token counts)
+    /// Only session metadata (id, name, timestamps, model, token/file counts,
+    /// cost, project id, absolute workspace path). No conversation text.
     MetadataOnly,
-    /// Metadata + file paths touched (no content)
+    /// The metadata plus a bounded transcript summary: the first user line and
+    /// the last assistant message, each capped, and message counts. No file
+    /// paths touched, no diffs.
     Balanced,
-    /// Full session content (for team collaboration)
+    /// The most permissive setting: the conversation itself, bounded to 200
+    /// messages and 200,000 characters. No file contents or diffs.
     Full,
 }
 
@@ -870,13 +874,13 @@ What leaves this machine (current mode: {}):
 fn describe_privacy_mode(mode: &str) -> String {
     match mode {
         "metadata-only" => {
-            "  • Session IDs and timestamps\n  • Model names used\n  • Token counts (input/output)\n  • File counts touched\n  • Cost estimates\n  • Project IDs (if set)\n  • NO prompt/response content\n  • NO file contents\n  • NO code snippets"
+            "  • Session id and name, timestamps\n  • Model names used\n  • Token counts (input/output)\n  • File counts touched\n  • Cost estimates\n  • Project IDs (if set)\n  • Absolute workspace path\n  • NO prompt/response content\n  • NO touched file paths\n  • NO file contents"
         }
         "balanced" => {
-            "  • All metadata-only data\n  • File paths touched (relative)\n  • First user message and last assistant message, each capped at 2,000 chars\n  • NO file contents\n  • NO code snippets"
+            "  • All metadata-only data\n  • First user line and last assistant message, each capped at 2,000 chars\n  • Message counts by role\n  • NO touched file paths\n  • NO file contents or diffs"
         }
         "open" => {
-            "  • All balanced data\n  • Session transcripts (prompts & responses)\n  • File diffs for edits\n  • Code graph queries and results\n  • Full context for team collaboration"
+            "  • All balanced data\n  • The conversation itself, bounded to 200 messages and 200,000 characters\n  • NO file contents or diffs"
         }
         _ => "Unknown mode",
     }
@@ -975,7 +979,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
             "started_at",
             "ended_at",
             "project_id",
-            "events (open mode only)",
+            "events (balanced: summary; open: bounded full transcript; no diffs)",
         ],
     },
     OutboundPath {
