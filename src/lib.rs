@@ -87,6 +87,7 @@ pub mod receipt;
 pub mod report;
 pub mod retrieval_experiments;
 pub mod sandbox;
+pub mod stats;
 
 pub mod project_graph_sync;
 pub mod serve;

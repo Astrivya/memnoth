@@ -93,6 +93,8 @@ mod eval;
 // outside LoCoMo/LongMemEval (BEAM, PersonaMem, MemoryArena, HaluMem, FAMA/Memora).
 // Written and tested *before* those benchmarks are run, so their classes are known
 // rather than discovered by failing them.
+/// Append-only local tool-call ledger read by `/stats` and session reports.
+pub mod activity;
 /// M3 compat aliases: rival tool names → native tools, full profile only.
 mod compat;
 mod gauntlet;
@@ -1007,6 +1009,11 @@ async fn maybe_agent_response(
     memnoth_mcp_auth::metrics::record_tool_call();
     let id = msg.get("id")?.clone();
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let started = Instant::now();
+    let tool_name = params["name"]
+        .as_str()
+        .unwrap_or("agent_unknown")
+        .to_string();
     let result = match agent {
         None => Err(anyhow::anyhow!(
             "agent tools require MEMNOTH_MCP_PROFILE=agent so the harness API bridge is attached"
@@ -1017,6 +1024,7 @@ async fn maybe_agent_response(
             bridge.call(&name, &args).await
         }
     };
+    let ok = result.is_ok();
     let response = match result {
         Ok(v) => json!({"content": [{"type": "text", "text": v.to_string()}]}),
         Err(e) => json!({
@@ -1024,6 +1032,7 @@ async fn maybe_agent_response(
             "isError": true,
         }),
     };
+    activity::record(&tool_name, started, ok);
     Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
 }
 
@@ -1139,6 +1148,11 @@ pub(crate) fn handle_message_for_profile(
             // Measured here, at the one place every tool call passes through, so a host can
             // show what the call cost without asking a second question.
             let started = std::time::Instant::now();
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
             let outcome = match tools_call(engine, coord, profile, &params, principal, vault) {
                 // `input_required` is an *interim* result, not a tool result: the
                 // client gathers the answers and retries the same call. Wrapping
@@ -1191,6 +1205,14 @@ pub(crate) fn handle_message_for_profile(
                     enqueue_notification(progress_notification(token, 1.0, "finished"));
                 }
             }
+            // `/stats` reads this ledger from another process. A typed error inside a
+            // successful JSON-RPC envelope is still a failed call for the person reading
+            // the page, so `isError` decides the flag.
+            let ok = outcome
+                .as_ref()
+                .map(|result| result["isError"].as_bool() != Some(true))
+                .unwrap_or(false);
+            activity::record(&tool_name, started, ok);
             outcome
         }
         "prompts/list" => Ok(cacheable(

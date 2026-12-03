@@ -552,6 +552,12 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         ("/init", "Generate AGENTS.md", "runs here", "writes"),
         (
+            "/stats",
+            "Vault, graph and MCP activity on one page",
+            "opens a surface",
+            "read-only",
+        ),
+        (
             "/theme",
             "Preview and pick from every palette",
             "runs here",

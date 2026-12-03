@@ -2598,6 +2598,14 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Help);
             None
         }
+        Parsed::StatsOverlay => {
+            let snapshot = crate::stats::collect(ctx);
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::stats::StatsOverlay::new(snapshot)),
+            );
+            None
+        }
         Parsed::UsageReport { json } => {
             let text = crate::tui::commands::usage::render(
                 session,

@@ -2290,10 +2290,11 @@ fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str)
 /// The prompt slots. Larger than `budget::default_slots` because these are the
 /// authored layers, not retrieved context: the identity contract is ~450 tokens
 /// and truncating it would drop the approval rule the agent depends on.
-const PROMPT_SLOTS: [(&str, usize); 4] = [
+const PROMPT_SLOTS: [(&str, usize); 5] = [
     ("identity", 800),
     ("policy", 800),
     ("session", 400),
+    ("vault", 240),
     ("tools_hint", 120),
 ];
 
@@ -2340,6 +2341,16 @@ fn prompt_pieces(root: &Path) -> Vec<Piece> {
             text: skills,
         });
     }
+    // The vault is context, not a tool the model has to discover. Without this
+    // slot the agent could call `vault_recall` but had no reason to believe a
+    // vault existed, so it answered "why did we decide this" from the diff.
+    if let Some(vault) = vault_prompt() {
+        pieces.push(Piece {
+            layer: Layer::Session,
+            slot: "vault",
+            text: vault,
+        });
+    }
     // Turn layer: mutable tail, changes per request. A tools hint tells the
     // model what it can call this turn.
     pieces.push(Piece {
@@ -2349,6 +2360,53 @@ fn prompt_pieces(root: &Path) -> Vec<Piece> {
             .to_string(),
     });
     pieces
+}
+
+/// The vault as the model should see it: where it is, how much it holds, and
+/// when to reach for it.
+///
+/// Resolves the same default state path the CLI uses (`MEMNOTH_HOME`, else
+/// `~/.memnoth`) and honours `MEMNOTH_VAULT`. A namespace chosen only in
+/// `config.toml` is not read here; the tool itself reads the real vault, so the
+/// prompt describes the default one rather than pretending to know a path it
+/// was not given.
+fn vault_prompt() -> Option<String> {
+    let state = std::env::var_os("MEMNOTH_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".memnoth")))?;
+    let path = std::env::var_os("MEMNOTH_VAULT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            memnoth_engine::vault_path(&state, memnoth_engine::DEFAULT_NAMESPACE)
+                .unwrap_or_else(|_| state.join("vault.db"))
+        });
+    if !path.is_file() {
+        return Some(
+            "Temporal vault: not initialized yet. Call `vault_remember` when the person asks you \
+             to remember a decision or lesson; do not store your own commentary."
+                .to_string(),
+        );
+    }
+    let Ok(engine) = memnoth_engine::open_vault(&path) else {
+        return Some(
+            "Temporal vault: present but unreadable this turn. Use `vault_recall` before guessing \
+             at a past decision."
+                .to_string(),
+        );
+    };
+    let Ok(stats) = engine.stats() else {
+        return None;
+    };
+    Some(format!(
+        "Temporal vault at {}: {} current entities, {} relations, {} recorded facts. It keeps \
+         decisions, lessons and corrections with the dates they became true. Call `vault_recall` \
+         before answering why something is the way it is, `vault_history` when a belief changed, \
+         and `vault_remember` when the person asks you to remember something.",
+        path.display(),
+        stats.entities_current,
+        stats.relations_current,
+        stats.observations_total,
+    ))
 }
 
 /// Assemble the system prompt and keep the receipt.

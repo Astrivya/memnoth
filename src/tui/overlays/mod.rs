@@ -86,6 +86,8 @@ pub enum OverlayKind {
     Evidence,
     /// Palette browser with live preview and a saved choice.
     ThemePicker,
+    /// `/stats`: vault, graph and MCP activity on one page.
+    Stats,
 }
 
 /// Trait for all overlays.
@@ -332,6 +334,9 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
         OverlayKind::ThemePicker => Box::new(theme_picker::ThemePickerOverlay::new()),
+        // `/stats` opens with a collected snapshot through `present`, never
+        // bare: an empty page would claim there is nothing to measure.
+        OverlayKind::Stats => Box::new(stats::StatsOverlay::new(crate::stats::Snapshot::default())),
     }
 }
 
@@ -373,6 +378,7 @@ pub(crate) mod provider_key;
 mod rewind;
 mod search;
 mod sessions;
+pub(crate) mod stats;
 mod teams;
 mod theme_picker;
 
@@ -431,6 +437,7 @@ mod reachability {
         OverlayKind::Plan,
         OverlayKind::Evidence,
         OverlayKind::ThemePicker,
+        OverlayKind::Stats,
     ];
 
     #[test]

@@ -217,6 +217,7 @@ fn send(job: &Job) {
     let project = project_id(&job.ctx);
     let report = body(
         &job.ctx.root,
+        Some(&job.ctx.home),
         mode,
         project.as_deref(),
         &job.name,
@@ -394,6 +395,7 @@ fn workspace_telemetry_id(
 /// from.
 fn body(
     root: &std::path::Path,
+    home: Option<&std::path::Path>,
     mode: SyncPrivacyMode,
     project: Option<&str>,
     name: &str,
@@ -410,6 +412,22 @@ fn body(
         .iter()
         .map(|message| (message.role, message.content.clone()))
         .collect();
+    let mut events = transcript(mode, &messages);
+    if let (Some(events), Some(home)) = (events.as_mut(), home) {
+        // Calls made by the local MCP server since this conversation opened,
+        // counted from the ledger it writes. A call carries no arguments or
+        // results, so this is observability without a second content channel.
+        let mcp =
+            crate::stats::read_mcp_since(home, memnoth_session::now_ms(), Some(session.created_ms));
+        events["mcp"] = json!({
+            "calls": mcp.calls,
+            "errors": mcp.errors,
+            "top_tools": mcp.top_tools.iter().map(|(tool, count)| json!({
+                "tool": tool,
+                "calls": count,
+            })).collect::<Vec<_>>(),
+        });
+    }
 
     SessionReport {
         id: session.id.clone(),
@@ -428,7 +446,7 @@ fn body(
         workspace: root.to_string_lossy().to_string(),
         project_id: project.map(str::to_string),
         control_url: None,
-        events: transcript(mode, &messages),
+        events,
         started_at: Some(rfc3339(session.created_ms)),
         ended_at: match event {
             Event::Finished => Some(rfc3339(memnoth_session::now_ms())),
@@ -653,6 +671,7 @@ mod tests {
 
         let running = body(
             std::path::Path::new("/w"),
+            None,
             SyncPrivacyMode::Balanced,
             None,
             "session",
@@ -672,6 +691,7 @@ mod tests {
 
         let closed = body(
             std::path::Path::new("/w"),
+            None,
             SyncPrivacyMode::Balanced,
             None,
             "session",
@@ -687,6 +707,7 @@ mod tests {
         // And the one mode that withholds text withholds it here too.
         let quiet = body(
             std::path::Path::new("/w"),
+            None,
             SyncPrivacyMode::MetadataOnly,
             None,
             "session",

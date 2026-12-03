@@ -404,6 +404,8 @@ pub enum Parsed {
     UsageReport {
         json: bool,
     },
+    /// `/stats`: vault, graph and MCP activity on one page.
+    StatsOverlay,
     /// `/diff`: open the diff overlay.
     DiffOverlay,
     /// `/rewind`: open the checkpoint picker.
@@ -3675,11 +3677,10 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             ),
             _ => parse_kg(&args),
         },
-        // `/stats` is not a second money surface: it folds into `/billing`,
-        // the one place invoices, plan and limits live.
-        "stats" => Parsed::Run(Verb::Billing(BillingCommands {
-            action: BillingCommand::Limits(BillingLimitsArgs { json: false }),
-        })),
+        // `/stats` is the machine's own observability page: vault, graph and
+        // MCP activity. Billing stays at `/billing`, where invoices and limits
+        // live; this is not a second money surface.
+        "stats" => Parsed::StatsOverlay,
         "vault" => parse_vault(&args),
         "mcp" => parse_mcp(&args),
         // `/update` runs the same verb `mn update` parses: one implementation,
