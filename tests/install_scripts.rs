@@ -328,6 +328,52 @@ fn a_corrupted_archive_is_rejected_and_nothing_is_installed() {
 }
 
 #[test]
+fn the_animated_path_prints_a_step_summary_when_forced() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("pretty-bin");
+    let tmp = fixture.root.join("pretty-tmp");
+    fs::create_dir_all(&tmp).expect("temp dir");
+
+    let script = repo_root().join("scripts").join("install.sh");
+    let output = Command::new(&sh)
+        .arg(posix(&script))
+        .env("MEMNOTH_INSTALL_BASE", posix(&dist))
+        .env("MEMNOTH_VERSION", "latest")
+        .env("MEMNOTH_TARGET", "x86_64-unknown-linux-gnu")
+        .env("MEMNOTH_INSTALL_DIR", posix(&bin))
+        .env("MEMNOTH_TEMP_DIR", posix(&tmp))
+        // The same branch a terminal takes, without needing a pty. The flat
+        // path is asserted above; this is the one a person actually sees.
+        .env("MEMNOTH_PROGRESS", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("MEMNOTH_NO_PROGRESS")
+        .output()
+        .expect("run install.sh");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "animated install failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("installer"), "{stdout}");
+    // Each row is `✓ <label>` with a colour reset between the mark and the
+    // label, so assert the pieces rather than one contiguous string.
+    assert!(stdout.contains("checksum"), "{stdout}");
+    assert!(stdout.contains("installed"), "{stdout}");
+    assert!(stdout.contains("version"), "{stdout}");
+    assert!(stdout.matches('✓').count() >= 3, "{stdout}");
+    assert!(bin.join("memnoth").is_file());
+    assert!(bin.join("mn").exists());
+}
+
+#[test]
 fn a_bare_semver_finds_the_v_prefixed_release_directory() {
     let Some((_bash, sh)) = find_shells() else {
         eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");

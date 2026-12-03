@@ -134,7 +134,18 @@ Set-StrictMode -Version Latest
 
 $ErrorActionPreference = 'Stop'
 
-# Progress preference for cleaner output
+# Branded output only when a person is watching. A redirected log keeps the
+# flat `[memnoth]` lines the docs and tests describe.
+$script:InteractiveUi = $false
+if (-not $env:MEMNOTH_NO_PROGRESS -and -not $env:NO_COLOR) {
+    if ($env:MEMNOTH_PROGRESS -eq '1') {
+        $script:InteractiveUi = $true
+    } else {
+        try { $script:InteractiveUi = -not [Console]::IsOutputRedirected } catch { $script:InteractiveUi = $false }
+    }
+}
+
+# Invoke-WebRequest's own bar redraws slowly; the animated path draws its own.
 $ProgressPreference = 'SilentlyContinue'
 
 # A trailing slash would otherwise produce `//v0.1.1/…` in every URL.
@@ -179,7 +190,34 @@ function Write-Log {
         'Error' { 'Red' }
         'Debug' { 'Gray' }
     }
+    if ($script:InteractiveUi -and $Level -eq 'Info') {
+        Write-Host "  $Message" -ForegroundColor DarkGray
+        return
+    }
     Write-Host "$prefix $Message" -ForegroundColor $color
+}
+
+# A completed stage, in one line a person can scan. The label is kept as words
+# so a screen reader hears "checksum", not a bare glyph.
+function Write-UiOk {
+    param([string]$Label, [string]$Detail = '')
+    if (-not $script:InteractiveUi) { return }
+    # Code points, not literals: Windows PowerShell 5.1 reads a BOM-less script
+    # as ANSI, and a literal check mark would turn into a parser error.
+    $mark = [char]0x2713
+    $line = ("  $mark {0,-10} {1}" -f $Label, $Detail).TrimEnd()
+    Write-Host $line -ForegroundColor Green
+}
+
+function Write-UiHeader {
+    param([string]$Target, [string]$Version)
+    if (-not $script:InteractiveUi) { return }
+    Write-Host ''
+    Write-Host '  memnoth ' -NoNewline -ForegroundColor DarkGray
+    Write-Host 'installer' -ForegroundColor Cyan
+    $rule = [string][char]0x2500 * 40
+    Write-Host "  $rule" -ForegroundColor DarkGray
+    Write-Host "  $Target · $Version" -ForegroundColor DarkGray
 }
 
 function Fail {
@@ -203,8 +241,12 @@ function Invoke-Download {
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$OutFile,
         [string]$Proxy,
-        [switch]$Quiet
+        [switch]$Quiet,
+        [switch]$ShowProgress
     )
+    if ($ShowProgress -and -not $Quiet -and $script:InteractiveUi) {
+        return Invoke-DownloadProgress -Url $Url -OutFile $OutFile -Proxy $Proxy
+    }
     $params = @{
         Uri         = $Url
         OutFile     = $OutFile
@@ -242,6 +284,61 @@ function Invoke-Download {
     return 0
 }
 
+# Stream the archive so the bar tracks bytes on disk, the same measure install.sh
+# polls. Returns the same codes as Invoke-Download: 0 ok, 2 not found.
+function Invoke-DownloadProgress {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [string]$Proxy
+    )
+    Write-Log "Downloading $Url"
+    try {
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        if ($Proxy) {
+            $handler.Proxy = New-Object System.Net.WebProxy($Proxy)
+            $handler.UseProxy = $true
+        }
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromMinutes(30)
+        $response = $client.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        if (-not $response.IsSuccessStatusCode) {
+            $code = [int]$response.StatusCode
+            $response.Dispose()
+            $client.Dispose()
+            if ($code -eq 404) { return 2 }
+            Fail "Download failed for $Url : HTTP $code"
+        }
+        $total = $response.Content.Headers.ContentLength
+        if ($null -eq $total) { $total = 0 }
+        $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $file = [System.IO.File]::Create($OutFile)
+        try {
+            $buffer = New-Object byte[] 65536
+            $done = 0
+            while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $file.Write($buffer, 0, $read)
+                $done += $read
+                if ($total -gt 0) {
+                    $percent = [Math]::Min(100, [int]($done * 100 / $total))
+                    Write-Progress -Activity 'memnoth installer' -Status ("{0:N1} MB / {1:N1} MB" -f ($done / 1MB), ($total / 1MB)) -PercentComplete $percent
+                } else {
+                    Write-Progress -Activity 'memnoth installer' -Status ("{0:N1} MB" -f ($done / 1MB))
+                }
+            }
+        } finally {
+            $file.Dispose()
+            $stream.Dispose()
+        }
+        Write-Progress -Activity 'memnoth installer' -Completed
+        $response.Dispose()
+        $client.Dispose()
+        return 0
+    } catch {
+        Fail "Download failed for $Url : $_"
+    }
+}
+
 # Try the configured source first; only on failure retry the same release path
 # against the canonical GitHub release base. The switch is never silent, and
 # checksum verification runs over whatever bytes land in OutFile, so the
@@ -251,14 +348,15 @@ function Invoke-DownloadWithFallback {
         [Parameter(Mandatory = $true)][string]$Url,
         [Parameter(Mandatory = $true)][string]$OutFile,
         [string]$Proxy,
-        [string]$FallbackUrl
+        [string]$FallbackUrl,
+        [switch]$ShowProgress
     )
-    $status = Invoke-Download -Url $Url -OutFile $OutFile -Proxy $Proxy -Quiet
+    $status = Invoke-Download -Url $Url -OutFile $OutFile -Proxy $Proxy -Quiet -ShowProgress:$ShowProgress
     if ($status -eq 0 -or [string]::IsNullOrEmpty($FallbackUrl) -or $FallbackUrl -eq $Url) {
         return $status
     }
     Write-Log "Primary source failed; retrying from $FallbackUrl" 'Warn'
-    $fallbackStatus = Invoke-Download -Url $FallbackUrl -OutFile $OutFile -Proxy $Proxy -Quiet
+    $fallbackStatus = Invoke-Download -Url $FallbackUrl -OutFile $OutFile -Proxy $Proxy -Quiet -ShowProgress:$ShowProgress
     if ($fallbackStatus -ne 0) {
         Write-Log "Fallback source also failed for $OutFile (status $fallbackStatus)" 'Error'
     }
@@ -467,6 +565,7 @@ if ($releaseManifest) {
 if ($releaseManifest -and $releaseManifest.signatures -and -not $releaseManifest.signatures.minisign) {
     Write-Log "This release is unsigned; a script install verifies its SHA-256 digest, but 'mn update' will refuse it until a signature is published." 'Warn'
 }
+Write-UiHeader -Target $target -Version $resolvedVersion
 $archiveUrl = "$BaseUrl/$resolvedVersion/$artifact"
 $checksumUrl = "$archiveUrl.sha256"
 $fallbackArchiveUrl = "$CanonicalBase/$resolvedVersion/$artifact"
@@ -486,7 +585,7 @@ try {
 try {
     # -------------------------------------------------------- download archive
     $archivePath = Join-Path $workDir $artifact
-    $status = Invoke-DownloadWithFallback -Url $archiveUrl -OutFile $archivePath -Proxy $Proxy -FallbackUrl $fallbackArchiveUrl
+    $status = Invoke-DownloadWithFallback -Url $archiveUrl -OutFile $archivePath -Proxy $Proxy -FallbackUrl $fallbackArchiveUrl -ShowProgress
     if ($status -eq 2) {
         Fail "Release not found: $archiveUrl`nCheck version/channel: $resolvedVersion / $Channel"
     }
@@ -512,7 +611,11 @@ try {
         if ($expected -ne $actual) {
             Fail "Checksum mismatch!`nExpected: $expected`nActual:   $actual"
         }
-        Write-Log "Checksum verified OK"
+        if ($script:InteractiveUi) {
+            Write-UiOk 'checksum' ("sha256 " + $actual.Substring(0, 12))
+        } else {
+            Write-Log "Checksum verified OK"
+        }
     } else {
         Write-Log "WARNING: Skipping checksum verification (-NoVerify)" 'Warn'
     }
@@ -540,6 +643,7 @@ try {
         }
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         Copy-Item -Path $binary.FullName -Destination (Join-Path $installDir 'memnoth.exe') -Force
+        Write-UiOk 'installed' (Join-Path $installDir 'memnoth.exe')
         Write-Log "Installed memnoth.exe"
 
         # The server travels with the CLI: `memnoth mcp serve` execs
@@ -550,6 +654,7 @@ try {
         $server = Get-ChildItem -Path $extractDir -Filter 'memnoth-mcp.exe' -Recurse | Select-Object -First 1
         if ($server) {
             Copy-Item -Path $server.FullName -Destination (Join-Path $installDir 'memnoth-mcp.exe') -Force
+            Write-UiOk 'mcp server' (Join-Path $installDir 'memnoth-mcp.exe')
             Write-Log "Installed memnoth-mcp.exe"
         }
     } else {
@@ -579,6 +684,7 @@ try {
         $aliasContent = $aliasLines -join [Environment]::NewLine
         if (-not $Preview) {
             Set-Content -Path $aliasPath -Value $aliasContent -Encoding UTF8
+            Write-UiOk 'alias' $aliasPath
             Write-Log "Created mn.ps1 alias"
         } else {
             Write-Log "[Preview] Would create mn.ps1 alias at $aliasPath"
@@ -607,8 +713,13 @@ try {
     if (-not $Preview) {
         $installedBinary = Join-Path $installDir 'memnoth.exe'
         if (Test-Path $installedBinary) {
-            Write-Log "Verifying installation..."
-            & $installedBinary --version
+            if ($script:InteractiveUi) {
+                $versionLine = (& $installedBinary --version 2>$null | Select-Object -First 1)
+                Write-UiOk 'version' ([string]$versionLine).Trim()
+            } else {
+                Write-Log "Verifying installation..."
+                & $installedBinary --version
+            }
             if (-not $NoAlias) {
                 $aliasPath = Join-Path $installDir 'mn.ps1'
                 if (Test-Path $aliasPath) {

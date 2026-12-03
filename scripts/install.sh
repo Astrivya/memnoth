@@ -101,9 +101,15 @@ fail() {
 # `NO_COLOR` gets the same flat lines the tests assert on, because a progress
 # bar written into a file is noise and an escape code in a log is a defect.
 INTERACTIVE=0
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != "dumb" ] \
-    && [ -z "${MEMNOTH_NO_PROGRESS:-}" ]; then
-    INTERACTIVE=1
+# `MEMNOTH_PROGRESS=1` is the test and screenshot hook: it selects the same
+# animated path a terminal gets, without inventing a second renderer to keep in
+# sync. Explicit opt-outs still win over it.
+if [ -z "${NO_COLOR:-}" ] && [ -z "${MEMNOTH_NO_PROGRESS:-}" ]; then
+    if [ "${MEMNOTH_PROGRESS:-}" = "1" ]; then
+        INTERACTIVE=1
+    elif [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        INTERACTIVE=1
+    fi
 fi
 if [ "$INTERACTIVE" -eq 1 ]; then
     C_RESET=$(printf '\033[0m')
@@ -200,6 +206,16 @@ fetch_with_fallback_progress() {
     fh_url=$1
     fh_dest=$2
     fh_fallback=$3
+    # A directory is not a URL: curl would read it as a bad scheme and the
+    # fallback would point at the same path. Staged local releases still get the
+    # header and the summary, just no byte bar.
+    case "$fh_url" in
+        *://*) ;;
+        *)
+            fetch_with_fallback "$fh_url" "$fh_dest" "$fh_fallback"
+            return $?
+            ;;
+    esac
     if ! command -v curl >/dev/null 2>&1; then
         fetch_with_fallback "$fh_url" "$fh_dest" "$fh_fallback"
         return $?

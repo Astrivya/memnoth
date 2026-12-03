@@ -48,10 +48,51 @@ fn config_for(channel: Channel) -> UpdateConfig {
 }
 
 /// Execute update verb.
+///
+/// The download engine has no screen of its own. In the TUI the bytes are
+/// handed to the session's progress rail; a plain shell keeps the stderr bar
+/// that `lib.rs` switches on. Either way the sink is removed before returning,
+/// so a later download cannot inherit this verb's channel.
 pub fn execute_update(
-    _ctx: &crate::context::AppContext,
+    ctx: &crate::context::AppContext,
     args: &UpdateArgs,
 ) -> Result<Outcome, ErrorOutcome> {
+    if ctx.progress_tx.is_some() {
+        let ctx = ctx.clone();
+        let last = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        memnoth_update::set_progress_handler(Some(std::sync::Arc::new(
+            move |done: u64, total: u64| {
+                // One line per ~100 ms: the rail repaints every frame, and a
+                // message per 64 KiB would drown it.
+                let due = last
+                    .lock()
+                    .map(|mut at| {
+                        let now = std::time::Instant::now();
+                        let due = at.is_none_or(|previous| {
+                            now.duration_since(previous) >= std::time::Duration::from_millis(100)
+                        });
+                        if due {
+                            *at = Some(now);
+                        }
+                        due
+                    })
+                    .unwrap_or(true);
+                if due {
+                    ctx.progress(format!(
+                        "download · {} of {}",
+                        memnoth_update::human_size(done),
+                        memnoth_update::human_size(total)
+                    ));
+                }
+            },
+        )));
+    }
+    let result = run_update(args);
+    memnoth_update::set_progress_handler(None);
+    result
+}
+
+fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
     let channel = match args.channel.as_deref() {
         Some(name) => Channel::parse(name).map_err(|e| ErrorOutcome::usage(e.to_string()))?,
         None => Channel::Stable,

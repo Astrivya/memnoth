@@ -567,7 +567,21 @@ pub fn set_progress(enabled: bool) {
     PROGRESS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn human_size(bytes: u64) -> String {
+/// A host that draws its own screen cannot take a bar on stderr; it takes the
+/// byte counts instead and paints them where it likes.
+pub type ProgressHandler = std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+static HANDLER: std::sync::Mutex<Option<ProgressHandler>> = std::sync::Mutex::new(None);
+
+/// Install (or remove) the byte-count sink for downloads. Last writer wins, as
+/// with [`set_progress`].
+pub fn set_progress_handler(handler: Option<ProgressHandler>) {
+    if let Ok(mut slot) = HANDLER.lock() {
+        *slot = handler;
+    }
+}
+
+pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -607,10 +621,12 @@ pub fn download_file(url: &str, dest: &Path) -> Result<()> {
     let total = response.content_length().unwrap_or(0);
 
     let mut file = fs::File::create(dest)?;
-    let animate = total > 0
+    let handler = HANDLER.lock().ok().and_then(|slot| slot.clone());
+    let animate = handler.is_none()
+        && total > 0
         && PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
-    if !animate {
+    if !animate && handler.is_none() {
         std::io::copy(&mut response, &mut file)?;
         return Ok(());
     }
@@ -626,7 +642,11 @@ pub fn download_file(url: &str, dest: &Path) -> Result<()> {
         }
         file.write_all(&buffer[..read])?;
         done += read as u64;
-        draw_download(done, total, &mut stderr);
+        if let Some(handler) = &handler {
+            handler(done, total);
+        } else {
+            draw_download(done, total, &mut stderr);
+        }
     }
     let _ = writeln!(stderr);
     Ok(())
@@ -725,9 +745,10 @@ pub fn atomic_swap(current_exe: &Path, new_exe: &Path) -> Result<()> {
 ///
 /// Unix renames the backup over the running executable, which the kernel
 /// allows. Windows cannot replace a running image, so the move is handed to a
-/// short-lived shell that waits for this process to exit. The returned path is
-/// the backup either way; the caller prints what it is about to do so nobody
-/// has to guess when the swap lands.
+/// short-lived shell that waits for this process to exit. The running image is
+/// renamed aside first: NTFS permits that, and without it `move` cannot write
+/// over the live file. The returned path is the backup either way; the caller
+/// prints what it is about to do so nobody has to guess when the swap lands.
 pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
     let backup = backup_path(current_exe);
     if !backup.exists() {
@@ -750,7 +771,9 @@ pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
         std::process::Command::new("cmd")
             .arg("/C")
             .raw_arg(format!(
-                "ping -n 3 127.0.0.1 >NUL & move /Y \"{}\" \"{}\"",
+                "ping -n 3 127.0.0.1 >NUL & move /Y \"{}\" \"{}.pre-rollback\" & move /Y \"{}\" \"{}\"",
+                current_exe.display(),
+                current_exe.display(),
                 backup.display(),
                 current_exe.display()
             ))

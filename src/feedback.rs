@@ -1,4 +1,8 @@
 //! Feedback command: send feedback to memnoth cloud.
+//!
+//! Two front ends, one POST: `mn feedback send` for a script, and `/feedback`
+//! for a person. The overlay is the reason this file has a renderer at all;
+//! the CLI path is the reference for what a valid submission is.
 
 use anyhow::{Context, Result};
 use memnoth_cloud_client::CloudClient;
@@ -7,6 +11,10 @@ use serde_json::Value;
 use crate::cli::{FeedbackArgs, FeedbackCommand, FeedbackSendArgs};
 use crate::context::AppContext;
 use crate::output::Outcome;
+
+/// Longest message the form accepts. The server also validates; this is the
+/// bound the editor can explain while a person is typing.
+const MESSAGE_LIMIT: usize = 4000;
 
 /// Run the feedback command.
 pub fn run(ctx: &AppContext, args: &FeedbackArgs) -> Result<Outcome> {
@@ -52,7 +60,28 @@ fn post_feedback(message: &str, category: &str, include_context: bool) -> Result
         .context("the control plane refused the feedback")
 }
 
-/// Feedback overlay state for TUI
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+
+use crate::tui::app::App;
+use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
+use crate::tui::theme::tokens;
+
+/// Which part of the form is taking input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Focus {
+    Category,
+    #[default]
+    Message,
+    Context,
+    Send,
+}
+
+/// Feedback overlay state for TUI.
 #[derive(Debug, Default)]
 pub struct FeedbackOverlay {
     visible: bool,
@@ -61,11 +90,19 @@ pub struct FeedbackOverlay {
     category: FeedbackCategory,
     include_context: bool,
     status: FeedbackStatus,
+    focus: Focus,
+    /// The reply channel of an in-flight POST, drained in [`Overlay::on_tick`]
+    /// so the frame never blocks on the network.
+    reply: Option<std::sync::mpsc::Receiver<std::result::Result<Value, String>>>,
+    /// Frames spent submitting, for the one animation this screen owns.
+    ticks: usize,
     /// Whether one `Esc` has already asked to throw the draft away.
     ///
     /// A draft is the only thing this screen holds, so the key that leaves it
     /// is the one key that has to ask twice.
     discard_armed: bool,
+    /// Set after a successful send: `c` copies the ticket id.
+    copied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +126,18 @@ impl FeedbackCategory {
         }
     }
 
+    /// The one-line hint that tells a person which bucket to choose. A bare
+    /// word like "ui" is a guess; the hint is the answer.
+    fn hint(&self) -> &'static str {
+        match self {
+            FeedbackCategory::General => "anything that does not fit below",
+            FeedbackCategory::Bug => "something broke or answered wrongly",
+            FeedbackCategory::Feature => "something you want next",
+            FeedbackCategory::Performance => "slow, heavy, or hot",
+            FeedbackCategory::UI => "layout, keys, readability",
+        }
+    }
+
     pub fn all() -> [FeedbackCategory; 5] {
         [
             FeedbackCategory::General,
@@ -109,55 +158,122 @@ enum FeedbackStatus {
     Error(String),
 }
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-
-use crate::tui::app::App;
-use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
-
 impl FeedbackOverlay {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            // Context is on by default and named in the form; a person can
+            // turn it off, but the default must not be a silent omission.
+            include_context: true,
+            ..Self::default()
+        }
     }
 
-    fn submit_feedback(&mut self, _app: &mut App) {
-        if self.message.trim().is_empty() {
-            self.status = FeedbackStatus::Error("Message cannot be empty".to_string());
+    /// Start a POST on its own thread. The overlay keeps drawing; `on_tick`
+    /// takes the answer. `post_feedback` is blocking, which is exactly why it
+    /// must not run on the frame.
+    fn submit_feedback(&mut self) {
+        let message = self.message.trim().to_string();
+        if message.is_empty() {
+            self.status = FeedbackStatus::Error("Write a sentence first.".to_string());
+            self.focus = Focus::Message;
+            return;
+        }
+        if message.chars().count() > MESSAGE_LIMIT {
+            self.status = FeedbackStatus::Error(format!(
+                "Keep it under {MESSAGE_LIMIT} characters ({} now).",
+                message.chars().count()
+            ));
             return;
         }
 
         self.status = FeedbackStatus::Submitting;
+        self.ticks = 0;
+        self.copied = false;
+        let category = self.category.as_str().to_string();
+        let include_context = self.include_context;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = post_feedback(&message, &category, include_context)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
+        self.reply = Some(rx);
+    }
 
-        let message = self.message.clone();
-        let category = self.category;
+    /// Characters, not bytes: the limit is a promise to the person typing.
+    fn char_count(&self) -> usize {
+        self.message.chars().count()
+    }
 
-        // One small blocking POST. The overlay is modal, so nothing else is
-        // waiting on the runtime while it runs.
-        match post_feedback(&message, category.as_str(), self.include_context) {
-            Ok(data) => {
-                let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-                self.status = FeedbackStatus::Success(format!("Feedback sent (ID: {id})"));
-                self.message.clear();
-                self.cursor = 0;
-            }
-            Err(error) => {
-                self.status = FeedbackStatus::Error(format!("Failed to send: {error}"));
+    fn insert_text(&mut self, text: &str) {
+        let room = MESSAGE_LIMIT.saturating_sub(self.char_count());
+        if room == 0 {
+            return;
+        }
+        let accepted: String = text.chars().take(room).collect();
+        let at = self.cursor.min(self.message.len());
+        self.message.insert_str(at, &accepted);
+        self.cursor = at + accepted.len();
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            while !self.message.is_char_boundary(self.cursor) {
+                self.cursor -= 1;
             }
         }
     }
-}
 
-impl FeedbackOverlay {
+    fn move_right(&mut self) {
+        if self.cursor < self.message.len() {
+            self.cursor += 1;
+            while !self.message.is_char_boundary(self.cursor) {
+                self.cursor += 1;
+            }
+        }
+    }
+
+    /// The context sentence the toggle promises. It names the facts, not just
+    /// a boolean, so "include context" is a decision and not a mystery.
+    fn context_line() -> String {
+        format!(
+            "memnoth {} · {} {} · model and session shape — never your messages",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+
     /// Nothing has been written yet, so there is nothing to lose: `Esc` may close
     /// without asking.
     fn draft_is_untouched(&self) -> bool {
         self.message.is_empty()
             && self.category == FeedbackCategory::default()
             && self.include_context
+    }
+
+    fn cycle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Message => Focus::Category,
+            Focus::Category => Focus::Context,
+            Focus::Context => Focus::Send,
+            Focus::Send => Focus::Message,
+        };
+    }
+
+    fn cycle_category(&mut self, forward: bool) {
+        let categories = FeedbackCategory::all();
+        let current = categories
+            .iter()
+            .position(|category| *category == self.category)
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % categories.len()
+        } else {
+            (current + categories.len() - 1) % categories.len()
+        };
+        self.category = categories[next];
     }
 }
 
@@ -172,24 +288,65 @@ impl Overlay for FeedbackOverlay {
 
     fn show(&mut self) {
         self.visible = true;
-        self.message.clear();
-        self.cursor = 0;
-        self.category = FeedbackCategory::default();
-        self.include_context = true;
         self.status = FeedbackStatus::Editing;
+        self.focus = Focus::Message;
         self.discard_armed = false;
+        self.reply = None;
+        self.ticks = 0;
+        self.copied = false;
+        // A draft survives closing and reopening: `Esc` twice is deliberate,
+        // and losing the text to an accidental reopen is not.
     }
 
     fn hide(&mut self) {
         self.visible = false;
     }
 
-    fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
+    fn on_tick(&mut self, app: &mut App) {
+        if !self.visible {
+            return;
+        }
+        if self.status == FeedbackStatus::Submitting {
+            self.ticks = self.ticks.wrapping_add(1);
+        }
+        let Some(rx) = &self.reply else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(data)) => {
+                let id = data
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                self.status = FeedbackStatus::Success(id);
+                self.message.clear();
+                self.cursor = 0;
+                self.reply = None;
+                app.notify(
+                    "Feedback sent — thank you",
+                    std::time::Duration::from_secs(4),
+                );
+            }
+            Ok(Err(error)) => {
+                self.status = FeedbackStatus::Error(error);
+                self.reply = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = FeedbackStatus::Error("the send thread stopped".to_string());
+                self.reply = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, _app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         // Arming a discard survives exactly one keypress: the second `Esc` is the
         // confirmation, anything else withdraws the question.
@@ -197,183 +354,317 @@ impl Overlay for FeedbackOverlay {
             self.discard_armed = false;
         }
 
-        match (&self.status, key.code) {
-            (FeedbackStatus::Editing, KeyCode::Esc) => {
-                if self.draft_is_untouched() {
-                    return OverlayAction::Close;
-                }
-                if self.discard_armed {
+        match &self.status {
+            FeedbackStatus::Submitting => return OverlayAction::None,
+            FeedbackStatus::Success(id) => {
+                return match key.code {
+                    KeyCode::Esc | KeyCode::Enter => OverlayAction::Close,
+                    KeyCode::Char('c' | 'C') => {
+                        if crate::auth::copy_to_clipboard(id).is_ok() {
+                            self.copied = true;
+                        }
+                        OverlayAction::None
+                    }
+                    _ => OverlayAction::None,
+                };
+            }
+            FeedbackStatus::Error(_) => {
+                return match key.code {
+                    KeyCode::Esc => {
+                        self.status = FeedbackStatus::Editing;
+                        OverlayAction::None
+                    }
+                    KeyCode::Enter => {
+                        self.status = FeedbackStatus::Editing;
+                        self.submit_feedback();
+                        OverlayAction::None
+                    }
+                    _ => OverlayAction::None,
+                };
+            }
+            FeedbackStatus::Editing => {}
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                if self.draft_is_untouched() || self.discard_armed {
                     return OverlayAction::Close;
                 }
                 self.discard_armed = true;
-                return OverlayAction::None;
             }
-            (FeedbackStatus::Editing, KeyCode::Enter) if ctrl => {
-                // Ctrl+Enter submits
-                self.submit_feedback(app);
-                return OverlayAction::None;
+            KeyCode::Tab => self.cycle_focus(),
+            KeyCode::BackTab => {
+                self.cycle_focus();
+                self.cycle_focus();
+                self.cycle_focus();
             }
-            (FeedbackStatus::Editing, KeyCode::Char(ch))
-                if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.message.insert(self.cursor, ch);
-                self.cursor += 1;
-                return OverlayAction::None;
+            KeyCode::Enter if alt => self.insert_text("\n"),
+            KeyCode::Enter => {
+                // Enter is the send key everywhere: Ctrl+Enter is not
+                // distinguishable on several terminals, and a form whose only
+                // send key silently does nothing is worse than a plain one.
+                if self.focus == Focus::Context {
+                    self.include_context = !self.include_context;
+                } else if self.focus == Focus::Category {
+                    self.focus = Focus::Message;
+                } else {
+                    self.submit_feedback();
+                }
             }
-            (FeedbackStatus::Editing, KeyCode::Backspace) => {
+            KeyCode::Char('c' | 'C') if ctrl => {}
+            KeyCode::Char(ch) if !ctrl => {
+                if self.focus == Focus::Category && ch.is_ascii_digit() {
+                    let index = ch as usize - '1' as usize;
+                    if let Some(category) = FeedbackCategory::all().get(index) {
+                        self.category = *category;
+                    }
+                } else if self.focus == Focus::Context && ch == ' ' {
+                    self.include_context = !self.include_context;
+                } else if self.focus == Focus::Send && (ch == ' ' || ch == '\n') {
+                    self.submit_feedback();
+                } else if self.focus != Focus::Category && self.focus != Focus::Context {
+                    self.insert_text(&ch.to_string());
+                }
+            }
+            KeyCode::Backspace => {
                 if self.cursor > 0 {
-                    self.cursor -= 1;
+                    self.move_left();
                     self.message.remove(self.cursor);
                 }
-                return OverlayAction::None;
             }
-            (FeedbackStatus::Editing, KeyCode::Delete) => {
+            KeyCode::Delete => {
                 if self.cursor < self.message.len() {
                     self.message.remove(self.cursor);
                 }
-                return OverlayAction::None;
             }
-            (FeedbackStatus::Editing, KeyCode::Left) => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                }
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Editing, KeyCode::Right) => {
-                if self.cursor < self.message.len() {
-                    self.cursor += 1;
-                }
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Editing, KeyCode::Home) => {
-                self.cursor = 0;
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Editing, KeyCode::End) => {
-                self.cursor = self.message.len();
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Editing, KeyCode::Tab) => {
-                // Cycle category
-                let categories = FeedbackCategory::all();
-                let current_idx = categories
-                    .iter()
-                    .position(|&c| c == self.category)
-                    .unwrap_or(0);
-                self.category = categories[(current_idx + 1) % categories.len()];
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Editing, KeyCode::Char('c')) if ctrl => {
-                // Ctrl+C toggles include_context
-                self.include_context = !self.include_context;
-                return OverlayAction::None;
-            }
-            (FeedbackStatus::Success(_), KeyCode::Esc) => {
-                return OverlayAction::Close;
-            }
-            (FeedbackStatus::Error(_), KeyCode::Esc) => {
-                self.status = FeedbackStatus::Editing;
-                return OverlayAction::None;
-            }
+            KeyCode::Left if self.focus == Focus::Category => self.cycle_category(false),
+            KeyCode::Right if self.focus == Focus::Category => self.cycle_category(true),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Up if self.focus == Focus::Category => self.cycle_category(false),
+            KeyCode::Down if self.focus == Focus::Category => self.cycle_category(true),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.message.len(),
             _ => {}
         }
 
         OverlayAction::None
     }
 
+    fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.visible || self.status != FeedbackStatus::Editing {
+            return false;
+        }
+        self.insert_text(text);
+        true
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
+        if area.width < 30 || area.height < 8 {
+            return;
+        }
+        // The frame underneath is the chat. Without this clear every empty
+        // cell in this card is whatever was already there — that is how the
+        // composer and the Status rail used to show through the form.
+        frame.render_widget(Clear, area);
+
+        let t = tokens();
+        let card_width = area.width.saturating_sub(4).min(84);
+        let card_height = area.height.saturating_sub(2).min(22);
+        let card = Rect::new(
+            area.x + (area.width - card_width) / 2,
+            area.y + (area.height - card_height) / 2,
+            card_width,
+            card_height,
+        );
+
         let block = Block::default()
-            .title(" Feedback ")
             .borders(Borders::ALL)
-            .style(Style::default().fg(Color::Cyan));
+            .border_style(Style::default().fg(t.accent))
+            .title(Line::from(vec![
+                Span::styled(
+                    " feedback ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("· sent to the memnoth team", Style::default().fg(t.muted)),
+            ]));
+        let inner = block.inner(card);
+        frame.render_widget(block, card);
+        if inner.height < 4 {
+            return;
+        }
 
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let [
+            hint_area,
+            category_area,
+            message_area,
+            context_area,
+            status_area,
+        ] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3), // Message input
-                Constraint::Length(1), // Category
-                Constraint::Length(1), // Include context toggle
-                Constraint::Min(0),    // Status
+        frame.render_widget(
+            Paragraph::new("What worked, what broke, or what you want next.")
+                .style(Style::default().fg(t.muted)),
+            hint_area,
+        );
+
+        // Category chips. The selected one is marked and reversed; the hint
+        // below the row explains it in words, so colour is not the only signal.
+        let mut chips = vec![Span::raw(" ")];
+        for (index, category) in FeedbackCategory::all().iter().enumerate() {
+            let selected = *category == self.category;
+            let label = format!(" {} {} ", index + 1, category.as_str());
+            chips.push(Span::styled(
+                label,
+                if selected {
+                    Style::default()
+                        .fg(t.selected_fg)
+                        .bg(t.selected_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.muted)
+                },
+            ));
+            chips.push(Span::raw(" "));
+        }
+        chips.push(Span::styled(
+            format!("· {}", self.category.hint()),
+            Style::default().fg(t.muted),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(chips)), category_area);
+
+        // The editor. The border brightens with focus; the counter and the
+        // limit are always visible, not a surprise on submit.
+        let message_border = Style::default().fg(if self.focus == Focus::Message {
+            t.accent
+        } else {
+            t.muted
+        });
+        let (before, after) = self
+            .message
+            .split_at(self.cursor.min(self.message.len()).min(self.message.len()));
+        let shown: Line = if self.message.is_empty() {
+            Line::from(vec![
+                Span::styled("│", Style::default().fg(t.accent)),
+                Span::styled(
+                    " start with what you did, then what happened",
+                    Style::default().fg(t.muted),
+                ),
             ])
-            .split(inner);
-
-        // Message input
-        let input_style = Style::default().fg(Color::White);
-        let cursor_pos = self.cursor.min(self.message.len());
-        let (before_cursor, after_cursor) = self.message.split_at(cursor_pos);
-        let input_text = vec![Line::from(vec![
-            Span::styled(before_cursor, input_style),
-            Span::styled(
-                "█",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::SLOW_BLINK),
-            ),
-            Span::styled(after_cursor, input_style),
-        ])];
-        let input = Paragraph::new(input_text)
+        } else {
+            Line::from(vec![
+                Span::raw(before),
+                Span::styled(
+                    "▏",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(after),
+            ])
+        };
+        let counter = format!("{}/{}", self.char_count(), MESSAGE_LIMIT);
+        let message = Paragraph::new(shown)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Message (Ctrl+Enter to send) "),
+                    .border_style(message_border)
+                    .title(Line::from(vec![
+                        Span::styled(" message ", Style::default().fg(t.muted)),
+                        Span::styled(counter, Style::default().fg(t.muted)),
+                    ])),
             )
             .wrap(Wrap { trim: false });
-        frame.render_widget(input, chunks[0]);
+        // Keep the caret's row visible: count the newlines before it, which is
+        // exact for the one-line-per-paragraph shape this editor produces.
+        let cursor_row = self.message[..self.cursor.min(self.message.len())]
+            .matches('\n')
+            .count() as u16;
+        let visible = message_area.height.saturating_sub(2).max(1);
+        let scroll = cursor_row.saturating_sub(visible.saturating_sub(1));
+        frame.render_widget(message.scroll((scroll, 0)), message_area);
 
-        // Category
-        let category_text = format!(" Category: {} (Tab to cycle) ", self.category.as_str());
-        let category_widget = Paragraph::new(category_text)
-            .block(Block::default().borders(Borders::ALL))
-            .style(Style::default().fg(Color::Gray));
-        frame.render_widget(category_widget, chunks[1]);
+        let mark = if self.include_context { "x" } else { " " };
+        let context = Line::from(vec![
+            Span::styled(
+                format!(" [{mark}] include environment "),
+                if self.focus == Focus::Context {
+                    Style::default().fg(t.accent)
+                } else {
+                    Style::default().fg(t.text)
+                },
+            ),
+            Span::styled(Self::context_line(), Style::default().fg(t.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(context), context_area);
 
-        // Include context toggle
-        let context_text = format!(
-            " Include context: {} (Ctrl+C to toggle) ",
-            if self.include_context { "ON" } else { "OFF" }
+        let (status, style) = match &self.status {
+            FeedbackStatus::Editing if self.discard_armed => (
+                " esc again discards this draft".to_string(),
+                Style::default().fg(t.warning),
+            ),
+            FeedbackStatus::Editing => (
+                format!(
+                    " {} / {}   ·   enter send   ·   alt+enter new line   ·   tab moves",
+                    self.focus_label(),
+                    if self.char_count() > MESSAGE_LIMIT {
+                        "over the limit"
+                    } else {
+                        "ready"
+                    }
+                ),
+                Style::default().fg(t.muted),
+            ),
+            FeedbackStatus::Submitting => (
+                format!(" sending{}", ".".repeat((self.ticks / 4) % 4 + 1)),
+                Style::default().fg(t.accent),
+            ),
+            FeedbackStatus::Success(id) => (
+                if self.copied {
+                    format!(" sent · id {id} · copied")
+                } else {
+                    format!(" sent · id {id} · c copies it · esc closes")
+                },
+                Style::default().fg(t.success),
+            ),
+            FeedbackStatus::Error(error) => (
+                format!(" not sent · {error}   ·   enter retry   ·   esc edit"),
+                Style::default().fg(t.warning),
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(status, style))),
+            status_area,
         );
-        let context_widget = Paragraph::new(context_text)
-            .block(Block::default().borders(Borders::ALL))
-            .style(Style::default().fg(Color::Gray));
-        frame.render_widget(context_widget, chunks[2]);
-
-        // Status
-        let status_text = match &self.status {
-            FeedbackStatus::Editing if self.discard_armed => {
-                " Esc again discards this draft ".to_string()
-            }
-            FeedbackStatus::Editing => " Editing... ".to_string(),
-            FeedbackStatus::Submitting => " Submitting... ".to_string(),
-            FeedbackStatus::Success(msg) => format!(" ✓ {msg} (Esc to close) "),
-            FeedbackStatus::Error(msg) => format!(" ✗ {msg} (Esc to retry) "),
-        };
-        let status_style = match &self.status {
-            FeedbackStatus::Editing if self.discard_armed => Style::default().fg(Color::Yellow),
-            FeedbackStatus::Error(_) => Style::default().fg(Color::Red),
-            FeedbackStatus::Success(_) => Style::default().fg(Color::Green),
-            FeedbackStatus::Submitting => Style::default().fg(Color::Yellow),
-            _ => Style::default().fg(Color::Gray),
-        };
-        let status_widget = Paragraph::new(status_text)
-            .block(Block::default().borders(Borders::ALL).title(" Status "))
-            .style(status_style);
-        frame.render_widget(status_widget, chunks[3]);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
-        match self.status {
+        match &self.status {
             FeedbackStatus::Editing => vec![
-                ("Ctrl+Enter", "Send feedback"),
-                ("Tab", "Cycle category"),
-                ("Ctrl+C", "Toggle context"),
-                ("Esc", "Close"),
+                ("enter", "send"),
+                ("tab", "next field"),
+                ("alt+enter", "new line"),
+                ("esc", "close (twice if a draft)"),
             ],
-            FeedbackStatus::Success(_) => vec![("Esc", "Close")],
-            FeedbackStatus::Error(_) => vec![("Esc", "Retry")],
-            FeedbackStatus::Submitting => vec![],
+            FeedbackStatus::Submitting => vec![("…", "sending")],
+            FeedbackStatus::Success(_) => vec![("c", "copy id"), ("esc", "close")],
+            FeedbackStatus::Error(_) => vec![("enter", "retry"), ("esc", "edit")],
+        }
+    }
+}
+
+impl FeedbackOverlay {
+    fn focus_label(&self) -> &'static str {
+        match self.focus {
+            Focus::Category => "category",
+            Focus::Message => "message",
+            Focus::Context => "context",
+            Focus::Send => "send",
         }
     }
 }
@@ -381,6 +672,8 @@ impl Overlay for FeedbackOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     fn app() -> App {
         App::new("s", false)
@@ -444,5 +737,78 @@ mod tests {
             OverlayAction::None,
             "the arming starts over instead of firing on the next esc"
         );
+    }
+
+    #[test]
+    fn reopening_keeps_the_draft_instead_of_wiping_it() {
+        let mut overlay = opened();
+        overlay.message = "half a thought".to_string();
+        overlay.hide();
+        overlay.show();
+        assert_eq!(overlay.message, "half a thought");
+    }
+
+    #[test]
+    fn empty_submit_explains_itself_and_sends_nothing() {
+        let mut app = app();
+        let mut overlay = opened();
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        assert!(matches!(overlay.status, FeedbackStatus::Error(ref e) if e.contains("Write")));
+        assert!(overlay.reply.is_none());
+    }
+
+    #[test]
+    fn the_counter_refuses_rather_than_truncating_silently() {
+        let mut overlay = opened();
+        overlay.message = "x".repeat(MESSAGE_LIMIT);
+        overlay.cursor = overlay.message.len();
+        overlay.insert_text("more");
+        assert_eq!(overlay.char_count(), MESSAGE_LIMIT);
+        assert_eq!(overlay.message.chars().last(), Some('x'));
+    }
+
+    #[test]
+    fn the_card_clears_the_screen_instead_of_letting_the_chat_show_through() {
+        let backend = TestBackend::new(60, 18);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut app = app();
+        let mut overlay = opened();
+        overlay.message = "the form is readable".to_string();
+
+        terminal
+            .draw(|frame| {
+                // Paint the frame's own content first, the way the chat does.
+                frame.render_widget(Paragraph::new("CHAT SHOULD NOT LEAK"), frame.area());
+                overlay.render(frame, frame.area(), &app);
+            })
+            .expect("draw");
+
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            !text.contains("CHAT SHOULD NOT LEAK"),
+            "the modal must own every cell it covers: {text}"
+        );
+        assert!(text.contains("feedback"), "{text}");
+        assert!(text.contains("the form is readable"), "{text}");
+        let _ = &mut app;
+    }
+
+    #[test]
+    fn a_category_can_be_picked_with_its_number_and_tab_reaches_the_toggle() {
+        let mut app = app();
+        let mut overlay = opened();
+        // Tab moves to category without stealing typing from the message.
+        overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        assert_eq!(overlay.focus, Focus::Category);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut app);
+        assert_eq!(overlay.category, FeedbackCategory::Bug);
+        // Typing in category focus must not append digits to the message.
+        assert!(overlay.message.is_empty());
+
+        overlay.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
+        assert_eq!(overlay.focus, Focus::Context);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char(' ')), &mut app);
+        assert!(!overlay.include_context);
     }
 }

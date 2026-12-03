@@ -94,6 +94,7 @@ struct CatalogEntry {
 // Metadata verified 2026-11-26 against the vendor documentation named in each
 // entry. Endpoints and installer names change; re-check the source before
 // editing a row, and do not add a setup command without one.
+const CATALOG_VERIFIED: &str = "2026-11-26";
 const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
         name: "Context7",
@@ -743,7 +744,11 @@ impl McpsOverlay {
                     .find(|entry| entry.name == name)
                     .map(|entry| DetailView {
                         title: entry.name.to_string(),
-                        subtitle: format!("{} · {}", entry.category, entry.transport.label()),
+                        subtitle: format!(
+                            "{} · {} · checked {CATALOG_VERIFIED}",
+                            entry.category,
+                            entry.transport.label()
+                        ),
                         summary: entry.summary.to_string(),
                         fields: vec![
                             ("Transport", entry.transport.label().to_string()),
