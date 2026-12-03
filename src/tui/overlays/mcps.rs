@@ -23,7 +23,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
 use crate::context::AppContext;
-use crate::mcp::clients::{ClientKind, Registration, Transport as ClientTransport};
+use crate::mcp::clients::{
+    ClientKind, DiscoveredServer, Registration, Transport as ClientTransport,
+};
 use crate::tui::app::{App, ScreenReaderMode};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
@@ -350,6 +352,9 @@ pub struct McpsOverlay {
     ctx: Option<AppContext>,
     /// One row per supported host, read from `mcp::list`.
     hosts: Vec<HostRow>,
+    /// Every server each host config names, Memnoth's included. The Catalog
+    /// lists these before it suggests anything new.
+    servers: Vec<DiscoveredServer>,
     /// Hosts detected on this machine. `None` means detection was unavailable
     /// (no home directory), not "none installed".
     detected: Option<Vec<String>>,
@@ -383,16 +388,38 @@ impl McpsOverlay {
             q.is_empty() || fields.iter().any(|f| f.to_ascii_lowercase().contains(&q))
         };
         match tab {
-            Tab::Catalog => CATALOG
-                .iter()
-                .filter(|e| {
-                    hit(&[e.name, e.category, e.summary])
-                        || catalog_keywords(e.name)
+            Tab::Catalog => {
+                // What is already on the machine comes first, in name order,
+                // then the suggestions. A local name is not repeated in the
+                // suggested group: one row per server, never two.
+                let locals: Vec<String> = self
+                    .locals()
+                    .iter()
+                    .filter(|(name, rows)| {
+                        hit(&[name])
+                            || rows.iter().any(|row| {
+                                row.host.to_ascii_lowercase().contains(&q)
+                                    || (row.enabled == Some(false) && "off disabled".contains(&q))
+                            })
+                    })
+                    .map(|(name, _)| (*name).to_string())
+                    .collect();
+                let local_names: Vec<String> =
+                    self.locals().keys().map(|s| s.to_string()).collect();
+                let suggested = CATALOG
+                    .iter()
+                    .filter(|e| {
+                        !local_names
                             .iter()
-                            .any(|keyword| keyword.contains(&q))
-                })
-                .map(|e| e.name.to_string())
-                .collect(),
+                            .any(|name| name.eq_ignore_ascii_case(e.name))
+                            && (hit(&[e.name, e.category, e.summary])
+                                || catalog_keywords(e.name)
+                                    .iter()
+                                    .any(|keyword| keyword.contains(&q)))
+                    })
+                    .map(|e| e.name.to_string());
+                locals.into_iter().chain(suggested).collect()
+            }
             Tab::Wired => {
                 let mut rows: Vec<String> = self
                     .hosts
@@ -516,6 +543,12 @@ impl McpsOverlay {
                 .map(|kind| kind.name().to_string())
                 .collect()
         });
+        self.servers = match (&self.ctx, crate::mcp::clients::home_dir()) {
+            (Some(ctx), Some(home)) => {
+                crate::mcp::clients::discover_servers(&home, Some(&ctx.root))
+            }
+            _ => Vec::new(),
+        };
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
         self.note.is_none()
     }
@@ -533,6 +566,101 @@ impl McpsOverlay {
 
     /// The state as a word, so a screen reader and a test can assert it
     /// without relying on a glyph.
+    /// Local servers grouped by name, in name order. One entry per host the
+    /// server appears in, so a name wired in two hosts is one catalog row with
+    /// two switches, not two rows.
+    fn locals(&self) -> BTreeMap<&str, Vec<&DiscoveredServer>> {
+        let mut map: BTreeMap<&str, Vec<&DiscoveredServer>> = BTreeMap::new();
+        for server in &self.servers {
+            map.entry(server.name.as_str()).or_default().push(server);
+        }
+        map
+    }
+
+    fn local_hosts(&self, name: &str) -> Option<Vec<&DiscoveredServer>> {
+        self.locals().get(name).cloned()
+    }
+
+    /// The state word for a locally discovered row: `on`, `off`, `mixed` when
+    /// its hosts disagree, or `—` when every host keeps it host-side.
+    fn local_state(&self, name: &str, plain: bool) -> String {
+        let Some(rows) = self.local_hosts(name) else {
+            return "—".to_string();
+        };
+        let on = rows.iter().any(|row| row.enabled == Some(true));
+        let off = rows.iter().any(|row| row.enabled == Some(false));
+        let unknown = rows.iter().any(|row| row.enabled.is_none());
+        let text = match (on, off, unknown) {
+            (true, false, false) => "on",
+            (false, true, false) => "off",
+            (false, false, true) => "—",
+            _ => "mixed",
+        };
+        match (text, plain) {
+            ("on", false) => "● on".to_string(),
+            ("off", false) => "○ off".to_string(),
+            _ => text.to_string(),
+        }
+    }
+
+    fn local_switch_hint(&self, name: &str) -> String {
+        let Some(rows) = self.local_hosts(name) else {
+            return "—".to_string();
+        };
+        if rows.iter().all(|row| row.enabled.is_none()) {
+            return "host-side only: no host here has a config field to switch".to_string();
+        }
+        "space toggles every host that has a config-level switch".to_string()
+    }
+
+    /// Switch a locally discovered server in every host that supports it.
+    fn toggle_local(&mut self, name: &str) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so host configs cannot be edited.".into());
+            return;
+        };
+        let Some(home) = crate::mcp::clients::home_dir() else {
+            self.note = Some("No home directory to locate host configs.".into());
+            return;
+        };
+        let Some(rows) = self.local_hosts(name) else {
+            return;
+        };
+        // Any host with it off (or unknown) turns everything on; only when all
+        // known switches are on does space turn them off.
+        let target = !rows.iter().all(|row| row.enabled == Some(true));
+        let mut written = Vec::new();
+        let mut skipped = Vec::new();
+        for row in rows {
+            let Some(kind) = ClientKind::from_name(&row.host) else {
+                continue;
+            };
+            match crate::mcp::clients::set_server_enabled(
+                kind,
+                &home,
+                Some(&ctx.root),
+                name,
+                target,
+            ) {
+                Ok(path) => written.push(path),
+                Err(_) => skipped.push(row.host.clone()),
+            }
+        }
+        self.reload();
+        let verb = if target { "enabled" } else { "disabled" };
+        self.note = Some(if written.is_empty() {
+            format!("{name}: no host here has a config-level switch — use the host's UI.")
+        } else if skipped.is_empty() {
+            format!("{name}: {verb}. Wrote {}.", written.join(", "))
+        } else {
+            format!(
+                "{name}: {verb} in {}. Skipped {} (host-side switch).",
+                written.join(", "),
+                skipped.join(", ")
+            )
+        });
+    }
+
     fn host_state(&self, client: &str) -> &'static str {
         match self.host_row(client) {
             Some(row) if Self::unreadable(row) => "unreadable",
@@ -589,27 +717,49 @@ impl McpsOverlay {
     fn detail_view(&self) -> Option<DetailView> {
         let name = self.rows().get(self.selected)?.clone();
         match self.tab {
-            Tab::Catalog => CATALOG
-                .iter()
-                .find(|entry| entry.name == name)
-                .map(|entry| DetailView {
-                    title: entry.name.to_string(),
-                    subtitle: format!("{} · {}", entry.category, entry.transport.label()),
-                    summary: entry.summary.to_string(),
-                    fields: vec![
-                        ("Transport", entry.transport.label().to_string()),
-                        ("Auth", entry.auth.detail_label().to_string()),
-                        (
-                            "Setup",
-                            entry
-                                .setup
-                                .unwrap_or("no verified setup in this build")
-                                .to_string(),
+            Tab::Catalog => {
+                if let Some(rows) = self.local_hosts(&name) {
+                    let hosts: Vec<&str> = rows.iter().map(|row| row.host.as_str()).collect();
+                    return Some(DetailView {
+                        title: name.clone(),
+                        subtitle: format!("local · {} host(s)", rows.len()),
+                        summary: format!(
+                            "Found in the config of {}. Memnoth did not install it.",
+                            hosts.join(", ")
                         ),
-                        ("Docs", entry.docs.to_string()),
-                    ],
-                    note: entry.note.to_string(),
-                }),
+                        // Two fields, not four: the panel is six lines so the
+                        // list keeps the screen. Hosts are in the summary and
+                        // the config path is one `enter` away.
+                        fields: vec![
+                            ("State", self.local_state(&name, true)),
+                            ("Switch", self.local_switch_hint(&name)),
+                        ],
+                        note: "enter copies the config path; suggested entries start below."
+                            .to_string(),
+                    });
+                }
+                CATALOG
+                    .iter()
+                    .find(|entry| entry.name == name)
+                    .map(|entry| DetailView {
+                        title: entry.name.to_string(),
+                        subtitle: format!("{} · {}", entry.category, entry.transport.label()),
+                        summary: entry.summary.to_string(),
+                        fields: vec![
+                            ("Transport", entry.transport.label().to_string()),
+                            ("Auth", entry.auth.detail_label().to_string()),
+                            (
+                                "Setup",
+                                entry
+                                    .setup
+                                    .unwrap_or("no verified setup in this build")
+                                    .to_string(),
+                            ),
+                            ("Docs", entry.docs.to_string()),
+                        ],
+                        note: entry.note.to_string(),
+                    })
+            }
             Tab::Wired => {
                 let row = self.host_row(&name)?;
                 Some(DetailView {
@@ -690,7 +840,14 @@ impl McpsOverlay {
             out.push_str(&view.note);
         }
         match self.tab {
-            Tab::Catalog => out.push_str("\nbrowse only · not scanned by this build."),
+            Tab::Catalog => {
+                let local = self.local_hosts(&view.title).is_some();
+                out.push_str(if local {
+                    "\nlocal row · space toggles where the host has a switch."
+                } else {
+                    "\nbrowse only · not scanned by this build."
+                });
+            }
             Tab::Wired => out.push_str("\nEnter copies the config path."),
             Tab::Hosts => {}
         }
@@ -702,6 +859,15 @@ impl McpsOverlay {
     fn table_cells(&self, name: &str, plain: bool) -> Vec<String> {
         match self.tab {
             Tab::Catalog => {
+                if let Some(rows) = self.local_hosts(name) {
+                    let hosts: Vec<&str> = rows.iter().map(|row| row.host.as_str()).collect();
+                    return vec![
+                        name.to_string(),
+                        "local".to_string(),
+                        hosts.join(", "),
+                        self.local_state(name, plain),
+                    ];
+                }
                 let entry = CATALOG.iter().find(|entry| entry.name == name);
                 vec![
                     name.to_string(),
@@ -720,13 +886,12 @@ impl McpsOverlay {
                 name.to_string(),
                 self.host_transport(name).to_string(),
                 self.host_scope_text(name).to_string(),
-                self.state_cell(name, plain),
+                self.server_cell(name, plain),
             ],
             Tab::Hosts => vec![
                 name.to_string(),
                 self.host_scope_text(name).to_string(),
-                self.state_cell(name, plain),
-                self.enabled_cell(name, plain),
+                self.server_cell(name, plain),
                 self.host_path(name)
                     .filter(|path| !path.is_empty())
                     .unwrap_or("—")
@@ -735,12 +900,24 @@ impl McpsOverlay {
         }
     }
 
-    fn state_cell(&self, name: &str, plain: bool) -> String {
+    /// Wiring and enablement in one word, so the two never read as a
+    /// contradiction: `on` / `off` / `no switch` for a wired host, `not wired`
+    /// for one without an entry, and the read error when there is one.
+    fn server_cell(&self, name: &str, plain: bool) -> String {
         let state = self.host_state(name);
+        let text = match state {
+            "linked" => match self.host_row(name).and_then(|row| row.enabled) {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "no switch",
+            },
+            "not linked" => "not wired",
+            other => other,
+        };
         if plain {
-            state.to_string()
+            text.to_string()
         } else {
-            format!("{} {state}", self.host_glyph(name))
+            format!("{} {text}", self.host_glyph(name))
         }
     }
 
@@ -884,15 +1061,8 @@ impl McpsOverlay {
         for line in wrap_text(&view.note, width) {
             lines.push(Line::from(Span::styled(line, Style::default().fg(t.muted))));
         }
-        let footer = match self.tab {
-            Tab::Catalog => "browse only · not scanned by this build",
-            Tab::Wired => "enter copies the config path",
-            Tab::Hosts => "space toggles · enter copies the command",
-        };
-        lines.push(Line::from(Span::styled(
-            footer,
-            Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-        )));
+        // No per-tab footer here: the bottom bar already names the keys, and
+        // this panel is only six lines tall so that the list keeps the screen.
         lines
     }
 
@@ -901,6 +1071,19 @@ impl McpsOverlay {
         let name = self.rows().get(self.selected)?.clone();
         match self.tab {
             Tab::Catalog => {
+                if let Some(rows) = self.local_hosts(&name) {
+                    let configs: Vec<&str> = rows
+                        .iter()
+                        .filter_map(|row| self.host_path(&row.host))
+                        .filter(|path| !path.is_empty())
+                        .collect();
+                    if !configs.is_empty() {
+                        return Some((
+                            configs.join("\n"),
+                            format!("Config path copied for locally wired {name}."),
+                        ));
+                    }
+                }
                 let entry = CATALOG.iter().find(|e| e.name == name)?;
                 match entry.setup {
                     Some(setup) => Some((
@@ -958,7 +1141,15 @@ impl McpsOverlay {
         match self.tab {
             Tab::Hosts => self.toggle_enabled(),
             Tab::Catalog => {
-                self.note = Some("Catalog entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into());
+                let Some(name) = self.rows().get(self.selected).cloned() else {
+                    self.note = Some("Nothing here to switch; this section is empty.".into());
+                    return;
+                };
+                if self.local_hosts(&name).is_some() {
+                    self.toggle_local(&name);
+                } else {
+                    self.note = Some("Suggested entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into());
+                }
             }
             Tab::Wired => {
                 self.note = Some("This screen cannot start or stop a host-owned server. Enter copies its config path.".into());
@@ -1370,8 +1561,10 @@ impl Overlay for McpsOverlay {
             return;
         }
         // Six fixed rows (tabs, endpoint, context, headings, rule, footer),
-        // a four-row floor for the list, and the rest for the selected entry.
-        let detail_height = (inner.height as usize).saturating_sub(10).clamp(6, 14) as u16;
+        // a four-row floor for the list, and a deliberately small block for
+        // the selected entry: the list is what this screen is for, and a
+        // 12-line detail panel used to leave only four visible servers.
+        let detail_height = (inner.height as usize).saturating_sub(10).clamp(4, 6) as u16;
         let [
             tabs_area,
             endpoint_area,
@@ -1489,7 +1682,7 @@ impl Overlay for McpsOverlay {
             format!("/  {}", self.query)
         } else {
             match self.tab {
-                Tab::Catalog => "browse-only · entries are not scanned".to_string(),
+                Tab::Catalog => "found on this machine first · suggestions below".to_string(),
                 Tab::Wired => "read from host configs · r re-reads".to_string(),
                 Tab::Hosts => "hosts detected on this machine".to_string(),
             }
@@ -1513,9 +1706,9 @@ impl Overlay for McpsOverlay {
         // visible name; the rest keep a fixed width so the eye can scan a
         // single column instead of re-reading a sentence per row.
         let headers: &[&str] = match self.tab {
-            Tab::Catalog => &["Name", "Kind", "Transport", "Auth"],
+            Tab::Catalog => &["Name", "Kind", "Where", "State"],
             Tab::Wired => &["Host", "Transport", "Scope", "State"],
-            Tab::Hosts => &["Host", "Scope", "State", "Enabled", "Config"],
+            Tab::Hosts => &["Host", "Scope", "Server", "Config"],
         };
         let longest_name = rows
             .iter()
@@ -1541,7 +1734,7 @@ impl Overlay for McpsOverlay {
         let fixed = match self.tab {
             Tab::Catalog => 13 + 9 + 12 + 6,
             Tab::Wired => 9 + 8 + 12 + 6,
-            Tab::Hosts => 8 + 12 + 7 + 6,
+            Tab::Hosts => 8 + 14 + 6,
         };
         let name_width = longest_name
             .clamp(8, 18)
@@ -1550,12 +1743,11 @@ impl Overlay for McpsOverlay {
             Tab::Catalog => vec![name_width, 13, 9, 12],
             Tab::Wired => vec![name_width, 9, 8, 12],
             Tab::Hosts => {
-                let used = name_width + 2 + 8 + 2 + 12 + 2 + 7 + 2;
+                let used = name_width + 2 + 8 + 2 + 14 + 2;
                 vec![
                     name_width,
                     8,
-                    12,
-                    7,
+                    14,
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
@@ -2065,12 +2257,7 @@ mod tests {
             !text.contains("· ·"),
             "empty fields must not emit separators: {text}"
         );
-        assert_eq!(
-            text.matches("browse only").count(),
-            1,
-            "browse-only is a screen fact, not a word on every row: {text}"
-        );
-        for heading in ["Name", "Kind", "Transport", "Auth"] {
+        for heading in ["Name", "Kind", "Where", "State"] {
             assert!(text.contains(heading), "missing {heading}: {text}");
         }
     }
@@ -2274,6 +2461,89 @@ mod tests {
             "{:?}",
             overlay.note
         );
+    }
+
+    #[test]
+    fn the_catalog_puts_local_servers_first_without_duplicating_a_suggestion() {
+        let overlay = McpsOverlay {
+            tab: Tab::Catalog,
+            servers: vec![
+                DiscoveredServer {
+                    name: "context7".into(),
+                    host: "opencode".into(),
+                    enabled: Some(true),
+                },
+                DiscoveredServer {
+                    name: "zeta-local".into(),
+                    host: "codex".into(),
+                    enabled: Some(false),
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = overlay.rows();
+        assert_eq!(&rows[..2], &["context7", "zeta-local"], "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|name| *name == "context7").count(),
+            1,
+            "a locally wired name must not appear twice: {rows:?}"
+        );
+        assert!(rows.len() > 2, "suggestions still follow: {rows:?}");
+        assert_eq!(overlay.table_cells("context7", true)[1], "local");
+        assert_eq!(overlay.table_cells("context7", true)[2], "opencode");
+        assert_eq!(overlay.table_cells("context7", true)[3], "on");
+        assert!(
+            overlay.detail().contains("Memnoth did not install it"),
+            "local detail must not claim ownership"
+        );
+    }
+
+    #[test]
+    fn local_state_reports_mixed_and_host_side_rows_honestly() {
+        let overlay = McpsOverlay {
+            servers: vec![
+                DiscoveredServer {
+                    name: "mixed".into(),
+                    host: "opencode".into(),
+                    enabled: Some(true),
+                },
+                DiscoveredServer {
+                    name: "mixed".into(),
+                    host: "codex".into(),
+                    enabled: Some(false),
+                },
+                DiscoveredServer {
+                    name: "host-side".into(),
+                    host: "cursor".into(),
+                    enabled: None,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(overlay.local_state("mixed", true), "mixed");
+        assert_eq!(overlay.local_state("host-side", true), "—");
+        assert!(
+            overlay
+                .local_switch_hint("host-side")
+                .contains("host-side only")
+        );
+        assert!(overlay.local_switch_hint("mixed").contains("space toggles"));
+    }
+
+    #[test]
+    fn the_server_cell_keeps_wiring_and_enablement_one_word() {
+        let mut linked = host("opencode", true, true);
+        linked.enabled = Some(false);
+        let mut no_switch = host("cursor", true, true);
+        no_switch.enabled = None;
+        let overlay = McpsOverlay {
+            tab: Tab::Hosts,
+            hosts: vec![linked, no_switch, host("zed", false, true)],
+            ..Default::default()
+        };
+        assert_eq!(overlay.server_cell("opencode", true), "off");
+        assert_eq!(overlay.server_cell("cursor", true), "no switch");
+        assert_eq!(overlay.server_cell("zed", true), "not wired");
     }
 
     #[test]

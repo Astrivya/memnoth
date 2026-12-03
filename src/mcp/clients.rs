@@ -650,6 +650,101 @@ pub fn enabled_state(kind: ClientKind, home: &Path, workspace: Option<&Path>) ->
     }
 }
 
+/// One MCP server found in a host's config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredServer {
+    /// The server name as the host config spells it.
+    pub name: String,
+    /// The host that owns the entry.
+    pub host: String,
+    /// The host's own switch, when it has one.
+    pub enabled: Option<bool>,
+}
+
+/// Every MCP server each host config names, not just Memnoth's.
+///
+/// The Catalog tab lists what is already on the machine before it suggests
+/// anything new, and "already there" has to include third-party servers this
+/// CLI did not write. Reading the whole map is the only way to know.
+///
+/// A host whose file cannot be parsed contributes nothing rather than failing
+/// the sweep: one broken config must not hide the other five.
+pub fn discover_servers(home: &Path, workspace: Option<&Path>) -> Vec<DiscoveredServer> {
+    let mut found = Vec::new();
+    for kind in ClientKind::ALL {
+        let path = kind.config_path_for(home, workspace);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let entries: Vec<(String, Option<bool>)> = match kind {
+            ClientKind::OpenCode => opencode_servers(&text),
+            ClientKind::Codex => codex_servers(&text),
+            ClientKind::Claude | ClientKind::Cursor | ClientKind::VSCode | ClientKind::Zed => {
+                let root: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                json_servers(&root, kind.container_key())
+            }
+        };
+        for (name, enabled) in entries {
+            found.push(DiscoveredServer {
+                name,
+                host: kind.name().to_string(),
+                enabled,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name).then(a.host.cmp(&b.host)));
+    found
+}
+
+fn json_servers(root: &Value, container: &str) -> Vec<(String, Option<bool>)> {
+    let Some(map) = root.get(container).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    map.keys().map(|name| (name.clone(), None)).collect()
+}
+
+fn opencode_servers(text: &str) -> Vec<(String, Option<bool>)> {
+    let Ok(root) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    // v2 nests under `mcp.servers`; v1 put names directly under `mcp`.
+    let map = root
+        .pointer("/mcp/servers")
+        .and_then(Value::as_object)
+        .or_else(|| root.get("mcp").and_then(Value::as_object));
+    let Some(map) = map else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(_, value)| value.is_object())
+        .map(|(name, value)| {
+            let disabled = value
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (name.clone(), Some(!disabled))
+        })
+        .collect()
+}
+
+fn codex_servers(text: &str) -> Vec<(String, Option<bool>)> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(map) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    map.iter()
+        .map(|(name, value)| {
+            let enabled = value
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true);
+            (name.clone(), Some(enabled))
+        })
+        .collect()
+}
+
 /// Flip a host's config-level switch, returning the file that changed.
 ///
 /// Hosts without a switch refuse rather than pretend: a filesystem edit cannot
@@ -660,12 +755,23 @@ pub fn set_enabled(
     workspace: Option<&Path>,
     enabled: bool,
 ) -> Result<String> {
+    set_server_enabled(kind, home, workspace, SERVER_NAME, enabled)
+}
+
+/// Flip the switch for any server name the host config holds.
+pub fn set_server_enabled(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    enabled: bool,
+) -> Result<String> {
     match kind {
         ClientKind::OpenCode => {
-            set_opencode_enabled(kind.config_path_for(home, workspace), enabled)
+            set_opencode_enabled(kind.config_path_for(home, workspace), name, enabled)
         }
-        ClientKind::Claude => set_claude_enabled(home, workspace, enabled),
-        ClientKind::Codex => set_codex_enabled(kind.config_path(home), enabled),
+        ClientKind::Claude => set_claude_enabled(home, workspace, name, enabled),
+        ClientKind::Codex => set_codex_enabled(kind.config_path(home), name, enabled),
         _ => anyhow::bail!(
             "{} has no config-level switch for a server; turn it off in the host's own UI",
             kind.name()
@@ -680,7 +786,7 @@ fn normalize_project_key(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn set_opencode_enabled(path: PathBuf, enabled: bool) -> Result<String> {
+fn set_opencode_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<String> {
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let mut root: Value = serde_json::from_str(&text).with_context(|| {
@@ -690,10 +796,12 @@ fn set_opencode_enabled(path: PathBuf, enabled: bool) -> Result<String> {
         )
     })?;
     let server = root
-        .pointer_mut("/mcp/servers/memnoth")
-        .with_context(|| format!("{} has no mcp.servers.memnoth entry", path.display()))?
+        .get_mut("mcp")
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(|servers| servers.get_mut(name))
+        .with_context(|| format!("{} has no mcp.servers.{name} entry", path.display()))?
         .as_object_mut()
-        .with_context(|| format!("the memnoth entry in {} is not an object", path.display()))?;
+        .with_context(|| format!("the {name} entry in {} is not an object", path.display()))?;
     if enabled {
         server.remove("disabled");
     } else {
@@ -731,25 +839,26 @@ fn codex_enabled(text: &str) -> Option<bool> {
     }
 }
 
-fn set_codex_enabled(path: PathBuf, enabled: bool) -> Result<String> {
+fn set_codex_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<String> {
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
-    if !text.contains("[mcp_servers.memnoth]") {
-        anyhow::bail!("{} has no [mcp_servers.memnoth] table", path.display());
+    let table = format!("[mcp_servers.{name}]");
+    if !text.lines().any(|line| line.trim() == table) {
+        anyhow::bail!("{} has no {table} table", path.display());
     }
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut header = None;
     let mut end = lines.len();
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if trimmed == "[mcp_servers.memnoth]" {
+        if trimmed == table {
             header = Some(index);
         } else if header.is_some() && trimmed.starts_with('[') {
             end = index;
             break;
         }
     }
-    let header = header.with_context(|| format!("{} lost its memnoth table", path.display()))?;
+    let header = header.with_context(|| format!("{} lost its {name} table", path.display()))?;
     let mut found = None;
     for (index, line) in lines.iter().enumerate().take(end).skip(header + 1) {
         if line.trim_start().starts_with("enabled") {
@@ -768,7 +877,12 @@ fn set_codex_enabled(path: PathBuf, enabled: bool) -> Result<String> {
     Ok(path.display().to_string())
 }
 
-fn set_claude_enabled(home: &Path, workspace: Option<&Path>, enabled: bool) -> Result<String> {
+fn set_claude_enabled(
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    enabled: bool,
+) -> Result<String> {
     let workspace =
         workspace.context("Claude's switch is per project, and no workspace was given")?;
     let path = home.join(".claude.json");
@@ -801,9 +915,9 @@ fn set_claude_enabled(home: &Path, workspace: Option<&Path>, enabled: bool) -> R
     let list = list
         .as_array_mut()
         .context("disabledMcpServers is not an array")?;
-    list.retain(|name| name.as_str() != Some(SERVER_NAME));
+    list.retain(|entry| entry.as_str() != Some(name));
     if !enabled {
-        list.push(json!(SERVER_NAME));
+        list.push(json!(name));
     }
     if list.is_empty() {
         project.remove("disabledMcpServers");
@@ -1937,6 +2051,40 @@ mod tests {
             ClientKind::OpenCode.config_path_for(dir.path(), None),
             dir.path().join(".config/opencode/opencode.json")
         );
+    }
+
+    #[test]
+    fn discovery_reads_every_server_each_host_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("opencode.json"),
+            serde_json::to_string(&json!({
+                "mcp": { "servers": {
+                    "memnoth": {"type": "local", "command": ["mn"], "disabled": true},
+                    "context7": {"type": "remote", "url": "https://example.test/mcp"},
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let codex = dir.path().join(".codex/config.toml");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex,
+            "[mcp_servers.memnoth]\nenabled = false\n\n[mcp_servers.other]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+
+        let found = discover_servers(dir.path(), Some(dir.path()));
+        let has = |name: &str, host: &str, enabled: Option<bool>| {
+            found.iter().any(|server| {
+                server.name == name && server.host == host && server.enabled == enabled
+            })
+        };
+        assert!(has("memnoth", "opencode", Some(false)), "{found:#?}");
+        assert!(has("context7", "opencode", Some(true)), "{found:#?}");
+        assert!(has("memnoth", "codex", Some(false)), "{found:#?}");
+        assert!(has("other", "codex", Some(true)), "{found:#?}");
     }
 
     #[test]
