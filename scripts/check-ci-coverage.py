@@ -536,12 +536,12 @@ def analyze(
         c5_rows.append(row("test matrix", "FAIL", "no execution matrix entries"))
     else:
         c5_rows.append(row("test matrix", "PASS", f"{len(matrix_entries)} matrix entries"))
-        # The entry that names a scope also runs it. If the run step does not
-        # interpolate matrix.args, a scope can be listed and never executed.
-        if re.search(r"matrix\.args", ci_text):
-            c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.args"))
+        # The entry that names a scope also runs it. The archive model runs
+        # matrix.run against a prebuilt archive, so require both halves.
+        if re.search(r"matrix\.run", ci_text) and "nextest-archive.tar.zst" in ci_text:
+            c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.run and the archive"))
         else:
-            c5_rows.append(row("execution wiring", "FAIL", "no step interpolates matrix.args"))
+            c5_rows.append(row("execution wiring", "FAIL", "no step consumes matrix.run from the archive"))
     checks.append(Check("C5 unique scopes and execution wiring", c5_rows))
 
     totals = {

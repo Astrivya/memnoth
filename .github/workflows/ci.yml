@@ -101,7 +101,7 @@ jobs:
 
       # The test matrix names packages and integration-test groups by hand.
       # This checker proves no workspace member or tests/*.rs file fell out of
-      # it, and that the run step actually consumes matrix.args. It used to
+      # it, and that the run step consumes the archive/partition fields. It used to
       # exist but was never invoked, so 50+ tests silently stopped running on
       # Windows. Keep it in CI so a new test file fails fast.
       - name: CI matrix coverage
@@ -125,155 +125,28 @@ jobs:
   # Domain 2 — correctness on every shipped platform
   # ======================================================================= #
   #
-  # One entry builds and runs its own scope; there is no archive/execute split
-  # and no artifact transfer. `--no-tests=fail` makes a scope that selects
-  # nothing red instead of quietly green. Windows is partitioned by dependency
-  # weight, not by package count, because a cold runner compiles the shared
-  # tree once per group: four groups compile it four times, not thirty-two.
-  test:
-    name: test (${{ matrix.scope }})
+  # One archive is compiled per OS, then every slice extracts and executes it;
+  # no test job compiles. `--no-tests=fail` makes a scope that selects nothing
+  # red instead of quietly green. Windows is partitioned by dependency weight,
+  # not package count, so a shared dependency is not repeated more than needed.
+  # Before this split the four macOS slices and six Windows CLI slices each
+  # rebuilt the workspace; that repeated compile was the wall clock.
+  prepare-test-archives:
+    name: archive (${{ matrix.group }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 60
     env:
-      # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux runs the whole workspace too; three slices keep a cold-cache
-          # recompile from putting one job past four minutes. Doctests are
-          # platform-independent and run once, on the first slice.
           - os: ubuntu-latest
-            scope: linux-1
-            cache_key: linux
-            coverage_of: linux
-            args: --workspace --partition slice:1/3
-            doctests: true
-            slice: 1
-            saver: true
-          - os: ubuntu-latest
-            scope: linux-2
-            cache_key: linux
-            coverage_of: linux
-            args: --workspace --partition slice:2/3
-            slice: 2
-          - os: ubuntu-latest
-            scope: linux-3
-            cache_key: linux
-            coverage_of: linux
-            args: --workspace --partition slice:3/3
-            slice: 3
-
-          # macOS runs the same workspace on a 3-vCPU runner and used to be the
-          # critical path at ~6 minutes. Four nextest slices cut execution to
-          # ~40s each; all four restore the cache the first slice saves, so the
-          # warm-cache compile happens once for the group, not four times.
+            group: linux
           - os: macos-latest
-            scope: macos-1
-            cache_key: macos
-            args: --workspace --partition slice:1/4
-            slice: 1
-            saver: true
-          - os: macos-latest
-            scope: macos-2
-            cache_key: macos
-            args: --workspace --partition slice:2/4
-            slice: 2
-          - os: macos-latest
-            scope: macos-3
-            cache_key: macos
-            args: --workspace --partition slice:3/4
-            slice: 3
-          - os: macos-latest
-            scope: macos-4
-            cache_key: macos
-            args: --workspace --partition slice:4/4
-            slice: 4
-
-          # Foundation: auth, capability, config, command registry, session,
-          # transport. Mostly small crates, but they are the dependency floor
-          # every other group links, so they compile first and stay together.
+            group: macos
           - os: windows-latest
-            scope: windows-core
-            args: >-
-              -p memnoth-auth -p memnoth-capability -p memnoth-cloud-client
-              -p memnoth-command -p memnoth-command-macros -p memnoth-context
-              -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config
-              -p memnoth-provider-registry -p memnoth-protocol-v2
-              -p memnoth-session -p memnoth-transport
-            saver: true
-
-          # Knowledge: graph, embeddings, retrieval, skills, worktree and the
-          # sandbox corpus. This is the data-plane half of the product.
-          - os: windows-latest
-            scope: windows-knowledge
-            args: >-
-              -p memnoth-codegraph -p memnoth-embedding
-              -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext
-              -p memnoth-ingest -p memnoth-search -p memnoth-skills
-              -p memnoth-sandbox -p memnoth-worktree
-            saver: true
-
-          # Runtime: agent loop, MCP server and clients, LSP, TUI, updater.
-          # The heaviest group, kept on its own runner so a slow server suite
-          # cannot delay graph or config tests.
-          - os: windows-latest
-            scope: windows-runtime
-            args: >-
-              -p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api
-              -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client
-              -p memnoth-ui -p memnoth-update
-            saver: true
-
-          # The root package: library, binaries, benches and all 82 integration
-          # test files. `--all-targets` is deliberately whole-package so the
-          # coverage checker can prove every tests/*.rs file runs exactly once.
-          # Six nextest slices share one cache and count as one logical scope
-          # in the checker (`coverage_of`), so the gates stay as strict as before.
-          - os: windows-latest
-            scope: windows-cli-1
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:1/6
-            cli: true
-            slice: 1
-            saver: true
-          - os: windows-latest
-            scope: windows-cli-2
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:2/6
-            cli: true
-            slice: 2
-          - os: windows-latest
-            scope: windows-cli-3
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:3/6
-            cli: true
-            slice: 3
-          - os: windows-latest
-            scope: windows-cli-4
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:4/6
-            cli: true
-            slice: 4
-          - os: windows-latest
-            scope: windows-cli-5
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:5/6
-            cli: true
-            slice: 5
-          - os: windows-latest
-            scope: windows-cli-6
-            cache_key: windows-cli
-            coverage_of: windows-cli
-            args: -p memnoth --all-targets --partition slice:6/6
-            cli: true
-            slice: 6
+            group: windows
     steps:
       - uses: actions/checkout@v4
 
@@ -282,30 +155,237 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
-          # Slices of one scope share that scope's cache (cache_key) so the
-          # split adds runners but no new cache entries and no save race: only
-          # the entry marked saver writes it, and only on main.
-          key: test-${{ matrix.cache_key || matrix.scope }}
-          # Pull requests only read the caches main produced. Saving from every
-          # PR both thrashes the quota and spends a minute per job uploading
-          # an entry the next PR will miss anyway.
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.saver }}
+          key: archive-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:
           tool: nextest@0.9.150
 
-      # tests/bench_mcp.rs spawns the real server. A workspace build produces
-      # it, but the root-only scope does not, so build it explicitly here.
+      - name: Build the test archive once
+        run: >-
+          cargo nextest archive --locked --workspace --all-targets
+          --archive-file nextest-archive.tar.zst
+
+      # tests/bench_mcp.rs spawns the real server, and the archive carries test
+      # binaries rather than bins; ship the server beside it.
       - name: Build memnoth-mcp for live MCP tests
-        if: matrix.cli
         run: cargo build --locked -p memnoth-mcp
 
+      # Doctests compile separately from nextest binaries. One platform is
+      # enough, and this job already has the workspace warm.
+      - name: Run workspace doctests
+        if: matrix.group == 'linux'
+        run: cargo test --workspace --doc --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-${{ matrix.group }}
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-${{ matrix.group }}
+          path: |
+            target/debug/memnoth-mcp
+            target/debug/memnoth-mcp.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: test (${{ matrix.scope }})
+    runs-on: ${{ matrix.os }}
+    # Execute-only: download, extract, run. A hang should fail in minutes, not
+    # keep a runner for over an hour.
+    timeout-minutes: 30
+    env:
+      # Test binaries do not need full DWARF; this cuts link time and disk.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux runs the whole workspace; three execute-only slices keep each
+          # job short. Doctests are platform-independent and run once, in the
+          # archive job that already has the workspace warm.
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-1
+            coverage_of: linux
+            args: --workspace --partition slice:1/3
+            run: "--partition slice:1/3"
+            slice: 1
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-2
+            coverage_of: linux
+            args: --workspace --partition slice:2/3
+            run: "--partition slice:2/3"
+            slice: 2
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-3
+            coverage_of: linux
+            args: --workspace --partition slice:3/3
+            run: "--partition slice:3/3"
+            slice: 3
+
+          # macOS runs the same workspace on a 3-vCPU runner. Four execute-only
+          # slices cut execution to ~40s each and share one archive build.
+          - os: macos-latest
+            group: macos
+            scope: macos-1
+            args: --workspace --partition slice:1/4
+            run: "--partition slice:1/4"
+            slice: 1
+          - os: macos-latest
+            group: macos
+            scope: macos-2
+            args: --workspace --partition slice:2/4
+            run: "--partition slice:2/4"
+            slice: 2
+          - os: macos-latest
+            group: macos
+            scope: macos-3
+            args: --workspace --partition slice:3/4
+            run: "--partition slice:3/4"
+            slice: 3
+          - os: macos-latest
+            group: macos
+            scope: macos-4
+            args: --workspace --partition slice:4/4
+            run: "--partition slice:4/4"
+            slice: 4
+
+          # Foundation: auth, capability, config, command registry, session,
+          # transport. Mostly small crates, but they are the dependency floor
+          # every other group links, so they compile first and stay together.
+          - os: windows-latest
+            group: windows
+            scope: windows-core
+            filter: 'package(memnoth-auth)+package(memnoth-capability)+package(memnoth-cloud-client)+package(memnoth-command)+package(memnoth-command-macros)+package(memnoth-context)+package(memnoth-coord)+package(memnoth-mcp-auth)+package(memnoth-provider-config)+package(memnoth-provider-registry)+package(memnoth-protocol-v2)+package(memnoth-session)+package(memnoth-transport)'
+            args: >-
+              -p memnoth-auth -p memnoth-capability -p memnoth-cloud-client
+              -p memnoth-command -p memnoth-command-macros -p memnoth-context
+              -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config
+              -p memnoth-provider-registry -p memnoth-protocol-v2
+              -p memnoth-session -p memnoth-transport
+            run: ""
+
+          # Knowledge: graph, embeddings, retrieval, skills, worktree and the
+          # sandbox corpus. This is the data-plane half of the product.
+          - os: windows-latest
+            group: windows
+            scope: windows-knowledge
+            filter: 'package(memnoth-codegraph)+package(memnoth-embedding)+package(memnoth-embedding-wasm)+package(memnoth-engine)+package(memnoth-ext)+package(memnoth-ingest)+package(memnoth-search)+package(memnoth-skills)+package(memnoth-sandbox)+package(memnoth-worktree)'
+            args: >-
+              -p memnoth-codegraph -p memnoth-embedding
+              -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext
+              -p memnoth-ingest -p memnoth-search -p memnoth-skills
+              -p memnoth-sandbox -p memnoth-worktree
+            run: ""
+
+          # Runtime: agent loop, MCP server and clients, LSP, TUI, updater.
+          # The heaviest group, kept on its own runner so a slow server suite
+          # cannot delay graph or config tests.
+          - os: windows-latest
+            group: windows
+            scope: windows-runtime
+            filter: 'package(memnoth-agent)+package(memnoth-fuzz)+package(memnoth-harness-api)+package(memnoth-lsp)+package(memnoth-mcp)+package(memnoth-mcp-client)+package(memnoth-ui)+package(memnoth-update)'
+            args: >-
+              -p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api
+              -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client
+              -p memnoth-ui -p memnoth-update
+            run: ""
+
+          # The root package: library, binaries, benches and all 82 integration
+          # test files. The archive carries every target; the package filter
+          # selects the root package at run time. Six slices count as one logical
+          # scope in the checker (`coverage_of`), so the gates stay as strict.
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-1
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:1/6
+            run: "--partition slice:1/6"
+            cli: true
+            slice: 1
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-2
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:2/6
+            run: "--partition slice:2/6"
+            cli: true
+            slice: 2
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-3
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:3/6
+            run: "--partition slice:3/6"
+            cli: true
+            slice: 3
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-4
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:4/6
+            run: "--partition slice:4/6"
+            cli: true
+            slice: 4
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-5
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:5/6
+            run: "--partition slice:5/6"
+            cli: true
+            slice: 5
+          - os: windows-latest
+            group: windows
+            scope: windows-cli-6
+            filter: 'package(memnoth)'
+            coverage_of: windows-cli
+            args: -p memnoth --partition slice:6/6
+            run: "--partition slice:6/6"
+            cli: true
+            slice: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      # The archive was compiled once on this OS by `prepare-test-archives`.
+      # This job only extracts it: no cargo build, no rust-cache restore, and
+      # no second compile of the dependency graph.
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-${{ matrix.group }}
+          path: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-${{ matrix.group }}
+          path: mcp
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
       - name: Point live MCP tests at the built server
-        if: matrix.cli
         shell: bash
-        run: echo "MEMNOTH_MCP_BIN=${{ github.workspace }}/target/debug/memnoth-mcp.exe" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          server="$PWD/mcp/memnoth-mcp"
+          if [ -f "$server.exe" ]; then server="$server.exe"; fi
+          echo "MEMNOTH_MCP_BIN=$server" >> "$GITHUB_ENV"
 
       # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
       # test executes it. Parse it on Windows so syntax stays a required check.
@@ -321,20 +401,18 @@ jobs:
             exit 1
           }
 
-      # `--status-level fail` prints only failures; the default prints a line
-      # for every passing test, which is most of a job's log. The final summary
-      # keeps the counts.
       - name: Run tests
         shell: bash
-        run: >-
-          cargo nextest run --locked ${{ matrix.args }} --no-tests=fail
-          --status-level fail --final-status-level fail
-
-      # Doctests are not nextest's job. One platform is enough: they exercise
-      # the library API, not a platform binding.
-      - name: Run workspace doctests
-        if: matrix.doctests
-        run: cargo test --workspace --doc --locked
+        run: |
+          set -euo pipefail
+          args=(--archive-file nextest/nextest-archive.tar.zst --workspace-remap "$GITHUB_WORKSPACE")
+          if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
+          if [ -n "${{ matrix.run }}" ]; then
+            read -r -a slices <<< "${{ matrix.run }}"
+            args+=("${slices[@]}")
+          fi
+          cargo nextest run "${args[@]}" --no-tests=fail \
+            --status-level fail --final-status-level fail
 
   # ======================================================================= #
   # Domain 3 — native compilation, supply chain and abuse
