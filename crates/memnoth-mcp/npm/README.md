@@ -27,7 +27,7 @@ CLI build; that CLI is started as `memnoth mcp serve`.
 
 ## Release publishing setup
 
-The package metadata points to `https://github.com/astrivya/memnoth.git`; keep this
+The package metadata points to `https://github.com/Astrivya/memnoth`; keep this
 repository URL aligned with the GitHub repository because npm uses it to bind the
 trusted publisher. The `dist` job in `.github/workflows/release.yml` uses Node 22.14.0,
 npm 11.5.1, and `id-token: write` for npm's GitHub Actions OIDC publishing.

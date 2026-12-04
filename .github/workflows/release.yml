@@ -186,23 +186,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   verify-archive:
-    name: verify · archive (${{ matrix.group }})
+    name: verify · test archive
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: core
-            packages: "-p memnoth-auth -p memnoth-capability -p memnoth-cloud-client -p memnoth-command -p memnoth-command-macros -p memnoth-context -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config -p memnoth-provider-registry -p memnoth-protocol-v2 -p memnoth-session -p memnoth-transport"
-          - group: knowledge
-            packages: "-p memnoth-codegraph -p memnoth-embedding -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext -p memnoth-ingest -p memnoth-search -p memnoth-skills -p memnoth-sandbox -p memnoth-worktree"
-          - group: runtime
-            packages: "-p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client -p memnoth-ui -p memnoth-update"
-          - group: cli
-            packages: "-p memnoth"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -212,55 +200,64 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-archive-${{ matrix.group }}
+          shared-key: archive-linux
+          cache-workspace-crates: "true"
+          save-if: true
+          cache-on-failure: true
 
       - name: Install nextest
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:
           tool: nextest@0.9.150
 
-      - name: Build the group's test archive
-        shell: bash
+      # Branch CI builds exactly this archive for the same commit and profile.
+      # Restoring it turns the release gate into extraction and execution; a
+      # miss falls back to one workspace compile, still cheaper than four.
+      - name: Restore the workspace test archive
+        id: archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
+      - name: Build the workspace test archive
+        if: steps.archive-cache.outputs.cache-hit != 'true'
         run: >-
-          cargo nextest archive --locked ${{ matrix.packages }} --tests
+          cargo nextest archive --locked --workspace --tests
           --archive-file nextest-archive.tar.zst --zstd-level -1
 
-      - name: Run the group's doctests
-        shell: bash
-        run: cargo test --doc --locked ${{ matrix.packages }}
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Save the workspace test archive
+        if: steps.archive-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          name: nextest-${{ matrix.group }}
           path: nextest-archive.tar.zst
-          if-no-files-found: error
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
 
-      # The live MCP tests need the server binary. It is built once, beside the
-      # CLI archive, because it is the same debug profile both consumers expect.
+      # nextest does not run doctests, and a cached archive cannot run them
+      # either. One compile covers the whole workspace.
+      - name: Run workspace doctests
+        run: cargo test --workspace --doc --locked
+
       - name: Build memnoth-mcp for live MCP tests
-        if: ${{ matrix.group == 'cli' }}
         run: cargo build --locked -p memnoth-mcp
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ matrix.group == 'cli' }}
+        with:
+          name: nextest
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mcp
-          path: target/debug/memnoth-mcp*
+          path: target/debug/memnoth-mcp
           if-no-files-found: error
 
   verify-test:
-    name: verify · test (${{ matrix.group }})
+    name: verify · tests
     needs: verify-archive
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: core
-          - group: knowledge
-          - group: runtime
-          - group: cli
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -270,7 +267,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nextest-${{ matrix.group }}
+          name: nextest
           path: nextest
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -283,7 +280,7 @@ jobs:
         with:
           tool: nextest@0.9.150
 
-      - name: Run the group's tests
+      - name: Run the workspace tests
         shell: bash
         env:
           MEMNOTH_MCP_BIN: ${{ github.workspace }}/mcp/memnoth-mcp
@@ -291,8 +288,7 @@ jobs:
           set -euo pipefail
           chmod +x "$MEMNOTH_MCP_BIN"
           # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
-          # archive over the workspace so those paths exist; a temporary extract
-          # directory leaves every subprocess test unable to find its binary.
+          # archive over the workspace so those paths exist.
           cargo nextest run \
             --archive-file nextest/nextest-archive.tar.zst \
             --extract-to "$GITHUB_WORKSPACE" \
@@ -372,43 +368,62 @@ jobs:
       # `mn update` verifies SHA256SUMS against our key without any configuration.
       # The matching secret key never appears in a build job.
       MEMNOTH_MINISIGN_PUBKEY: 'RWSDhmQUkjBxUYq1DlNa3BJFOxAvo1X9S2lg2IGwLiIh/x7Dbc+f6oHt'
+      # Release artifacts need neither debug info nor incremental state; both
+      # cost disk and link time on the runner.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            cross: false
-          # An aarch64 Linux runner is not generally available, and the glibc
-          # version a cross image provides is the one worth targeting, so this
-          # leg is built with `cross` and the others with plain cargo.
+            smoke: true
+          # A native arm64 runner, not a Docker cross image. `cross` recompiled
+          # in a container with no cache, and its binary could not run on the
+          # host for the smoke test.
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            cross: true
+            os: ubuntu-24.04-arm
+            smoke: true
+          # Both Apple targets build on the same fast arm64 runner. The Intel
+          # runner took twenty minutes for this build; cross-compiling x86_64
+          # here is the same compiler with one more target installed.
           - target: x86_64-apple-darwin
-            os: macos-15-intel
-            cross: false
+            os: macos-latest
+            smoke: false
           - target: aarch64-apple-darwin
             os: macos-latest
-            cross: false
+            smoke: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            cross: false
+            smoke: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
-        if: ${{ !matrix.cross }}
         with:
           toolchain: 1.98.0
           targets: ${{ matrix.target }}
 
+      # Keyed by target and saved on tags too, so a retried release restores
+      # compiled dependencies instead of paying for them again.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # The suffix forces one clean rebuild so the baked-in pubkey above is
-          # actually compiled into the artifacts. It is a cache key, not an
-          # artifact name; the build matrix and filenames are unchanged.
-          key: ${{ matrix.target }}-pubkey1
+          key: release-${{ matrix.target }}-v2
+          cache-workspace-crates: "true"
+          save-if: true
+          cache-on-failure: true
+
+      # Defender scans every object a build writes. Excluding the build tree,
+      # cargo home and runner temp is the documented way to stop that tax.
+      - name: keep Defender out of the build tree (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}"
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
+          Add-MpPreference -ExclusionPath "D:\a\_temp"
 
       # Two packages, not one. `memnoth mcp serve` execs a separate
       # `memnoth-mcp` server, so an archive that carries only `memnoth` has no
@@ -416,35 +431,17 @@ jobs:
       # `memnoth-mcp` happens to be on PATH, which is how a stale beta.1 server
       # served a beta.2 CLI and answered writes in a read-only session.
       - name: cargo build
-        if: ${{ !matrix.cross }}
         shell: bash
         run: cargo build --release --locked --target "${{ matrix.target }}" -p memnoth -p memnoth-mcp
-
-      - name: install cross
-        if: ${{ matrix.cross }}
-        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
-        with:
-          # Same SHA pin as ci.yml. `tool: cross` resolves to the cross version
-          # attached to that action release, so the install is reproducible and
-          # the aarch64 leg no longer rebuilds cross from source on every run.
-          tool: cross
-
-      - name: cross build
-        if: ${{ matrix.cross }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cross build --release --locked --target "${{ matrix.target }}" -p memnoth -p memnoth-mcp
 
       # A binary that builds and does not run is the failure this step exists
       # for: it is caught here, on the runner, rather than by whoever installs
       # the archive. `memnoth --version` touches no vault and no graph, and it
       # also proves the version the binary reports is the tag being published.
       - name: smoke test
-        # The aarch64 Linux leg is cross-built on an x86_64 host, so nothing it
-        # produces can execute here. It is checked structurally in
-        # `artifact smoke` instead of being green by accident.
-        if: ${{ !matrix.cross }}
+        # The Intel Mac archive is cross-compiled on the arm64 runner, so it
+        # cannot execute here; `artifact smoke` checks it structurally.
+        if: ${{ matrix.smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -463,7 +460,7 @@ jobs:
       # prompts/list through the real handler; an empty temp database keeps it
       # off any real vault.
       - name: smoke test the server
-        if: ${{ !matrix.cross }}
+        if: ${{ matrix.smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -534,7 +531,7 @@ jobs:
       # the archive ships OS-unsigned with the documented Gatekeeper caveat.
       - name: Check macOS notarization credentials
         id: apple-signing
-        if: ${{ !matrix.cross && runner.os == 'macOS' }}
+        if: ${{ runner.os == 'macOS' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -549,7 +546,7 @@ jobs:
           fi
 
       - name: notarize and staple (macOS)
-        if: ${{ !matrix.cross && runner.os == 'macOS' && steps.apple-signing.outputs.configured == 'true' }}
+        if: ${{ runner.os == 'macOS' && steps.apple-signing.outputs.configured == 'true' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -588,7 +585,7 @@ jobs:
       # Without WINDOWS_CERTIFICATE_BASE64 the zip ships unsigned.
       - name: Check Windows signing credentials
         id: windows-signing
-        if: ${{ !matrix.cross && runner.os == 'Windows' }}
+        if: ${{ runner.os == 'Windows' }}
         env:
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
@@ -600,7 +597,7 @@ jobs:
           else { "configured=false" >> $env:GITHUB_OUTPUT }
 
       - name: sign with Authenticode (Windows)
-        if: ${{ !matrix.cross && runner.os == 'Windows' && steps.windows-signing.outputs.configured == 'true' }}
+        if: ${{ runner.os == 'Windows' && steps.windows-signing.outputs.configured == 'true' }}
         env:
           WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
