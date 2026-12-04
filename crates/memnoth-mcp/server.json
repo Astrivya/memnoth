@@ -133,7 +133,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "0.1.5"
+      "version": "0.1.6"
     }
   ],
   "repository": {
@@ -141,6 +141,6 @@
     "url": "https://github.com/astrivya/memnoth"
   },
   "title": "Memnoth",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "websiteUrl": "https://memnoth.astrivya.ai"
 }

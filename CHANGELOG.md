@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-04
+
+### Fixed
+
+- **Release notes no longer trip their own honesty gate.** The 0.1.5 note called the target org "signed-in"; the gate reads that as a signing claim. It now says "your org", and the release-note test passes.
+
 ## [0.1.5] - 2026-12-04
 
 ### Changed
@@ -17,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Upload an MCP verification receipt.** `mn mcp test --upload` records the harness and server versions, negotiated protocol, advertised tool names, and this verifier's verdict against the signed-in org. Tool arguments, results, and prompt text never leave the machine.
+- **Upload an MCP verification receipt.** `mn mcp test --upload` records the harness and server versions, negotiated protocol, advertised tool names, and this verifier's verdict against your org. Tool arguments, results, and prompt text never leave the machine.
 - **Hosted MCP is metered from included credits.** Hosted calls draw on the plan's monthly credit grant at a fixed rate; local and stdio MCP stay free and unlimited. `mn mcp test --upload` is the explicit way to publish a verification receipt.
 - **Progressive detail for public reports.** After the first sentence, `/issue` and `/bug` ask for steps, expected behaviour and what actually happened, one optional field at a time. The preview renders whichever sections were filled.
 - **Structured feedback on the wire.** The TUI sends `surface`, version and OS separately from the message, plus the three optional sections, so the control plane can review and render a report without parsing prose.

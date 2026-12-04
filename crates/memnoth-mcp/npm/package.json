@@ -1,6 +1,6 @@
 {
   "name": "@astrivya/memnoth-mcp",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Standalone MCP server for Memnoth: bi-temporal memory vault, code graph, and multi-agent coordination. Ships only memnoth-mcp; install @astrivya/memnoth for the full product.",
   "license": "Apache-2.0",
   "bin": {
