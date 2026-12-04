@@ -8,7 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -59,8 +59,7 @@ impl Overlay for StatsOverlay {
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         let t = tokens();
         frame.render_widget(Clear, area);
-        let background = Block::default().style(Style::default().bg(t.canvas));
-        frame.render_widget(background, area);
+        paint_ground(frame, area, t);
 
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -108,7 +107,8 @@ impl Overlay for StatsOverlay {
             "ENTITIES",
             &format!(
                 "{} relations · {} facts",
-                self.snapshot.vault.relations, self.snapshot.vault.observations
+                compact(self.snapshot.vault.relations),
+                compact(self.snapshot.vault.observations)
             ),
             if self.snapshot.vault.present {
                 t.accent
@@ -123,8 +123,9 @@ impl Overlay for StatsOverlay {
             self.snapshot.graph.symbols.max(0) as u64,
             "SYMBOLS",
             &format!(
-                "{} files · {} references",
-                self.snapshot.graph.files, self.snapshot.graph.references
+                "{} files · {} refs",
+                compact(self.snapshot.graph.files),
+                compact(self.snapshot.graph.references)
             ),
             if self.snapshot.graph.present {
                 t.success
@@ -140,8 +141,9 @@ impl Overlay for StatsOverlay {
             "MCP CALLS",
             &if self.snapshot.mcp.present {
                 format!(
-                    "{} errors · {} ms avg",
-                    self.snapshot.mcp.errors, self.snapshot.mcp.avg_ms
+                    "{} err · {} ms avg",
+                    compact(self.snapshot.mcp.errors as i64),
+                    self.snapshot.mcp.avg_ms
                 )
             } else {
                 "no calls recorded yet".to_string()
@@ -162,12 +164,15 @@ impl Overlay for StatsOverlay {
         self.mcp(frame, panels[1], t);
 
         let footer = Line::from(vec![
-            Span::styled(" esc ", Style::default().fg(t.canvas).bg(t.border)),
+            Span::styled(
+                " esc ",
+                Style::default().fg(t.selected_fg).bg(t.selected_bg),
+            ),
             Span::styled(" close   ", Style::default().fg(t.muted)),
             Span::styled(" vault ", Style::default().fg(t.accent)),
-            Span::styled("recall · asof · history   ", Style::default().fg(t.muted)),
-            Span::styled(" mcp ", Style::default().fg(t.success)),
-            Span::styled("every tool call lands here", Style::default().fg(t.muted)),
+            Span::styled("recall / history   ", Style::default().fg(t.muted)),
+            Span::styled(" mcp ", Style::default().fg(t.warning)),
+            Span::styled("calls land here", Style::default().fg(t.muted)),
         ]);
         frame.render_widget(Paragraph::new(footer).alignment(Alignment::Left), rows[3]);
     }
@@ -191,8 +196,8 @@ impl StatsOverlay {
     ) {
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(t.border))
-            .style(Style::default().bg(t.surface));
+            .border_style(Style::default().fg(blend(t.border, color, 45)))
+            .style(Style::default().bg(card_ground(t)));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -217,7 +222,7 @@ impl StatsOverlay {
     }
 
     fn vault_and_graph(&self, frame: &mut Frame, area: Rect, t: Tokens) {
-        let block = panel("TEMPORAL VAULT", t);
+        let block = panel("TEMPORAL VAULT", t, t.accent);
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -225,14 +230,11 @@ impl StatsOverlay {
         let graph = &self.snapshot.graph;
         let mut lines = Vec::new();
         if vault.present {
-            lines.push(field("path", &shorten(&vault.path, 52), t));
+            let path_width = inner.width.saturating_sub(13).max(8) as usize;
+            lines.push(field("path", &shorten_start(&vault.path, path_width), t));
             lines.push(field(
                 "size",
-                &format!(
-                    "{} · {} KB",
-                    compact(vault.entities),
-                    human_bytes(vault.bytes)
-                ),
+                &format!("{} · {}", compact(vault.entities), human_bytes(vault.bytes)),
                 t,
             ));
             lines.push(Line::from(vec![
@@ -269,7 +271,7 @@ impl StatsOverlay {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
             "  CODE GRAPH",
-            Style::default().fg(t.border).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.success).add_modifier(Modifier::BOLD),
         )));
         if graph.present {
             lines.push(field(
@@ -301,7 +303,7 @@ impl StatsOverlay {
     }
 
     fn mcp(&self, frame: &mut Frame, area: Rect, t: Tokens) {
-        let block = panel("MCP ACTIVITY", t);
+        let block = panel("MCP ACTIVITY", t, t.warning);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let mcp = &self.snapshot.mcp;
@@ -327,7 +329,7 @@ impl StatsOverlay {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
                 "  LAST 12 HOURS",
-                Style::default().fg(t.border).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(vec![
                 Span::styled("  ", Style::default()),
@@ -336,7 +338,7 @@ impl StatsOverlay {
             lines.push(Line::raw(""));
             lines.push(Line::from(Span::styled(
                 "  TOP TOOLS",
-                Style::default().fg(t.border).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
             )));
             for (tool, count) in &mcp.top_tools {
                 lines.push(Line::from(vec![
@@ -344,7 +346,7 @@ impl StatsOverlay {
                         format!("  {:<14}", shorten(tool, 14)),
                         Style::default().fg(t.text),
                     ),
-                    bar(*count, 12, t.accent),
+                    bar(*count, 12, t.warning),
                     Span::styled(format!(" {count}"), Style::default().fg(t.muted)),
                 ]));
             }
@@ -368,15 +370,48 @@ impl StatsOverlay {
     }
 }
 
-fn panel(title: &str, t: Tokens) -> Block<'static> {
+fn panel(title: &str, t: Tokens, color: ratatui::style::Color) -> Block<'static> {
     Block::default()
         .title(Span::styled(
             format!(" {title} "),
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.border))
-        .style(Style::default().bg(t.surface))
+        .border_style(Style::default().fg(blend(t.border, color, 45)))
+        .style(Style::default().bg(card_ground(t)))
+}
+
+/// The page ground. A dark palette gets true black, not a tinted wash; a light
+/// palette keeps its own canvas so its dark text stays readable.
+fn paint_ground(frame: &mut Frame, area: Rect, t: Tokens) {
+    frame.render_widget(Block::default().style(Style::default().bg(ground(t))), area);
+}
+
+fn ground(t: Tokens) -> Color {
+    match t.canvas {
+        Color::Rgb(r, g, b) if (r as u16 + g as u16 + b as u16) < 384 => Color::Rgb(0, 0, 0),
+        _ => t.canvas,
+    }
+}
+
+/// Cards are black on a dark palette; the border and the number carry the theme
+/// colour instead of a coloured fill behind the text.
+fn card_ground(t: Tokens) -> Color {
+    match t.canvas {
+        Color::Rgb(r, g, b) if (r as u16 + g as u16 + b as u16) < 384 => Color::Rgb(0, 0, 0),
+        _ => t.surface,
+    }
+}
+
+/// Mix `tint` into `base`. Non-RGB colours pass through unchanged, so every
+/// palette keeps working even if a terminal reports an indexed colour.
+fn blend(base: Color, tint: Color, percent: u8) -> Color {
+    let (Color::Rgb(br, bg, bb), Color::Rgb(tr, tg, tb)) = (base, tint) else {
+        return base;
+    };
+    let p = percent.min(100) as u32;
+    let mix = |b: u8, t: u8| ((b as u32 * (100 - p) + t as u32 * p) / 100) as u8;
+    Color::Rgb(mix(br, tr), mix(bg, tg), mix(bb, tb))
 }
 
 fn field(label: &str, value: &str, t: Tokens) -> Line<'static> {
@@ -384,6 +419,17 @@ fn field(label: &str, value: &str, t: Tokens) -> Line<'static> {
         Span::styled(format!("  {label:<10}"), Style::default().fg(t.muted)),
         Span::styled(value.to_string(), Style::default().fg(t.text)),
     ])
+}
+
+/// Keep the end of a path, where the file name is, rather than the drive root.
+fn shorten_start(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let skip = text.chars().count().saturating_sub(max.saturating_sub(1));
+    let mut out = String::from("…");
+    out.extend(text.chars().skip(skip));
+    out
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -532,7 +578,7 @@ mod tests {
         assert!(text.contains("CODE GRAPH"), "graph panel missing");
         assert!(text.contains("MCP ACTIVITY"), "mcp panel missing");
         assert!(
-            text.contains("12 errors") || text.contains("0 errors"),
+            text.contains("12 err") && text.contains("0 ms avg"),
             "the MCP detail line was clipped: {text}"
         );
         assert!(text.contains("kg_search"), "top tool missing");

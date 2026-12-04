@@ -19,7 +19,15 @@ name: CI
 on:
   push:
     branches: ["**"]
+    # Documentation-only changes cannot affect this workspace's binary.
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".editorconfig"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
   workflow_dispatch:
 
 # A second push to the same branch makes the first run's answer obsolete.
@@ -53,9 +61,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          # Preserve workspace artifacts so repeat checks avoid recompiling
-          # unchanged local crates; Cargo fingerprints still invalidate edits.
           cache-workspace-crates: "true"
+          shared-key: rust-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Formatting first: it is seconds, and it keeps the expensive clippy
       # compile out of a run that is going to fail on whitespace anyway.
@@ -77,6 +85,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-dev
+          save-if: false
 
       # Every artifact is generated from the one command registry. A stale file
       # fails here instead of shipping a reference, man page, schema or
@@ -163,10 +174,25 @@ jobs:
         with:
           tool: nextest@0.9.150
 
+      - name: Restore cached test archive
+        id: archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-${{ matrix.group }}-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
       - name: Build the test archive once
+        if: steps.archive-cache.outputs.cache-hit != 'true'
         run: >-
-          cargo nextest archive --locked --workspace --all-targets
-          --archive-file nextest-archive.tar.zst
+          cargo nextest archive --locked --workspace --tests
+          --archive-file nextest-archive.tar.zst --zstd-level -1
+
+      - name: Save test archive
+        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-${{ matrix.group }}-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
