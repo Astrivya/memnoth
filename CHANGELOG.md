@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-04
+
+### Changed
+
+- **npm releases are tokenless.** Both packages publish from the tagged workflow through GitHub Actions OIDC and trusted publishing, with provenance and no stored npm token. This release validates both registrations end to end.
+
 ## [0.1.6] - 2026-12-04
 
 ### Fixed
