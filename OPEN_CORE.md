@@ -31,9 +31,9 @@ A separate private repository, sold as a service:
 |---|---|
 | Hosted team board | shared claims, tasks, presence and audit across machines — it is only meaningful when it is server-authoritative |
 | Org identity | SSO, SCIM provisioning, roles, seats, retention |
-| Hosted models | inference routed through our credits, no provider key required |
+| Hosted MCP | an authenticated endpoint for team context, metered from included cloud credits; local MCP stays free |
 | Cloud sync | vault and project state across machines, with an offline queue |
-| Console | web dashboard: members, usage, connectors, keys |
+| Console | web dashboard: members, usage, credits, keys, audit |
 | Billing | plans, invoices, limits |
 
 ## Consequences, stated plainly

@@ -73,14 +73,6 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_model: "",
             env_var: "",
         },
-        ProviderInfo {
-            name: "memnoth",
-            display_name: "Memnoth (managed)",
-            kind: Kind::Memnoth,
-            default_base_url: "https://memnoth.astrivya.ai/api/v1",
-            default_model: "memnoth-default",
-            env_var: "MEMNOTH_API_KEY",
-        },
     ]
 }
 
@@ -1269,13 +1261,13 @@ mod tests {
     #[test]
     fn test_known_providers() {
         let providers = known_providers();
-        assert_eq!(providers.len(), 6);
+        assert_eq!(providers.len(), 5);
         assert!(providers.iter().any(|p| p.name == "anthropic"));
         assert!(providers.iter().any(|p| p.name == "openai"));
         assert!(providers.iter().any(|p| p.name == "kilo"));
         assert!(providers.iter().any(|p| p.name == "openrouter"));
         assert!(providers.iter().any(|p| p.name == "custom"));
-        assert!(providers.iter().any(|p| p.name == "memnoth"));
+        assert!(!providers.iter().any(|p| p.name == "memnoth"));
     }
 
     #[test]

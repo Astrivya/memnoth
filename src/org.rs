@@ -596,8 +596,8 @@ to an append-only hash-chained audit ledger (`mn audit`) retained for the
 life of the org subscription.
 
 ### 4. Subprocessors
-None for core vault/sync. Managed inference, when opted into, is governed
-by a separate provider agreement with a spend cap defaulting to zero.
+None for core vault/sync. Memnoth does not provide or resell model
+inference; your model provider is a direct relationship with you.
 
 ### 5. Retention
 Org membership and audit records are retained for the subscription term

@@ -162,10 +162,13 @@ impl Kind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => Ok(Kind::Anthropic),
             "openai" | "open-ai" | "openai-compatible" | "compatible" => Ok(Kind::OpenAi),
-            "memnoth" | "managed" => Ok(Kind::Memnoth),
+            "memnoth" | "managed" => bail!(
+                "managed inference is not offered: configure your own provider key with \
+                 `mn connect add` (`anthropic`, `openai`, `kilo`, or an OpenAI-compatible host)"
+            ),
             "kilo" | "kilo-code" | "kilocode" | "kilo-gateway" | "gateway" => Ok(Kind::Kilo),
             other => bail!(
-                "unknown provider kind {other:?} — use `anthropic`, `openai`, `memnoth`, or `kilo` \
+                "unknown provider kind {other:?} — use `anthropic`, `openai`, or `kilo` \
                  (set it in `provider.kind` or MEMNOTH_PROVIDER)"
             ),
         }
@@ -803,11 +806,10 @@ pub fn fetch_memnoth_models(base_url: &str, api_key: Option<&str>) -> Result<Vec
 /// Fetch the models a configured provider offers, including any context limit
 /// published in its catalogue response.
 ///
-/// `fetch_memnoth_models` speaks the managed endpoint's dialect; this speaks
-/// each wire shape's own, so `/models` can show what the provider actually
-/// serves instead of a catalogue baked into the binary. A provider that does
-/// not implement `GET /models` is a normal failure here, not a broken config:
-/// the caller keeps its offline catalogue.
+/// Each wire shape speaks its own dialect, so `/models` can show what the
+/// provider actually serves instead of a catalogue baked into the binary. A
+/// provider that does not implement `GET /models` is a normal failure here, not
+/// a broken config: the caller keeps its offline catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderModel {
     pub id: String,
