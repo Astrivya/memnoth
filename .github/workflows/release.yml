@@ -685,7 +685,7 @@ jobs:
           node-version: 22.14.0
           # Trusted publishing selects its registry context from this value;
           # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
-          registry-url: registry.npmjs.org
+          registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
@@ -764,7 +764,7 @@ jobs:
           node-version: 22.14.0
           # Trusted publishing selects its registry context from this value;
           # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
-          registry-url: registry.npmjs.org
+          registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
@@ -1110,7 +1110,7 @@ jobs:
           node-version: 22.14.0
           # Trusted publishing selects its registry context from this value;
           # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
-          registry-url: registry.npmjs.org
+          registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
