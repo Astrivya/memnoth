@@ -1280,6 +1280,10 @@ jobs:
           for attempt in $(seq 1 8); do
             smoke_cache="$(mktemp -d)"
             installed_version="$(npm_config_cache="$smoke_cache" npm exec --yes --prefer-online --package="${PACKAGE_NAME}@${version}" -- "$SMOKE_BIN" --version 2>"$smoke_log" || true)"
+            # Both binaries print their name before the version (`memnoth 0.1.7`,
+            # `memnoth-mcp 0.1.7`). The check is the version they report, not the
+            # exact line, so accept the final whitespace-separated token.
+            installed_version="${installed_version##* }"
             if [ "$installed_version" = "$version" ]; then
               rm -rf "$smoke_cache"
               break
