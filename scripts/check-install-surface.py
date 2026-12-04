@@ -19,8 +19,9 @@ Modes (one is required):
 Options:
 
     --cargo PATH          CLI/Cargo.toml (default: ../Cargo.toml)
-    --npm-package NAME    npm package whose `latest` tag is checked
-                          (default: @astrivya/mcp; pass '' to disable)
+    --npm-package NAMES   comma-separated npm packages whose `latest` tag is
+                          checked (default: @astrivya/memnoth and
+                          @astrivya/memnoth-mcp; pass '' to disable)
     --web-root DIR        web checkout, to check /download fetches the manifest
     --install-sh PATH     override the POSIX installer source
     --install-ps1 PATH    override the Windows installer source
@@ -45,7 +46,8 @@ What is asserted, and how hard:
   * install.sh names all five targets; install.ps1 names the Windows target FAIL
   * web /download fetches manifest.json and has no hard-coded version     FAIL
     (only when --web-root is given)
-  * npm `latest` dist-tag == manifest version for the stable channel     FAIL
+  * every npm package's `latest` dist-tag == manifest version for the     FAIL
+    stable channel
       - non-stable channel: skip equality, emit a WARN
       - registry unreachable: WARN, or FAIL when --live was requested
   * signatures.minisign:
@@ -69,8 +71,7 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_LIVE_BASE = "https://memnoth.astrivya.ai/dist"
-NPM_REGISTRY = "https://registry.npmjs.org/@astrivya%2fmcp"
-DEFAULT_NPM_PACKAGE = "@astrivya/mcp"
+DEFAULT_NPM_PACKAGE = "@astrivya/memnoth,@astrivya/memnoth-mcp"
 LINUX_X86 = "x86_64-unknown-linux-gnu"
 WINDOWS = "x86_64-pc-windows-msvc"
 
@@ -384,21 +385,30 @@ def check_web(report: Report, args: argparse.Namespace) -> None:
         report.ok("web /download version", "no hard-coded version literal")
 
 
+def npm_registry_url(package: str) -> str:
+    return "https://registry.npmjs.org/" + package.replace("/", "%2f")
+
+
 def check_npm(report: Report, args: argparse.Namespace, manifest: dict) -> None:
-    if not args.npm_package:
+    packages = [name.strip() for name in args.npm_package.split(",") if name.strip()]
+    if not packages:
         report.skip("npm dist-tag", "--npm-package is empty")
         return
+    for package in packages:
+        check_npm_package(report, package, args, manifest)
+
+
+def check_npm_package(report: Report, package: str, args: argparse.Namespace,
+                      manifest: dict) -> None:
+    check = f"npm dist-tag {package}"
     try:
-        url = NPM_REGISTRY if args.npm_package == DEFAULT_NPM_PACKAGE else (
-            "https://registry.npmjs.org/" + args.npm_package.replace("/", "%2f")
-        )
-        data = json.loads(http_get_text(url, args.timeout))
+        data = json.loads(http_get_text(npm_registry_url(package), args.timeout))
     except (OSError, ValueError, FetchError, urllib.error.URLError) as exc:
-        message = f"npm registry unreachable ({exc}); cannot check dist-tag"
+        message = f"npm registry unreachable for {package} ({exc}); cannot check dist-tag"
         if args.live:
-            report.fail("npm dist-tag", message + " (--live)")
+            report.fail(check, message + " (--live)")
         else:
-            report.warn("npm dist-tag", message)
+            report.warn(check, message)
         return
 
     latest = (data.get("dist-tags") or {}).get("latest")
@@ -406,11 +416,11 @@ def check_npm(report: Report, args: argparse.Namespace, manifest: dict) -> None:
     channel = manifest.get("channel")
     if channel == "stable":
         if latest == version:
-            report.ok("npm dist-tag", f"latest == {version} == manifest version")
+            report.ok(check, f"latest == {version} == manifest version")
         else:
-            report.fail("npm dist-tag", f"registry latest={latest!r}, manifest version={version!r}")
+            report.fail(check, f"registry latest={latest!r}, manifest version={version!r}")
     else:
-        report.warn("npm dist-tag",
+        report.warn(check,
                     f"channel={channel!r}; registry latest={latest!r} is the stable tag, "
                     f"not asserting equality with {version!r}")
 
@@ -442,8 +452,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                       help=f"live base URL (default: {DEFAULT_LIVE_BASE})")
     parser.add_argument("--cargo", default=str(SCRIPT_DIR.parent / "Cargo.toml"),
                         metavar="PATH", help="CLI/Cargo.toml (default: ../Cargo.toml)")
-    parser.add_argument("--npm-package", default=DEFAULT_NPM_PACKAGE, metavar="NAME",
-                        help=f"npm package to check (default: {DEFAULT_NPM_PACKAGE}; '' disables)")
+    parser.add_argument("--npm-package", default=DEFAULT_NPM_PACKAGE, metavar="NAMES",
+                        help=f"comma-separated npm packages to check "
+                             f"(default: {DEFAULT_NPM_PACKAGE}; '' disables)")
     parser.add_argument("--web-root", metavar="DIR", help="web checkout to check /download")
     parser.add_argument("--install-sh", metavar="PATH", help="override POSIX installer source")
     parser.add_argument("--install-ps1", metavar="PATH", help="override Windows installer source")

@@ -115,7 +115,7 @@ memnoth mcp doctor                       # what is registered, with which profil
   "mcpServers": {
     "memnoth": {
       "command": "npx",
-      "args": ["-y", "@astrivya/mcp"],
+      "args": ["-y", "@astrivya/memnoth-mcp"],
       "env": { "MEMNOTH_MCP_PROFILE": "full" }
     }
   }

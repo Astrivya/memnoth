@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Two npm packages with clear jobs.** `@astrivya/memnoth` now ships the whole product — `memnoth`, `mn`, and the matching `memnoth-mcp` beside them — while `@astrivya/memnoth-mcp` ships only the standalone server. Both are published from the same release archives and verified after publish; the old `@astrivya/mcp` name is no longer updated.
+
 ### Added
 
 - **Progressive detail for public reports.** After the first sentence, `/issue` and `/bug` ask for steps, expected behaviour and what actually happened, one optional field at a time. The preview renders whichever sections were filled.

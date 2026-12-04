@@ -1,0 +1,39 @@
+{
+  "name": "@astrivya/memnoth",
+  "version": "0.1.4",
+  "description": "Memnoth: local-first terminal agent with a bi-temporal vault, code graph, and bundled MCP server. Ships the whole product.",
+  "license": "Apache-2.0",
+  "bin": {
+    "memnoth": "bin/memnoth.js",
+    "mn": "bin/mn.js"
+  },
+  "files": [
+    "bin/",
+    "vendor/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "keywords": [
+    "memnoth",
+    "agent",
+    "terminal",
+    "memory",
+    "vault",
+    "knowledge-graph",
+    "code-graph",
+    "mcp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astrivya/memnoth"
+  },
+  "homepage": "https://memnoth.astrivya.ai"
+}

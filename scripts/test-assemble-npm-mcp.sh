@@ -33,7 +33,8 @@ for target in \
 done
 
 mkdir -p "$ARTIFACTS/x86_64-pc-windows-msvc"
-python3 - "$ARTIFACTS/x86_64-pc-windows-msvc/memnoth-x86_64-pc-windows-msvc.zip" <<'PY'
+PYTHON="$(command -v python3 || command -v python)"
+"$PYTHON" - "$ARTIFACTS/x86_64-pc-windows-msvc/memnoth-x86_64-pc-windows-msvc.zip" <<'PY'
 import sys
 import zipfile
 

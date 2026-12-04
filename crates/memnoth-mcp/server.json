@@ -126,7 +126,7 @@
           "name": "MEMNOTH_MCP_PROFILE"
         }
       ],
-      "identifier": "@astrivya/mcp",
+      "identifier": "@astrivya/memnoth-mcp",
       "registryBaseUrl": "https://registry.npmjs.org",
       "registryType": "npm",
       "runtimeHint": "npx",
