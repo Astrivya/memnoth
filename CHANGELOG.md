@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.4] - 2026-12-03
 
+### Added
+
+- **Local observability with `/stats`.** One TUI page reports the temporal vault, code-graph freshness, and MCP calls recorded by this installation, including the last twelve hours and the most-used tools. The agent also receives a concise vault summary so it can use remembered context deliberately.
+- **MCP activity is recorded locally.** The MCP server writes a small JSONL ledger of tool name, success, and latency; nothing from tool arguments or results is stored, and `/stats` reads only aggregate counts.
+
 ### Fixed
 
 - **`/issue` no longer fails with a 400 after changing category.** Opening the public tracker and then cycling to a private-only category used to submit `intent: note` with `visibility: public`, which the control plane correctly refused. Category cycling now stays on Bug/Feature while the destination is public.
