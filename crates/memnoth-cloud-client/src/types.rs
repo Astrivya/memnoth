@@ -3,6 +3,55 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// One local MCP verification, uploaded to `POST /api/v1/mcp/connection-receipts`.
+///
+/// The field names and shapes mirror the control plane's `WireConnectionReceipt`.
+/// They are duplicated here rather than imported because this crate is the public
+/// client and must not depend on the proprietary server crate. Only server-safe
+/// facts travel: versions, tool names, and the verifier's own short verdict — never
+/// tool arguments, retrieved content, or prompt text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionReceiptUpload {
+    /// Stable for the same harness/profile/project, so re-verification updates
+    /// one row instead of growing history.
+    pub id: String,
+    pub harness: String,
+    pub client_version: String,
+    pub server_version: String,
+    /// `local` or `hosted`.
+    pub mode: String,
+    pub project: Option<String>,
+    pub tool_profile: String,
+    pub handshake: ReceiptHandshakeUpload,
+    pub discovered_tools: Vec<String>,
+    pub safe_retrieval: Option<SafeRetrievalUpload>,
+    pub expected_denial: Option<ExpectedDenialUpload>,
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptHandshakeUpload {
+    /// `verified`, `failed`, or `unverified`.
+    pub status: String,
+    pub detail: String,
+    pub verified_at: Option<String>,
+    pub protocol_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafeRetrievalUpload {
+    pub tool: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedDenialUpload {
+    pub tool: String,
+    pub denied: bool,
+    pub reason: String,
+}
+
 /// Device authorization response (POST /auth/device).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceAuthResponse {

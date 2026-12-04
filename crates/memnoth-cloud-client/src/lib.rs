@@ -9,11 +9,11 @@ pub use error::{CloudError, CloudResult, RetryExhausted};
 pub mod types;
 pub use types::{
     ApiErrorResponse, ApiKeyInfo, ApprovedAccountKey, BatchIngestRequest, BatchIngestResponse,
-    BillingEntitlements, CreateKeyRequest, CreateKeyResponse, CreditGrant, CreditLedgerEntry,
-    CreditsResponse, DeviceApproveResponse, DeviceAuthResponse, HeartbeatAck, HeartbeatRequest,
-    IngestCounts, IngestEvent, InstanceCounts, Invite, InviteCreated, InvitesResponse,
-    KeysResponse, McpTokenResponse, Me, Member, MemberAdded, MembersResponse, ModelInfo,
-    ModelUsage, OkResponse, OrgEnvelope, OrgInfo, OrgSwitch, OrganizationInfo,
+    BillingEntitlements, ConnectionReceiptUpload, CreateKeyRequest, CreateKeyResponse, CreditGrant,
+    CreditLedgerEntry, CreditsResponse, DeviceApproveResponse, DeviceAuthResponse, HeartbeatAck,
+    HeartbeatRequest, IngestCounts, IngestEvent, InstanceCounts, Invite, InviteCreated,
+    InvitesResponse, KeysResponse, McpTokenResponse, Me, Member, MemberAdded, MembersResponse,
+    ModelInfo, ModelUsage, OkResponse, OrgEnvelope, OrgInfo, OrgSwitch, OrganizationInfo,
     OrganizationsResponse, PlaneStatus, ProjectEnvelope, ProjectGraphSyncRevision,
     ProjectGraphSyncStatus, ProjectInfo, ProjectSettings, ProjectUsage, ProjectsResponse,
     RevokeKeyResponse, SessionReport, SyncManifestAck, SyncManifestList, SyncManifestSummary,
@@ -1012,6 +1012,17 @@ impl CloudClient {
             .map_err(|e| CloudError::NetworkError(e.to_string()))?;
 
         Self::handle_response(response)
+    }
+
+    /// POST /api/v1/mcp/connection-receipts — record one local verification.
+    ///
+    /// Idempotent on the receipt id. The server echoes the stored receipt, so a
+    /// caller can tell an upload succeeded without a second read.
+    pub fn upload_connection_receipt(
+        &self,
+        receipt: &ConnectionReceiptUpload,
+    ) -> CloudResult<ConnectionReceiptUpload> {
+        Self::handle_response(self.post("mcp/connection-receipts", receipt)?)
     }
 
     /// GET /api/v1/orgs — every org this credential can see.

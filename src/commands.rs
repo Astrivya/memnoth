@@ -642,14 +642,27 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new("mcp.list", mcp::render_list(&report), data))
             }
-            McpCommand::Test { tool, profile } => {
+            McpCommand::Test {
+                tool,
+                profile,
+                upload,
+            } => {
                 let profile_opt = mcp_profile(profile)?;
                 let report = mcp::test(ctx, tool.as_deref(), profile_opt)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                let data = serde_json::to_value(&report)
+                let mut text = mcp::render_test(&report);
+                let mut data = serde_json::to_value(&report)
                     .context("serialize mcp test report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                let mut outcome = Outcome::new("mcp.test", mcp::render_test(&report), data);
+                if *upload {
+                    let receipt = mcp::upload_receipt(ctx, &report)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                    text.push_str("  receipt    uploaded\n");
+                    if let Some(object) = data.as_object_mut() {
+                        object.insert("receipt".to_string(), serde_json::json!(receipt));
+                    }
+                }
+                let mut outcome = Outcome::new("mcp.test", text, data);
                 // A test that prints `failed` and still exits 0 cannot gate a
                 // script or a CI step.
                 if !report.tools_list_ok || !report.call_ok {

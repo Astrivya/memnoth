@@ -5455,6 +5455,7 @@ fn parse_mcp(args: &[String]) -> Parsed {
                 action: McpCommand::Test {
                     tool: flags.get("tool").cloned(),
                     profile: flags.get("profile").cloned(),
+                    upload: args[1..].iter().any(|arg| arg == "--upload"),
                 },
             }))
         }

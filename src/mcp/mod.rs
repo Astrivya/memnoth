@@ -198,6 +198,15 @@ pub struct TestReport {
     pub tools_list_ok: bool,
     /// Number of tools advertised.
     pub tool_count: usize,
+    /// The advertised tool names, when tools/list succeeded. Names only: no
+    /// schema, argument, or result is ever uploaded with a receipt.
+    pub tools: Vec<String>,
+    /// What the MCP server called itself during `server/discover`.
+    pub server_name: String,
+    /// The MCP server's own version, which is not the CLI's version.
+    pub server_version: String,
+    /// The MCP revision the server actually negotiated.
+    pub protocol_version: String,
     /// Whether the real tool call succeeded.
     pub call_ok: bool,
     /// The tool that was called; empty when the test never got far enough to
@@ -2016,6 +2025,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
         return Ok(TestReport {
             tools_list_ok: false,
             tool_count: 0,
+            tools: Vec::new(),
+            server_name: String::new(),
+            server_version: String::new(),
+            protocol_version: String::new(),
             call_ok: false,
             tool_called: requested.clone(),
             call_result: json!({
@@ -2050,6 +2063,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             return Ok(TestReport {
                 tools_list_ok: false,
                 tool_count: 0,
+                tools: Vec::new(),
+                server_name: String::new(),
+                server_version: String::new(),
+                protocol_version: String::new(),
                 call_ok: false,
                 tool_called: requested.clone(),
                 call_result: json!({
@@ -2067,6 +2084,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             return Ok(TestReport {
                 tools_list_ok: false,
                 tool_count: 0,
+                tools: Vec::new(),
+                server_name: String::new(),
+                server_version: String::new(),
+                protocol_version: String::new(),
                 call_ok: false,
                 tool_called: requested.clone(),
                 // `error:#` already starts with `initialize failed`, so no prefix.
@@ -2076,6 +2097,11 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             });
         }
     };
+
+    // Capture the server's self-description before the mutable tools/call path
+    // borrows the client. The receipt names the MCP server's version, not the
+    // CLI's: they ship together but are different binaries and can drift.
+    let server = client.server().clone();
 
     // Run tools/list. The probe has to be a tool the profile publishes: the old
     // default was `vault_status`, which no profile has ever advertised, so a
@@ -2089,6 +2115,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             return Ok(TestReport {
                 tools_list_ok: false,
                 tool_count: 0,
+                tools: Vec::new(),
+                server_name: String::new(),
+                server_version: String::new(),
+                protocol_version: String::new(),
                 call_ok: false,
                 tool_called: requested.clone(),
                 call_result: json!({ "error": format!("tools/list failed: {error:#}") }),
@@ -2103,6 +2133,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
         return Ok(TestReport {
             tools_list_ok: true,
             tool_count,
+            tools: advertised.iter().map(|(name, _)| name.clone()).collect(),
+            server_name: server.name.clone(),
+            server_version: server.version.clone(),
+            protocol_version: server.protocol.clone(),
             call_ok: false,
             tool_called: String::new(),
             call_result: json!({
@@ -2122,6 +2156,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             Ok(TestReport {
                 tools_list_ok: true,
                 tool_count,
+                tools: advertised.iter().map(|(name, _)| name.clone()).collect(),
+                server_name: server.name.clone(),
+                server_version: server.version.clone(),
+                protocol_version: server.protocol.clone(),
                 call_ok,
                 tool_called: tool_name.clone(),
                 call_result: decode_content(outcome.content, text),
@@ -2132,6 +2170,10 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
         Err(error) => Ok(TestReport {
             tools_list_ok: true,
             tool_count,
+            tools: advertised.iter().map(|(name, _)| name.clone()).collect(),
+            server_name: server.name.clone(),
+            server_version: server.version.clone(),
+            protocol_version: server.protocol.clone(),
             call_ok: false,
             tool_called: tool_name.clone(),
             call_result: json!({ "error": format!("tools/call failed: {error:#}") }),
@@ -2139,6 +2181,103 @@ pub fn test(ctx: &AppContext, tool: Option<&str>, profile: Option<Profile>) -> R
             profile: profile.name().to_string(),
         }),
     }
+}
+
+/// Stable id for one machine's receipt of one profile/project.
+///
+/// The profile and project are not unique across a team: two developers on the
+/// same project would otherwise overwrite each other's receipt. The machine
+/// identity is hashed so the wire id carries no hostname, while re-verifying on
+/// one machine updates its own row.
+fn receipt_id(profile: &str, project: Option<&str>, machine: &str) -> String {
+    let digest = blake3::hash(machine.as_bytes()).to_hex().to_string();
+    format!(
+        "memnoth-cli:{profile}:{}:{}",
+        project.unwrap_or("org"),
+        &digest[..12]
+    )
+    .chars()
+    .take(160)
+    .collect()
+}
+
+/// Upload the report of a local `mcp test` as an evidence receipt.
+///
+/// Explicit, never background: the caller asked for `--upload`, so a failure to
+/// sign in or reach the control plane is reported instead of swallowed. The
+/// receipt carries only versions, tool names and this verifier's own verdict.
+pub fn upload_receipt(
+    ctx: &AppContext,
+    report: &TestReport,
+) -> Result<memnoth_cloud_client::types::ConnectionReceiptUpload> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let harness = "memnoth-cli";
+    let project = ctx.config.project.clone();
+    let id = receipt_id(
+        &report.profile,
+        project.as_deref(),
+        &crate::report::instance_id(),
+    );
+    let status = if report.tools_list_ok && report.call_ok {
+        "verified"
+    } else {
+        "failed"
+    };
+    let detail = if report.tools_list_ok {
+        format!(
+            "server/discover answered; tools/list returned {} tools for the {} profile; the probe call {}",
+            report.tool_count,
+            report.profile,
+            if report.call_ok {
+                "succeeded"
+            } else {
+                "failed"
+            }
+        )
+    } else {
+        "server/discover or tools/list did not complete".to_string()
+    };
+    let safe_retrieval = report.call_ok.then(|| {
+        let bytes = serde_json::to_vec(&report.call_result)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0);
+        memnoth_cloud_client::types::SafeRetrievalUpload {
+            tool: report.tool_called.clone(),
+            ok: true,
+            summary: format!(
+                "returned a result ({bytes} bytes of JSON); contents are not uploaded"
+            ),
+        }
+    });
+    let receipt = memnoth_cloud_client::types::ConnectionReceiptUpload {
+        id,
+        harness: harness.to_string(),
+        client_version: format!("mn {}", env!("CARGO_PKG_VERSION")),
+        server_version: if report.server_name.is_empty() || report.server_version.is_empty() {
+            format!(
+                "memnoth-mcp (unreported, bundled with mn {})",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!("{} {}", report.server_name, report.server_version)
+        },
+        mode: "local".to_string(),
+        project,
+        tool_profile: report.profile.clone(),
+        handshake: memnoth_cloud_client::types::ReceiptHandshakeUpload {
+            status: status.to_string(),
+            detail,
+            verified_at: Some(now.clone()),
+            protocol_version: (!report.protocol_version.is_empty())
+                .then(|| report.protocol_version.clone()),
+        },
+        discovered_tools: report.tools.clone(),
+        safe_retrieval,
+        expected_denial: None,
+        last_seen_at: Some(now),
+    };
+    Ok(client.upload_connection_receipt(&receipt)?)
 }
 
 /// Epoch milliseconds the given RFC 3339 instant names (0 when unparseable).
@@ -2563,5 +2702,18 @@ mod tests {
             stderr: "\nboom: database locked\nmore".into(),
         };
         assert_eq!(summarize(&report), "failed: boom: database locked");
+    }
+
+    #[test]
+    fn a_receipt_id_is_stable_per_machine_and_profile_without_the_hostname() {
+        let first = receipt_id("memory", Some("memnoth"), "laptop-a");
+        assert_eq!(first, receipt_id("memory", Some("memnoth"), "laptop-a"));
+        assert_ne!(first, receipt_id("memory", Some("memnoth"), "laptop-b"));
+        assert_ne!(first, receipt_id("code", Some("memnoth"), "laptop-a"));
+        assert!(
+            !first.contains("laptop-a"),
+            "the hostname must not be on the wire"
+        );
+        assert!(first.len() <= 160);
     }
 }

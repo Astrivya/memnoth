@@ -3130,6 +3130,9 @@ pub enum McpCommand {
         /// Profile to use for the test.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
+        /// Upload the result as a connection receipt after the local probe.
+        #[arg(long)]
+        upload: bool,
     },
     /// Mint an MCP bearer token from the cloud for this account.
     Token {
