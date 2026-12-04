@@ -280,11 +280,6 @@ pub fn default_memnoth_help() -> KeyBindingHelp {
 
     let mut panels = KeyBindingGroup::new("panels");
     panels.add_binding(KeyBinding::new(
-        "Ctrl+K / Ctrl+P",
-        "palette",
-        "search every command",
-    ));
-    panels.add_binding(KeyBinding::new(
         "Ctrl+M",
         "models",
         "switch model or provider",

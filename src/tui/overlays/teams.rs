@@ -292,6 +292,11 @@ impl TeamsOverlay {
         )
     }
 
+    /// The highlighted team's id, for the shared command menu's prefill.
+    pub(crate) fn selected_id(&self) -> Option<&str> {
+        self.selected_team().map(|team| team.id.as_str())
+    }
+
     fn selected_team(&self) -> Option<&Team> {
         self.matches().get(self.selected).copied()
     }
@@ -1003,9 +1008,9 @@ impl Overlay for TeamsOverlay {
         }
 
         let footer = if area.width >= 100 {
-            "↑↓ move · Enter inspect · Tab tabs · Esc chat"
+            "Alt shortcuts above · ↑↓ move · Enter inspect · Tab tabs · Esc chat"
         } else {
-            "Enter inspect · Esc chat"
+            "Alt shortcuts above · Enter inspect · Esc chat"
         };
         directory::render_footer(frame, area, footer);
     }
@@ -1017,6 +1022,9 @@ impl Overlay for TeamsOverlay {
             ("enter", "inspect the selected team's details"),
             ("alt+y", "copy the selected team id"),
             ("alt+o", "open the selected team in the console"),
+            ("alt+c", "create a team"),
+            ("alt+j", "join an organization with an invite code"),
+            ("alt+b / alt+p", "shared board / live presence"),
             ("alt+s / alt+r", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),

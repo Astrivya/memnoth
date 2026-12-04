@@ -322,6 +322,11 @@ impl ProjectBrowserOverlay {
         }
     }
 
+    /// The highlighted project's id, for the shared command menu's prefill.
+    pub(crate) fn selected_id(&self) -> Option<&str> {
+        self.selected_project().map(|project| project.id.as_str())
+    }
+
     fn selected_project(&self) -> Option<&Project> {
         self.matches()
             .get(self.selected)
@@ -523,14 +528,17 @@ impl Overlay for ProjectBrowserOverlay {
         let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
 
         let footer = if self.detail {
-            "Alt+Y copy id · Alt+O console · Ctrl+Enter use · Esc projects".to_string()
+            "Alt shortcuts above · Alt+Y copy id · Ctrl+Enter use · Esc projects".to_string()
         } else if area.width >= 100 {
             format!(
-                "↑↓ move · Enter inspect · Ctrl+Enter use · Tab tabs · Esc {}",
+                "Alt shortcuts above · ↑↓ move · Enter inspect · Ctrl+Enter use · Esc {}",
                 self.esc_label
             )
         } else {
-            format!("Enter inspect · Esc {}", self.esc_label)
+            format!(
+                "Alt shortcuts above · Enter inspect · Esc {}",
+                self.esc_label
+            )
         };
         directory::render_footer(frame, area, &footer);
 
@@ -687,6 +695,10 @@ impl Overlay for ProjectBrowserOverlay {
                 "inspect the selected project; does not change assignment",
             ),
             ("ctrl+enter", "use the selected project for this chat"),
+            ("alt+c", "create a project"),
+            ("alt+e / alt+x", "rename / delete the selected project"),
+            ("alt+u / alt+f", "use the selected project / file a session"),
+            ("alt+a", "sessions no project has claimed yet"),
             ("alt+y", "copy the selected project id"),
             ("alt+o", "open the selected project in the console"),
             ("alt+s / alt+r", "change sort key / reverse direction"),

@@ -484,26 +484,68 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// The three answers, in the order they are offered.
+/// The three answers, safest first. `N` is the default and carries the
+/// recommendation, so the easy key is the one that writes nothing.
 const KEYS: [(&str, &str); 3] = [
-    ("Y", "Trust this folder"),
     ("N", "No, exit"),
+    ("Y", "Trust this folder"),
     ("?", "Detail"),
 ];
 
-/// One row of keycaps, spaced out to the width. The cap is reversed so it reads
-/// as a key without brackets, which cost two columns each for nothing.
-fn keys_row(color: bool, gap: usize) -> String {
+/// Raw mode disables the terminal's newline translation. A bare `\n` then moves
+/// down without returning the carriage, which is why every line used to start
+/// where the previous one ended. Every newline this screen writes is CRLF.
+struct Crlf<W: Write> {
+    inner: W,
+}
+
+impl<W: Write> Write for Crlf<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut translated = Vec::with_capacity(buf.len() + 8);
+        for byte in buf {
+            if *byte == b'\n' {
+                translated.extend_from_slice(b"\r\n");
+            } else {
+                translated.push(*byte);
+            }
+        }
+        self.inner.write_all(&translated)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The key row, packed instead of stretched. The first cap is reversed and the
+/// safe answer is named as the recommendation in words, not only in colour.
+fn keys_rows(color: bool, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
     let mut row = String::new();
-    for (index, (cap, label)) in KEYS.iter().enumerate() {
-        if index > 0 {
-            row.push_str(&" ".repeat(gap));
+    let mut row_width = 0usize;
+    for (cap, label) in KEYS {
+        let suffix = if cap == "N" { " (recommended)" } else { "" };
+        let item_width = 5 + label.chars().count() + suffix.chars().count();
+        let extra = if row.is_empty() { 0 } else { 3 };
+        if !row.is_empty() && row_width + extra + item_width > width {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        if !row.is_empty() {
+            row.push_str("   ");
+            row_width += 3;
         }
         row.push_str(&paint(&format!(" {cap} "), Ink::Key, color));
         row.push_str("  ");
         row.push_str(label);
+        row.push_str(suffix);
+        row_width += item_width;
     }
-    row
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 fn draw(out: &mut impl Write, canonical: &Path, key: &str, detail: bool, look: Look) -> Result<()> {
@@ -513,9 +555,10 @@ fn draw(out: &mut impl Write, canonical: &Path, key: &str, detail: bool, look: L
     let body = width.saturating_sub(6);
     let rule = paint(&"─".repeat(width.saturating_sub(4)), Ink::Dim, color);
 
+    let mut crlf = Crlf { inner: out };
+    let out = &mut crlf;
+
     queue!(out, Clear(ClearType::All), MoveTo(0, 0))?;
-    // One heading and one rule: the old card stacked three full-width rules,
-    // which read as three priorities when there is only one question.
     writeln!(
         out,
         "  {}{}{}",
@@ -529,26 +572,12 @@ fn draw(out: &mut impl Write, canonical: &Path, key: &str, detail: bool, look: L
         draw_detail(out, body, color)?;
     } else {
         draw_question(out, key, body, color)?;
-    }
-
-    writeln!(out)?;
-    writeln!(out, "  {rule}")?;
-    writeln!(out)?;
-    if detail {
-        writeln!(
-            out,
-            "  {}",
-            paint("press any key to go back", Ink::Dim, color)
-        )?;
-    } else {
-        // Spread to the width, but never past ten columns: a key row strung
-        // across a wide terminal makes the eye travel for a two-word label.
-        let fixed: usize = KEYS
-            .iter()
-            .map(|(_, label)| 5 + label.chars().count())
-            .sum();
-        let gap = width.saturating_sub(4).saturating_sub(fixed) / (KEYS.len() - 1);
-        writeln!(out, "  {}", keys_row(color, gap.clamp(2, 10)))?;
+        writeln!(out)?;
+        writeln!(out, "  {rule}")?;
+        writeln!(out)?;
+        for line in keys_rows(color, body) {
+            writeln!(out, "  {line}")?;
+        }
         writeln!(out)?;
         for line in wrap_words(
             "The safe answer is No. Nothing is written unless you choose Y.",
@@ -562,8 +591,8 @@ fn draw(out: &mut impl Write, canonical: &Path, key: &str, detail: bool, look: L
 }
 
 /// The question itself: what is untrusted, what saying yes would unlock, and
-/// how the sandbox stands. The path is the only folder-specific fact, so it gets
-/// its own bar instead of a line of prose.
+/// how the sandbox stands. Everything is left-aligned inside one readable
+/// column; a wide terminal must not spread the answer across the screen.
 fn draw_question(out: &mut impl Write, key: &str, body: usize, color: bool) -> Result<()> {
     writeln!(out)?;
     writeln!(
@@ -631,10 +660,6 @@ fn draw_detail(out: &mut impl Write, body: usize, color: bool) -> Result<()> {
         }
         writeln!(out)?;
     }
-    // The store itself gets a path bar, not a word in prose: wrap_words keeps
-    // a word longer than the line whole (a path cut in half is worse than an
-    // overlong line), and a state dir under a long temp root beat width 56
-    // on macOS once the test drew with the real path.
     for (index, line) in wrap_path(&store, body.saturating_sub(2)).iter().enumerate() {
         if index == 0 {
             writeln!(
@@ -651,6 +676,14 @@ fn draw_detail(out: &mut impl Write, body: usize, color: bool) -> Result<()> {
     for line in wrap_words(sandbox_line(), body) {
         writeln!(out, "  {}", paint(&line, Ink::Dim, color))?;
     }
+    writeln!(out)?;
+    writeln!(out, "  {}", paint(&"─".repeat(body), Ink::Dim, color))?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "  {}",
+        paint("press any key to go back", Ink::Dim, color)
+    )?;
     Ok(())
 }
 

@@ -363,7 +363,7 @@ impl Overlay for OrganizationOverlay {
         directory::render_footer(
             frame,
             area,
-            "p projects · Tab switch tabs · Ctrl+R refresh · Esc chat",
+            "Alt shortcuts above · p projects · Tab switch tabs · Ctrl+R refresh · Esc chat",
         );
     }
 
@@ -380,6 +380,12 @@ impl Overlay for OrganizationOverlay {
             ("tab / shift-tab", "switch directory tab"),
             ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
             ("ctrl+r", "refresh organization facts"),
+            ("alt+e", "rename the organization"),
+            ("alt+i / alt+a", "invite someone / add an existing account"),
+            ("alt+s / alt+x", "change a role / remove a member"),
+            ("alt+w", "withdraw a pending invite"),
+            ("alt+u / alt+y", "seat usage / SSO configuration"),
+            ("alt+n", "set the vault namespace"),
             ("esc", "return to chat"),
         ]
     }

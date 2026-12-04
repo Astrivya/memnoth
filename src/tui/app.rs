@@ -26,23 +26,24 @@ use crate::cli::{
     DriftArgs, ExportArgs, GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs,
     ImpactArgs, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs, KeysRevokeAllArgs,
     KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, ListArgs, McpArgs, McpCommand, MergeArgs,
-    OpenArgs, OrgAddMemberArgs, OrgArgs, OrgCommand, OrgInvitesArgs, OrgMembersArgs,
-    OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgWithdrawArgs, ParallelArgs,
-    PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs, PrivacyOffArgs, PrivacyOnArgs,
-    PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs, ProfileCommand, ProfileSetArgs,
-    ProfileShowArgs, ProjectsArgs, ProjectsCommand, ProjectsCreateArgs, ProjectsDeleteArgs,
-    ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs, ProjectsUnassignedArgs,
-    ProjectsUseArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs, ReceiptVerifyArgs,
-    ReceiptWriteArgs, RenameArgs, ResumeArgs, SchemaArgs, ServeArgs, SessionArgs, SessionCommand,
-    SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs, SkillListArgs,
-    SkillRemoveArgs, SkillRunArgs, StartArgs, StatusArgs, StopArgs, SyncArgs, TeamAuditArgs,
-    TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs, TeamPresenceArgs, TeamReleaseArgs,
-    TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDisputedArgs,
-    TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs,
-    TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs, TelemetryCommand, TelemetryOffArgs,
-    TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand, Verb,
-    VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs, WorktreeCommand,
-    WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
+    OpenArgs, OrgAddMemberArgs, OrgArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
+    OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs, OrgMembersArgs, OrgNamespaceAction,
+    OrgNamespaceArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgSsoArgs,
+    OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs,
+    PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs,
+    ProfileCommand, ProfileSetArgs, ProfileShowArgs, ProjectsArgs, ProjectsCommand,
+    ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
+    ProjectsUnassignedArgs, ProjectsUseArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
+    ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, ResumeArgs, SchemaArgs, ServeArgs,
+    SessionArgs, SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand,
+    SkillEditArgs, SkillListArgs, SkillRemoveArgs, SkillRunArgs, StartArgs, StatusArgs, StopArgs,
+    SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs,
+    TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand,
+    TeamsCreateArgs, TeamsDisputedArgs, TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs,
+    TeamsListArgs, TeamsMembersArgs, TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs,
+    TelemetryCommand, TelemetryOffArgs, TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs,
+    VaultArgs, VaultCommand, Verb, VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs,
+    WorktreeCleanArgs, WorktreeCommand, WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
 };
 use crate::tui::jobs::{JobStatus, Jobs};
 use crate::tui::panes::{DiffPane, TasksPane, TranscriptPane};
@@ -5484,10 +5485,10 @@ fn parse_projects(args: &[String]) -> Parsed {
         })),
         "create" => {
             let (flags, positional) = split_flags(rest);
-            match positional.first() {
+            match joined_words(&positional) {
                 Some(name) => Parsed::Run(Verb::Projects(ProjectsArgs {
                     action: ProjectsCommand::Create(ProjectsCreateArgs {
-                        name: name.clone(),
+                        name,
                         visibility: flags.get("visibility").cloned(),
                         json: false,
                     }),
@@ -5497,11 +5498,14 @@ fn parse_projects(args: &[String]) -> Parsed {
         }
         "rename" => {
             let (_, positional) = split_flags(rest);
-            match (positional.first(), positional.get(1)) {
+            match (
+                positional.first(),
+                joined_words(positional.get(1..).unwrap_or(&[])),
+            ) {
                 (Some(id), Some(name)) => Parsed::Run(Verb::Projects(ProjectsArgs {
                     action: ProjectsCommand::Rename(ProjectsRenameArgs {
                         id: id.clone(),
-                        name: name.clone(),
+                        name,
                         json: false,
                     }),
                 })),
@@ -5653,7 +5657,11 @@ fn parse_keys(args: &[String]) -> Parsed {
 const ORG_USAGE: &str = "usage: /org <show | rename <name> | members | add-member <email> \
                        [--role owner|admin|member] | set-role <user-id> <role> | \
                        remove-member <user-id> | invites | invite [<email>] [--role ROLE] | \
-                       withdraw <id>>";
+                       withdraw <id> | sso | seats | ip-clause | dpa-clause | \
+                       extension-install <spec> | extension-uninstall <name> | \
+                       namespace [show | set <name>]>";
+// The /org page lists the same verbs as controls; adding one without a row
+// fails the directory-actions coverage test.
 
 /// `/org` — the tenant, its roster and its invites, from inside the session.
 ///
@@ -5668,15 +5676,15 @@ fn parse_org(args: &[String]) -> Parsed {
         "show" => Parsed::Run(Verb::Org(OrgArgs {
             action: OrgCommand::Show(OrgShowArgs { json: false }),
         })),
-        "rename" => match rest.first() {
-            Some(name) => Parsed::Run(Verb::Org(OrgArgs {
-                action: OrgCommand::Rename(OrgRenameArgs {
-                    name: name.clone(),
-                    json: false,
-                }),
-            })),
-            None => Parsed::Usage(ORG_USAGE.to_string()),
-        },
+        "rename" => {
+            let (_, positional) = split_flags(rest);
+            match joined_words(&positional) {
+                Some(name) => Parsed::Run(Verb::Org(OrgArgs {
+                    action: OrgCommand::Rename(OrgRenameArgs { name, json: false }),
+                })),
+                None => Parsed::Usage(ORG_USAGE.to_string()),
+            }
+        }
         "members" => Parsed::Run(Verb::Org(OrgArgs {
             action: OrgCommand::Members(OrgMembersArgs { json: false }),
         })),
@@ -5736,12 +5744,67 @@ fn parse_org(args: &[String]) -> Parsed {
             })),
             None => Parsed::Usage(ORG_USAGE.to_string()),
         },
+        // The read-only and configuration verbs. They were reachable from the
+        // CLI but not from the session, which made the docs describe operations
+        // the overlay could not run.
+        "sso" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::Sso(OrgSsoArgs { json: false }),
+        })),
+        "seats" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::Seats,
+        })),
+        "ip-clause" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::IpClause(OrgIpClauseArgs { json: false }),
+        })),
+        "dpa-clause" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::DpaClause(OrgDpaClauseArgs { json: false }),
+        })),
+        "extension-install" => match rest.first() {
+            Some(spec) => Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::ExtensionInstall(OrgExtensionInstallArgs {
+                    spec: spec.clone(),
+                }),
+            })),
+            None => Parsed::Usage("usage: /org extension-install <spec>".to_string()),
+        },
+        "extension-uninstall" => match rest.first() {
+            Some(name) => Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::ExtensionUninstall(OrgExtensionUninstallArgs {
+                    name: name.clone(),
+                }),
+            })),
+            None => Parsed::Usage("usage: /org extension-uninstall <name>".to_string()),
+        },
+        "namespace" => {
+            let (_, positional) = split_flags(rest);
+            match positional.first().map(String::as_str) {
+                None | Some("show") => Parsed::Run(Verb::Org(OrgArgs {
+                    action: OrgCommand::Namespace(OrgNamespaceArgs {
+                        action: OrgNamespaceAction::Show,
+                    }),
+                })),
+                Some("set") => match positional.get(1) {
+                    Some(name) => Parsed::Run(Verb::Org(OrgArgs {
+                        action: OrgCommand::Namespace(OrgNamespaceArgs {
+                            action: OrgNamespaceAction::Set { name: name.clone() },
+                        }),
+                    })),
+                    None => Parsed::Usage("usage: /org namespace set <name>".to_string()),
+                },
+                Some(_) => Parsed::Usage("usage: /org namespace <show | set <name>>".to_string()),
+            }
+        }
         other => Parsed::Unknown(format!("unknown org command {other:?}\n{ORG_USAGE}")),
     }
 }
 
 /// The team verbs, including the invite that joins an organization.
-const TEAMS_USAGE: &str = "usage: /teams <list | create <name> | members [<id>] | join <code>>";
+const TEAMS_USAGE: &str = "usage: /teams <list | create <name> | members [<id>] | join <code> | \
+     claim <task> | release <task> | tasks [--pending] [--in-progress] [--done] | \
+     inbox [--broadcast] [--ack] | presence [--stale] [--sync] | lock <path> [--ttl N] | \
+     handoff <task> <target> [message] | review <task> <reviewer> [message] | \
+     audit [--range 7d] [--session ID] | namespace [name] | provenance [--limit N] | \
+     disputed | enforce | import-export --from-claude <path> | --export <path>>";
 
 /// `/team` — local-only team surface (namespaces, review inbox, attribution,
 /// availability). No account, no org, no remote claim.
@@ -5772,12 +5835,9 @@ fn parse_teams(args: &[String]) -> Parsed {
     let rest = &args[1..];
     match action.as_str() {
         "list" => list(),
-        "create" => match rest.first() {
+        "create" => match joined_words(rest) {
             Some(name) => Parsed::Run(Verb::Teams(TeamsArgs {
-                action: TeamsCommand::Create(TeamsCreateArgs {
-                    name: name.clone(),
-                    json: false,
-                }),
+                action: TeamsCommand::Create(TeamsCreateArgs { name, json: false }),
             })),
             None => Parsed::Usage(TEAMS_USAGE.to_string()),
         },
@@ -5901,9 +5961,14 @@ fn parse_teams(args: &[String]) -> Parsed {
                 action: rest.first().cloned(),
             }),
         })),
-        "provenance" => Parsed::Run(Verb::Teams(TeamsArgs {
-            action: TeamsCommand::Provenance(TeamsProvenanceArgs { limit: None }),
-        })),
+        "provenance" => {
+            let (flags, _) = split_flags(rest);
+            Parsed::Run(Verb::Teams(TeamsArgs {
+                action: TeamsCommand::Provenance(TeamsProvenanceArgs {
+                    limit: flags.get("limit").and_then(|value| value.parse().ok()),
+                }),
+            }))
+        }
         "disputed" => Parsed::Run(Verb::Teams(TeamsArgs {
             action: TeamsCommand::Disputed(TeamsDisputedArgs {}),
         })),
@@ -5949,6 +6014,14 @@ fn split_flags(args: &[String]) -> (BTreeMap<String, String>, Vec<String>) {
         }
     }
     (flags, positional)
+}
+
+/// Join every remaining word with one space. Slash commands are split on
+/// whitespace, but a project or team name is not one word; keeping only the
+/// first token silently created a project called `My`.
+fn joined_words(words: &[String]) -> Option<String> {
+    let joined = words.join(" ").trim().to_string();
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Character indices of `query` as a case-insensitive subsequence of `text`.
@@ -7564,6 +7637,72 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn every_org_configuration_verb_parses_from_the_session() {
+        for line in [
+            "/org sso",
+            "/org seats",
+            "/org ip-clause",
+            "/org dpa-clause",
+        ] {
+            assert!(
+                matches!(parse_line(line), Parsed::Run(Verb::Org(_))),
+                "{line} did not reach the org command"
+            );
+        }
+        assert!(matches!(
+            parse_line("/org extension-install acme/tools"),
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::ExtensionInstall(OrgExtensionInstallArgs { ref spec })
+            })) if spec == "acme/tools"
+        ));
+        assert!(matches!(
+            parse_line("/org extension-uninstall acme"),
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::ExtensionUninstall(OrgExtensionUninstallArgs { ref name })
+            })) if name == "acme"
+        ));
+        assert!(matches!(
+            parse_line("/org namespace"),
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::Namespace(OrgNamespaceArgs {
+                    action: OrgNamespaceAction::Show
+                })
+            }))
+        ));
+        assert!(matches!(
+            parse_line("/org namespace show"),
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::Namespace(OrgNamespaceArgs {
+                    action: OrgNamespaceAction::Show
+                })
+            }))
+        ));
+        assert!(matches!(
+            parse_line("/org namespace set acme"),
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::Namespace(OrgNamespaceArgs {
+                    action: OrgNamespaceAction::Set { ref name }
+                })
+            })) if name == "acme"
+        ));
+        assert!(matches!(
+            parse_line("/org namespace set"),
+            Parsed::Usage(ref message) if message.contains("namespace set")
+        ));
+    }
+
+    #[test]
+    fn team_provenance_carries_its_limit() {
+        let Parsed::Run(Verb::Teams(TeamsArgs {
+            action: TeamsCommand::Provenance(args),
+        })) = parse_line("/teams provenance --limit 5")
+        else {
+            panic!("expected provenance to reach the teams verb");
+        };
+        assert_eq!(args.limit, Some(5));
+    }
+
     /// `use` is the verb that files this machine's sessions, so both of its
     /// shapes have to reach the CLI: an id to store, and `--clear` to stop.
     #[test]
@@ -7599,6 +7738,45 @@ mod tests {
         };
         assert_eq!(create.name, "acme");
         assert_eq!(create.visibility.as_deref(), Some("restricted"));
+    }
+
+    /// The page prompts accept spaces. Taking only the first token silently
+    /// created or renamed things to the first word, so every name-shaped
+    /// argument joins the rest of the line.
+    #[test]
+    fn multi_word_names_survive_the_slash_parser() {
+        let Parsed::Run(Verb::Projects(ProjectsArgs {
+            action: ProjectsCommand::Create(create),
+        })) = parse_line("/projects create Amruth Jakku's project")
+        else {
+            panic!("expected a create verb");
+        };
+        assert_eq!(create.name, "Amruth Jakku's project");
+
+        let Parsed::Run(Verb::Projects(ProjectsArgs {
+            action: ProjectsCommand::Rename(rename),
+        })) = parse_line("/projects rename pr-1 Payments API")
+        else {
+            panic!("expected a rename verb");
+        };
+        assert_eq!(rename.id, "pr-1");
+        assert_eq!(rename.name, "Payments API");
+
+        let Parsed::Run(Verb::Teams(TeamsArgs {
+            action: TeamsCommand::Create(team),
+        })) = parse_line("/teams create Platform Team")
+        else {
+            panic!("expected a team create verb");
+        };
+        assert_eq!(team.name, "Platform Team");
+
+        let Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::Rename(org),
+        })) = parse_line("/org rename Memnoth Labs")
+        else {
+            panic!("expected an org rename verb");
+        };
+        assert_eq!(org.name, "Memnoth Labs");
     }
 
     #[test]

@@ -358,6 +358,7 @@ mod connect;
 mod context;
 mod diff;
 mod directory;
+pub(crate) mod directory_actions;
 mod evidence;
 mod help;
 mod mcps;

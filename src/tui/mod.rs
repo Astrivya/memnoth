@@ -1728,18 +1728,14 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Char(ch) if ctrl && ('1'..='4').contains(&ch) => {
             app.focus_pane(ch as u8 - b'1');
         }
-        // Ctrl+K or Ctrl+P opens command palette (like VS Code / lazygit)
-        KeyCode::Char('k') if ctrl => {
-            app.overlay_stack.push(crate::tui::overlays::create_overlay(
-                crate::tui::overlays::OverlayKind::Palette,
-            ));
-        }
-        // ctrl-p used to open the same palette as ctrl-k. One key for one
-        // surface; ctrl-p is left to the terminal again.
+        // Ctrl+K is deliberately unbound: it is a chord in VS Code and other
+        // terminal hosts, so it must reach the IDE rather than open a palette
+        // here. The palette stays reachable through `/palette`, and `/` lists
+        // every command without a chord.
 
         // '/' starts a command, and the dropdown under the prompt lists them:
-        // a command is discovered instead of remembered. ctrl-k still opens the
-        // full palette for someone who wants the modal.
+        // a command is discovered instead of remembered. `/palette` opens the
+        // full modal for someone who wants it.
         KeyCode::Char('/') => {
             app.insert_char('/');
             app.sync_slash();
