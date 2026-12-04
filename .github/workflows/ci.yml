@@ -309,8 +309,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          server="$PWD/mcp/memnoth-mcp"
-          if [ -f "$server.exe" ]; then server="$server.exe"; fi
+          server="$(find "$PWD/mcp" -type f \( -name memnoth-mcp -o -name memnoth-mcp.exe \) -print -quit)"
+          if [ -z "$server" ]; then
+            echo "memnoth-mcp was not found under $PWD/mcp" >&2
+            find "$PWD/mcp" -maxdepth 3 -type f -print >&2 || true
+            exit 1
+          fi
+          # upload-artifact does not preserve the Unix executable bit.
+          chmod +x "$server" 2>/dev/null || true
           echo "MEMNOTH_MCP_BIN=$server" >> "$GITHUB_ENV"
 
       # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
@@ -337,6 +343,7 @@ jobs:
           # to find the binary.
           args=(--archive-file nextest/nextest-archive.tar.zst
             --extract-to "$GITHUB_WORKSPACE"
+            --extract-overwrite
             --workspace-remap "$GITHUB_WORKSPACE")
           if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
           if [ -n "${{ matrix.run }}" ]; then

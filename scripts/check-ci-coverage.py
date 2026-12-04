@@ -542,6 +542,18 @@ def analyze(
             c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.run and the archive"))
         else:
             c5_rows.append(row("execution wiring", "FAIL", "no step consumes matrix.run from the archive"))
+        if re.search(r"needs:\s*prepare-test-archives", ci_text):
+            c5_rows.append(row("archive dependency", "PASS", "test jobs need prepare-test-archives"))
+        else:
+            c5_rows.append(row("archive dependency", "FAIL", "test jobs can start before the archive exists"))
+        if "--extract-to" in ci_text and "GITHUB_WORKSPACE" in ci_text:
+            c5_rows.append(row("archive extraction", "PASS", "archive extracts at the workspace root"))
+        else:
+            c5_rows.append(row("archive extraction", "FAIL", "Cargo binary paths will not exist after extraction"))
+        if "cargo nextest archive" in ci_text and "--workspace --tests" in ci_text:
+            c5_rows.append(row("archive scope", "PASS", "archive builds the workspace test targets"))
+        else:
+            c5_rows.append(row("archive scope", "FAIL", "archive scope is missing workspace/tests"))
     checks.append(Check("C5 unique scopes and execution wiring", c5_rows))
 
     totals = {
@@ -605,7 +617,11 @@ def run_self_test() -> int:
     overrides = {"crates/a": "demo-a"}
     ci = (
         "jobs:\n"
+        "  archive:\n"
+        "    steps:\n"
+        "      - run: cargo nextest archive --workspace --tests --archive-file nextest-archive.tar.zst\n"
         "  test:\n"
+        "    needs: prepare-test-archives\n"
         "    strategy:\n"
         "      matrix:\n"
         "        include:\n"
@@ -623,7 +639,7 @@ def run_self_test() -> int:
         "            args: --workspace --exclude demo\n"
         "    steps:\n"
         "      - run: |\n"
-        "          cargo nextest run --locked --archive-file nextest-archive.tar.zst ${{ matrix.args }} ${{ matrix.run }}\n"
+        "          cargo nextest run --locked --archive-file nextest-archive.tar.zst --extract-to \"$GITHUB_WORKSPACE\" ${{ matrix.args }} ${{ matrix.run }}\n"
     )
     tests = ["one", "two"]
 
