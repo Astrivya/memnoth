@@ -680,9 +680,12 @@ jobs:
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1.
       # Disable setup-node's package-manager cache in this publishing job so
       # auth material cannot be restored from a cache created by other code.
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
+          # Trusted publishing selects its registry context from this value;
+          # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
+          registry-url: registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
@@ -756,9 +759,12 @@ jobs:
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1. The
       # artifact-test job has its own runtime, so pin the publishing runtime in
       # this job too. Disable package-manager caching to keep OIDC auth ephemeral.
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
+          # Trusted publishing selects its registry context from this value;
+          # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
+          registry-url: registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
@@ -1099,9 +1105,12 @@ jobs:
       # npm trusted publishing requires Node >=22.14 and npm >=11.5.1.
       # Disable setup-node's package-manager cache in this publishing job so
       # auth material cannot be restored from a cache created by other code.
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.14.0
+          # Trusted publishing selects its registry context from this value;
+          # without it npm never attempts the OIDC exchange and fails ENEEDAUTH.
+          registry-url: registry.npmjs.org
           package-manager-cache: false
 
       - name: install and verify trusted-publishing npm
