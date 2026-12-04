@@ -154,17 +154,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # A tag push does not run the branch CI, so the release gates on the same
-  # checks itself. A release that has not passed them is not a release.
+  # checks itself. The gate is shaped like the work: lint runs while four
+  # dependency-weighted package groups compile their own test archives, and each
+  # archive is executed by its own shard as soon as it exists. The old single
+  # job ran workspace clippy and the whole test build one after the other on one
+  # runner, and that serial pair was the release's long pole.
   #
-  # These used to be four parallel jobs, each recompiling the workspace with a
-  # different cache key because "sharing one key would make parallel jobs race
-  # to save the same cache entry". That workaround cost four full compiles and
-  # let the release gate drift from branch CI. One job, one cache key, all the
-  # checks branch CI runs (including the two the split dropped).
-  verify:
-    name: verify (fmt, clippy, test, generated surfaces)
+  # The four groups are the same partition branch CI uses; together they are
+  # every workspace member plus the root package. `verify` below asserts that
+  # every one of them passed, because `build` gates on that single job name.
+  verify-fmt-clippy:
+    name: verify · fmt + clippy
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -174,15 +176,147 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-lint
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      - name: cargo test
-        run: cargo test --workspace --locked
+  verify-archive:
+    name: verify · archive (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+            packages: "-p memnoth-auth -p memnoth-capability -p memnoth-cloud-client -p memnoth-command -p memnoth-command-macros -p memnoth-context -p memnoth-coord -p memnoth-mcp-auth -p memnoth-provider-config -p memnoth-provider-registry -p memnoth-protocol-v2 -p memnoth-session -p memnoth-transport"
+          - group: knowledge
+            packages: "-p memnoth-codegraph -p memnoth-embedding -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext -p memnoth-ingest -p memnoth-search -p memnoth-skills -p memnoth-sandbox -p memnoth-worktree"
+          - group: runtime
+            packages: "-p memnoth-agent -p memnoth-fuzz -p memnoth-harness-api -p memnoth-lsp -p memnoth-mcp -p memnoth-mcp-client -p memnoth-ui -p memnoth-update"
+          - group: cli
+            packages: "-p memnoth"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
+        with:
+          toolchain: 1.98.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-archive-${{ matrix.group }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Build the group's test archive
+        shell: bash
+        run: >-
+          cargo nextest archive --locked ${{ matrix.packages }} --tests
+          --archive-file nextest-archive.tar.zst --zstd-level -1
+
+      - name: Run the group's doctests
+        shell: bash
+        run: cargo test --doc --locked ${{ matrix.packages }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-${{ matrix.group }}
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+
+      # The live MCP tests need the server binary. It is built once, beside the
+      # CLI archive, because it is the same debug profile both consumers expect.
+      - name: Build memnoth-mcp for live MCP tests
+        if: ${{ matrix.group == 'cli' }}
+        run: cargo build --locked -p memnoth-mcp
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ matrix.group == 'cli' }}
+        with:
+          name: mcp
+          path: target/debug/memnoth-mcp*
+          if-no-files-found: error
+
+  verify-test:
+    name: verify · test (${{ matrix.group }})
+    needs: verify-archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: core
+          - group: knowledge
+          - group: runtime
+          - group: cli
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
+        with:
+          toolchain: 1.98.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nextest-${{ matrix.group }}
+          path: nextest
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mcp
+          path: mcp
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Run the group's tests
+        shell: bash
+        env:
+          MEMNOTH_MCP_BIN: ${{ github.workspace }}/mcp/memnoth-mcp
+        run: |
+          set -euo pipefail
+          chmod +x "$MEMNOTH_MCP_BIN"
+          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
+          # archive over the workspace so those paths exist; a temporary extract
+          # directory leaves every subprocess test unable to find its binary.
+          cargo nextest run \
+            --archive-file nextest/nextest-archive.tar.zst \
+            --extract-to "$GITHUB_WORKSPACE" \
+            --extract-overwrite \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --no-tests=fail
+
+  # Generated surfaces are independent of the Rust test build. They compile the
+  # CLI to regenerate and compare committed artifacts, so they run beside the
+  # archive work rather than after it.
+  verify-surfaces:
+    name: verify · generated surfaces
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # 1.98.0
+        with:
+          toolchain: 1.98.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-surfaces
 
       - name: Generated command surfaces
         run: |
@@ -198,13 +332,33 @@ jobs:
         run: python scripts/check-ci-coverage.py --self-test && python scripts/check-ci-coverage.py
 
       - name: Release notes consistency
-        run:           python scripts/check-release-notes.py --root ..
+        run: python scripts/check-release-notes.py --root ..
 
       - name: Command crate docs reference
         run: cargo run --quiet --locked -p memnoth-command -- docs --check
 
       - name: Command crate registry schema
         run: cargo run --quiet --locked -p memnoth-command -- schema --check
+
+  # One required check, so `build` keeps gating on the name `verify` and a
+  # skipped matrix leg cannot read as success. `if: always()` is what makes the
+  # job report the failure instead of being skipped because a dependency failed.
+  verify:
+    name: verify (fmt, clippy, test, generated surfaces)
+    if: ${{ always() }}
+    needs: [verify-fmt-clippy, verify-archive, verify-test, verify-surfaces]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every release gate passed
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ needs.verify-fmt-clippy.result }}" = success
+          test "${{ needs.verify-archive.result }}" = success
+          test "${{ needs.verify-test.result }}" = success
+          test "${{ needs.verify-surfaces.result }}" = success
+          echo "fmt, clippy, tests, doctests and generated surfaces all passed"
 
   build:
     name: build (${{ matrix.target }})
@@ -541,10 +695,12 @@ jobs:
           npm install --global npm@11.5.1
           node --version | grep -Fx 'v22.14.0'
           npm --version | grep -Fx '11.5.1'
-          node -e 'const p=require("./crates/memnoth-mcp/npm/package.json"); const expected=`${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}`; if(p.repository?.url!==expected) { console.error(`package repository must exactly match provenance URL ${expected}`); process.exit(1) }'
+          node -e 'const expected=`${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}`; for (const file of ["./npm/package.json", "./crates/memnoth-mcp/npm/package.json"]) { const p=require(file); if(p.repository?.url!==expected) { console.error(`${file}: repository must exactly match provenance URL ${expected}`); process.exit(1) } }'
 
-      - name: exercise npm assembler with fixture artifacts
-        run: bash scripts/test-assemble-npm-mcp.sh
+      - name: exercise npm assemblers with fixture artifacts
+        run: |
+          bash scripts/test-assemble-npm-main.sh
+          bash scripts/test-assemble-npm-mcp.sh
 
       - name: verify archives and run linux-x86_64
         shell: bash
@@ -781,8 +937,7 @@ jobs:
           fi
           grep -E '^(PackageVersion|    InstallerSha256|        DisplayVersion):' "$out"
 
-      - name: assemble standalone npm package
-        id: npm-package
+      - name: assemble npm packages
         shell: bash
         run: |
           set -euo pipefail
@@ -790,11 +945,13 @@ jobs:
           version="${version#v}"
           out="$RUNNER_TEMP/memnoth-npm"
           mkdir -p "$out"
+          # Two products, one release: the whole product and the standalone
+          # server. Both tarballs are built from the same verified archives.
+          bash scripts/assemble-npm-main.sh "$version" artifacts "$out"
           bash scripts/assemble-npm-mcp.sh "$version" artifacts "$out"
-          package=$(find "$out" -maxdepth 1 -name '*.tgz' -print -quit)
-          test -n "$package" || { echo "npm tarball was not produced" >&2; exit 1; }
-          cp "$package" "dist/${{ steps.layout.outputs.tag }}/"
-          echo "package=$package" >> "$GITHUB_OUTPUT"
+          count=$(find "$out" -maxdepth 1 -name '*.tgz' | wc -l)
+          test "$count" -eq 2 || { echo "expected two npm tarballs, found $count" >&2; exit 1; }
+          cp "$out"/*.tgz "dist/${{ steps.layout.outputs.tag }}/"
 
       # SBOM for every published artifact, generated after signing so it
       # describes the exact bytes shipped. CycloneDX and SPDX are produced side
@@ -907,16 +1064,23 @@ jobs:
 
   # npm registry publishing is split out of `dist` so the post-publish registry
   # poll (up to 20 minutes) cannot block provenance or the install-surface
-  # check. `dist` assembles the .tgz and uploads it inside the
-  # `memnoth-dist-<tag>` artifact; this job downloads that artifact and
-  # publishes the exact bytes attached to the draft release. The
-  # `memnoth-npm-publish` concurrency group moves here with the publish steps.
+  # check. `dist` assembles both tarballs and uploads them inside the
+  # `memnoth-dist-<tag>` artifact; this job publishes the exact bytes attached
+  # to the draft release. One matrix leg per package, each with its own
+  # concurrency group: publishing the same package twice stays serialized, while
+  # the two independent packages do not wait on each other.
+  #
+  # The two packages are deliberately different products:
+  #   @astrivya/memnoth      the whole product: memnoth, mn and memnoth-mcp
+  #   @astrivya/memnoth-mcp  the server alone, no terminal agent
+  # `dist` builds each from the same release archives, so their binaries are
+  # the bytes this run produced.
   npm-publish:
-    name: npm publish
+    name: npm publish (${{ matrix.package }})
     needs: dist
     timeout-minutes: 35
     concurrency:
-      group: memnoth-npm-publish
+      group: memnoth-npm-publish-${{ matrix.package }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
@@ -924,6 +1088,14 @@ jobs:
       actions: read
       # npm trusted publishing exchanges this OIDC token for publish rights.
       id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: "@astrivya/memnoth"
+            smoke_bin: memnoth
+          - package: "@astrivya/memnoth-mcp"
+            smoke_bin: memnoth-mcp
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -948,15 +1120,29 @@ jobs:
           name: memnoth-dist-${{ needs.dist.outputs.tag }}
           path: dist
 
-      # The tarball `dist` assembled is at dist/<tag>/*.tgz in the downloaded
-      # artifact. Find it rather than guessing the npm-generated file name.
-      - name: locate npm tarball
+      # There are two tarballs in the artifact. Select this leg's package by
+      # reading the package.json inside each archive rather than guessing npm's
+      # filename sanitization.
+      - name: locate this package's tarball
         id: npm-package
+        env:
+          PACKAGE_NAME: ${{ matrix.package }}
         shell: bash
         run: |
           set -euo pipefail
-          package=$(find dist -maxdepth 2 -name '*.tgz' -print -quit)
-          test -n "$package" || { echo "npm tarball was not produced" >&2; exit 1; }
+          package=""
+          for candidate in $(find dist -maxdepth 2 -name '*.tgz'); do
+            name="$(tar -xOf "$candidate" package/package.json | node -e '
+              let data = "";
+              process.stdin.on("data", chunk => data += chunk);
+              process.stdin.on("end", () => process.stdout.write(JSON.parse(data).name));
+            ')"
+            if [ "$name" = "$PACKAGE_NAME" ]; then
+              package="$candidate"
+              break
+            fi
+          done
+          test -n "$package" || { echo "no npm tarball for $PACKAGE_NAME" >&2; exit 1; }
           echo "package=$package" >> "$GITHUB_OUTPUT"
 
       - name: check npm publishing credentials
@@ -989,7 +1175,7 @@ jobs:
         id: npm-existing
         if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
         env:
-          PACKAGE_NAME: "@astrivya/mcp"
+          PACKAGE_NAME: ${{ matrix.package }}
           PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
         shell: bash
         run: |
@@ -1006,19 +1192,20 @@ jobs:
         id: npm-publish-tag
         if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
         env:
+          PACKAGE_NAME: ${{ matrix.package }}
           RELEASE_CHANNEL: ${{ needs.dist.outputs.channel }}
           RELEASE_VERSION: ${{ needs.dist.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           version="${RELEASE_VERSION#v}"
-          tag="$(node scripts/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version")"
+          tag="$(node scripts/npm-dist-tag.mjs "$RELEASE_CHANNEL" "$version" "$PACKAGE_NAME")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       # Publish only after the matching source tag and complete GitHub draft
       # with its validated assets exist. A registry failure then leaves a
       # recoverable draft instead of an unpaired public package version.
-      - name: publish standalone npm package
+      - name: publish npm package
         if: ${{ steps.npm-publish-auth.outputs.mode == 'token' && steps.npm-existing.outputs.already != 'true' }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -1027,7 +1214,7 @@ jobs:
       # Enable this repository variable only after registering the matching
       # trusted publisher on npm. This prevents missing first-publish auth from
       # failing the otherwise verified GitHub release.
-      - name: publish standalone npm package with trusted publishing
+      - name: publish npm package with trusted publishing
         if: ${{ steps.npm-publish-auth.outputs.mode == 'oidc' && steps.npm-existing.outputs.already != 'true' }}
         run: npm publish "${{ steps.npm-package.outputs.package }}" --access public --tag "${{ steps.npm-publish-tag.outputs.tag }}" --provenance
 
@@ -1037,16 +1224,18 @@ jobs:
       - name: verify npm install resolves to this release
         if: ${{ steps.npm-publish-auth.outputs.mode != 'skip' }}
         env:
-          PACKAGE_NAME: "@astrivya/mcp"
+          PACKAGE_NAME: ${{ matrix.package }}
           PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
           EXPECTED_NPM_TAG: ${{ steps.npm-publish-tag.outputs.tag }}
+          SMOKE_BIN: ${{ matrix.smoke_bin }}
         shell: bash
         run: |
           set -euo pipefail
           version="${PACKAGE_VERSION#v}"
           export PACKAGE_VERSION="$version"
+          export NPM_ENDPOINT="https://registry.npmjs.org/${PACKAGE_NAME/\//%2f}"
           node --input-type=module <<'NODE'
-          const endpoint = 'https://registry.npmjs.org/@astrivya%2fmcp';
+          const endpoint = process.env.NPM_ENDPOINT;
           const deadline = Date.now() + 20 * 60 * 1000;
           let last = 'registry has not returned a package document';
           const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -1059,7 +1248,7 @@ jobs:
                 const version = process.env.PACKAGE_VERSION;
                 const tag = process.env.EXPECTED_NPM_TAG;
                 if (packument.versions?.[version] && packument['dist-tags']?.[tag] === version) {
-                  console.log(`npm registry resolves @astrivya/mcp@${tag} to ${version}`);
+                  console.log(`npm registry resolves ${process.env.PACKAGE_NAME}@${tag} to ${version}`);
                   process.exit(0);
                 }
                 last = `version=${Boolean(packument.versions?.[version])}, ${tag}=${packument['dist-tags']?.[tag] ?? 'missing'}`;
@@ -1071,7 +1260,7 @@ jobs:
             }
             await sleep(15_000);
           }
-          console.error(`npm has not made @astrivya/mcp@${process.env.PACKAGE_VERSION} installable after 20 minutes (${last})`);
+          console.error(`npm has not made ${process.env.PACKAGE_NAME}@${process.env.PACKAGE_VERSION} installable after 20 minutes (${last})`);
           process.exit(1);
           NODE
 
@@ -1084,7 +1273,7 @@ jobs:
           smoke_log="$(mktemp)"
           for attempt in $(seq 1 8); do
             smoke_cache="$(mktemp -d)"
-            installed_version="$(npm_config_cache="$smoke_cache" npm exec --yes --prefer-online --package="${PACKAGE_NAME}@${version}" -- memnoth-mcp --version 2>"$smoke_log" || true)"
+            installed_version="$(npm_config_cache="$smoke_cache" npm exec --yes --prefer-online --package="${PACKAGE_NAME}@${version}" -- "$SMOKE_BIN" --version 2>"$smoke_log" || true)"
             if [ "$installed_version" = "$version" ]; then
               rm -rf "$smoke_cache"
               break
@@ -1099,6 +1288,7 @@ jobs:
             echo "npm install smoke returned '$installed_version', expected '$expected_version'" >&2
             exit 1
           }
+
 
   # Sigstore/cosign provenance for the release. Both attestations are keyless
   # (OIDC id-token) and need no secret: D4 chose this as an addition to, never a
