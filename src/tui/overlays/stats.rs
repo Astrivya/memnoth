@@ -557,6 +557,7 @@ mod tests {
         snapshot.graph.symbols = 900;
         snapshot.mcp.present = true;
         snapshot.mcp.calls = 12;
+        snapshot.mcp.errors = 2;
         snapshot.mcp.top_tools = vec![("kg_search".into(), 7)];
 
         let mut overlay = StatsOverlay::new(snapshot);
@@ -578,7 +579,7 @@ mod tests {
         assert!(text.contains("CODE GRAPH"), "graph panel missing");
         assert!(text.contains("MCP ACTIVITY"), "mcp panel missing");
         assert!(
-            text.contains("12 err") && text.contains("0 ms avg"),
+            text.contains("2 err") && text.contains("0 ms avg"),
             "the MCP detail line was clipped: {text}"
         );
         assert!(text.contains("kg_search"), "top tool missing");
