@@ -1,0 +1,215 @@
+name: evaluation
+
+# Nightly and on demand only. These lanes measure performance or a real model;
+# they are diagnostics, not correctness gates for a push.
+on:
+  schedule:
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: evaluation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # ======================================================================= #
+  # Domain 4 — performance
+  # ======================================================================= #
+  perf:
+    name: release binary budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Release budgets and model evaluations do not change between the commits
+    # of a pull request; they run on the branch that produces the artifact.
+    if: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin memnoth
+
+      - name: Perf budget gate (W12-05)
+        env:
+          MN_BIN: ./target/release/memnoth
+        run: python3 scripts/perf-budget.py --check
+
+  recall-perf:
+    name: recall benchmark (10k beliefs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ github.event_name != 'pull_request' }}
+    env:
+      CARGO_PROFILE_BENCH_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+
+      # Compile and run only the committed benchmark target. An unscoped
+      # `cargo bench --no-run` compiled harnesses for the whole workspace.
+      - name: Run the recall benchmark
+        run: cargo bench --locked -p memnoth-engine --bench recall -- --quick
+
+  # ======================================================================= #
+  # Domain 5 — evaluation
+  # ======================================================================= #
+  #
+  # Deterministic lanes run on every push: no model, no provider key, no
+  # network, no 100k-file index probe. They are DERIVED DIAGNOSTICS, not
+  # official benchmark scores. Model-backed MTS/TRS lanes are gated on a
+  # provider key; KG is local and always runs. The old separate `bench-smoke`
+  # job built a second debug binary for the same lanes, so it now shares this
+  # runner and binary.
+  bench:
+    name: benchmarks (model-free + provider-gated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+
+      # Build the CLI once; every lane reuses this single binary.
+      - name: Build memnoth
+        run: cargo build --locked --bin memnoth
+
+      # One wrapper runs all four deterministic lanes with `--json`, captures
+      # each stdout as an artifact, and fails on non-zero exit, malformed JSON,
+      # ok != true, gate != pass, or any failed case/regression. Nothing is
+      # swallowed: a red lane is a red job. `kg-verify` is invoked with no
+      # index-budget-root option, so the 100k-file index probe stays out of
+      # scope.
+      - name: Run model-free bench lanes
+        env:
+          MN_BIN: ./target/debug/memnoth
+          BENCH_SMOKE_OUT: bench-smoke-results
+        run: bash scripts/bench-smoke.sh
+
+      # Upload even when a lane fails so the captured JSON is available for
+      # debugging; the run step above still fails the job.
+      - name: Upload bench-smoke outputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-smoke-results
+          path: bench-smoke-results/
+          if-no-files-found: error
+          retention-days: 7
+
+      # MTS and TRS measure a model; without a provider key every task scores
+      # zero and the gate fails for want of a credential, not a regression.
+      - name: Provider key present?
+        id: providerkeys
+        env:
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No provider key configured: MTS/TRS benches are skipped, KG still runs."
+          fi
+
+      # The bench spawns `memnoth ask` for every task (bench.rs reads
+      # MEMNOTH_BIN, defaulting to a PATH lookup): the built binary is not on
+      # PATH in a fresh checkout.
+      - name: Run MTS-60 bench
+        if: steps.providerkeys.outputs.have == 'true'
+        env:
+          MEMNOTH_BIN: ./target/debug/memnoth
+        run: ./target/debug/memnoth bench run --suite mts --n 3 --fail-below 0.5 --json -o ci/mts-result.json
+
+      - name: Run TRS bench
+        if: steps.providerkeys.outputs.have == 'true'
+        env:
+          MEMNOTH_BIN: ./target/debug/memnoth
+        run: ./target/debug/memnoth bench run --suite trs --n 3 --fail-below 0.5 --json -o ci/trs-result.json
+
+      - name: Run KG bench
+        env:
+          MEMNOTH_BIN: ./target/debug/memnoth
+        run: ./target/debug/memnoth bench run --suite kg --n 3 --fail-below 0.0 --json -o ci/kg-result.json
+
+  # The evaluation measures a real model behind a real key. Without a key
+  # every task scores zero and the job would be red for a reason that has
+  # nothing to do with the change under test, so the run is gated on the key's
+  # presence: set KILO_API_KEY (or a provider key) as a repository secret and
+  # the same steps run in full.
+  pinned-model-ci:
+    name: pinned model CI (N=3 paired, 95% bootstrap CI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ github.event_name != 'pull_request' }}
+    steps:
+      # Check out the ref under test (not a pinned ref): this job measures the
+      # change being proposed. `fetch-depth: 0` keeps history for any future
+      # commit-relative gating.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Provider key present?
+        id: providerkeys
+        env:
+          KILO_API_KEY: ${{ secrets.KILO_API_KEY }}
+          MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No provider key configured: pinned-model evaluation is skipped."
+          fi
+
+      # Build once; every repetition reuses the same binary so measured
+      # differences come from the model/effort, not from a rebuild.
+      - name: Build memnoth
+        if: steps.providerkeys.outputs.have == 'true'
+        run: cargo build --locked --bin memnoth
+
+      # N=3 paired repetitions: every (model, effort) pair runs the same
+      # tasks under the same seeds. The percentile bootstrap yields a 95%
+      # CI on each configuration's mean score; the cost per 1k turns is
+      # gated against the pinned price table in ci/manifest.json, which also
+      # pins commit, dataset and seed.
+      - name: Run pinned model evaluation
+        if: steps.providerkeys.outputs.have == 'true'
+        # Without this the bootstrap re-runs `cargo run` for every task/seed,
+        # so the "build once" step above is wasted and timings measure rebuilds.
+        env:
+          MEMNOTH_BIN: ./target/debug/memnoth
+        run: python ci/eval_bootstrap.py ci/manifest.json

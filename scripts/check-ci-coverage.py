@@ -623,7 +623,7 @@ def run_self_test() -> int:
         "            args: --workspace --exclude demo\n"
         "    steps:\n"
         "      - run: |\n"
-        "          cargo nextest run --locked ${{ matrix.args }}\n"
+        "          cargo nextest run --locked --archive-file nextest-archive.tar.zst ${{ matrix.args }} ${{ matrix.run }}\n"
     )
     tests = ["one", "two"]
 
