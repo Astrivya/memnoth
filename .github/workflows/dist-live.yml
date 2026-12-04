@@ -1,0 +1,80 @@
+name: dist live
+
+# A release is not complete until the mirror the installer and `mn update`
+# actually read serves it. Publishing a GitHub release wakes this workflow; it
+# waits for the host's pull-based sync, then checks the public tree and the
+# installer surface. A failure here is the alert that used to be a user saying
+# "0.1.3 is up to date" while 0.1.7 was on npm.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to verify (for example v0.1.7)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dist-live-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  MEMNOTH_INSTALL_BASE: https://memnoth.astrivya.ai/dist
+
+jobs:
+  live:
+    name: mirror serves the release
+    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: wait for the public mirror to serve this tag
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::not a release tag: '$TAG'"; exit 1 ;;
+          esac
+          expected="${TAG#v}"
+          deadline=$((SECONDS + 1200))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            stamp="$(date +%s%N)"
+            live_version="$(curl -fsSL --max-time 20 "$MEMNOTH_INSTALL_BASE/releases/latest/version?live=$stamp" 2>/dev/null || true)"
+            live_manifest="$(curl -fsSL --max-time 20 "$MEMNOTH_INSTALL_BASE/latest/manifest.json?live=$stamp" 2>/dev/null || true)"
+            manifest_version="$(printf '%s' "$live_manifest" | jq -r '.version // ""' 2>/dev/null || true)"
+            if [ "$live_version" = "$TAG" ] && [ "$manifest_version" = "$expected" ]; then
+              echo "mirror serves $TAG"
+              exit 0
+            fi
+            echo "waiting for $TAG: version='$live_version' manifest='$manifest_version'"
+            sleep 15
+          done
+          echo "::error::$MEMNOTH_INSTALL_BASE did not serve $TAG within 20 minutes"
+          exit 1
+
+      - name: verify the live install surface
+        run: |
+          python3 scripts/check-install-surface.py \
+            --live "$MEMNOTH_INSTALL_BASE" \
+            --cargo Cargo.toml
+
+      - name: record the result
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Distribution mirror"
+            echo
+            echo "Tag: \`${{ github.event.release.tag_name || inputs.tag }}\`"
+            echo
+            echo "The live \`/dist\` tree and install surface were checked after publication."
+          } >> "$GITHUB_STEP_SUMMARY"

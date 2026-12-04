@@ -2021,6 +2021,7 @@ mod tests {
             team: Vec::new(),
             invitation: None,
             hidden_turns: 0,
+            update_available: None,
         });
         app.login_busy = true;
         app.login_started = Some(std::time::Instant::now());
@@ -2361,6 +2362,7 @@ mod tests {
             team: Vec::new(),
             invitation: None,
             hidden_turns: 0,
+            update_available: None,
         }
     }
 

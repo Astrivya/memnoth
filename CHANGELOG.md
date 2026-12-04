@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-04
+
+### Added
+
+- **The home screen offers the new release.** When the background check finds one, the masthead shows `v0.1.7 → v0.1.8  /update` beside the running version, so updating is a visible next step instead of something to remember.
+- **Every new Cloud account gets its own project.** Onboarding creates the personal org and its first project together, named after the person who created the account. Enabling multi-org on the hosted plane stops a shared deployment org from naming everyone's first project after whichever account opened the console first.
+
+### Fixed
+
+- **Shift+Enter inserts a newline.** The terminal is asked for disambiguated Enter modifiers, so a multi-line draft no longer sends on the first line. Ctrl+J remains the fallback for terminals that cannot report the modifier.
+- **Paste is an edit, not a send.** A pasted line keeps its text and drops the single trailing newline a clipboard adds instead of submitting the message. Line endings are normalised and newlines inside the pasted block stay.
+- **A stale update mirror is not called current.** `/update` now says when the running build is newer than the published one and names the mirror as stale, instead of reporting `0.1.3 is up to date` while a newer release exists.
+
 ## [0.1.7] - 2026-12-04
 
 ### Changed

@@ -279,6 +279,13 @@ fn masthead(home: &Home, width: usize) -> Line<'static> {
             Style::default().fg(t.muted),
         ),
     ];
+    if let Some(latest) = &home.update_available {
+        spans.push(Span::styled(
+            format!(" → v{latest}"),
+            Style::default().fg(t.accent),
+        ));
+        spans.push(Span::styled("  /update", Style::default().fg(t.muted)));
+    }
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
     // Attention outranks history. When nothing needs a person, the number of
     // turns behind `esc` is the one fact worth the right edge — history belongs
@@ -812,6 +819,7 @@ mod tests {
             ],
             invitation: Some("a turn with the vault and the graph as tools".into()),
             hidden_turns: 0,
+            update_available: None,
             team: Vec::new(),
         }
     }
@@ -959,6 +967,15 @@ mod tests {
             let rendered = text(&groups.concat());
             assert!(!rendered.contains('…'), "at {width}: {rendered}");
         }
+    }
+
+    #[test]
+    fn the_masthead_offers_the_new_release_and_the_command_that_installs_it() {
+        let mut home = home();
+        home.update_available = Some("0.1.8".to_string());
+        let line = masthead(&home, 100).to_string();
+        assert!(line.contains("v0.1.8"), "{line}");
+        assert!(line.contains("/update"), "{line}");
     }
 
     #[test]

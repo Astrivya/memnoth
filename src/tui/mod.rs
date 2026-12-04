@@ -47,7 +47,8 @@ use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
+    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -338,6 +339,13 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         let _ = disable_raw_mode();
         return Err(error).context("cannot enter the alternate screen");
     }
+    // Ask the terminal to report the modifier on Enter instead of collapsing
+    // Shift+Enter into Enter. Terminals that do not implement the kitty
+    // protocol ignore this; Ctrl+J remains the portable fallback.
+    let _ = execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let guard = RestoreTerminal { output_code_page };
 
     let backend = CrosstermBackend::new(stdout);
@@ -602,7 +610,10 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         // One entry, filed as information: it is not an error, and it must not
         // look like the answer to anything the person asked.
         if let Ok(Some(notice)) = update_rx.try_recv() {
-            app.push(EntryRole::Info, notice);
+            if let Some(home) = &mut app.home {
+                home.update_available = Some(notice.latest.clone());
+            }
+            app.push(EntryRole::Info, notice.text());
         }
 
         let title = if app.busy {
@@ -641,9 +652,8 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                 Event::FocusLost => focused = false,
                 Event::Paste(text) => {
                     if !app.overlay_stack.handle_paste(&text) && !app.overlay_stack.has_overlay() {
-                        for ch in text.chars() {
-                            app.insert_char(ch);
-                        }
+                        app.insert_paste(&text);
+                        app.sync_slash();
                     }
                 }
                 Event::Resize(_, _) => {}
@@ -1083,6 +1093,10 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     // recording any more.
     let name = app.name.clone();
     let resumed = app.resumed;
+    let update_available = app
+        .home
+        .as_ref()
+        .and_then(|home| home.update_available.clone());
     app.home = Some(home(
         ctx,
         &name,
@@ -1092,6 +1106,11 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
         false,
         &app.remote_team,
     ));
+    if let Some(latest) = update_available
+        && let Some(home) = &mut app.home
+    {
+        home.update_available = Some(latest);
+    }
     app.graph_attention = graph.attention.clone();
     // Rate-limited inside: a rebuild after every command must not become a
     // request after every command.
@@ -1339,6 +1358,7 @@ impl Drop for RestoreTerminal {
         set_terminal_title("memnoth");
         let _ = execute!(
             out,
+            PopKeyboardEnhancementFlags,
             DisableFocusChange,
             DisableMouseCapture,
             DisableBracketedPaste,
@@ -1925,9 +1945,7 @@ fn paste_clipboard(app: &mut App) {
         },
         Err(_) => match clipboard_text() {
             Ok(Some(text)) => {
-                for ch in text.chars() {
-                    app.insert_char(ch);
-                }
+                app.insert_paste(&text);
                 app.sync_slash();
             }
             _ => app.push(EntryRole::Info, "clipboard has no text or supported image"),
@@ -3780,6 +3798,7 @@ fn home(
         // questions and three answers is off by the half people count.
         hidden_turns: turns,
         invitation: None,
+        update_available: None,
     }
 }
 
@@ -5613,6 +5632,20 @@ mod tests {
             KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
             std::path::Path::new("."),
         );
+    }
+
+    #[test]
+    fn shift_enter_adds_a_line_instead_of_sending() {
+        let mut app = App::new("s", false);
+        app.input = "first line".to_string();
+        app.cursor = app.input.chars().count();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            std::path::Path::new("."),
+        );
+        assert_eq!(app.input, "first line\n");
+        assert!(!app.pending_submit, "shift-enter is an edit, not a send");
     }
 
     #[test]

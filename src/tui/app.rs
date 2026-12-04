@@ -603,6 +603,9 @@ pub struct Home {
     /// makes `esc` a specific promise — "show those" — instead of a key that
     /// might close the screen.
     pub hidden_turns: usize,
+    /// The latest release the background check found, without its leading `v`.
+    /// `None` until the check answers, and on every machine already current.
+    pub update_available: Option<String>,
 }
 
 impl Home {
@@ -2575,6 +2578,20 @@ impl App {
             self.input = self.draft.clone();
         }
         self.cursor = self.input.chars().count();
+    }
+
+    /// Insert a whole paste at the cursor.
+    ///
+    /// Line endings are normalised, and the single trailing newline a copied
+    /// line carries is dropped. A paste is an edit, never a submit: the
+    /// newline that says "copy ended here" must not become the Enter that
+    /// sends the message. Newlines inside the pasted block stay.
+    pub fn insert_paste(&mut self, text: &str) {
+        let normalised = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = normalised.strip_suffix('\n').unwrap_or(&normalised);
+        for ch in text.chars() {
+            self.insert_char(ch);
+        }
     }
 
     /// Insert one character at the cursor.
@@ -6530,6 +6547,20 @@ mod tests {
         app.insert_char('h');
         assert_eq!(app.input, "h");
         assert!(app.follow_ups.is_empty());
+    }
+
+    #[test]
+    fn a_paste_is_an_edit_and_never_a_submit() {
+        let mut app = App::new("s", false);
+        app.insert_paste("a copied line\r\n");
+        assert_eq!(app.input, "a copied line", "the copied line, not its Enter");
+        assert!(!app.pending_submit, "pasting never sends the message");
+
+        app.input.clear();
+        app.cursor = 0;
+        app.insert_paste("first\nsecond\n");
+        assert_eq!(app.input, "first\nsecond", "inner newlines stay");
+        assert!(!app.pending_submit);
     }
 
     /// The palette is a promise: anything it lists as runnable must resolve.

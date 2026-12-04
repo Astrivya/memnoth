@@ -140,10 +140,11 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
         Ok(result) if result.update_available => {
             apply(&config, &result.manifest, "latest", false, args)
         }
-        Ok(result) => Ok(Outcome::text(format!(
-            "memnoth {} is up to date (channel: {})",
-            config.current_version,
-            result.manifest.channel.dist_subdir()
+        Ok(result) => Ok(Outcome::text(status_text(
+            &config.current_version,
+            &result.manifest.version,
+            result.manifest.channel.dist_subdir(),
+            result.latest_version < result.current_version,
         ))),
         Err(e) => Err(failure(e)),
     }
@@ -815,10 +816,11 @@ fn check_update(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
                 previous
             )))
         }
-        Ok(_) => Ok(Outcome::text(format!(
-            "memnoth {} is up to date (channel: {})",
-            config.current_version,
-            config.channel.dist_subdir()
+        Ok(result) => Ok(Outcome::text(status_text(
+            &config.current_version,
+            &result.manifest.version,
+            result.manifest.channel.dist_subdir(),
+            result.latest_version < result.current_version,
         ))),
         Err(e) => Err(failure(e)),
     }
@@ -914,7 +916,7 @@ fn apply(
 /// `MEMNOTH_UPDATE_BASE` decides where the answer comes from, so a release
 /// staged in a directory on this machine exercises the same path a published
 /// one does.
-pub fn passive_notice(channel: Channel) -> Option<String> {
+pub fn passive_notice(channel: Channel) -> Option<UpdateNotice> {
     let config = config_for(channel);
     // A managed install is not ours to replace: the package manager would put
     // its copy back, so the notice would be advice nobody can take.
@@ -925,10 +927,45 @@ pub fn passive_notice(channel: Channel) -> Option<String> {
     if !found.update_available {
         return None;
     }
-    Some(notice_text(
-        &found.current_version.to_string(),
-        &found.latest_version.to_string(),
-    ))
+    Some(UpdateNotice {
+        current: found.current_version.to_string(),
+        latest: found.latest_version.to_string(),
+    })
+}
+
+/// A newer release, for both the transcript and the home masthead.
+///
+/// The masthead needs the version number without parsing the sentence back out
+/// of prose, so the check returns the two facts and the sentence is rendered by
+/// [`UpdateNotice::text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateNotice {
+    pub current: String,
+    pub latest: String,
+}
+
+impl UpdateNotice {
+    pub fn text(&self) -> String {
+        notice_text(&self.current, &self.latest)
+    }
+}
+
+/// What `/update` says when it did not install anything.
+///
+/// A mirror that advertises an older build than the one running is not the
+/// same thing as being current: it means the release host is behind. Calling
+/// that "up to date" is how a stale `/dist` (0.1.1 while 0.1.7 was on npm)
+/// stayed invisible for four releases. Say which side is older, so the next
+/// report names the actual failure.
+fn status_text(current: &str, latest: &str, channel: &str, mirror_is_older: bool) -> String {
+    if mirror_is_older {
+        format!(
+            "memnoth {current} is newer than the latest published build ({latest}) on channel \
+             {channel}; the release mirror is stale. No update is available."
+        )
+    } else {
+        format!("memnoth {current} is up to date (channel: {channel})")
+    }
 }
 
 /// The sentence a session shows when a newer release exists.
@@ -958,6 +995,31 @@ mod tests {
         // It must not claim the session is replaced under the person's hands.
         assert!(text.contains("keeps running"), "{text}");
         assert!(text.contains("next time"), "{text}");
+    }
+
+    #[test]
+    fn a_stale_mirror_is_not_reported_as_up_to_date() {
+        let text = status_text("0.1.3", "0.1.1", "stable", true);
+        assert!(text.contains("newer than"), "{text}");
+        assert!(text.contains("0.1.1"), "{text}");
+        assert!(text.contains("mirror is stale"), "{text}");
+        assert!(!text.contains("is up to date"), "{text}");
+    }
+
+    #[test]
+    fn a_current_build_still_gets_the_ordinary_message() {
+        let text = status_text("0.1.7", "0.1.7", "stable", false);
+        assert_eq!(text, "memnoth 0.1.7 is up to date (channel: stable)");
+    }
+
+    #[test]
+    fn the_update_notice_keeps_the_version_for_the_masthead() {
+        let notice = UpdateNotice {
+            current: "0.1.7".into(),
+            latest: "0.1.8".into(),
+        };
+        assert_eq!(notice.latest, "0.1.8");
+        assert!(notice.text().contains("0.1.8"), "{}", notice.text());
     }
 
     #[test]
