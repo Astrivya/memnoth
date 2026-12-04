@@ -1,0 +1,89 @@
+name: Command or feature proposal
+description: Propose a new command, flag, integration, or behaviour.
+title: "[feature]: "
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        New commands and features start as an issue because the command surface
+        is a contract. Describe the job the user needs done before describing
+        the implementation.
+
+        Anything touching credentials, the update path, the sandbox, or file
+        writes must be discussed here before a pull request.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What can a user not do today, or what is unnecessarily hard?
+      placeholder: I want to know which vault entries a change would affect, but ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should happen from the user's point of view? Keep the implementation open.
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: Command or flag (if applicable)
+      description: For a new verb, give the exact word and group, for example `vault diff`.
+      placeholder: vault diff
+    validations:
+      required: false
+
+  - type: textarea
+    id: json
+    attributes:
+      label: JSON shape (for a new command)
+      description: |
+        Every command returns one `Outcome` with a text rendering and a stable
+        JSON document. Sketch the keys a program would consume; note that
+        progress belongs on stderr.
+      render: json
+      placeholder: |
+        {
+          "command": "vault diff",
+          "data": {
+            "added": [],
+            "removed": []
+          }
+        }
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, workarounds, or a smaller version that would solve the problem.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: contribution
+    attributes:
+      label: Would you like to implement it?
+      options:
+        - Yes, with guidance on the command contract
+        - Maybe, after the design is agreed
+        - No, I am proposing the idea only
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and the command reference for this request.
+          required: true
+        - label: I understand that command additions need an agreed JSON shape and a test.
+          required: true

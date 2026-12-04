@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/astrivya/memnoth/blob/main/SECURITY.md
+    about: Do not disclose vulnerabilities, credentials, or exploit details in a public issue.
+  - name: Contributing guide
+    url: https://github.com/astrivya/memnoth/blob/main/CONTRIBUTING.md
+    about: Read the DCO, local test gate, command-surface rules, and pull request checklist.
+  - name: Code of conduct
+    url: https://github.com/astrivya/memnoth/blob/main/CODE_OF_CONDUCT.md
+    about: The standards for issues, pull requests, and project spaces.

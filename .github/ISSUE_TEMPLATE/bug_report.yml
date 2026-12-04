@@ -1,0 +1,117 @@
+name: Bug report
+description: Something in the CLI, vault, graph, MCP server, or TUI is wrong.
+title: "[bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please make the report
+        reproducible: a maintainer should be able to run the steps below and
+        see the same result.
+
+        Redact API keys, tokens, private paths, and repository contents before
+        submitting. Never paste a credential into an issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Paste the output of `memnoth --version`.
+      placeholder: "memnoth 0.1.4 (x86_64-pc-windows-msvc)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows (native)
+        - Windows (WSL)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Official release archive or installer
+        - Built from source
+        - Package manager or another distribution channel
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Session / agent
+        - Vault
+        - Code graph
+        - MCP server or client setup
+        - TUI
+        - Update / install
+        - Configuration or authentication
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start from a clean shell where possible. Include the exact commands.
+      placeholder: |
+        1. Run `memnoth ...`
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What should have happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: What happened instead? Include the full error message and exit code.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: |
+        Paste `memnoth doctor` output and any relevant logs. Remove secrets and
+        private paths first. `memnoth --json` is often easier to attach than a
+        screenshot.
+      placeholder: |
+        $ memnoth doctor
+        ...
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: I removed credentials, tokens, private paths, and private repository contents from this report.
+          required: true
