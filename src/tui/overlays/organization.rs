@@ -314,7 +314,12 @@ impl Overlay for OrganizationOverlay {
 
         let right = match &self.state {
             OrgState::Loading => "loading",
-            OrgState::Ready(_) => "read only",
+            // The page shows tenant reads *and* the operations the caller may
+            // use, so "read only" was false for the owners and admins who see
+            // this screen. The heading says what the surface is, not what a
+            // particular role may do with it; a refused command names its
+            // reason when it is run.
+            OrgState::Ready(_) => "directory",
             OrgState::Failed(_) => "unavailable",
         };
         let body_area = directory::render_header(frame, area, DirectoryTab::Organization, right);
@@ -363,7 +368,7 @@ impl Overlay for OrganizationOverlay {
         directory::render_footer(
             frame,
             area,
-            "Alt shortcuts above · p projects · Tab switch tabs · Ctrl+R refresh · Esc chat",
+            "Alt shortcuts above · Tab switch tabs · Ctrl+R refresh · Esc chat",
         );
     }
 
@@ -417,7 +422,9 @@ mod tests {
         let mut overlay = OrganizationOverlay::new();
         overlay.show();
         overlay.state = state;
-        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        // 24 rows is the height at which the operation strip exists; the
+        // production gate is `MIN_HEIGHT_WITH_CONTROLS`.
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
         terminal
             .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
             .unwrap();
@@ -450,7 +457,7 @@ mod tests {
             !text.contains('┌'),
             "the page should not be a dialog: {text}"
         );
-        assert!(text.contains("read only"));
+        assert!(text.contains("directory"));
         assert!(text.contains("Esc chat"));
     }
 

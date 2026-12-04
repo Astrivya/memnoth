@@ -1131,6 +1131,35 @@ mod tests {
     }
 
     #[test]
+    fn the_org_controls_and_footer_fit_eighty_columns() {
+        let mut directory = DirectoryOverlay::organization();
+        directory.show();
+        // Production opens through `on_open`, which builds the organization
+        // overlay on first visit. `show` alone leaves the tab's fallback footer.
+        directory.on_open(&mut App::new("s", false));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| directory.render(frame, frame.area(), &App::new("s", false)))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Adding `p projects` to this footer pushed `Esc chat` off an 80-column
+        // terminal. The read-only chrome the PTY test checks is these two words
+        // on the same line, so pin the exact width that regressed.
+        assert!(text.contains("Ctrl+R refresh"), "{text}");
+        assert!(text.contains("Esc chat"), "{text}");
+        assert!(text.contains("Alt+E rename organization"), "{text}");
+        assert!(text.contains("Alt+N set the vault namespace"), "{text}");
+    }
+
+    #[test]
     fn the_org_page_prints_every_configuration_control() {
         let mut directory = DirectoryOverlay::organization();
         directory.show();

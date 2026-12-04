@@ -572,7 +572,7 @@ fn usage_renders_measured_text_at_forty_columns() {
               Run `docker run --rm -v E:/memnoth-prod:/w -w /w/CLI rust:1-bookworm \
               cargo test --test tui_pty` (see the module header)."
 )]
-fn org_overview_is_read_only_at_eighty_columns() {
+fn org_overview_offers_its_operations_at_eighty_columns() {
     let mut session = Session::open(&["--trust-folder"]);
     assert!(
         session.wait_for_any(&["session", "memnoth"], Duration::from_secs(60)),
@@ -587,24 +587,29 @@ fn org_overview_is_read_only_at_eighty_columns() {
         session.diagnose()
     );
     let screen = session.text();
-    // The overview clears the frame and offers only reads: its footer names
-    // the whole reachable surface. No write verb may be offered from here.
+    // The overview is not a read-only card: it carries the organization's
+    // operation strip. The footer names the way back, and every operation the
+    // page offers is visible before a key is pressed.
     assert!(
         screen.contains("Esc chat") && screen.contains("Ctrl+R refresh"),
-        "the org overview did not show its read-only chrome:\n{screen}"
+        "the org overview did not show its chrome:\n{screen}"
     );
-    for write in [
-        "rename",
-        "add-member",
-        "add member",
-        "remove member",
-        "invite",
+    for operation in [
+        "rename organization",
+        "invite someone",
+        "add a member",
+        "remove a member",
+        "withdraw an invite",
     ] {
         assert!(
-            !screen.contains(write),
-            "the read-only org overview offered a write action ({write}):\n{screen}"
+            screen.contains(operation),
+            "the org overview did not offer its {operation:?} operation:\n{screen}"
         );
     }
+    assert!(
+        !screen.contains("read only"),
+        "the org operations page still calls itself read only:\n{screen}"
+    );
     assert_fits(&screen, ROWS, COLS);
     session.dump("org overview at 80x24");
     // Esc returns to chat. Opening the page must not have added a mutation
