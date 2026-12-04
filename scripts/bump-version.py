@@ -781,10 +781,14 @@ def main(argv: list[str]) -> int:
             for path in tracked_files("*.yml")
             if path.relative_to(ROOT).parts[:2] == (".github", "ISSUE_TEMPLATE")
         )
+        # This script's own help text and self-test name a historical example
+        # version on purpose. It is not a version surface to rewrite, or the
+        # second release would fail on the first release's example.
+        self_path = Path(__file__).resolve()
         unhandled = [
             path
             for path in files_containing(current.text)
-            if path.resolve() not in handled
+            if path.resolve() not in handled and path.resolve() != self_path
         ]
         if unhandled and not args.allow_unhandled:
             listing = "\n".join(f"  {path.relative_to(ROOT)}" for path in unhandled)
