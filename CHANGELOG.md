@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-04
+
 ### Changed
 
+- **Directory operations are on the page.** The Projects, Teams and Organization tabs expose their commands in a visible controls strip with Alt shortcuts and click targets, instead of hiding them behind a palette or a remembered verb. The footer keeps `Esc chat` visible at 80 columns.
+- **The CLI is BYOK-only.** Managed inference is no longer offered as a provider kind; `provider.kind = "memnoth"` is refused with the supported local options. Your model provider key is the only path, and its bill stays yours.
 - **Two npm packages with clear jobs.** `@astrivya/memnoth` now ships the whole product — `memnoth`, `mn`, and the matching `memnoth-mcp` beside them — while `@astrivya/memnoth-mcp` ships only the standalone server. Both are published from the same release archives and verified after publish; the old `@astrivya/mcp` name is no longer updated.
 
 ### Added
 
+- **Upload an MCP verification receipt.** `mn mcp test --upload` records the harness and server versions, negotiated protocol, advertised tool names, and this verifier's verdict against the signed-in org. Tool arguments, results, and prompt text never leave the machine.
+- **Hosted MCP is metered from included credits.** Hosted calls draw on the plan's monthly credit grant at a fixed rate; local and stdio MCP stay free and unlimited. `mn mcp test --upload` is the explicit way to publish a verification receipt.
 - **Progressive detail for public reports.** After the first sentence, `/issue` and `/bug` ask for steps, expected behaviour and what actually happened, one optional field at a time. The preview renders whichever sections were filled.
 - **Structured feedback on the wire.** The TUI sends `surface`, version and OS separately from the message, plus the three optional sections, so the control plane can review and render a report without parsing prose.
 

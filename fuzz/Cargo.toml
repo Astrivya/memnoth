@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-fuzz"
-version = "0.1.3"
+version = "0.1.5"
 edition = "2024"
 publish = false
 # The workspace is Apache-2.0; inheriting the license keeps this member from
