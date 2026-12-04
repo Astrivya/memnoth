@@ -331,7 +331,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=(--archive-file nextest/nextest-archive.tar.zst --workspace-remap "$GITHUB_WORKSPACE")
+          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
+          # archive over the workspace so those paths (target/debug/...) exist;
+          # a temporary extract directory leaves every subprocess test unable
+          # to find the binary.
+          args=(--archive-file nextest/nextest-archive.tar.zst
+            --extract-to "$GITHUB_WORKSPACE"
+            --workspace-remap "$GITHUB_WORKSPACE")
           if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
           if [ -n "${{ matrix.run }}" ]; then
             read -r -a slices <<< "${{ matrix.run }}"
