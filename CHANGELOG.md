@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The home screen offers the new release.** When the background check finds one, the masthead shows `v0.1.7 → v0.1.8  /update` beside the running version, so updating is a visible next step instead of something to remember.
 - **Every new Cloud account gets its own project.** Onboarding creates the personal org and its first project together, named after the person who created the account. Enabling multi-org on the hosted plane stops a shared deployment org from naming everyone's first project after whichever account opened the console first.
+- **`/mcps` can install from the catalog.** `Enter` writes the selected server's verified HTTP endpoint or stdio command into every detected host, beside the entries already there. `Space` turns a registered server on or off, and on a suggested row it installs and enables it. Vendors' interactive setup scripts are never executed.
+- **The vault is ready when the session starts.** Launching the TUI creates a missing vault and applies schema migrations to an existing one, just as launch keeps the code graph current, so the first vault command no longer starts with `vault init`.
 
 ### Fixed
 

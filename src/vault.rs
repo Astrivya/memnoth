@@ -39,6 +39,25 @@ pub mod cache_purge;
 /// typo would write a row nothing ever reads.
 const OBSERVATION_KINDS: [&str; 5] = ["fact", "decision", "lesson", "gotcha", "correction"];
 
+/// Create or migrate the vault as part of starting a session.
+///
+/// The vault is local state, not a decision the person should have to make
+/// before their first question. This is the startup path (`tui::run`): it
+/// creates the file when it is missing and runs the engine's schema migrations
+/// when it exists. It returns no report because startup has no place to print
+/// one; the home row reads the file after this returns.
+pub fn ensure(ctx: &AppContext) -> Result<()> {
+    ctx.ensure_home()
+        .with_context(|| format!("cannot create {}", ctx.home.display()))?;
+    let engine = ctx.open_vault()?;
+    // `open_vault` applies the schema. Reading stats proves the result is a
+    // usable vault rather than a file that merely exists.
+    engine
+        .stats()
+        .context("cannot read the vault after opening it")?;
+    Ok(())
+}
+
 /// `memnoth vault init`.
 pub fn init(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
     ctx.ensure_home().map_err(|e| {
@@ -3636,6 +3655,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unknown entity kind"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_creates_and_migrates_the_vault_without_a_verb() {
+        let dir = temp("ensure");
+        let ctx = context(&dir);
+        assert!(!ctx.vault_path.exists());
+        ensure(&ctx).unwrap();
+        assert!(ctx.vault_path.is_file());
+        let first = ctx.open_vault().unwrap().stats().unwrap();
+        assert_eq!(first.observations_total, 0);
+        // A second launch reuses it rather than failing or duplicating data.
+        ensure(&ctx).unwrap();
+        let second = ctx.open_vault().unwrap().stats().unwrap();
+        assert_eq!(second.entities_total, first.entities_total);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

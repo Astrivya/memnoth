@@ -1219,16 +1219,32 @@ pub fn write_for_workspace(
     entry: &Entry,
     dry_run: bool,
 ) -> Result<ClientStatus> {
+    write_named_for_workspace(kind, home, workspace, SERVER_NAME, entry, dry_run)
+}
+
+/// Write one named server entry into a host config.
+///
+/// `write_for_workspace` is the Memnoth-only wrapper. The `/mcps` catalog uses
+/// this form so a third-party server is a normal host registration, merged into
+/// the file beside every other entry rather than replacing it.
+pub fn write_named_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+) -> Result<ClientStatus> {
     let path = kind.config_path_for(home, workspace);
     let path_text = path.display().to_string();
     let existed = path.exists();
 
     match kind {
-        ClientKind::Codex => write_codex(&path, entry, dry_run)?,
+        ClientKind::Codex => write_codex(&path, name, entry, dry_run)?,
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            write_json(&path, kind.container_key(), entry, dry_run)?
+            write_json(&path, kind.container_key(), name, entry, dry_run)?
         }
-        ClientKind::OpenCode => write_opencode(&path, entry, dry_run)?,
+        ClientKind::OpenCode => write_opencode(&path, name, entry, dry_run)?,
     }
 
     let detail = if entry.is_stdio() {
@@ -1261,7 +1277,13 @@ pub fn write_for_workspace(
     })
 }
 
-fn write_json(path: &Path, container: &str, entry: &Entry, dry_run: bool) -> Result<()> {
+fn write_json(
+    path: &Path,
+    container: &str,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             serde_json::from_str::<Value>(&text).with_context(|| {
@@ -1291,7 +1313,14 @@ fn write_json(path: &Path, container: &str, entry: &Entry, dry_run: bool) -> Res
     // Merge into the existing entry so a header or a field we do not own
     // survives, then set the fields we do own. A transport switch must remove
     // the fields of the old transport, or Cursor reads both and picks one.
-    let mut merged = match servers.get(SERVER_NAME) {
+    // Reuse the spelling the host already has. `Context7` installed twice with
+    // different capitalisation would otherwise be two servers to the host.
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let mut merged = match servers.get(&key) {
         Some(Value::Object(existing)) => existing.clone(),
         _ => Map::new(),
     };
@@ -1323,7 +1352,10 @@ fn write_json(path: &Path, container: &str, entry: &Entry, dry_run: bool) -> Res
         merged.remove("args");
         merged.remove("env");
     }
-    servers.insert(SERVER_NAME.to_string(), Value::Object(merged));
+    // Registering a server is its on state. A disabled entry that is written
+    // again must not come back still disabled under a fresh install.
+    merged.remove("disabled");
+    servers.insert(key, Value::Object(merged));
 
     if dry_run {
         return Ok(());
@@ -1342,7 +1374,7 @@ fn write_json(path: &Path, container: &str, entry: &Entry, dry_run: bool) -> Res
 /// The host CLI is preferred by `mcp add`; this writer is the deterministic
 /// fallback when OpenCode itself is not installed. JSONC is readable for
 /// status, but deliberately not rewritten so comments cannot be lost.
-fn write_opencode(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
+fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             serde_json::from_str::<Value>(&text).with_context(|| {
@@ -1369,7 +1401,12 @@ fn write_opencode(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .with_context(|| format!("`mcp.servers` in {} is not an object", path.display()))?;
-    let mut merged = match servers.get(SERVER_NAME) {
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let mut merged = match servers.get(&key) {
         Some(Value::Object(existing)) => existing.clone(),
         _ => Map::new(),
     };
@@ -1399,7 +1436,7 @@ fn write_opencode(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
             .entry("headers".to_string())
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
-            .with_context(|| format!("`mcp.servers.{SERVER_NAME}.headers` must be an object"))?;
+            .with_context(|| format!("`mcp.servers.{name}.headers` must be an object"))?;
         if let Some(authorization) = entry.authorization() {
             headers.insert("Authorization".into(), json!(authorization));
         }
@@ -1415,7 +1452,8 @@ fn write_opencode(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
             merged.remove(key);
         }
     }
-    servers.insert(SERVER_NAME.to_string(), Value::Object(merged));
+    merged.remove("disabled");
+    servers.insert(key, Value::Object(merged));
 
     if dry_run {
         return Ok(());
@@ -1495,7 +1533,7 @@ pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: boo
     status(true, false, "removed from project OpenCode config".into())
 }
 
-fn write_codex(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
+fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             toml::from_str::<toml::Value>(&text).with_context(|| {
@@ -1522,16 +1560,16 @@ fn write_codex(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
         .with_context(|| format!("`mcp_servers` in {} is not a table", path.display()))?;
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
     let server = servers
-        .entry(SERVER_NAME.to_string())
+        .entry(key)
         .or_insert_with(|| toml::Value::Table(Default::default()))
         .as_table_mut()
-        .with_context(|| {
-            format!(
-                "`mcp_servers.{SERVER_NAME}` in {} is not a table",
-                path.display()
-            )
-        })?;
+        .with_context(|| format!("`mcp_servers.{name}` in {} is not a table", path.display()))?;
     if let Some(command) = &entry.command {
         server.insert("command".to_string(), toml::Value::String(command.clone()));
         server.insert(
@@ -1566,7 +1604,7 @@ fn write_codex(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
                 .as_table_mut()
                 .with_context(|| {
                     format!(
-                        "`mcp_servers.{SERVER_NAME}.http_headers` in {} is not a table",
+                        "`mcp_servers.{name}.http_headers` in {} is not a table",
                         path.display()
                     )
                 })?;
@@ -1576,6 +1614,9 @@ fn write_codex(path: &Path, entry: &Entry, dry_run: bool) -> Result<()> {
             );
         }
     }
+
+    // An install is the on state for a host whose switch lives in its table.
+    server.remove("enabled");
 
     if dry_run {
         return Ok(());
@@ -1931,7 +1972,7 @@ mod tests {
         )
         .unwrap();
 
-        write_json(&path, "mcpServers", &entry(), false).unwrap();
+        write_json(&path, "mcpServers", "memnoth", &entry(), false).unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["theme"], "dark");
         assert_eq!(root["mcpServers"]["other"]["url"], "http://other");
@@ -1946,6 +1987,43 @@ mod tests {
     }
 
     #[test]
+    fn a_named_third_party_entry_is_written_beside_memnoth() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = ClientKind::Cursor.config_path(home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"memnoth":{"url":"https://memnoth.example/mcp"},"context7":{"url":"https://old.example","disabled":true}}}"#,
+        )
+        .unwrap();
+
+        let entry = Entry::http("https://mcp.context7.com/mcp", None);
+        let status =
+            write_named_for_workspace(ClientKind::Cursor, home, None, "Context7", &entry, false)
+                .unwrap();
+        assert!(status.detail.contains("wrote"), "{}", status.detail);
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"]["memnoth"]["url"], "https://memnoth.example/mcp",
+            "the Memnoth entry must survive"
+        );
+        assert_eq!(
+            root["mcpServers"]["context7"]["url"], "https://mcp.context7.com/mcp",
+            "the existing capitalisation must be reused, not duplicated"
+        );
+        assert_eq!(
+            root["mcpServers"].as_object().unwrap().len(),
+            2,
+            "one Memnoth entry and one Context7 entry"
+        );
+        assert!(
+            root["mcpServers"]["context7"].get("disabled").is_none(),
+            "installing is the on state"
+        );
+    }
+
+    #[test]
     fn opencode_local_entry_uses_project_scope_and_preserves_other_servers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opencode.json");
@@ -1955,7 +2033,7 @@ mod tests {
         )
         .unwrap();
 
-        write_opencode(&path, &local_entry(), false).unwrap();
+        write_opencode(&path, "memnoth", &local_entry(), false).unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["$schema"], "https://opencode.ai/config.json");
         assert_eq!(root["mcp"]["servers"]["other"]["command"][0], "node");
@@ -1997,7 +2075,7 @@ mod tests {
         let path = dir.path().join("opencode.jsonc");
         let original = "{\n  // preserve this note\n  \"mcp\": {}\n}\n";
         std::fs::write(&path, original).unwrap();
-        let error = write_opencode(&path, &local_entry(), false)
+        let error = write_opencode(&path, "memnoth", &local_entry(), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("refusing to rewrite"), "{error}");
@@ -2177,7 +2255,7 @@ mod tests {
         .unwrap();
 
         let entry = Entry::http("http://new", None);
-        write_json(&path, "mcpServers", &entry, false).unwrap();
+        write_json(&path, "mcpServers", "memnoth", &entry, false).unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"][SERVER_NAME]["url"], "http://new");
         assert_eq!(
@@ -2198,7 +2276,7 @@ mod tests {
         )
         .unwrap();
 
-        write_json(&path, "mcpServers", &local_entry(), false).unwrap();
+        write_json(&path, "mcpServers", "memnoth", &local_entry(), false).unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entry = &root["mcpServers"][SERVER_NAME];
         assert_eq!(entry["command"], "/usr/local/bin/memnoth");
@@ -2219,7 +2297,7 @@ mod tests {
         )
         .unwrap();
 
-        write_codex(&path, &local_entry(), false).unwrap();
+        write_codex(&path, "memnoth", &local_entry(), false).unwrap();
         let root: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let entry = root
             .get("mcp_servers")
@@ -2265,7 +2343,7 @@ mod tests {
         )
         .unwrap();
 
-        write_codex(&path, &entry(), false).unwrap();
+        write_codex(&path, "memnoth", &entry(), false).unwrap();
         let root: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root.get("model").and_then(toml::Value::as_str), Some("o3"));
         assert_eq!(
@@ -2298,7 +2376,7 @@ mod tests {
         let path = dir.path().join("mcp.json");
         let original = "{ not json";
         std::fs::write(&path, original).unwrap();
-        let error = write_json(&path, "mcpServers", &entry(), false)
+        let error = write_json(&path, "mcpServers", "memnoth", &entry(), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("refusing to rewrite"), "{error}");
@@ -2309,7 +2387,7 @@ mod tests {
     fn dry_run_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
-        write_json(&path, "mcpServers", &entry(), true).unwrap();
+        write_json(&path, "mcpServers", "memnoth", &entry(), true).unwrap();
         assert!(!path.exists());
     }
 
@@ -2461,7 +2539,7 @@ mod tests {
         let original = "{\n  // keep me\n  \"context_servers\": {},\n}\n";
         std::fs::write(&path, original).unwrap();
 
-        let error = write_json(&path, "context_servers", &entry(), false)
+        let error = write_json(&path, "context_servers", "memnoth", &entry(), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("refusing to rewrite"), "{error}");

@@ -200,8 +200,20 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     // The startup screen's facts are read before the terminal changes state:
     // a store that fails to open is a message here, not a half-drawn frame
     // after raw mode has already been entered.
+    //
+    // The vault is derived local state like the code graph: opening a session
+    // creates it when missing and applies the engine's migrations when it is
+    // old. A failure does not stop the launch; the home row still says the
+    // vault is missing, and the first vault command reports the real error.
+    let vault_startup_error = crate::vault::ensure(ctx).err();
     let graph = graph_state(ctx);
     let mut app = App::new(name, resumed);
+    if let Some(error) = vault_startup_error {
+        app.notify(
+            format!("Vault could not be prepared: {error:#}"),
+            Duration::from_secs(5),
+        );
+    }
     app.config = ctx.config.clone();
     app.config_path = ctx.config_path.clone();
     // The four-move card is shown once. Showing it is not dismissing it: the

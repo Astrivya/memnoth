@@ -3,15 +3,17 @@
 //!
 //! Three rules hold the screen to what it can actually do:
 //!
-//! * **Catalog entries are browse-only.** Memnoth does not install a
-//!   third-party server. The row says so, and `Enter` copies a setup command or
-//!   the vendor's documentation URL; it never runs one.
+//! * **Catalog entries register a server; they do not run installers.**
+//!   `Enter` writes the entry the vendor documents into every detected host:
+//!   an HTTP endpoint or a stdio command. It never executes a vendor setup
+//!   binary, so an entry cannot change anything outside the host configs.
 //! * **Wired rows are read from the host's config.** The state comes from
-//!   `mcp::list`, not from a toggle this process cannot honour. A host-owned
-//!   server cannot be started or stopped from here.
+//!   `mcp::list`, not from a toggle this process cannot honour. `Space` writes
+//!   only the host's documented enable field; a host-owned server cannot be
+//!   started or stopped from here.
 //! * **No metadata is invented.** Every entry carries the source it was
-//!   verified against; the detail says the entry has not been scanned. A setup
-//!   that is not known is shown as unknown rather than guessed.
+//!   verified against; the detail says the entry has not been scanned. An
+//!   installation target that is not known is not offered.
 
 use std::collections::BTreeMap;
 
@@ -77,6 +79,47 @@ impl Access {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum Install {
+    /// A hosted streamable-HTTP endpoint. The host handles OAuth or a key.
+    Http(&'static str),
+    /// A local process the host launches.
+    Stdio {
+        command: &'static str,
+        args: &'static [&'static str],
+    },
+}
+
+impl Install {
+    /// The registration the host receives. This is the exact entry, not the
+    /// vendor's interactive installer: no command is run on the person's
+    /// machine, and no environment variable is guessed.
+    fn entry(self) -> crate::mcp::clients::Entry {
+        match self {
+            Self::Http(url) => crate::mcp::clients::Entry::http(url, None),
+            Self::Stdio { command, args } => crate::mcp::clients::Entry::stdio(
+                command,
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+                BTreeMap::new(),
+            ),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Http(url) => format!("http {url}"),
+            Self::Stdio { command, args } => {
+                let mut line = command.to_string();
+                for arg in args {
+                    line.push(' ');
+                    line.push_str(arg);
+                }
+                format!("stdio {line}")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 struct CatalogEntry {
     name: &'static str,
     category: &'static str,
@@ -87,6 +130,8 @@ struct CatalogEntry {
     docs: &'static str,
     /// A copy-only setup command or endpoint, when one is verified.
     setup: Option<&'static str>,
+    /// The entry `Enter` writes into each detected host.
+    install: Install,
     /// The caveat that would otherwise be a false promise.
     note: &'static str,
 }
@@ -104,6 +149,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::Both,
         docs: "https://context7.com/docs/installation",
         setup: Some("npx ctx7@latest setup"),
+        install: Install::Http("https://mcp.context7.com/mcp"),
         note: "Detects installed agents, then signs in with OAuth. Hosted endpoint: https://mcp.context7.com/mcp.",
     },
     CatalogEntry {
@@ -114,6 +160,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::Both,
         docs: "https://github.com/github/github-mcp-server",
         setup: Some("https://api.githubcopilot.com/mcp/"),
+        install: Install::Http("https://api.githubcopilot.com/mcp/"),
         note: "Hosted endpoint; auth is PAT or OAuth depending on the host. Add /readonly to a toolset URL to restrict it.",
     },
     CatalogEntry {
@@ -124,6 +171,10 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::None,
         docs: "https://playwright.dev/docs/getting-started-mcp",
         setup: Some("npx @playwright/mcp@latest"),
+        install: Install::Stdio {
+            command: "npx",
+            args: &["@playwright/mcp@latest"],
+        },
         note: "Local stdio; the browser is downloaded on first use. The client starts the process.",
     },
     CatalogEntry {
@@ -134,6 +185,10 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::None,
         docs: "https://github.com/ChromeDevTools/chrome-devtools-mcp",
         setup: Some("npx -y chrome-devtools-mcp@latest"),
+        install: Install::Stdio {
+            command: "npx",
+            args: &["-y", "chrome-devtools-mcp@latest"],
+        },
         note: "Local stdio; needs Node LTS and Chrome stable. The browser starts when a tool needs it.",
     },
     CatalogEntry {
@@ -144,6 +199,15 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::None,
         docs: "https://oraios.github.io/serena/02-usage/020_running.html",
         setup: Some("uvx --from git+https://github.com/oraios/serena serena start-mcp-server"),
+        install: Install::Stdio {
+            command: "uvx",
+            args: &[
+                "--from",
+                "git+https://github.com/oraios/serena",
+                "serena",
+                "start-mcp-server",
+            ],
+        },
         note: "Local stdio; requires uv. The client starts the process and activates the project.",
     },
     CatalogEntry {
@@ -154,6 +218,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://linear.app/docs/mcp",
         setup: Some("https://mcp.linear.app/mcp"),
+        install: Install::Http("https://mcp.linear.app/mcp"),
         note: "OAuth 2.1; /mcp/readonly restricts the grant to reads. Legacy /sse is deprecated.",
     },
     CatalogEntry {
@@ -164,6 +229,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://developers.notion.com/docs/mcp",
         setup: Some("https://mcp.notion.com/mcp"),
+        install: Install::Http("https://mcp.notion.com/mcp"),
         note: "Hosted OAuth endpoint; the legacy SSE endpoint retires 2027-02-23.",
     },
     CatalogEntry {
@@ -174,6 +240,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://developers.figma.com/docs/figma-mcp-server/",
         setup: Some("https://mcp.figma.com/mcp"),
+        install: Install::Http("https://mcp.figma.com/mcp"),
         note: "Hosted OAuth; the desktop server runs at 127.0.0.1:3845/mcp and needs a Dev or Full seat.",
     },
     CatalogEntry {
@@ -184,6 +251,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://docs.sentry.io/ai/agent-setup/get-started/",
         setup: Some("https://mcp.sentry.dev/mcp/{organization}/{project}"),
+        install: Install::Http("https://mcp.sentry.dev/mcp"),
         note: "OAuth; scope the endpoint to one org and project so discovery tools stay out.",
     },
     CatalogEntry {
@@ -194,6 +262,10 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::ApiKey,
         docs: "https://grafana.com/docs/grafana/latest/ai-tools/mcp/",
         setup: Some("uvx mcp-grafana"),
+        install: Install::Stdio {
+            command: "uvx",
+            args: &["mcp-grafana"],
+        },
         note: "Local stdio; needs GRAFANA_URL and GRAFANA_SERVICE_ACCOUNT_TOKEN in the client env.",
     },
     CatalogEntry {
@@ -204,6 +276,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://supabase.com/docs/guides/getting-started/mcp",
         setup: Some("https://mcp.supabase.com/mcp"),
+        install: Install::Http("https://mcp.supabase.com/mcp"),
         note: "OAuth/DCR; scope with ?project_ref= and ?read_only=true. CI can use a scoped PAT instead.",
     },
     CatalogEntry {
@@ -214,6 +287,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::Both,
         docs: "https://exa.ai/docs/get-started/exa-mcp",
         setup: Some("https://mcp.exa.ai/mcp"),
+        install: Install::Http("https://mcp.exa.ai/mcp"),
         note: "Keyless at a free rate limit; OAuth or x-api-key for higher limits and Exa Agent.",
     },
     CatalogEntry {
@@ -224,6 +298,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::Both,
         docs: "https://docs.firecrawl.dev/mcp-server",
         setup: Some("https://mcp.firecrawl.dev/v2/mcp"),
+        install: Install::Http("https://mcp.firecrawl.dev/v2/mcp"),
         note: "Keyless endpoint has daily limits; /v2/mcp-oauth is the OAuth variant.",
     },
     CatalogEntry {
@@ -234,6 +309,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://vercel.com/docs/agent-resources/vercel-mcp",
         setup: Some("npx -y add-mcp https://mcp.vercel.com -g"),
+        install: Install::Http("https://mcp.vercel.com"),
         note: "The installer detects supported clients. Connecting grants the agent your Vercel account access.",
     },
     CatalogEntry {
@@ -244,6 +320,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::Both,
         docs: "https://neon.com/docs/ai/neon-mcp-server",
         setup: Some("npx neon@latest mcp"),
+        install: Install::Http("https://mcp.neon.tech/mcp"),
         note: "Prompts for config location and auth. The vendor recommends dev/test use, not production.",
     },
     CatalogEntry {
@@ -254,6 +331,7 @@ const CATALOG: &[CatalogEntry] = &[
         auth: Access::OAuth,
         docs: "https://docs.stripe.com/mcp",
         setup: Some("stripe agent setup"),
+        install: Install::Http("https://mcp.stripe.com"),
         note: "Needs the Stripe CLI. OAuth sessions are revocable and full-access keys are being retired for MCP.",
     },
 ];
@@ -751,8 +829,8 @@ impl McpsOverlay {
                         ),
                         summary: entry.summary.to_string(),
                         fields: vec![
-                            ("Transport", entry.transport.label().to_string()),
                             ("Auth", entry.auth.detail_label().to_string()),
+                            ("Install", entry.install.label()),
                             (
                                 "Setup",
                                 entry
@@ -762,7 +840,10 @@ impl McpsOverlay {
                             ),
                             ("Docs", entry.docs.to_string()),
                         ],
-                        note: entry.note.to_string(),
+                        note: format!(
+                            "{} Enter installs this entry into detected hosts; space installs and turns it on.",
+                            entry.note
+                        ),
                     })
             }
             Tab::Wired => {
@@ -850,7 +931,7 @@ impl McpsOverlay {
                 out.push_str(if local {
                     "\nlocal row · space toggles where the host has a switch."
                 } else {
-                    "\nbrowse only · not scanned by this build."
+                    "\ninstallable · enter writes it into detected hosts · not scanned by this build."
                 });
             }
             Tab::Wired => out.push_str("\nEnter copies the config path."),
@@ -1071,6 +1152,103 @@ impl McpsOverlay {
         lines
     }
 
+    /// Write the selected suggested entry into every detected host.
+    ///
+    /// This is a config write, not a vendor installer: `install.entry()` is
+    /// exactly the endpoint or command shown in the detail panel. Nothing is
+    /// downloaded and no setup binary is executed. Returns whether the key was
+    /// handled by an install (so `Enter` falls through to copy for local rows).
+    fn install_selected(&mut self) -> bool {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to install; this section is empty.".into());
+            return true;
+        };
+        if self.local_hosts(&name).is_some() {
+            return false;
+        }
+        let Some(entry) = CATALOG.iter().find(|entry| entry.name == name) else {
+            return false;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so host configs cannot be written.".into());
+            return true;
+        };
+        let Some(home) = crate::mcp::clients::home_dir() else {
+            self.note = Some("No home directory to locate host configs.".into());
+            return true;
+        };
+        let detected = self.detected.clone().unwrap_or_default();
+        let kinds: Vec<ClientKind> = detected
+            .iter()
+            .filter_map(|host| ClientKind::from_name(host))
+            .collect();
+        if kinds.is_empty() {
+            self.note = Some(format!(
+                "{name} is not installed: no host application was detected. Open the Hosts tab to see what this machine has."
+            ));
+            return true;
+        }
+
+        let (written, failed) = self.install_into(&name, entry.install, &home, &ctx.root, &kinds);
+        self.reload();
+        // Local rows sort first, so the row that was at this index before the
+        // write is not the one the person was looking at. Keep the installed
+        // server selected; the next Space is its off switch.
+        if let Some(index) = self
+            .rows()
+            .iter()
+            .position(|row| row.eq_ignore_ascii_case(&name))
+        {
+            self.selected = index;
+        }
+        let mut note = if written.is_empty() {
+            format!("{name} was not installed in any host.")
+        } else {
+            format!(
+                "Installed {name} in {}. Restart the host so it reads the new entry.",
+                written.join(", ")
+            )
+        };
+        if !failed.is_empty() {
+            note.push_str(&format!(" Failed: {}.", failed.join("; ")));
+        }
+        if matches!(entry.auth, Access::OAuth | Access::Both) {
+            note.push_str(" The host requests OAuth or a key on first use.");
+        }
+        self.note = Some(note);
+        true
+    }
+
+    /// Write one catalog entry into the named hosts. Split from
+    /// `install_selected` so the file effect is testable with a temp home,
+    /// instead of only through whatever this machine happens to have.
+    fn install_into(
+        &self,
+        name: &str,
+        install: Install,
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+        kinds: &[ClientKind],
+    ) -> (Vec<String>, Vec<String>) {
+        let registration = install.entry();
+        let mut written = Vec::new();
+        let mut failed = Vec::new();
+        for kind in kinds {
+            match crate::mcp::clients::write_named_for_workspace(
+                *kind,
+                home,
+                Some(workspace),
+                name,
+                &registration,
+                false,
+            ) {
+                Ok(status) => written.push(format!("{} ({})", kind.name(), status.path)),
+                Err(error) => failed.push(format!("{}: {error:#}", kind.name())),
+            }
+        }
+        (written, failed)
+    }
+
     /// The text `Enter` copies, with the sentence that says what happened.
     fn copy_target(&self) -> Option<(String, String)> {
         let name = self.rows().get(self.selected)?.clone();
@@ -1136,8 +1314,9 @@ impl McpsOverlay {
             .map(str::to_string)
     }
 
-    /// `Space` switches a host's own enable flag on the Connect tab, and
-    /// explains the selected section everywhere else.
+    /// `Space` switches a host's own enable flag on the Connect tab, toggles a
+    /// locally registered server in the Catalog, and installs a suggested row
+    /// (which is its off state) so the next press can turn it off.
     ///
     /// It writes only the field the host documents, never a second config, and
     /// never claims to start or stop a process: a running host is restarted by
@@ -1152,8 +1331,9 @@ impl McpsOverlay {
                 };
                 if self.local_hosts(&name).is_some() {
                     self.toggle_local(&name);
-                } else {
-                    self.note = Some("Suggested entries are browse-only. Enter copies a setup command or the docs URL; Memnoth does not install them.".into());
+                } else if self.install_selected() {
+                    // The install note already says what was written. A
+                    // suggested row is off because it is not registered.
                 }
             }
             Tab::Wired => {
@@ -1307,7 +1487,11 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Enter => {
-                self.copy(app);
+                // A suggested catalog row installs; every other row keeps the
+                // copy affordance its detail panel describes.
+                if !(self.tab == Tab::Catalog && self.install_selected()) {
+                    self.copy(app);
+                }
                 OverlayAction::None
             }
             KeyCode::Char('u') if !ctrl && !self.searching => {
@@ -1853,12 +2037,12 @@ impl Overlay for McpsOverlay {
         );
 
         let footer = if plain {
-            "up/down move   enter copy   / filter   ? all keys"
+            "up/down move   enter install/copy   space toggle   / filter   ? all keys"
         } else {
-            "↑↓ move   enter copy   / filter   ? all keys"
+            "↑↓ move   enter install/copy   space toggle   / filter   ? all keys"
         };
-        let footer = if inner.width >= 62 && !plain {
-            "↑↓ move   enter copy   / filter   ? all keys   esc close"
+        let footer = if inner.width >= 78 && !plain {
+            "↑↓ move   enter install/copy   space toggle   / filter   ? all keys   esc close"
         } else {
             footer
         };
@@ -1874,9 +2058,12 @@ impl Overlay for McpsOverlay {
         vec![
             ("↑/↓", "choose entry"),
             ("tab/←→", "switch section"),
-            ("space", "explain what this screen can do"),
+            ("space", "toggle a server on/off; installs a suggested one"),
             ("/", "filter by name, task or source"),
-            ("enter", "copy setup, config path or command"),
+            (
+                "enter",
+                "install a suggested server, or copy this row's path",
+            ),
             ("u", "copy the vendor documentation URL"),
             ("p", "copy the host config path"),
             ("r", "re-read host configs"),
@@ -2033,7 +2220,8 @@ mod tests {
         let detail = overlay.detail();
         assert!(detail.contains("Docs: https://"), "{detail}");
         assert!(detail.contains("not scanned"), "{detail}");
-        assert!(detail.contains("browse"), "{detail}");
+        assert!(detail.contains("Install: http https://"), "{detail}");
+        assert!(detail.contains("installable"), "{detail}");
     }
 
     #[test]
@@ -2202,14 +2390,72 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_catalog_row_copies_its_setup_not_an_install() {
+    fn every_catalog_entry_has_a_verified_install_target() {
+        for entry in CATALOG {
+            match entry.install {
+                Install::Http(url) => assert!(
+                    url.starts_with("https://"),
+                    "{} has a non-TLS endpoint",
+                    entry.name
+                ),
+                Install::Stdio { command, args } => {
+                    assert!(!command.trim().is_empty(), "{} has no command", entry.name);
+                    assert!(!args.is_empty(), "{} has no arguments", entry.name);
+                }
+            }
+        }
+        let context7 = CATALOG
+            .iter()
+            .find(|entry| entry.name == "Context7")
+            .expect("Context7");
+        let entry = context7.install.entry();
+        assert_eq!(entry.url, "https://mcp.context7.com/mcp");
+        assert!(!entry.is_stdio());
+    }
+
+    #[test]
+    fn install_writes_a_real_host_entry_for_a_stdio_catalog_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-mcps-install-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlay = McpsOverlay::default();
+        let playwright = CATALOG
+            .iter()
+            .find(|entry| entry.name == "Playwright")
+            .expect("Playwright");
+        let (written, failed) = overlay.install_into(
+            "Playwright",
+            playwright.install,
+            &dir,
+            &dir,
+            &[ClientKind::Cursor],
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(written.len(), 1, "{written:?}");
+        let path = dir.join(".cursor").join("mcp.json");
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"]["Playwright"]["command"], "npx");
+        assert_eq!(
+            root["mcpServers"]["Playwright"]["args"][0],
+            "@playwright/mcp@latest"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_setup_command_remains_copyable_beside_the_install() {
         let overlay = McpsOverlay {
             tab: Tab::Catalog,
             ..Default::default()
         };
         let (text, message) = overlay.copy_target().expect("a copy target");
         assert_eq!(text, "npx ctx7@latest setup");
-        assert!(message.contains("does not install"), "{message}");
+        assert!(message.contains("Setup copied"), "{message}");
     }
 
     #[test]
@@ -2322,19 +2568,20 @@ mod tests {
         };
         let app = App::new("s", false);
         let text = frame_text(&mut overlay, &app, 100, 30);
-        let transport = text
-            .lines()
-            .find(|line| line.contains("Transport") && line.contains("http"))
-            .unwrap_or_else(|| panic!("no transport detail row: {text}"));
         let auth = text
             .lines()
             .find(|line| line.contains("OAuth or API key"))
             .unwrap_or_else(|| panic!("no auth detail row: {text}"));
-        let transport_value = transport.find("http").expect("transport value");
+        let install = text
+            .lines()
+            .find(|line| line.contains("Install") && line.contains("https://"))
+            .unwrap_or_else(|| panic!("no install detail row: {text}"));
         let auth_value = auth.find("OAuth").expect("auth value");
-        assert_eq!(
-            transport_value, auth_value,
-            "labels and values must share one column:\n{transport}\n{auth}"
+        let install_value = install.find("http").expect("install value");
+        assert_eq!(auth_value, install_value);
+        assert!(
+            text.lines().any(|line| line.contains("docs · http")),
+            "{text}"
         );
         assert!(text.lines().any(|line| line.contains("Setup")), "{text}");
         assert!(text.lines().any(|line| line.contains("Docs")), "{text}");
@@ -2392,7 +2639,7 @@ mod tests {
         let mut app = App::new("s", false);
         overlay.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut app);
         assert!(overlay.note.is_none());
-        assert!(overlay.detail().contains("Transport"));
+        assert!(overlay.detail().contains("Install"));
     }
 
     #[test]
