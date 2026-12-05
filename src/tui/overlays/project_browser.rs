@@ -163,6 +163,8 @@ pub(crate) struct ProjectBrowserOverlay {
     sort_desc: bool,
     sort_note: Option<String>,
     detail: bool,
+    /// The result of the last in-place action, printed on the command bar.
+    notice: Option<String>,
     /// What Esc returns to. "chat" when opened from `/projects`, "org" when
     /// opened in place from the organization overview. No global state: the
     /// label travels with the browser instance.
@@ -191,6 +193,7 @@ impl ProjectBrowserOverlay {
             sort_desc: false,
             sort_note: None,
             detail: false,
+            notice: None,
             esc_label: "chat",
         })
     }
@@ -346,15 +349,36 @@ impl ProjectBrowserOverlay {
         }
     }
 
-    fn use_selected(&self, app: &mut App) -> OverlayAction {
-        if let Some(project) = self.selected_project() {
-            app.input = format!("/projects use {}", project.id);
-            app.cursor = app.input.chars().count();
-            app.pending_submit = true;
-            OverlayAction::Close
-        } else {
-            OverlayAction::None
+    /// Assign this machine's sessions to the selected project without leaving
+    /// the page.
+    ///
+    /// The list was read from the same org the write targets, so the id is
+    /// already authorized. The old path wrote `/projects use <id>` into the
+    /// composer and closed the page, which turned a selection into a command
+    /// the person did not type.
+    fn use_selected(&mut self, app: &mut App) -> OverlayAction {
+        let Some(project) = self.selected_project() else {
+            return OverlayAction::None;
+        };
+        let id = project.id.clone();
+        let name = project.name.clone();
+        let Some(ctx) = app.ctx.as_ref() else {
+            self.notice = Some("No session cloud context is available.".to_string());
+            return OverlayAction::None;
+        };
+        match crate::projects::set_project(ctx, Some(id.clone())) {
+            Ok(_) => {
+                self.notice = Some(format!("filing under {name}"));
+                app.notify(
+                    format!("Sessions from this machine are now filed under {name} ({id})"),
+                    std::time::Duration::from_secs(5),
+                );
+            }
+            Err(error) => {
+                self.notice = Some(format!("could not set the project: {error:#}"));
+            }
         }
+        OverlayAction::None
     }
 
     fn detail_lines(project: &Project) -> Vec<Line<'static>> {
@@ -557,7 +581,7 @@ impl Overlay for ProjectBrowserOverlay {
             Rect::new(body.x, body.y, body.width, 1),
             "filter projects… (press /)",
             &self.filter,
-            "",
+            self.notice.as_deref().unwrap_or(""),
         );
         if let Some(note) = &self.sort_note {
             frame.render_widget(
@@ -755,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn detail_only_shows_returned_facts_and_explicit_use_runs_existing_command() {
+    fn detail_only_shows_returned_facts_and_explicit_use_stays_on_the_page() {
         let mut app = App::new("s", false);
         let mut overlay = overlay();
         overlay.handle_key(KeyEvent::from(KeyCode::Down), &mut app);
@@ -777,10 +801,11 @@ mod tests {
         );
         assert_eq!(
             overlay.handle_key(KeyEvent::from(KeyCode::Char('u')), &mut app),
-            OverlayAction::Close
+            OverlayAction::None
         );
-        assert_eq!(app.input, "/projects use p-2");
-        assert!(app.pending_submit);
+        assert!(app.input.is_empty(), "assignment stays on the page");
+        assert!(!app.pending_submit);
+        assert!(overlay.notice.is_some(), "the page says what happened");
     }
 
     #[test]

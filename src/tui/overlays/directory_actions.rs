@@ -27,8 +27,10 @@ pub(crate) enum Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prefill {
     None,
-    /// The highlighted project or team id, depending on the open tab.
+    /// The highlighted project, team, or member id for the open tab.
     Selected,
+    /// The highlighted pending invite id on the organization tab.
+    Invite,
 }
 
 /// How much damage a command can do. Destructive rows need a second Enter.
@@ -419,7 +421,7 @@ const ORG_ACTIONS: &[Action] = &[
         "withdraw <id>",
         "The invite link stops working immediately. Asks again before it runs.",
     )
-    .input(Input::Required(Prefill::None))
+    .input(Input::Required(Prefill::Invite))
     .destructive(),
     act(
         "COMPLIANCE",
@@ -475,6 +477,7 @@ pub(crate) struct MenuContext {
     pub project: Option<String>,
     pub team: Option<String>,
     pub member: Option<String>,
+    pub invite: Option<String>,
 }
 
 /// The verb tables are the one registry: chips print the few that apply to the

@@ -325,6 +325,11 @@ impl DirectoryOverlay {
                 .as_ref()
                 .and_then(OrganizationOverlay::selected_member_id)
                 .map(str::to_string),
+            invite: self
+                .organization
+                .as_ref()
+                .and_then(OrganizationOverlay::selected_invite_id)
+                .map(str::to_string),
         }
     }
 
@@ -421,7 +426,7 @@ impl DirectoryOverlay {
             DirectoryTab::Organization => self
                 .organization
                 .as_ref()
-                .is_some_and(|org| org.selected_member_id().is_some()),
+                .is_some_and(OrganizationOverlay::has_person),
         }
     }
 

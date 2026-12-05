@@ -107,7 +107,10 @@ fn command_chip(
     let action = table(tab).iter().find(|action| action.command == verb)?;
     let needs_selection = matches!(
         action.input,
-        Input::Optional(Prefill::Selected) | Input::Required(Prefill::Selected)
+        Input::Optional(Prefill::Selected)
+            | Input::Required(Prefill::Selected)
+            | Input::Optional(Prefill::Invite)
+            | Input::Required(Prefill::Invite)
     );
     Some(Chip {
         key,

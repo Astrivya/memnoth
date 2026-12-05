@@ -171,13 +171,16 @@ impl ActionForm {
 }
 
 fn prefill(input: Input, tab: DirectoryTab, ctx: &MenuContext) -> String {
-    let (Input::Optional(Prefill::Selected) | Input::Required(Prefill::Selected)) = input else {
-        return String::new();
-    };
-    let id = match tab {
-        DirectoryTab::Projects => ctx.project.as_deref(),
-        DirectoryTab::Teams => ctx.team.as_deref(),
-        DirectoryTab::Organization => ctx.member.as_deref(),
+    let id = match input {
+        Input::Optional(Prefill::Selected) | Input::Required(Prefill::Selected) => match tab {
+            DirectoryTab::Projects => ctx.project.as_deref(),
+            DirectoryTab::Teams => ctx.team.as_deref(),
+            DirectoryTab::Organization => ctx.member.as_deref(),
+        },
+        Input::Optional(Prefill::Invite) | Input::Required(Prefill::Invite) => {
+            ctx.invite.as_deref()
+        }
+        _ => None,
     };
     id.map(|id| format!("{id} ")).unwrap_or_default()
 }
@@ -195,6 +198,7 @@ mod tests {
             project: Some("p-1".to_string()),
             team: Some("t-1".to_string()),
             member: Some("u-1".to_string()),
+            invite: Some("i-1".to_string()),
         }
     }
 

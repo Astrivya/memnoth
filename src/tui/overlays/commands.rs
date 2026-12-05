@@ -199,6 +199,24 @@ impl CommandsOverlay {
                 Style::default().fg(tokens().muted)
             };
             let first = lines.len();
+            // Below about ten words of width there is no description column:
+            // a fixed indent made wrapped prose sit in the right half while the
+            // command names were squeezed off the left. Narrow screens print
+            // the names alone, full width.
+            if width < 60 {
+                lines.push(Line::from(Span::styled(
+                    format!("{}{}", if selected { " › " } else { "   " }, item.command),
+                    if selected {
+                        Style::default()
+                            .fg(tokens().text)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(tokens().success)
+                    },
+                )));
+                spans[index] = (lines.len() - 1, lines.len() - 1);
+                continue;
+            }
             // The command is padded to one column so the eye runs down the names;
             // the description starts where the widest name ends, and wraps under
             // that column so a long sentence is read, not clipped.
@@ -681,7 +699,7 @@ mod eighty_by_twenty_four {
         overlay.show();
         let text = screen(&mut overlay, 80, 24);
         assert!(
-            text.contains("Session"),
+            text.contains("Vault"),
             "the first group is drawn:
 {text}"
         );
@@ -702,6 +720,6 @@ mod eighty_by_twenty_four {
         let mut overlay = CommandsOverlay::new();
         overlay.show();
         let text = screen(&mut overlay, 40, 24);
-        assert!(text.contains("Session"), "{text}");
+        assert!(text.contains("Vault"), "{text}");
     }
 }

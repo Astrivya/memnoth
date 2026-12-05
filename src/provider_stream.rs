@@ -339,7 +339,7 @@ impl OpenAiStream {
 
     fn finish(self) -> StreamOutcome {
         let OpenAiStream {
-            mut text,
+            text,
             reasoning,
             calls,
             input_tokens,
@@ -351,12 +351,10 @@ impl OpenAiStream {
             cache_write_tokens,
             finish_reason,
         } = self;
-        if text.trim().is_empty() && calls.iter().all(|call| call.name.is_empty()) {
-            // Keep the finish reason visible in the error the caller raises.
-            if let Some(reason) = finish_reason.as_deref() {
-                text.push_str(&format!("(stream ended with {reason})"));
-            }
-        }
+        // A finish reason is metadata, never answer text. Pasting
+        // "(stream ended with length)" into the transcript put provider
+        // telemetry in the middle of the model's sentence; the outcome already
+        // carries `truncated`, and the stats line says so once.
         let truncated = finish_reason.as_deref() == Some("length");
 
         let finished: Vec<StreamCall> = calls
@@ -755,6 +753,23 @@ mod tests {
             &mut delta,
         );
         assert!(anthropic.truncated);
+    }
+
+    #[test]
+    fn an_empty_length_finish_leaves_the_answer_empty() {
+        let mut delta = |_| {};
+        let openai = reduce_openai(
+            &[json!({
+                "choices": [{"delta": {}, "finish_reason": "length"}]
+            })],
+            &mut delta,
+        );
+        assert!(
+            openai.text.is_empty(),
+            "provider metadata must never become answer text: {:?}",
+            openai.text
+        );
+        assert!(openai.truncated);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use memnoth_cloud_client::{CloudError, MembersResponse, OrgInfo};
+use memnoth_cloud_client::{CloudError, Invite, InvitesResponse, MembersResponse, OrgInfo};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -69,6 +69,12 @@ enum OrgState {
     Failed(OrgFailure),
 }
 
+/// One row in the people list: a member or a pending invite.
+enum Person<'a> {
+    Member(&'a memnoth_cloud_client::Member),
+    Invite(&'a Invite),
+}
+
 /// Full-screen organization facts, independent of the active chat assignment.
 #[derive(Debug)]
 pub(crate) struct OrganizationOverlay {
@@ -88,6 +94,11 @@ pub(crate) struct OrganizationOverlay {
     members: Option<MembersResponse>,
     members_rx: Option<Receiver<Result<MembersResponse, OrgFailure>>>,
     members_error: Option<String>,
+    /// Pending invitations. They share the people list with members because
+    /// "who is in this org" and "who was asked" are one question.
+    invites: Option<InvitesResponse>,
+    invites_rx: Option<Receiver<Result<InvitesResponse, OrgFailure>>>,
+    invites_error: Option<String>,
     /// Index into the filtered member list, not into the org facts.
     selected: usize,
     filtering: bool,
@@ -98,27 +109,52 @@ pub(crate) struct OrganizationOverlay {
 impl OrganizationOverlay {
     /// The member under the cursor. Chips that change a person prefill this.
     pub(crate) fn selected_member_id(&self) -> Option<&str> {
-        self.matches()
-            .get(self.selected)
-            .map(|member| member.user_id.as_str())
+        match self.people().get(self.selected) {
+            Some(Person::Member(member)) => Some(member.user_id.as_str()),
+            _ => None,
+        }
     }
 
-    fn matches(&self) -> Vec<&memnoth_cloud_client::Member> {
+    pub(crate) fn selected_invite_id(&self) -> Option<&str> {
+        match self.people().get(self.selected) {
+            Some(Person::Invite(invite)) => Some(invite.id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_person(&self) -> bool {
+        !self.people().is_empty()
+    }
+
+    /// Members first, then invites that are still pending, both narrowed by
+    /// the same filter. One list answers "who is in this org".
+    fn people(&self) -> Vec<Person<'_>> {
         let needle = self.filter.trim().to_lowercase();
-        self.members
-            .as_ref()
-            .map(|response| {
+        let matches = |name: &str, email: &str| {
+            needle.is_empty()
+                || name.to_lowercase().contains(&needle)
+                || email.to_lowercase().contains(&needle)
+        };
+        let mut rows = Vec::new();
+        if let Some(response) = &self.members {
+            rows.extend(
                 response
                     .members
                     .iter()
-                    .filter(|member| {
-                        needle.is_empty()
-                            || member.email.to_lowercase().contains(&needle)
-                            || member.name.to_lowercase().contains(&needle)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+                    .filter(|member| matches(&member.name, &member.email))
+                    .map(Person::Member),
+            );
+        }
+        if let Some(response) = &self.invites {
+            rows.extend(
+                response
+                    .invites
+                    .iter()
+                    .filter(|invite| matches("", &invite.email))
+                    .map(Person::Invite),
+            );
+        }
+        rows
     }
 
     pub(crate) fn new() -> Self {
@@ -133,6 +169,9 @@ impl OrganizationOverlay {
             members: None,
             members_rx: None,
             members_error: None,
+            invites: None,
+            invites_rx: None,
+            invites_error: None,
             selected: 0,
             filtering: false,
             filter: String::new(),
@@ -179,6 +218,23 @@ impl OrganizationOverlay {
         std::thread::spawn(move || {
             let result = match crate::cloud::signed_in_client(&ctx) {
                 Ok(client) => client.members().map_err(OrgFailure::from_cloud),
+                Err(error) => Err(OrgFailure::from_setup(format!("{error:#}"))),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn load_invites(&mut self) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.invites_error = Some("No session cloud context is available.".to_string());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.invites_rx = Some(rx);
+        self.invites_error = None;
+        std::thread::spawn(move || {
+            let result = match crate::cloud::signed_in_client(&ctx) {
+                Ok(client) => client.invites().map_err(OrgFailure::from_cloud),
                 Err(error) => Err(OrgFailure::from_setup(format!("{error:#}"))),
             };
             let _ = tx.send(result);
@@ -275,6 +331,7 @@ impl Overlay for OrganizationOverlay {
         self.selected = 0;
         self.reload();
         self.load_members();
+        self.load_invites();
     }
 
     fn on_tick(&mut self, app: &mut App) {
@@ -302,6 +359,20 @@ impl Overlay for OrganizationOverlay {
                         Some("The member request ended without a response.".to_string());
                 }
                 Err(mpsc::TryRecvError::Empty) => self.members_rx = Some(rx),
+            }
+        }
+
+        if let Some(rx) = self.invites_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(invites)) => self.invites = Some(invites),
+                Ok(Err(error)) => {
+                    self.invites_error = Some(format!("{}: {}", error.title, error.detail));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.invites_error =
+                        Some("The invite request ended without a response.".to_string());
+                }
+                Err(mpsc::TryRecvError::Empty) => self.invites_rx = Some(rx),
             }
         }
 
@@ -381,7 +452,7 @@ impl Overlay for OrganizationOverlay {
                 OverlayAction::None
             }
             KeyCode::Down => {
-                let last = self.matches().len().saturating_sub(1);
+                let last = self.people().len().saturating_sub(1);
                 self.selected = self.selected.saturating_add(1).min(last);
                 OverlayAction::None
             }
@@ -390,7 +461,7 @@ impl Overlay for OrganizationOverlay {
                 OverlayAction::None
             }
             KeyCode::End => {
-                self.selected = self.matches().len().saturating_sub(1);
+                self.selected = self.people().len().saturating_sub(1);
                 OverlayAction::None
             }
             // Teams is a sibling tab; the directory chrome owns that move.
@@ -471,51 +542,73 @@ impl Overlay for OrganizationOverlay {
                 .fg(tokens().muted)
                 .add_modifier(Modifier::BOLD),
         )));
-        match (&self.members, &self.members_error) {
-            (Some(_), _) if !self.matches().is_empty() => {
-                for (index, member) in self.matches().into_iter().enumerate() {
-                    let selected = index == self.selected;
-                    let name = if member.name.trim().is_empty() {
-                        member.email.clone()
-                    } else {
-                        format!("{} · {}", member.name, member.email)
-                    };
-                    let style = if selected {
-                        Style::default()
-                            .fg(tokens().accent)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(tokens().text)
-                    };
-                    body.push(Line::from(vec![
-                        Span::styled(
-                            if selected { "▸ " } else { "  " },
-                            Style::default().fg(tokens().muted),
+        let people = self.people();
+        if !people.is_empty() {
+            for (index, person) in people.iter().enumerate() {
+                let selected = index == self.selected;
+                let (label, meta, pending) = match person {
+                    Person::Member(member) => (
+                        if member.name.trim().is_empty() {
+                            member.email.clone()
+                        } else {
+                            format!("{} · {}", member.name, member.email)
+                        },
+                        member.role.clone(),
+                        false,
+                    ),
+                    Person::Invite(invite) => (
+                        invite.email.clone(),
+                        format!(
+                            "invited · pending until {}",
+                            invite.expires_at.chars().take(10).collect::<String>()
                         ),
-                        Span::styled(name, style),
-                        Span::styled(
-                            format!("   {}", member.role),
-                            Style::default().fg(tokens().muted),
-                        ),
-                    ]));
-                }
+                        true,
+                    ),
+                };
+                let style = if selected {
+                    Style::default()
+                        .fg(tokens().accent)
+                        .add_modifier(Modifier::BOLD)
+                } else if pending {
+                    Style::default().fg(tokens().warning)
+                } else {
+                    Style::default().fg(tokens().text)
+                };
+                body.push(Line::from(vec![
+                    Span::styled(
+                        if selected { "▸ " } else { "  " },
+                        Style::default().fg(tokens().muted),
+                    ),
+                    Span::styled(label, style),
+                    Span::styled(format!("   {meta}"), Style::default().fg(tokens().muted)),
+                ]));
             }
-            (Some(_), _) if !self.filter.is_empty() => body.push(Line::from(Span::styled(
-                format!("No person matches \"{}\".", self.filter),
-                Style::default().fg(tokens().muted),
-            ))),
-            (Some(_), _) => body.push(Line::from(Span::styled(
-                "No members reported.",
-                Style::default().fg(tokens().muted),
-            ))),
-            (None, Some(error)) => body.push(Line::from(Span::styled(
+            if let Some(error) = &self.invites_error {
+                body.push(Line::from(Span::styled(
+                    format!("Invites unavailable: {error}"),
+                    Style::default().fg(tokens().warning),
+                )));
+            }
+        } else if let Some(error) = &self.members_error {
+            body.push(Line::from(Span::styled(
                 error.clone(),
                 Style::default().fg(tokens().warning),
-            ))),
-            (None, None) => body.push(Line::from(Span::styled(
+            )));
+        } else if !self.filter.is_empty() {
+            body.push(Line::from(Span::styled(
+                format!("No person matches \"{}\".", self.filter),
+                Style::default().fg(tokens().muted),
+            )));
+        } else if self.members.is_some() {
+            body.push(Line::from(Span::styled(
+                "No members reported.",
+                Style::default().fg(tokens().muted),
+            )));
+        } else {
+            body.push(Line::from(Span::styled(
                 "Reading members…",
                 Style::default().fg(tokens().muted),
-            ))),
+            )));
         }
         frame.render_widget(
             Paragraph::new(body)

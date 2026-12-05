@@ -439,7 +439,7 @@ fn current_project(ctx: &AppContext) -> Outcome {
 }
 
 /// Write (or clear) the stored project, returning what was there before.
-fn set_project(ctx: &AppContext, project: Option<String>) -> Result<Option<String>> {
+pub(crate) fn set_project(ctx: &AppContext, project: Option<String>) -> Result<Option<String>> {
     let mut config = ctx.config_mut();
     let previous = config.project.take();
     config.project = project;
