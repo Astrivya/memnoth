@@ -104,6 +104,8 @@ pub(crate) struct OrganizationOverlay {
     filtering: bool,
     /// What was typed to narrow the people list.
     filter: String,
+    /// Where the last frame put the people rows, for click-to-select.
+    list_area: Option<Rect>,
 }
 
 impl OrganizationOverlay {
@@ -175,7 +177,28 @@ impl OrganizationOverlay {
             selected: 0,
             filtering: false,
             filter: String::new(),
+            list_area: None,
         }
+    }
+
+    /// A click on a person row selects it. Returns whether the click hit one.
+    pub(crate) fn row_click(&mut self, row: u16, column: u16) -> bool {
+        let Some(area) = self.list_area else {
+            return false;
+        };
+        if row < area.y
+            || row >= area.y.saturating_add(area.height)
+            || column < area.x
+            || column >= area.x.saturating_add(area.width)
+        {
+            return false;
+        }
+        let index = usize::from(row - area.y);
+        if index >= self.people().len() {
+            return false;
+        }
+        self.selected = index;
+        true
     }
 
     /// Fetch the credential-authorized project list for the in-place browser.
@@ -543,7 +566,9 @@ impl Overlay for OrganizationOverlay {
                 .add_modifier(Modifier::BOLD),
         )));
         let people = self.people();
-        if !people.is_empty() {
+        let people_count = people.len();
+        let people_origin = body_area.y.saturating_add(body.len() as u16);
+        if people_count > 0 {
             for (index, person) in people.iter().enumerate() {
                 let selected = index == self.selected;
                 let (label, meta, pending) = match person {
@@ -610,6 +635,16 @@ impl Overlay for OrganizationOverlay {
                 Style::default().fg(tokens().muted),
             )));
         }
+        self.list_area = if people_count == 0 {
+            None
+        } else {
+            Some(Rect::new(
+                body_area.x,
+                people_origin,
+                body_area.width,
+                people_count as u16,
+            ))
+        };
         frame.render_widget(
             Paragraph::new(body)
                 .wrap(Wrap { trim: true })

@@ -1,6 +1,8 @@
 //! Full-screen, read-only project browsing over the authorized `projects.list`
 //! result. Assignment is a separate, explicit action (`u`).
 
+use std::sync::mpsc::{self, Receiver};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -165,6 +167,12 @@ pub(crate) struct ProjectBrowserOverlay {
     detail: bool,
     /// The result of the last in-place action, printed on the command bar.
     notice: Option<String>,
+    /// Where the last frame put the rows, for click-to-select.
+    list_area: Option<Rect>,
+    /// A `projects file` request in flight. Filing is a network write, so it
+    /// never runs on the frame thread.
+    file_rx: Option<Receiver<Result<String, String>>>,
+    file_session: Option<String>,
     /// What Esc returns to. "chat" when opened from `/projects`, "org" when
     /// opened in place from the organization overview. No global state: the
     /// label travels with the browser instance.
@@ -194,6 +202,9 @@ impl ProjectBrowserOverlay {
             sort_note: None,
             detail: false,
             notice: None,
+            list_area: None,
+            file_rx: None,
+            file_session: None,
             esc_label: "chat",
         })
     }
@@ -356,6 +367,68 @@ impl ProjectBrowserOverlay {
     /// already authorized. The old path wrote `/projects use <id>` into the
     /// composer and closed the page, which turned a selection into a command
     /// the person did not type.
+    /// File the chat that is open right now under the selected project.
+    ///
+    /// This is the `projects file <current session>` case with both arguments
+    /// already known: the selected row is the project and `app.name` is the
+    /// session. It stays on the page and reports the server's answer.
+    fn file_selected(&mut self, app: &mut App) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        let project_id = project.id.clone();
+        let project_name = project.name.clone();
+        let session = app.name.clone();
+        if session.trim().is_empty() {
+            self.notice = Some("this chat has no session id yet".to_string());
+            return;
+        }
+        let Some(ctx) = app.ctx.clone() else {
+            self.notice = Some("No session cloud context is available.".to_string());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.file_rx = Some(rx);
+        self.file_session = Some(session.clone());
+        self.notice = Some(format!("filing {session} under {project_name}…"));
+        std::thread::spawn(move || {
+            let result = match crate::cloud::signed_in_client(&ctx) {
+                Ok(client) => client
+                    .assign_session(&session, Some(&project_id))
+                    .map(|_| session.clone())
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    /// A click on a row selects it; clicking the selected row opens its detail,
+    /// the same thing Enter does. Returns whether the click hit a row.
+    pub(crate) fn row_click(&mut self, row: u16, column: u16) -> bool {
+        let Some(area) = self.list_area else {
+            return false;
+        };
+        if row < area.y
+            || row >= area.y.saturating_add(area.height)
+            || column < area.x
+            || column >= area.x.saturating_add(area.width)
+        {
+            return false;
+        }
+        let index = self.scroll + usize::from(row - area.y);
+        if index >= self.matches().len() {
+            return false;
+        }
+        if self.selected == index {
+            self.detail = true;
+        } else {
+            self.selected = index;
+            self.detail = false;
+        }
+        true
+    }
+
     fn use_selected(&mut self, app: &mut App) -> OverlayAction {
         let Some(project) = self.selected_project() else {
             return OverlayAction::None;
@@ -453,6 +526,35 @@ impl Overlay for ProjectBrowserOverlay {
         self.filtering = on;
     }
 
+    fn on_tick(&mut self, app: &mut App) {
+        let Some(rx) = self.file_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(session)) => {
+                let under = self
+                    .selected_project()
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| "the selected project".to_string());
+                self.notice = Some(format!("filed {session}"));
+                self.file_session = None;
+                app.notify(
+                    format!("Filed {session} under {under}"),
+                    std::time::Duration::from_secs(5),
+                );
+            }
+            Ok(Err(error)) => {
+                self.notice = Some(format!("could not file the chat: {error}"));
+                self.file_session = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.notice = Some("the file request ended without an answer".to_string());
+                self.file_session = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => self.file_rx = Some(rx),
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // One letter, one verb. The directory only forwards letters while `/`
@@ -476,6 +578,10 @@ impl Overlay for ProjectBrowserOverlay {
                     return OverlayAction::None;
                 }
                 KeyCode::Char('u') => return self.use_selected(app),
+                KeyCode::Char('f') => {
+                    self.file_selected(app);
+                    return OverlayAction::None;
+                }
                 _ => {}
             }
         }
@@ -632,6 +738,7 @@ impl Overlay for ProjectBrowserOverlay {
         } else {
             (body_area, None)
         };
+        self.list_area = Some(list_area);
         let matches = self.matches();
         let visible = list_area.height as usize;
         if self.selected < self.scroll {
@@ -806,6 +913,42 @@ mod tests {
         assert!(app.input.is_empty(), "assignment stays on the page");
         assert!(!app.pending_submit);
         assert!(overlay.notice.is_some(), "the page says what happened");
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_opens_it() {
+        let app = App::new("s", false);
+        let mut overlay = overlay();
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let area = overlay.list_area.expect("the rows were drawn");
+        let (row, column) = (area.y + 1, area.x + 2);
+        assert!(
+            overlay.row_click(row, column),
+            "a click on a row is handled"
+        );
+        assert_eq!(overlay.selected, 1);
+        assert!(!overlay.detail, "the first click only selects");
+        assert!(overlay.row_click(row, column));
+        assert!(overlay.detail, "clicking the selected row opens it");
+    }
+
+    #[test]
+    fn filing_the_open_chat_stays_on_the_page() {
+        let mut app = App::new("s", false);
+        app.name = "chat-1".into();
+        app.input = "keep this draft".into();
+        let mut overlay = overlay();
+        assert_eq!(
+            overlay.handle_key(KeyEvent::from(KeyCode::Char('f')), &mut app),
+            OverlayAction::None
+        );
+        assert_eq!(app.input, "keep this draft");
+        assert!(!app.pending_submit, "filing is not a command echo");
+        let notice = overlay.notice.as_deref().unwrap_or_default();
+        assert!(notice.contains("cloud context"), "{notice}");
     }
 
     #[test]

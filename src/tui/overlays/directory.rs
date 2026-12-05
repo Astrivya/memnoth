@@ -764,10 +764,28 @@ impl Overlay for DirectoryOverlay {
                         return self.run_chip(key, app).unwrap_or(OverlayAction::None);
                     }
                 }
-                if let Some(tab) = self.tab_at(mouse.column, mouse.row)
-                    && tab != self.tab
-                {
-                    self.ensure(tab, app);
+                if let Some(tab) = self.tab_at(mouse.column, mouse.row) {
+                    if tab != self.tab {
+                        self.ensure(tab, app);
+                    }
+                    return OverlayAction::None;
+                }
+                match self.tab {
+                    DirectoryTab::Projects => {
+                        if let Some(projects) = self.projects.as_mut() {
+                            projects.row_click(mouse.row, mouse.column);
+                        }
+                    }
+                    DirectoryTab::Teams => {
+                        if let Some(teams) = self.teams.as_mut() {
+                            teams.row_click(mouse.row, mouse.column);
+                        }
+                    }
+                    DirectoryTab::Organization => {
+                        if let Some(org) = self.organization.as_mut() {
+                            org.row_click(mouse.row, mouse.column);
+                        }
+                    }
                 }
                 OverlayAction::None
             }

@@ -64,7 +64,7 @@ pub(crate) fn chips(tab: DirectoryTab, selected: bool) -> Vec<Chip> {
         DirectoryTab::Projects => {
             command!('n', "new project", "projects create");
             command!('u', "use for chat", "projects use");
-            command!('f', "file chat", "projects file");
+            forward!('f', "file chat", KeyCode::Char('f'), true);
             command!('r', "rename", "projects rename");
             command!('x', "delete", "projects delete");
             command!('a', "unassigned", "projects unassigned");
@@ -75,8 +75,8 @@ pub(crate) fn chips(tab: DirectoryTab, selected: bool) -> Vec<Chip> {
         DirectoryTab::Teams => {
             command!('n', "new team", "teams create");
             command!('j', "join code", "teams join");
-            command!('b', "board", "teams tasks");
-            command!('p', "presence", "teams presence");
+            forward!('b', "board", KeyCode::Char('b'), false);
+            forward!('p', "presence", KeyCode::Char('p'), false);
             forward!('y', "copy id", KeyCode::Char('y'), true);
             forward!('o', "console", KeyCode::Char('o'), true);
             forward!('s', "sort", KeyCode::Char('s'), false);

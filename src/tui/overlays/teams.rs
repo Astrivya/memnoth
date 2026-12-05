@@ -129,6 +129,30 @@ pub struct TeamsOverlay {
     detail: Option<DetailLoaded>,
     detail_rx: Option<Receiver<TeamDetailReply>>,
     detail_scroll: u16,
+    /// Board or presence, shown inside the team card instead of a command.
+    panel: Option<PanelKind>,
+    panel_body: Option<String>,
+    panel_error: Option<String>,
+    panel_rx: Option<Receiver<Result<String, String>>>,
+    panel_scroll: u16,
+    /// Where the last frame put the rows, for click-to-select.
+    list_area: Option<Rect>,
+}
+
+/// The two local coordination views that belong beside a team's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Board,
+    Presence,
+}
+
+impl PanelKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Board => "Board · shared tasks",
+            Self::Presence => "Presence · local sessions",
+        }
+    }
 }
 
 impl TeamsOverlay {
@@ -153,6 +177,12 @@ impl TeamsOverlay {
             detail: None,
             detail_rx: None,
             detail_scroll: 0,
+            panel: None,
+            panel_body: None,
+            panel_error: None,
+            panel_rx: None,
+            panel_scroll: 0,
+            list_area: None,
         })
     }
 
@@ -160,6 +190,75 @@ impl TeamsOverlay {
     pub(crate) fn attach(&mut self, app: &App) {
         self.ctx = app.ctx.clone();
         self.apply_preferences(app);
+    }
+
+    /// A click on a row selects it; clicking the selected row opens its detail,
+    /// the same thing Enter does. Returns whether the click hit a row.
+    pub(crate) fn row_click(&mut self, row: u16, column: u16) -> bool {
+        let Some(area) = self.list_area else {
+            return false;
+        };
+        if row < area.y
+            || row >= area.y.saturating_add(area.height)
+            || column < area.x
+            || column >= area.x.saturating_add(area.width)
+        {
+            return false;
+        }
+        let index = usize::from(row - area.y);
+        let Some(id) = self.matches().get(index).map(|team| team.id.clone()) else {
+            return false;
+        };
+        if self.selected == index {
+            self.open_detail(id);
+        } else {
+            self.selected = index;
+        }
+        true
+    }
+
+    /// Open the board or presence beside the selected team, not as a command
+    /// that replaces the page.
+    fn open_panel(&mut self, kind: PanelKind, app: &mut App) {
+        if self.detail.is_none()
+            && let Some(id) = self.selected_id().map(str::to_string)
+        {
+            self.open_detail(id);
+        }
+        self.panel = Some(kind);
+        self.panel_body = None;
+        self.panel_error = None;
+        self.panel_scroll = 0;
+        let Some(ctx) = self.ctx.clone().or_else(|| app.ctx.clone()) else {
+            self.panel_error = Some("No session cloud context is available.".to_string());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.panel_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = match kind {
+                PanelKind::Board => crate::team::tasks(
+                    &ctx,
+                    &crate::cli::TeamTasksArgs {
+                        pending: false,
+                        in_progress: false,
+                        done: false,
+                        json: false,
+                    },
+                ),
+                PanelKind::Presence => crate::team::presence(
+                    &ctx,
+                    &crate::cli::TeamPresenceArgs {
+                        stale: false,
+                        sync: false,
+                        json: false,
+                    },
+                ),
+            }
+            .map(|outcome| outcome.text)
+            .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result);
+        });
     }
 
     pub fn new() -> Self {
@@ -178,6 +277,12 @@ impl TeamsOverlay {
             detail: None,
             detail_rx: None,
             detail_scroll: 0,
+            panel: None,
+            panel_body: None,
+            panel_error: None,
+            panel_rx: None,
+            panel_scroll: 0,
+            list_area: None,
         }
     }
 
@@ -684,6 +789,16 @@ impl Overlay for TeamsOverlay {
     /// The answer arrives here: the UI thread is the only one allowed to change
     /// what is drawn, so the worker sends and this reads.
     fn on_tick(&mut self, _app: &mut App) {
+        if let Some(rx) = self.panel_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(body)) => self.panel_body = Some(body),
+                Ok(Err(error)) => self.panel_error = Some(error),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.panel_error = Some("the panel did not arrive".to_string())
+                }
+                Err(mpsc::TryRecvError::Empty) => self.panel_rx = Some(rx),
+            }
+        }
         if let Some(rx) = self.detail_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(detail)) => self.detail = Some(DetailLoaded::Ready(detail)),
@@ -743,6 +858,14 @@ impl Overlay for TeamsOverlay {
                     self.set_sort(app, self.sort, !self.sort_desc);
                     return OverlayAction::None;
                 }
+                KeyCode::Char('b') => {
+                    self.open_panel(PanelKind::Board, app);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('p') => {
+                    self.open_panel(PanelKind::Presence, app);
+                    return OverlayAction::None;
+                }
                 _ => {}
             }
         }
@@ -750,6 +873,23 @@ impl Overlay for TeamsOverlay {
         // Push path would stack an org screen above the tabbed directory.
         // Detail is a distinct browsing state. Never let navigation or typed
         // characters mutate the hidden team list or leak into the chat prompt.
+        if self.panel.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.panel = None;
+                    self.panel_rx = None;
+                    self.panel_body = None;
+                    self.panel_error = None;
+                }
+                KeyCode::Up => self.panel_scroll = self.panel_scroll.saturating_sub(1),
+                KeyCode::Down => self.panel_scroll = self.panel_scroll.saturating_add(1),
+                KeyCode::PageUp => self.panel_scroll = self.panel_scroll.saturating_sub(8),
+                KeyCode::PageDown => self.panel_scroll = self.panel_scroll.saturating_add(8),
+                KeyCode::Home => self.panel_scroll = 0,
+                _ => {}
+            }
+            return OverlayAction::None;
+        }
         if self.detail.is_some() {
             match key.code {
                 KeyCode::Esc => {
@@ -848,6 +988,47 @@ impl Overlay for TeamsOverlay {
         };
         let body = directory::render_header(frame, area, DirectoryTab::Teams, &count);
         if body.height < 4 || body.width < 8 {
+            return;
+        }
+
+        if let Some(kind) = self.panel {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    kind.title(),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            if let Some(error) = &self.panel_error {
+                lines.push(Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(t.warning),
+                )));
+            } else if let Some(body) = &self.panel_body {
+                if body.trim().is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "Nothing reported.",
+                        Style::default().fg(t.muted),
+                    )));
+                }
+                for line in body.lines() {
+                    lines.push(Line::from(Span::styled(
+                        line.to_string(),
+                        Style::default().fg(t.text),
+                    )));
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Reading…",
+                    Style::default().fg(t.muted),
+                )));
+            }
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .scroll((self.panel_scroll, 0)),
+                Rect::new(body.x, body.y, body.width, body.height.saturating_sub(1)),
+            );
             return;
         }
 
@@ -978,6 +1159,7 @@ impl Overlay for TeamsOverlay {
                 })
                 .collect();
 
+            self.list_area = Some(list_area);
             let mut state = TableState::default();
             state.select(if rows.is_empty() {
                 None
@@ -1014,7 +1196,10 @@ impl Overlay for TeamsOverlay {
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
             ("n / j", "create a team / join with an invite code"),
-            ("b / p", "shared board / live presence"),
+            (
+                "b / p",
+                "open the shared board or presence in the team card",
+            ),
             ("y / o", "copy the selected id / open it in the console"),
             ("s / shift+s", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
@@ -1075,6 +1260,40 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_opens_the_card() {
+        let mut overlay = ready(vec![
+            team("platform", "id-platform", 4, 2),
+            team("infra", "id-infra", 2, 1),
+        ]);
+        let _ = drawn(&mut overlay);
+        let area = overlay.list_area.expect("the rows were drawn");
+        let (row, column) = (area.y + 1, area.x + 2);
+        assert!(overlay.row_click(row, column));
+        assert_eq!(overlay.selected, 1);
+        assert!(overlay.row_click(row, column));
+        assert!(
+            overlay.detail.is_some(),
+            "clicking the selected row opens it"
+        );
+    }
+
+    #[test]
+    fn board_opens_inside_the_team_card_instead_of_a_command() {
+        let mut app = App::new("s", false);
+        let mut overlay = ready(vec![team("platform", "id-platform", 4, 2)]);
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('b')), &mut app);
+        assert_eq!(overlay.panel, Some(PanelKind::Board));
+        assert!(!app.pending_submit, "the board is a view, not a command");
+        let text = drawn(&mut overlay);
+        assert!(text.contains("Board · shared tasks"), "{text}");
+        assert!(text.contains("No session cloud context"), "{text}");
+
+        overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
+        assert!(overlay.panel.is_none(), "esc closes the panel first");
+        assert!(overlay.visible, "the team card is still open");
     }
 
     #[test]
