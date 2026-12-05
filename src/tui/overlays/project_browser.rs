@@ -799,7 +799,9 @@ impl Overlay for ProjectBrowserOverlay {
                 Line::from(spans)
             })
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), list_area);
+        // One screen line per row, clipped rather than wrapped: a wrapped row
+        // would move every click target below it and the hit test would lie.
+        frame.render_widget(Paragraph::new(lines), list_area);
         if let (Some(preview), Some(project)) = (preview_area, self.selected_project()) {
             frame.render_widget(
                 Paragraph::new(Self::detail_lines(project)).wrap(Wrap { trim: true }),
@@ -913,6 +915,28 @@ mod tests {
         assert!(app.input.is_empty(), "assignment stays on the page");
         assert!(!app.pending_submit);
         assert!(overlay.notice.is_some(), "the page says what happened");
+    }
+
+    #[test]
+    fn a_long_row_cannot_shift_the_next_click_target() {
+        let app = App::new("s", false);
+        let mut overlay = ProjectBrowserOverlay::from_answer(&json!({"projects": [
+            {"id":"p-1", "name":"A project name long enough to wrap on a narrow terminal", "visibility":"org", "access_level":"read", "repos":2, "member_count":5},
+            {"id":"p-2", "name":"Beta"}
+        ]}))
+        .expect("project list");
+        let backend = TestBackend::new(40, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let area = overlay.list_area.expect("the rows were drawn");
+        let second = (0..40)
+            .map(|x| terminal.backend().buffer()[(x, area.y + 1)].symbol())
+            .collect::<String>();
+        assert!(second.contains("Beta"), "one line is one project: {second}");
+        assert!(overlay.row_click(area.y + 1, area.x + 1));
+        assert_eq!(overlay.selected, 1);
     }
 
     #[test]

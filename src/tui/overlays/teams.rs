@@ -137,6 +137,8 @@ pub struct TeamsOverlay {
     panel_scroll: u16,
     /// Where the last frame put the rows, for click-to-select.
     list_area: Option<Rect>,
+    /// First visible row, as the table scrolled itself to keep the selection.
+    list_offset: usize,
 }
 
 /// The two local coordination views that belong beside a team's members.
@@ -183,6 +185,7 @@ impl TeamsOverlay {
             panel_rx: None,
             panel_scroll: 0,
             list_area: None,
+            list_offset: 0,
         })
     }
 
@@ -205,7 +208,7 @@ impl TeamsOverlay {
         {
             return false;
         }
-        let index = usize::from(row - area.y);
+        let index = self.list_offset + usize::from(row - area.y);
         let Some(id) = self.matches().get(index).map(|team| team.id.clone()) else {
             return false;
         };
@@ -283,6 +286,7 @@ impl TeamsOverlay {
             panel_rx: None,
             panel_scroll: 0,
             list_area: None,
+            list_offset: 0,
         }
     }
 
@@ -1159,7 +1163,6 @@ impl Overlay for TeamsOverlay {
                 })
                 .collect();
 
-            self.list_area = Some(list_area);
             let mut state = TableState::default();
             state.select(if rows.is_empty() {
                 None
@@ -1169,6 +1172,8 @@ impl Overlay for TeamsOverlay {
             let table = Table::new(rows, [Constraint::Min(24), Constraint::Length(id_width)])
                 .column_spacing(2);
             frame.render_stateful_widget(table, list_area, &mut state);
+            self.list_area = Some(list_area);
+            self.list_offset = state.offset();
 
             if let Some(preview) = preview_area {
                 if let Some(team) = self.matches().get(self.selected).copied() {
@@ -1260,6 +1265,27 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn clicking_a_scrolled_table_maps_to_the_visible_row() {
+        let teams = (0..24)
+            .map(|index| team(&format!("team-{index:02}"), &format!("id-{index}"), 1, 0))
+            .collect();
+        let mut overlay = ready(teams);
+        overlay.selected = 23;
+        let _ = drawn_in(&mut overlay, 100, 12);
+        let area = overlay.list_area.expect("the rows were drawn");
+        assert!(
+            overlay.list_offset > 0,
+            "the table scrolled to the selection"
+        );
+        let first_visible = overlay.list_offset;
+        assert!(overlay.row_click(area.y, area.x + 2));
+        assert_eq!(
+            overlay.selected, first_visible,
+            "the top row means the first visible team, not team zero"
+        );
     }
 
     #[test]

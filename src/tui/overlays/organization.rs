@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph};
 use serde_json::Value;
 
 use crate::context::AppContext;
@@ -645,12 +645,9 @@ impl Overlay for OrganizationOverlay {
                 people_count as u16,
             ))
         };
-        frame.render_widget(
-            Paragraph::new(body)
-                .wrap(Wrap { trim: true })
-                .scroll((0, 0)),
-            body_area,
-        );
+        // No wrapping: one line is one screen row, so `people_origin` and the
+        // click mapping stay true. Long rows clip instead of shifting the list.
+        frame.render_widget(Paragraph::new(body).scroll((0, 0)), body_area);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -922,6 +919,47 @@ mod tests {
         assert!(text.contains("Projects unavailable"), "{text}");
         assert!(text.contains("Offline: connection refused"), "{text}");
         assert!(text.contains("Ctrl+R retries this read"), "{text}");
+    }
+
+    #[test]
+    fn a_long_person_row_cannot_shift_the_next_click_target() {
+        let mut overlay = OrganizationOverlay::new();
+        overlay.show();
+        overlay.state = OrgState::Ready(org());
+        overlay.members = Some(MembersResponse {
+            members: vec![
+                memnoth_cloud_client::Member {
+                    user_id: "u-1".into(),
+                    email: "a-very-long-address@somewhere.example.com".into(),
+                    name: "Amruth with a long display name".into(),
+                    role: "owner".into(),
+                    joined_at: String::new(),
+                    primary: true,
+                },
+                memnoth_cloud_client::Member {
+                    user_id: "u-2".into(),
+                    email: "priya@example.com".into(),
+                    name: "Priya".into(),
+                    role: "admin".into(),
+                    joined_at: String::new(),
+                    primary: false,
+                },
+            ],
+            demo: false,
+        });
+
+        let backend = TestBackend::new(48, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .unwrap();
+        let area = overlay.list_area.expect("the people rows were drawn");
+        let second = (0..48)
+            .map(|x| terminal.backend().buffer()[(x, area.y + 1)].symbol())
+            .collect::<String>();
+        assert!(second.contains("Priya"), "one line is one person: {second}");
+        assert!(overlay.row_click(area.y + 1, area.x + 1));
+        assert_eq!(overlay.selected, 1);
     }
 
     #[test]
