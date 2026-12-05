@@ -1270,14 +1270,16 @@ jobs:
           process.exit(1);
           NODE
 
-          # The packument above can resolve the version before npm's local cache
-          # can install it: `npm exec` then reports ETARGET against a negatively
-          # cached packument even though the registry has the tarball. Use a
-          # brand-new cache per attempt (not just --prefer-online) and retry for
-          # a bounded window rather than failing a fully published release.
+          # The packument above can resolve the version before the tarball is
+          # readable from the CDN. `npm exec` then installs against a 404 or
+          # reports ETARGET from a negatively cached packument even though the
+          # registry has the release. Use a brand-new cache per attempt (not
+          # just --prefer-online) and keep retrying for 20 minutes: a 90 MB
+          # archive has taken over 10 minutes to propagate, and a fully
+          # published release must not fail on cache timing.
           installed_version=""
           smoke_log="$(mktemp)"
-          for attempt in $(seq 1 8); do
+          for attempt in $(seq 1 40); do
             smoke_cache="$(mktemp -d)"
             installed_version="$(npm_config_cache="$smoke_cache" npm exec --yes --prefer-online --package="${PACKAGE_NAME}@${version}" -- "$SMOKE_BIN" --version 2>"$smoke_log" || true)"
             # Both binaries print their name before the version (`memnoth 0.1.7`,
@@ -1288,9 +1290,9 @@ jobs:
               rm -rf "$smoke_cache"
               break
             fi
-            echo "npm install smoke attempt ${attempt}: got '${installed_version}', expected '${version}'; $(tail -n 1 "$smoke_log")" >&2
+            echo "npm install smoke attempt ${attempt}: got '${installed_version}', expected '${version}'; $(tail -n 3 "$smoke_log" | tr '\n' ' ')" >&2
             rm -rf "$smoke_cache"
-            sleep 15
+            sleep 30
           done
           rm -f "$smoke_log"
           expected_version="$version"
