@@ -63,6 +63,7 @@ before it merges. That rule has no exceptions.
 
 ## Telemetry
 
-Off by default. When enabled it is metadata only, listed verbatim in
-`mn privacy show-data`, and can be turned off with `mn telemetry off`. Content
-— file names, repository contents, prompts, vault facts — is never collected.
+On by default while telemetry is in beta. It is metadata only, listed verbatim
+in `mn privacy show-data`, and `mn telemetry off` stops it; an explicit
+`privacy.telemetry_enabled = false` wins. Content — file names, repository
+contents, prompts, vault facts — is never collected.

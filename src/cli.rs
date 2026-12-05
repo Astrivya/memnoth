@@ -1545,7 +1545,7 @@ pub enum PrivacyCommand {
     /// Show privacy status and what data leaves the machine.
     #[command(name = "status")]
     Status(PrivacyStatusArgs),
-    /// Enable telemetry collection (default: off).
+    /// Enable telemetry collection (default: on while telemetry is in beta).
     #[command(name = "on")]
     On(PrivacyOnArgs),
     /// Disable telemetry collection (no telemetry data leaves machine).

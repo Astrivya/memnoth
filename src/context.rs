@@ -241,10 +241,11 @@ pub struct PrivacyConfig {
 impl Config {
     /// The single gate every outbound path consults before it sends anything.
     ///
-    /// Defaults to **off**. `OPEN_CORE.md` and
-    /// `web/content/docs/concepts.mdx` both promise that nothing leaves the
-    /// machine by default; the call sites this replaces used `.unwrap_or(true)`,
-    /// which made that promise false for every fresh install.
+    /// Defaults to **on** while telemetry is in beta: a fresh install reports
+    /// so activation can be measured without asking every user to find a
+    /// switch. An explicit `privacy.telemetry_enabled = false` still wins, and
+    /// `mn telemetry off` writes it; `mn privacy show-data` lists every path
+    /// and every field this gate admits.
     ///
     /// One function on purpose: with the default written out at each call site,
     /// a third egress path could quietly pick a different one. Any new path that
@@ -253,7 +254,7 @@ impl Config {
         self.privacy
             .as_ref()
             .and_then(|p| p.telemetry_enabled)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Read the config, or return defaults when it does not exist.
@@ -912,13 +913,13 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_is_off_unless_the_user_turned_it_on() {
-        // The published promise is "nothing by default". The call sites used to
-        // spell their own default (`.unwrap_or(true)`), which is how that
-        // promise became false for every fresh install. This pins the one gate.
+    fn telemetry_is_on_by_default_and_the_user_can_turn_it_off() {
+        // Beta policy: a fresh install reports unless the user says no. The
+        // call sites used to spell their own default, which is how the gate
+        // and its documentation drifted apart. This pins the one gate.
         assert!(
-            !Config::default().telemetry_enabled(),
-            "a fresh install must not report"
+            Config::default().telemetry_enabled(),
+            "a fresh install reports while telemetry is in beta"
         );
 
         let explicit_off = Config {

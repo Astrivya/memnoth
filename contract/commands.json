@@ -4740,7 +4740,7 @@
         ],
         "danger": "local_write",
         "deprecated": null,
-        "description": "Enable telemetry collection (default: off)",
+        "description": "Enable telemetry collection (default: on while telemetry is in beta)",
         "examples": [
           "privacy on"
         ],

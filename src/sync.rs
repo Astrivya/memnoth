@@ -780,7 +780,7 @@ fn run_watch_mode(
             }
         }
 
-        // Send heartbeat every 30 seconds (telemetry off by default)
+        // Send heartbeat every 30 seconds while telemetry is enabled
         if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
             if ctx.config().telemetry_enabled()
                 && let Err(e) = send_heartbeat(&client)
@@ -967,7 +967,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         name: "session report",
         endpoint: "POST /api/v1/sessions",
         when: "TUI session lifecycle and `mn report`",
-        gate: "privacy.telemetry_enabled (off by default)",
+        gate: "privacy.telemetry_enabled (on by default during the beta)",
         fields: &[
             "id",
             "workspace (absolute path)",
@@ -1025,7 +1025,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         name: "heartbeat",
         endpoint: "POST /api/v1/instances/heartbeat",
         when: "beside every session report, and every 30s under `mn sync --watch`",
-        gate: "privacy.telemetry_enabled (off by default)",
+        gate: "privacy.telemetry_enabled (on by default during the beta)",
         fields: &[
             "instance_id (hostname)",
             "surface",
@@ -1051,7 +1051,7 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         name: "local knowledge graph snapshot metric",
         endpoint: "POST /api/v1/ingest/batch",
         when: "after a CLI session finishes",
-        gate: "privacy.telemetry_enabled (off by default)",
+        gate: "privacy.telemetry_enabled (on by default during the beta)",
         fields: &[
             "random workspace UUID",
             "indexed flag",

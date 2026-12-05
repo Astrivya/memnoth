@@ -1632,7 +1632,7 @@ memnoth privacy status
 
 ### `memnoth privacy on`
 
-Enable telemetry collection (default: off)
+Enable telemetry collection (default: on while telemetry is in beta)
 
 **Examples:**
 

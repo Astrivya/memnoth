@@ -356,8 +356,9 @@ fn trust_check(ctx: &AppContext) -> Check {
 
 /// Telemetry state, with the local off switch named in the same line.
 ///
-/// A fresh install is off, so the check is `ok` rather than a warning: the
-/// promise is the default, and `doctor` reports it instead of asking for trust.
+/// A fresh install now reports (telemetry is on during the beta), so the check
+/// is a warning: `doctor` names the switch that stops it instead of asking for
+/// trust it cannot grant.
 fn telemetry_check(ctx: &AppContext) -> Check {
     if ctx.config.telemetry_enabled() {
         warn(

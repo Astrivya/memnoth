@@ -2557,7 +2557,8 @@ pub fn build_p0_registry() -> RegistryBuilder {
             slash: SlashSpec {
                 name: "on".into(),
                 palette: None,
-                description: "Enable telemetry collection (default: off)".into(),
+                description: "Enable telemetry collection (default: on while telemetry is in beta)"
+                    .into(),
                 long_description: None,
                 params: vec![],
                 overlay: OverlayType::None,

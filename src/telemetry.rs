@@ -18,8 +18,9 @@ pub fn run(ctx: &AppContext, args: &crate::cli::TelemetryArgs) -> Result<Outcome
 
 /// `mn telemetry status` — show what telemetry is collected and current state.
 fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
-    // Get local config. The default (off) lives in `Config::telemetry_enabled`
-    // so this display and every egress path cannot disagree about it.
+    // Get local config. The default (on during the beta) lives in
+    // `Config::telemetry_enabled` so this display and every egress path cannot
+    // disagree about it.
     let config = ctx.config();
     let telemetry_enabled = config.telemetry_enabled();
 
