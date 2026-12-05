@@ -278,6 +278,7 @@ fn masthead(home: &Home, width: usize) -> Line<'static> {
             format!(" v{}", env!("CARGO_PKG_VERSION")),
             Style::default().fg(t.muted),
         ),
+        Span::styled(" beta", Style::default().fg(t.muted)),
     ];
     if let Some(latest) = &home.update_available {
         spans.push(Span::styled(
@@ -989,6 +990,7 @@ mod tests {
             format!(" v{}", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(line.spans[1].style.fg, Some(t.muted));
+        assert_eq!(line.spans[2].content.as_ref(), " beta");
     }
 
     #[test]
