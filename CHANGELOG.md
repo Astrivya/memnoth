@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Shift+Enter adds a line in Windows terminals too.** Windows terminals send `Enter` and `Shift+Enter` as the same bare carriage return, or send the literal `\n` a rebinding produces (which ConPTY hands back as `Ctrl+Enter`), so both submitted the message. The physical Shift key is sampled for the bare form and the `Ctrl+Enter` / newline forms are recognised as the same edit, so `Shift+Enter` inserts a newline under the cursor while `Enter` still sends.
+- **A Windows paste is an edit, not a send.** Windows has no bracketed paste, so a clipboard arrives as a burst of key events and its trailing newline used to submit the message. A run of keys faster than a person types is now inserted at the composer, the clipboard's final newline is dropped once the run stops, and `Enter` sends only when the person presses it.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
