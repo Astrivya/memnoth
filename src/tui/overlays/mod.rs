@@ -130,6 +130,10 @@ pub trait Overlay: Debug + Send {
     /// Handle a key event. Returns an action for the host.
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction;
 
+    /// `/` turns typing into filtering. Outside it, letters are verbs, so an
+    /// overlay must not read a bare letter as filter text or vice versa.
+    fn set_filtering(&mut self, _on: bool) {}
+
     /// A mouse event the host offers to the top overlay (clicks and the
     /// wheel). An overlay with nothing clickable returns `None` and the host
     /// carries on; one that takes it owns the gesture.
@@ -359,6 +363,8 @@ mod context;
 mod diff;
 mod directory;
 pub(crate) mod directory_actions;
+mod directory_chips;
+mod directory_form;
 mod evidence;
 mod help;
 mod mcps;

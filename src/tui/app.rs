@@ -25,8 +25,8 @@ use crate::cli::{
     ConfigGetArgs, ConfigListArgs, ConfigSetArgs, CreditsArgs, DelegateArgs, DocsArgs, DoctorArgs,
     DriftArgs, ExportArgs, GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs,
     ImpactArgs, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs, KeysRevokeAllArgs,
-    KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, ListArgs, McpArgs, McpCommand, MergeArgs,
-    OpenArgs, OrgAddMemberArgs, OrgArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
+    KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, McpArgs, McpCommand, MergeArgs, OpenArgs,
+    OrgAddMemberArgs, OrgArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
     OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs, OrgMembersArgs, OrgNamespaceAction,
     OrgNamespaceArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgSsoArgs,
     OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs,
@@ -34,16 +34,16 @@ use crate::cli::{
     ProfileCommand, ProfileSetArgs, ProfileShowArgs, ProjectsArgs, ProjectsCommand,
     ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
     ProjectsUnassignedArgs, ProjectsUseArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
-    ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, ResumeArgs, SchemaArgs, ServeArgs,
-    SessionArgs, SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand,
-    SkillEditArgs, SkillListArgs, SkillRemoveArgs, SkillRunArgs, StartArgs, StatusArgs, StopArgs,
-    SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs,
-    TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand,
-    TeamsCreateArgs, TeamsDisputedArgs, TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs,
-    TeamsListArgs, TeamsMembersArgs, TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs,
-    TelemetryCommand, TelemetryOffArgs, TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs,
-    VaultArgs, VaultCommand, Verb, VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs,
-    WorktreeCleanArgs, WorktreeCommand, WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
+    ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs, ServeArgs, SessionArgs,
+    SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs,
+    SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs, SyncArgs, TeamAuditArgs,
+    TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs, TeamPresenceArgs, TeamReleaseArgs,
+    TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDisputedArgs,
+    TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs,
+    TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs, TelemetryCommand, TelemetryOffArgs,
+    TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand, Verb,
+    VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs, WorktreeCommand,
+    WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
 };
 use crate::tui::jobs::{JobStatus, Jobs};
 use crate::tui::panes::{DiffPane, TasksPane, TranscriptPane};
@@ -3872,7 +3872,6 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 "usage: /extension <new <path>|list|uninstall <name>|doctor>".to_string(),
             ),
         },
-        "session" => parse_session(&args),
         "ask" => parse_ask(&args),
         "auth" => parse_auth(&args),
         "config" => parse_config(&args),
@@ -3957,54 +3956,6 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         } else {
             format!("unknown command /{other}")
         }),
-    }
-}
-
-/// `/session` and its subcommands. Bare `/session` lists.
-fn parse_session(args: &[String]) -> Parsed {
-    let Some(action) = args.first() else {
-        return Parsed::Run(Verb::Session(SessionArgs {
-            action: SessionCommand::List(ListArgs { json: false }),
-        }));
-    };
-    match action.as_str() {
-        "start" => {
-            let (flags, positionals) = split_flags(&args[1..]);
-            Parsed::Run(Verb::Session(SessionArgs {
-                action: SessionCommand::Start(StartArgs {
-                    name: flags
-                        .get("name")
-                        .cloned()
-                        .or_else(|| positionals.first().cloned()),
-                    resume: flags.get("resume").cloned(),
-                    model: flags.get("model").cloned(),
-                }),
-            }))
-        }
-        "resume" => match args.get(1) {
-            Some(name) => Parsed::Run(Verb::Session(SessionArgs {
-                action: SessionCommand::Resume(ResumeArgs { name: name.clone() }),
-            })),
-            None => Parsed::Usage("usage: /session resume <name>".to_string()),
-        },
-        "list" => Parsed::Run(Verb::Session(SessionArgs {
-            action: SessionCommand::List(ListArgs { json: false }),
-        })),
-        "status" => Parsed::Run(Verb::Session(SessionArgs {
-            action: SessionCommand::Status(StatusArgs {
-                name: args.get(1).cloned(),
-                json: false,
-            }),
-        })),
-        "stop" => Parsed::Run(Verb::Session(SessionArgs {
-            action: SessionCommand::Stop(StopArgs {
-                name: args.get(1).cloned(),
-                force: false,
-            }),
-        })),
-        other => Parsed::Unknown(format!(
-            "unknown session command {other:?} — use start, resume, list, status or stop"
-        )),
     }
 }
 
@@ -6584,9 +6535,11 @@ mod tests {
 
     #[test]
     fn a_typo_names_the_command_it_almost_typed() {
+        // `/session` was removed in favour of the picker; a near miss now names
+        // the one surface that exists.
         assert!(matches!(parse_line("/sesion"), Parsed::Unknown(ref message)
-            if message.contains("did you mean /session")));
-        assert!(!matches!(parse_line("/session"), Parsed::Unknown(_)));
+            if message.contains("did you mean /sessions")));
+        assert!(matches!(parse_line("/session"), Parsed::Unknown(_)));
         assert!(matches!(parse_line("/palette"), Parsed::PaletteOverlay));
     }
 
@@ -8151,6 +8104,11 @@ mod update_parse_tests {
 fn every_registry_command_without_arguments_resolves() {
     let registry = memnoth_command::build_p0_registry().build();
     for spec in registry.all() {
+        // `/sessions` is the session picker now. The CLI verb `mn session`
+        // still exists, but the TUI no longer offers a second, older surface.
+        if spec.cli_path.first().map(String::as_str) == Some("session") {
+            continue;
+        }
         let command = format!("/{}", spec.cli_path.join(" "));
         assert!(
             !matches!(parse_line(&command), Parsed::Unknown(_)),

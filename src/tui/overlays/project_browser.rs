@@ -155,6 +155,8 @@ pub(crate) struct ProjectBrowserOverlay {
     visible: bool,
     projects: Vec<Project>,
     filter: String,
+    /// `/` is open: letters type instead of acting.
+    filtering: bool,
     selected: usize,
     scroll: usize,
     sort: ProjectSort,
@@ -182,6 +184,7 @@ impl ProjectBrowserOverlay {
             visible: true,
             projects,
             filter: String::new(),
+            filtering: false,
             selected: 0,
             scroll: 0,
             sort: ProjectSort::Name,
@@ -422,31 +425,35 @@ impl Overlay for ProjectBrowserOverlay {
         self.visible = false;
     }
 
+    fn set_filtering(&mut self, on: bool) {
+        self.filtering = on;
+    }
+
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if alt && key.code == KeyCode::Char('y') {
-            self.copy_selected_id(app);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('o') {
-            self.open_in_console(app);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('s') {
-            self.set_sort(app, self.sort.next(), self.sort_desc);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('r') {
-            self.set_sort(app, self.sort, !self.sort_desc);
-            return OverlayAction::None;
-        }
-        // Ctrl+Enter is the only modified key this browser owns. Sibling
-        // navigation belongs to the directory chrome, which consumes Ctrl+T
-        // and Ctrl+O before this screen sees them; keeping a second Push path
-        // here would create a stack the tab strip cannot describe.
-        if ctrl && key.code == KeyCode::Enter {
-            return self.use_selected(app);
+        // One letter, one verb. The directory only forwards letters while `/`
+        // is filtering, so these never steal a typed character.
+        if !ctrl && !self.filtering {
+            match key.code {
+                KeyCode::Char('y') => {
+                    self.copy_selected_id(app);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('o') => {
+                    self.open_in_console(app);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('s') => {
+                    self.set_sort(app, self.sort.next(), self.sort_desc);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('S') => {
+                    self.set_sort(app, self.sort, !self.sort_desc);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('u') => return self.use_selected(app),
+                _ => {}
+            }
         }
         if self.detail {
             return match key.code {
@@ -466,28 +473,28 @@ impl Overlay for ProjectBrowserOverlay {
                 }
                 OverlayAction::None
             }
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && self.filter.is_empty() => {
+            KeyCode::Up => {
                 self.select(self.selected.saturating_sub(1), 0);
                 OverlayAction::None
             }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && self.filter.is_empty() => {
+            KeyCode::Down => {
                 self.select(self.selected.saturating_add(1), 0);
                 OverlayAction::None
             }
-            KeyCode::PageUp if self.filter.is_empty() => {
+            KeyCode::PageUp => {
                 self.select(self.selected.saturating_sub(10), 0);
                 OverlayAction::None
             }
-            KeyCode::PageDown if self.filter.is_empty() => {
+            KeyCode::PageDown => {
                 self.select(self.selected.saturating_add(10), 0);
                 OverlayAction::None
             }
-            KeyCode::Home if self.filter.is_empty() => {
+            KeyCode::Home => {
                 self.selected = 0;
                 self.scroll = 0;
                 OverlayAction::None
             }
-            KeyCode::End if self.filter.is_empty() => {
+            KeyCode::End => {
                 self.selected = self.matches().len().saturating_sub(1);
                 OverlayAction::None
             }
@@ -521,26 +528,19 @@ impl Overlay for ProjectBrowserOverlay {
             self.selected.min(shown - 1) + 1
         };
         let context = if self.filter.is_empty() {
-            format!("{position}/{} listed", self.projects.len())
+            format!(
+                "{position}/{} listed · {}",
+                self.projects.len(),
+                self.sort_context()
+            )
         } else {
-            format!("{position}/{shown} of {} listed", self.projects.len())
+            format!(
+                "{position}/{shown} of {} listed · {}",
+                self.projects.len(),
+                self.sort_context()
+            )
         };
         let body = directory::render_header(frame, area, DirectoryTab::Projects, &context);
-
-        let footer = if self.detail {
-            "Alt shortcuts above · Alt+Y copy id · Ctrl+Enter use · Esc projects".to_string()
-        } else if area.width >= 100 {
-            format!(
-                "Alt shortcuts above · ↑↓ move · Enter inspect · Ctrl+Enter use · Esc {}",
-                self.esc_label
-            )
-        } else {
-            format!(
-                "Alt shortcuts above · Enter inspect · Esc {}",
-                self.esc_label
-            )
-        };
-        directory::render_footer(frame, area, &footer);
 
         if self.detail {
             if let Some(project) = self.selected_project() {
@@ -552,22 +552,12 @@ impl Overlay for ProjectBrowserOverlay {
             return;
         }
 
-        let actions = if body.width >= 100 {
-            format!(
-                "{} · Alt+S sort · Alt+R reverse · Alt+Y id · Alt+O console",
-                self.sort_context()
-            )
-        } else if body.width >= 76 {
-            format!("{} · Alt+S · Alt+Y · Alt+O", self.sort_context())
-        } else {
-            String::new()
-        };
         directory::render_command_bar(
             frame,
             Rect::new(body.x, body.y, body.width, 1),
-            "filter projects…",
+            "filter projects… (press /)",
             &self.filter,
-            &actions,
+            "",
         );
         if let Some(note) = &self.sort_note {
             frame.render_widget(
@@ -689,19 +679,18 @@ impl Overlay for ProjectBrowserOverlay {
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("type", "filter projects by name or id"),
+            ("/", "filter projects by name or id"),
             (
                 "enter",
                 "inspect the selected project; does not change assignment",
             ),
-            ("ctrl+enter", "use the selected project for this chat"),
-            ("alt+c", "create a project"),
-            ("alt+e / alt+x", "rename / delete the selected project"),
-            ("alt+u / alt+f", "use the selected project / file a session"),
-            ("alt+a", "sessions no project has claimed yet"),
-            ("alt+y", "copy the selected project id"),
-            ("alt+o", "open the selected project in the console"),
-            ("alt+s / alt+r", "change sort key / reverse direction"),
+            ("n", "create a project"),
+            ("r / x", "rename / delete the selected project"),
+            ("u / f", "use the selected project / file a session"),
+            ("a", "sessions no project has claimed yet"),
+            ("y", "copy the selected project id"),
+            ("o", "open the selected project in the console"),
+            ("s / shift+s", "change sort key / reverse direction"),
             ("tab", "switch directory tab"),
             ("esc", "return to chat"),
         ]
@@ -787,10 +776,7 @@ mod tests {
             "absent fields stay absent: {detail}"
         );
         assert_eq!(
-            overlay.handle_key(
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
-                &mut app
-            ),
+            overlay.handle_key(KeyEvent::from(KeyCode::Char('u')), &mut app),
             OverlayAction::Close
         );
         assert_eq!(app.input, "/projects use p-2");
@@ -886,10 +872,7 @@ mod tests {
         let mut overlay = overlay();
 
         assert_eq!(
-            overlay.handle_key(
-                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
-                &mut app
-            ),
+            overlay.handle_key(KeyEvent::from(KeyCode::Char('s')), &mut app),
             OverlayAction::None
         );
         assert_eq!(overlay.sort, ProjectSort::Members);
@@ -910,10 +893,7 @@ mod tests {
             Some("members")
         );
 
-        overlay.handle_key(
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
-            &mut app,
-        );
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('S')), &mut app);
         assert_eq!(overlay.projects[overlay.matches()[0]].name, "Alpha");
         let saved = crate::Config::load(&app.config_path).expect("saved config");
         assert_eq!(
@@ -963,8 +943,7 @@ mod tests {
             .join("\n");
         assert!(text.contains("effective access"), "{text}");
         assert!(text.contains("filter projects…"), "{text}");
-        assert!(text.contains("Alt+S sort"), "{text}");
-        assert!(text.contains("Alt+O console"), "{text}");
+        assert!(text.contains("name ↑"), "the sort is printed: {text}");
 
         let mut narrow = Terminal::new(TestBackend::new(70, 20)).unwrap();
         narrow
@@ -982,8 +961,8 @@ mod tests {
         assert!(!text.contains("effective access"), "{text}");
         assert!(text.contains("filter projects…"), "{text}");
         assert!(
-            !text.contains("Alt+S sort"),
-            "the command bar drops actions before squeezing the filter: {text}"
+            text.contains("name ↑"),
+            "the sort survives the narrow frame: {text}"
         );
     }
 

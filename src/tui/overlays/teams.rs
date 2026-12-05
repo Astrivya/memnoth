@@ -9,11 +9,13 @@
 //! like a hang.
 //!
 //! Keys:
-//!   type       filter by name or id
+//!   /          enter filter mode; a bare letter is a verb, not filter text
 //!   ↑/↓        move            pgup/pgdn, home/end  travel
 //!   enter      inspect the selected team's members and projects
-//!   alt+y      copy the selected team id
-//!   alt+o      open the selected team's console page
+//!   n / j      create a team / join with an invite code
+//!   b / p      shared board / live presence
+//!   y / o      copy the selected id / open it in the console
+//!   s / S      change sort key / reverse direction
 //!   ctrl+r     read the list again
 //!   esc        close
 
@@ -117,6 +119,8 @@ pub struct TeamsOverlay {
     demo: bool,
     /// What was typed to narrow the list; empty lists every team.
     filter: String,
+    /// `/` is open: letters type instead of acting.
+    filtering: bool,
     /// Index into the *filtered* list, never into the loaded one.
     selected: usize,
     sort: TeamSort,
@@ -141,6 +145,7 @@ impl TeamsOverlay {
             rx: None,
             demo: response.demo,
             filter: String::new(),
+            filtering: false,
             selected: 0,
             sort: TeamSort::Name,
             sort_desc: false,
@@ -165,6 +170,7 @@ impl TeamsOverlay {
             rx: None,
             demo: false,
             filter: String::new(),
+            filtering: false,
             selected: 0,
             sort: TeamSort::Name,
             sort_desc: false,
@@ -719,22 +725,26 @@ impl Overlay for TeamsOverlay {
             return OverlayAction::None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if alt && key.code == KeyCode::Char('y') {
-            self.copy_selected_id(app);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('o') {
-            self.open_in_console(app);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('s') {
-            self.set_sort(app, self.sort.next(), self.sort_desc);
-            return OverlayAction::None;
-        }
-        if alt && key.code == KeyCode::Char('r') {
-            self.set_sort(app, self.sort, !self.sort_desc);
-            return OverlayAction::None;
+        if !ctrl && !self.filtering {
+            match key.code {
+                KeyCode::Char('y') => {
+                    self.copy_selected_id(app);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('o') => {
+                    self.open_in_console(app);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('s') => {
+                    self.set_sort(app, self.sort.next(), self.sort_desc);
+                    return OverlayAction::None;
+                }
+                KeyCode::Char('S') => {
+                    self.set_sort(app, self.sort, !self.sort_desc);
+                    return OverlayAction::None;
+                }
+                _ => {}
+            }
         }
         // Sibling navigation belongs to the directory chrome. The old Ctrl+O
         // Push path would stack an org screen above the tabbed directory.
@@ -849,11 +859,6 @@ impl Overlay for TeamsOverlay {
                     .scroll((self.detail_scroll, 0)),
                 Rect::new(body.x, body.y, body.width, body.height.saturating_sub(1)),
             );
-            directory::render_footer(
-                frame,
-                area,
-                "Alt+Y copy id · Alt+O console · ↑/↓ scroll · Esc teams",
-            );
             return;
         }
 
@@ -863,22 +868,13 @@ impl Overlay for TeamsOverlay {
             body.width,
             body.height.saturating_sub(2),
         );
-        let actions = if body.width >= 100 {
-            format!(
-                "{} · Alt+S sort · Alt+R reverse · Alt+Y id · Alt+O console",
-                self.sort_context()
-            )
-        } else if body.width >= 76 {
-            format!("{} · Alt+S · Alt+Y · Alt+O", self.sort_context())
-        } else {
-            String::new()
-        };
+        let sort = self.sort_context();
         directory::render_command_bar(
             frame,
             Rect::new(body.x, body.y, body.width, 1),
-            "filter teams…",
+            "filter teams… (press /)",
             &self.filter,
-            &actions,
+            &sort,
         );
         if let Some(note) = &self.sort_note {
             frame.render_widget(
@@ -1006,29 +1002,23 @@ impl Overlay for TeamsOverlay {
                 }
             }
         }
+    }
 
-        let footer = if area.width >= 100 {
-            "Alt shortcuts above · ↑↓ move · Enter inspect · Tab tabs · Esc chat"
-        } else {
-            "Alt shortcuts above · Enter inspect · Esc chat"
-        };
-        directory::render_footer(frame, area, footer);
+    fn set_filtering(&mut self, on: bool) {
+        self.filtering = on;
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
-            ("type", "filter by name or id"),
+            ("/", "filter by name or id"),
             ("up/down", "move"),
             ("enter", "inspect the selected team's details"),
-            ("alt+y", "copy the selected team id"),
-            ("alt+o", "open the selected team in the console"),
-            ("alt+c", "create a team"),
-            ("alt+j", "join an organization with an invite code"),
-            ("alt+b / alt+p", "shared board / live presence"),
-            ("alt+s / alt+r", "change sort key / reverse direction"),
+            ("n / j", "create a team / join with an invite code"),
+            ("b / p", "shared board / live presence"),
+            ("y / o", "copy the selected id / open it in the console"),
+            ("s / shift+s", "change sort key / reverse direction"),
             ("ctrl+r", "read the list again"),
             ("tab / shift-tab", "switch directory tab"),
-            ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
             ("esc", "close"),
         ]
     }
@@ -1067,7 +1057,11 @@ mod tests {
     }
 
     fn drawn_at(overlay: &mut TeamsOverlay, width: u16) -> String {
-        let backend = TestBackend::new(width, 20);
+        drawn_in(overlay, width, 20)
+    }
+
+    fn drawn_in(overlay: &mut TeamsOverlay, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
@@ -1088,16 +1082,12 @@ mod tests {
         let mut wide = ready(vec![team("platform", "id-platform", 4, 2)]);
         let text = drawn(&mut wide);
         assert!(text.contains("filter teams…"), "{text}");
-        assert!(text.contains("Alt+S sort"), "{text}");
-        assert!(text.contains("Alt+O console"), "{text}");
+        assert!(text.contains("name ↑"), "the sort is printed: {text}");
 
         let mut narrow = ready(vec![team("platform", "id-platform", 4, 2)]);
         let text = drawn_at(&mut narrow, 72);
         assert!(text.contains("filter teams…"), "{text}");
-        assert!(
-            !text.contains("Alt+S sort"),
-            "actions go before the filter is squeezed: {text}"
-        );
+        assert!(text.contains("name ↑"), "{text}");
     }
 
     #[test]
@@ -1136,10 +1126,7 @@ mod tests {
         ]);
         overlay.selected = 1;
 
-        overlay.handle_key(
-            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
-            &mut app,
-        );
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('s')), &mut app);
         assert_eq!(overlay.sort, TeamSort::Members);
         assert_eq!(overlay.matches()[0].name, "small");
         assert_eq!(overlay.selected, 0);
@@ -1149,10 +1136,7 @@ mod tests {
             Some("members")
         );
 
-        overlay.handle_key(
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
-            &mut app,
-        );
+        overlay.handle_key(KeyEvent::from(KeyCode::Char('S')), &mut app);
         assert_eq!(overlay.matches()[0].name, "large");
         let saved = crate::Config::load(&app.config_path).expect("saved config");
         assert_eq!(saved.ui.unwrap().team_sort.as_deref(), Some("members-desc"));
@@ -1337,6 +1321,7 @@ mod tests {
             team("design", "id-design", 1, 0),
         ]);
 
+        overlay.set_filtering(true);
         for ch in "design".chars() {
             overlay.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
         }
@@ -1459,7 +1444,7 @@ mod tests {
             }],
             can_manage: true,
         }));
-        let text = drawn_at(&mut overlay, 100);
+        let text = drawn_in(&mut overlay, 100, 32);
 
         assert!(text.contains("───"), "the title gets a rule:\n{text}");
         assert!(

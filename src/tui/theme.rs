@@ -220,7 +220,7 @@ impl ColorScheme {
 pub enum Palette {
     /// Radix Sand + Orange on Rosé Pine Dawn cream (light mode).
     Cream,
-    /// Radix Sand + Orange on near-black (default dark mode).
+    /// Radix Sand + Orange on near-black, the classic dark mode.
     Dark,
     /// Catppuccin Mocha, the warm dark flavour.
     CatppuccinMocha,
@@ -251,6 +251,7 @@ pub enum Palette {
     /// Flexoki Dark, warm ink for low-light reading and writing.
     FlexokiDark,
     /// GitHub Dark Dimmed, a restrained palette for dense diffs and logs.
+    /// The default until someone picks another one.
     GithubDarkDimmed,
     /// Maximal contrast; keeps meaning but removes subtlety.
     HighContrast,
@@ -284,7 +285,7 @@ impl Palette {
         }
         match normalized.as_str() {
             "light" => Some(Self::Cream),
-            "default" => Some(Self::Dark),
+            "default" => Some(Self::GithubDarkDimmed),
             "contrast" => Some(Self::HighContrast),
             _ => None,
         }
@@ -305,7 +306,7 @@ impl Palette {
             .ok()
             .as_deref()
             .and_then(Self::parse_id)
-            .unwrap_or(Self::Dark)
+            .unwrap_or(Self::GithubDarkDimmed)
     }
 }
 
@@ -1161,7 +1162,10 @@ mod token_tests {
             assert_eq!(Palette::parse_id(&format!("  {id}  ")), Some(p), "{id}");
         }
         assert_eq!(Palette::parse_id("light"), Some(Palette::Cream));
-        assert_eq!(Palette::parse_id("default"), Some(Palette::Dark));
+        assert_eq!(
+            Palette::parse_id("default"),
+            Some(Palette::GithubDarkDimmed)
+        );
         assert_eq!(Palette::parse_id("contrast"), Some(Palette::HighContrast));
         assert_eq!(Palette::parse_id("not-a-theme"), None);
     }

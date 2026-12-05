@@ -21,7 +21,9 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use crate::context::AppContext;
 use crate::tui::app::App;
-use crate::tui::overlays::directory_actions::{ActionMenu, MenuContext};
+use crate::tui::overlays::directory_actions::MenuContext;
+use crate::tui::overlays::directory_chips::{self, Chip, ChipAction};
+use crate::tui::overlays::directory_form::ActionForm;
 use crate::tui::overlays::organization::OrganizationOverlay;
 use crate::tui::overlays::project_browser::ProjectBrowserOverlay;
 use crate::tui::overlays::teams::TeamsOverlay;
@@ -76,11 +78,6 @@ impl DirectoryTab {
         match key.code {
             KeyCode::Tab if !ctrl && !alt => Some(current.next()),
             KeyCode::BackTab => Some(current.previous()),
-            // Bare digits belong to the filter: team and project ids contain
-            // them. Alt keeps a direct jump without stealing a typed character.
-            KeyCode::Char('1') if alt => Some(Self::Projects),
-            KeyCode::Char('2') if alt => Some(Self::Teams),
-            KeyCode::Char('3') if alt => Some(Self::Organization),
             KeyCode::Char('p') if ctrl => Some(Self::Projects),
             KeyCode::Char('t') if ctrl => Some(Self::Teams),
             KeyCode::Char('o') if ctrl => Some(Self::Organization),
@@ -152,194 +149,10 @@ pub(crate) fn render_header(
         row[1],
     );
 
-    let reserved = if area.height >= MIN_HEIGHT_WITH_CONTROLS {
-        4 + ACTION_ROWS
-    } else {
-        4
-    };
+    // Two rows of chips and one status line. Nothing else is reserved for
+    // chrome; a short terminal still keeps the chips.
+    let reserved = if area.height >= 12 { 6 } else { 4 };
     Rect::new(x, area.y + 3, width, area.height.saturating_sub(reserved))
-}
-
-/// Rows reserved above the footer for the page's own controls. They are part of
-/// the page, not a palette: every verb is visible before any key is pressed.
-pub(crate) const ACTION_ROWS: u16 = 6;
-
-/// Below this height the six-row controls strip would cost more body than the
-/// page can spare. A short terminal keeps the compact footer instead.
-pub(crate) const MIN_HEIGHT_WITH_CONTROLS: u16 = 24;
-
-/// The controls a tab shows on its own page: key, label, and the exact command
-/// and usage the menu registry knows. One table feeds the labels, the keyboard,
-/// and the pointer, so a click cannot land on a different verb than its row.
-pub(crate) fn shortcut_rows(
-    tab: DirectoryTab,
-) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
-    match tab {
-        DirectoryTab::Projects => &[
-            (
-                "Alt+C",
-                "new project",
-                "projects create",
-                "create <name> [--visibility org|restricted]",
-            ),
-            (
-                "Alt+E",
-                "rename selected",
-                "projects rename",
-                "rename <id> <name>",
-            ),
-            (
-                "Alt+X",
-                "delete selected",
-                "projects delete",
-                "delete <id> --yes",
-            ),
-            ("Alt+U", "use selected", "projects use", "use <id>"),
-            (
-                "Alt+F",
-                "file a session",
-                "projects file",
-                "file <session> [--project <id>]",
-            ),
-            (
-                "Alt+A",
-                "unassigned queue",
-                "projects unassigned",
-                "unassigned",
-            ),
-        ],
-        DirectoryTab::Teams => &[
-            ("Alt+C", "new team", "teams create", "create <name>"),
-            (
-                "Alt+J",
-                "join with an invite code",
-                "teams join",
-                "join <code>",
-            ),
-            (
-                "Alt+B",
-                "shared board",
-                "teams tasks",
-                "tasks [--pending] [--in-progress] [--done]",
-            ),
-            (
-                "Alt+P",
-                "live presence",
-                "teams presence",
-                "presence [--stale] [--sync]",
-            ),
-        ],
-        DirectoryTab::Organization => &[
-            (
-                "Alt+E",
-                "rename organization",
-                "org rename",
-                "rename <name>",
-            ),
-            (
-                "Alt+I",
-                "invite someone",
-                "org invite",
-                "invite [email] [--role <role>]",
-            ),
-            (
-                "Alt+A",
-                "add a member",
-                "org add-member",
-                "add-member <email> [--role owner|admin|member]",
-            ),
-            (
-                "Alt+S",
-                "change a role",
-                "org set-role",
-                "set-role <user-id> <role>",
-            ),
-            (
-                "Alt+X",
-                "remove a member",
-                "org remove-member",
-                "remove-member <user-id>",
-            ),
-            (
-                "Alt+W",
-                "withdraw an invite",
-                "org withdraw",
-                "withdraw <id>",
-            ),
-            ("Alt+U", "seat usage", "org seats", "seats"),
-            ("Alt+Y", "SSO status", "org sso", "sso"),
-            (
-                "Alt+N",
-                "set the vault namespace",
-                "org namespace set",
-                "namespace set <name>",
-            ),
-        ],
-    }
-}
-
-/// Draw the visible controls strip above the footer.
-pub(crate) fn render_actions(frame: &mut Frame, area: Rect, tab: DirectoryTab) {
-    if area.height < MIN_HEIGHT_WITH_CONTROLS {
-        return;
-    }
-    let t = tokens();
-    let top = area.bottom().saturating_sub(1 + ACTION_ROWS);
-    let entries = shortcut_rows(tab);
-    let per_line = if area.width >= 80 { 2 } else { 1 };
-    let shown = if per_line == 1 {
-        &entries[..entries.len().min(4)]
-    } else {
-        entries
-    };
-    let mut lines = vec![Line::from(Span::styled(
-        "CONTROLS · alt+key or click",
-        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
-    ))];
-    for chunk in shown.chunks(per_line) {
-        let mut spans = Vec::new();
-        for (index, (key, label, _, _)) in chunk.iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::styled("  ·  ", Style::default().fg(t.muted)));
-            }
-            spans.push(Span::styled(
-                format!("{key} "),
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                (*label).to_string(),
-                Style::default().fg(t.text),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    let strip = Rect::new(area.x, top, area.width, ACTION_ROWS);
-    frame.render_widget(Clear, strip);
-    frame.render_widget(
-        Paragraph::new(lines),
-        Rect::new(
-            strip.x + 1,
-            strip.y,
-            strip.width.saturating_sub(1),
-            strip.height,
-        ),
-    );
-}
-
-/// The one footer grammar, so a tab never invents its own key vocabulary.
-pub(crate) fn render_footer(frame: &mut Frame, area: Rect, text: &str) {
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            text.to_string(),
-            Style::default().fg(tokens().muted),
-        ))),
-        Rect::new(
-            area.x.saturating_add(2),
-            area.bottom().saturating_sub(1),
-            area.width.saturating_sub(4),
-            1,
-        ),
-    );
 }
 
 /// One line for the focused filter and the actions that act on the highlighted
@@ -409,64 +222,21 @@ pub(crate) struct DirectoryOverlay {
     projects_error: Option<String>,
     teams: Option<TeamsOverlay>,
     organization: Option<OrganizationOverlay>,
-    /// The page's controls, opened with an `Alt` shortcut or a mouse click.
-    commands: ActionMenu,
+    /// The one-line argument field used by a chip that needs a value.
+    form: ActionForm,
+    /// `/` is a mode. Outside it, letters are verbs; inside it, they type.
+    filtering: bool,
+    /// Where each chip landed on the last frame, for hover and click.
+    chip_hits: Vec<(Rect, usize)>,
+    hover_chip: Option<usize>,
+    /// Why a key did nothing, printed on the status line.
+    notice: Option<String>,
     /// The last frame's rectangle, so a click can be resolved against the tab
     /// strip that was actually drawn.
     area: Rect,
 }
 
 impl DirectoryOverlay {
-    /// The control under a pointer position, using the same layout
-    /// `render_actions` drew. A click and the label it lands on agree.
-    fn control_at(&self, column: u16, row: u16) -> Option<(&'static str, &'static str)> {
-        if self.area.height < MIN_HEIGHT_WITH_CONTROLS {
-            return None;
-        }
-        let top = self.area.bottom().saturating_sub(1 + ACTION_ROWS);
-        if row <= top || row >= top + ACTION_ROWS {
-            return None;
-        }
-        let entries = shortcut_rows(self.tab);
-        let per_line = if self.area.width >= 80 { 2 } else { 1 };
-        let shown = if per_line == 1 {
-            &entries[..entries.len().min(4)]
-        } else {
-            entries
-        };
-        let line = usize::from(row - top - 1);
-        let cell = self.area.width.saturating_sub(1) / per_line as u16;
-        if cell == 0 || column < self.area.x + 1 {
-            return None;
-        }
-        let column_index = usize::from((column - self.area.x - 1) / cell).min(per_line - 1);
-        shown
-            .get(line * per_line + column_index)
-            .map(|(_, _, command, usage)| (*command, *usage))
-    }
-
-    /// Run one of the controls printed on the page. `Alt` keeps these out of
-    /// the filter, which owns every bare letter; there is no palette chord to
-    /// collide with an IDE.
-    fn shortcut(&mut self, key: KeyEvent, app: &mut App) -> Option<OverlayAction> {
-        if !key.modifiers.contains(KeyModifiers::ALT) {
-            return None;
-        }
-        let KeyCode::Char(ch) = key.code else {
-            return None;
-        };
-        let entries = shortcut_rows(self.tab);
-        let (command, usage) = entries.iter().find_map(|(key, _, command, usage)| {
-            let alt = key.strip_prefix("Alt+")?;
-            alt.chars()
-                .next()
-                .filter(|letter| letter.eq_ignore_ascii_case(&ch))
-                .map(|_| (*command, *usage))
-        })?;
-        let ctx = self.menu_context();
-        Some(self.commands.begin(self.tab, command, usage, &ctx, app))
-    }
-
     /// Open `/projects` on the answer already authorized by the command.
     pub(crate) fn with_projects(projects: ProjectBrowserOverlay) -> Self {
         Self {
@@ -478,7 +248,11 @@ impl DirectoryOverlay {
             projects_error: None,
             teams: None,
             organization: None,
-            commands: ActionMenu::default(),
+            form: ActionForm::default(),
+            filtering: false,
+            chip_hits: Vec::new(),
+            hover_chip: None,
+            notice: None,
             area: Rect::default(),
         }
     }
@@ -524,7 +298,11 @@ impl DirectoryOverlay {
             projects_error: None,
             teams: None,
             organization: None,
-            commands: ActionMenu::default(),
+            form: ActionForm::default(),
+            filtering: false,
+            chip_hits: Vec::new(),
+            hover_chip: None,
+            notice: None,
             area: Rect::default(),
         }
     }
@@ -542,16 +320,12 @@ impl DirectoryOverlay {
                 .as_ref()
                 .and_then(TeamsOverlay::selected_id)
                 .map(str::to_string),
+            member: self
+                .organization
+                .as_ref()
+                .and_then(OrganizationOverlay::selected_member_id)
+                .map(str::to_string),
         }
-    }
-
-    /// Draw the command menu above whatever the active tab just painted.
-    fn render_commands(&mut self, frame: &mut Frame, area: Rect) {
-        if !self.commands.is_open() {
-            return;
-        }
-        let ctx = self.menu_context();
-        self.commands.render(frame, area, self.tab, &ctx);
     }
 
     fn load_projects(&mut self) {
@@ -611,6 +385,179 @@ impl DirectoryOverlay {
         Some("reading the org's projects…".to_string())
     }
 
+    /// Send a key to the tab that owns the screen. Only filter mode, cursor
+    /// movement, and the overlay's own single-key verbs reach this path;
+    /// action letters are chips on the shell.
+    fn forward(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
+        let action = match self.tab {
+            DirectoryTab::Projects => self
+                .projects
+                .as_mut()
+                .map(|projects| projects.handle_key(key, app)),
+            DirectoryTab::Teams => self.teams.as_mut().map(|teams| teams.handle_key(key, app)),
+            DirectoryTab::Organization => self
+                .organization
+                .as_mut()
+                .map(|org| org.handle_key(key, app)),
+        };
+        match action {
+            Some(OverlayAction::Close) => OverlayAction::Close,
+            Some(other) => other,
+            None if key.code == KeyCode::Esc => OverlayAction::Close,
+            None => OverlayAction::None,
+        }
+    }
+
+    fn has_selection(&self) -> bool {
+        match self.tab {
+            DirectoryTab::Projects => self
+                .projects
+                .as_ref()
+                .is_some_and(|projects| projects.selected_id().is_some()),
+            DirectoryTab::Teams => self
+                .teams
+                .as_ref()
+                .is_some_and(|teams| teams.selected_id().is_some()),
+            DirectoryTab::Organization => self
+                .organization
+                .as_ref()
+                .is_some_and(|org| org.selected_member_id().is_some()),
+        }
+    }
+
+    fn run_chip(&mut self, ch: char, app: &mut App) -> Option<OverlayAction> {
+        let chip = directory_chips::chips(self.tab, self.has_selection())
+            .into_iter()
+            .find(|chip| chip.key == ch)?;
+        if !chip.enabled {
+            self.notice = Some(format!("{} — {}", chip.label, chip.disabled));
+            return Some(OverlayAction::None);
+        }
+        self.notice = None;
+        match chip.action.clone() {
+            ChipAction::Command { command, usage } => {
+                let ctx = self.menu_context();
+                Some(self.form.begin(self.tab, command, usage, &ctx, app))
+            }
+            ChipAction::Forward(code) => {
+                Some(self.forward(KeyEvent::new(code, KeyModifiers::NONE), app))
+            }
+        }
+    }
+
+    fn set_filtering(&mut self, on: bool) {
+        self.filtering = on;
+        match self.tab {
+            DirectoryTab::Projects => {
+                if let Some(projects) = self.projects.as_mut() {
+                    projects.set_filtering(on);
+                }
+            }
+            DirectoryTab::Teams => {
+                if let Some(teams) = self.teams.as_mut() {
+                    teams.set_filtering(on);
+                }
+            }
+            DirectoryTab::Organization => {
+                if let Some(org) = self.organization.as_mut() {
+                    org.set_filtering(on);
+                }
+            }
+        }
+    }
+
+    fn chip_at(&self, column: u16, row: u16) -> Option<usize> {
+        self.chip_hits
+            .iter()
+            .find(|(rect, _)| {
+                row == rect.y && column >= rect.x && column < rect.x.saturating_add(rect.width)
+            })
+            .map(|(_, index)| *index)
+    }
+
+    fn render_chrome(&mut self, frame: &mut Frame, area: Rect) {
+        if self.form.is_open() {
+            self.form.render(frame, area);
+        } else {
+            self.render_chips(frame, area);
+        }
+        self.render_status(frame, area);
+    }
+
+    fn render_chips(&mut self, frame: &mut Frame, area: Rect) {
+        self.chip_hits.clear();
+        if area.height < 10 || area.width < 30 {
+            return;
+        }
+        let t = tokens();
+        let chips: Vec<Chip> = directory_chips::chips(self.tab, self.has_selection());
+        let top = area.bottom().saturating_sub(3);
+        let mut column = area.x.saturating_add(1);
+        let mut row = top;
+        for (index, chip) in chips.iter().enumerate() {
+            let width = u16::try_from(format!("[{}] {}", chip.key, chip.label).chars().count())
+                .unwrap_or(u16::MAX);
+            if column.saturating_add(width) > area.right().saturating_sub(1) {
+                column = area.x.saturating_add(1);
+                row = row.saturating_add(1);
+            }
+            if row >= top.saturating_add(2) {
+                break;
+            }
+            let rect = Rect::new(column, row, width, 1);
+            let hovered = self.hover_chip == Some(index) && chip.enabled;
+            let key_style = if !chip.enabled {
+                Style::default().fg(t.muted)
+            } else if hovered {
+                Style::default()
+                    .fg(t.accent)
+                    .bg(t.surface)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            };
+            let label_style = if !chip.enabled {
+                Style::default().fg(t.muted)
+            } else if hovered {
+                Style::default().fg(t.text).bg(t.surface)
+            } else {
+                Style::default().fg(t.text)
+            };
+            let line = Line::from(vec![
+                Span::styled(format!("[{}]", chip.key), key_style),
+                Span::styled(format!(" {}", chip.label), label_style),
+            ]);
+            frame.render_widget(Paragraph::new(line), rect);
+            self.chip_hits.push((rect, index));
+            column = column.saturating_add(width).saturating_add(2);
+        }
+    }
+
+    fn render_status(&self, frame: &mut Frame, area: Rect) {
+        if area.width < 20 || area.height < 2 {
+            return;
+        }
+        let t = tokens();
+        let text = if self.form.is_open() {
+            "esc cancels · enter runs".to_string()
+        } else if self.filtering {
+            "filtering · esc leaves the field · enter opens".to_string()
+        } else if let Some(notice) = &self.notice {
+            notice.clone()
+        } else {
+            "/ filter · ? keys".to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, Style::default().fg(t.muted)))),
+            Rect::new(
+                area.x.saturating_add(1),
+                area.bottom().saturating_sub(1),
+                area.width.saturating_sub(2),
+                1,
+            ),
+        );
+    }
+
     /// Resolve a click against the tab strip drawn on the last frame.
     fn tab_at(&self, column: u16, row: u16) -> Option<DirectoryTab> {
         if row != self.area.y.saturating_add(1) {
@@ -655,7 +602,9 @@ impl Overlay for DirectoryOverlay {
 
     fn on_open(&mut self, app: &mut App) {
         self.ctx = app.ctx.clone();
-        self.commands.close();
+        self.form.close();
+        self.filtering = false;
+        self.notice = None;
         if let Some(projects) = self.projects.as_mut() {
             projects.apply_preferences(app);
         }
@@ -720,15 +669,40 @@ impl Overlay for DirectoryOverlay {
         if !self.visible {
             return OverlayAction::None;
         }
-        if self.commands.is_open() {
-            let ctx = self.menu_context();
-            return self.commands.handle_key(key, &ctx, app);
-        }
-        if let Some(action) = self.shortcut(key, app) {
+        if let Some(action) = self.form.handle_key(key, app) {
             return action;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.filtering {
+            if key.code == KeyCode::Esc {
+                self.set_filtering(false);
+                return OverlayAction::None;
+            }
+            return self.forward(key, app);
+        }
+        if key.code == KeyCode::Char('/') && !ctrl && !alt {
+            self.set_filtering(true);
+            self.notice = None;
+            return OverlayAction::None;
+        }
+        if key.code == KeyCode::Char('?') && !ctrl && !alt {
+            return OverlayAction::Push(OverlayKind::Help);
+        }
+        if let KeyCode::Char(ch) = key.code
+            && !ctrl
+            && !alt
+        {
+            if let Some(action) = self.run_chip(ch, app) {
+                return action;
+            }
+            // Outside filter mode a letter is a verb or nothing. It never
+            // edits the filter behind the person's back.
+            return OverlayAction::None;
         }
         if let Some(tab) = DirectoryTab::from_key(key, self.tab) {
             if tab != self.tab {
+                self.set_filtering(false);
                 self.ensure(tab, app);
             }
             return OverlayAction::None;
@@ -771,21 +745,29 @@ impl Overlay for DirectoryOverlay {
         if !self.visible {
             return OverlayAction::None;
         }
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            // The controls strip is part of the page, so clicking a verb is as
-            // direct as clicking a tab. A pointer is also the way to use this
-            // page when a terminal reserves Alt chords for the host.
-            if let Some((command, usage)) = self.control_at(mouse.column, mouse.row) {
-                let ctx = self.menu_context();
-                return self.commands.begin(self.tab, command, usage, &ctx, app);
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                self.hover_chip = self.chip_at(mouse.column, mouse.row);
+                OverlayAction::None
             }
-            if let Some(tab) = self.tab_at(mouse.column, mouse.row)
-                && tab != self.tab
-            {
-                self.ensure(tab, app);
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(index) = self.chip_at(mouse.column, mouse.row) {
+                    let key = directory_chips::chips(self.tab, self.has_selection())
+                        .get(index)
+                        .map(|chip| chip.key);
+                    if let Some(key) = key {
+                        return self.run_chip(key, app).unwrap_or(OverlayAction::None);
+                    }
+                }
+                if let Some(tab) = self.tab_at(mouse.column, mouse.row)
+                    && tab != self.tab
+                {
+                    self.ensure(tab, app);
+                }
+                OverlayAction::None
             }
+            _ => OverlayAction::None,
         }
-        OverlayAction::None
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
@@ -805,8 +787,7 @@ impl Overlay for DirectoryOverlay {
             }),
         };
         if active.is_some() {
-            render_actions(frame, area, self.tab);
-            self.render_commands(frame, area);
+            self.render_chrome(frame, area);
             return;
         }
 
@@ -823,13 +804,7 @@ impl Overlay for DirectoryOverlay {
                 body,
             );
         }
-        render_footer(
-            frame,
-            area,
-            "Alt shortcuts above · Ctrl+R retry · Tab switch tabs · Esc chat",
-        );
-        render_actions(frame, area, self.tab);
-        self.render_commands(frame, area);
+        self.render_chrome(frame, area);
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -851,10 +826,9 @@ impl Overlay for DirectoryOverlay {
                 .unwrap_or_default(),
         };
         help.push(("tab / shift-tab", "switch directory tab"));
-        help.push(("alt+1 / 2 / 3", "jump to projects, teams, organization"));
         help.push(("ctrl+p / t / o", "jump to projects, teams, organization"));
-        help.push(("alt+key", "run a control printed on this page"));
-        help.extend(self.commands.help_text());
+        help.push(("/", "filter this page; esc leaves the field"));
+        help.push(("?", "every key on this page"));
         help
     }
 }
@@ -925,27 +899,28 @@ mod tests {
     }
 
     #[test]
-    fn digits_stay_in_the_filter_and_alt_letters_do_not() {
+    fn letters_are_verbs_and_slash_opens_the_filter() {
         let mut app = App::new("s", false);
         let mut directory = directory();
 
-        for ch in "1p-1".chars() {
+        // Alt digits are gone; a bare letter outside filter mode is a verb or
+        // nothing, never filter text.
+        directory.handle_key(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+            &mut app,
+        );
+        assert_eq!(directory.tab, DirectoryTab::Projects);
+
+        directory.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut app);
+        for ch in "Al".chars() {
             directory.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
         }
-        assert_eq!(
-            directory.tab,
-            DirectoryTab::Projects,
-            "a typed id must never switch tabs"
+        let text = drawn(&mut directory);
+        assert!(
+            text.contains("/ Al"),
+            "the filter shows what was typed: {text}"
         );
-
-        assert_eq!(
-            directory.handle_key(
-                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
-                &mut app
-            ),
-            OverlayAction::None
-        );
-        assert_eq!(directory.tab, DirectoryTab::Teams);
+        assert_eq!(directory.tab, DirectoryTab::Projects);
     }
 
     #[test]
@@ -1014,9 +989,11 @@ mod tests {
     fn switching_tabs_keeps_each_tabs_filter_and_cursor() {
         let mut app = App::new("s", false);
         let mut directory = directory();
+        directory.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut app);
         for ch in "Al".chars() {
             directory.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
         }
+        directory.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
         let before = drawn(&mut directory);
 
         directory.handle_key(KeyEvent::from(KeyCode::Tab), &mut app);
@@ -1082,18 +1059,16 @@ mod tests {
         let mut directory = DirectoryOverlay::with_teams(teams);
 
         let text = drawn(&mut directory);
-        assert!(text.contains("CONTROLS"), "{text}");
-        assert!(text.contains("Alt+C new team"), "{text}");
-        assert!(text.contains("Alt+J join with an invite code"), "{text}");
+        assert!(text.contains("[n] new team"), "{text}");
+        assert!(text.contains("[j] join code"), "{text}");
+        assert!(!text.contains("CONTROLS"), "{text}");
+        assert!(!text.contains("Alt+"), "{text}");
 
         assert_eq!(
-            directory.handle_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
-                &mut app,
-            ),
+            directory.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut app),
             OverlayAction::None
         );
-        assert!(directory.commands.is_open());
+        assert!(directory.form.is_open());
         for ch in "Platform Team".chars() {
             directory.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut app);
         }
@@ -1116,18 +1091,18 @@ mod tests {
         let mut app = App::new("s", false);
         let mut directory = DirectoryOverlay::with_teams(teams);
         let _ = drawn(&mut directory);
-        // The strip starts at row 19 in the 100x26 test terminal: header on 19,
-        // first control on 20. Column 1 is the first cell.
+        // Chips occupy the two rows above the status line. The first chip
+        // starts one cell in on row 23 of the 100x26 test terminal.
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: 1,
-            row: 20,
+            column: 2,
+            row: 23,
             modifiers: KeyModifiers::NONE,
         };
         assert_eq!(directory.handle_mouse(click, &mut app), OverlayAction::None);
-        assert!(directory.commands.is_open());
+        assert!(directory.form.is_open());
         let text = drawn(&mut directory);
-        assert!(text.contains("/teams create"), "{text}");
+        assert!(text.contains("Create a team"), "{text}");
     }
 
     #[test]
@@ -1150,13 +1125,12 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        // Adding `p projects` to this footer pushed `Esc chat` off an 80-column
-        // terminal. The read-only chrome the PTY test checks is these two words
-        // on the same line, so pin the exact width that regressed.
-        assert!(text.contains("Ctrl+R refresh"), "{text}");
-        assert!(text.contains("Esc chat"), "{text}");
-        assert!(text.contains("Alt+E rename organization"), "{text}");
-        assert!(text.contains("Alt+N set the vault namespace"), "{text}");
+        // At 80 columns the chips wrap over two rows and the status line is
+        // still one line; no verb is dropped for width.
+        assert!(text.contains("[i] invite"), "{text}");
+        assert!(text.contains("[p] projects"), "{text}");
+        assert!(text.contains("/ filter"), "{text}");
+        assert!(!text.contains("Alt+"), "{text}");
     }
 
     #[test]
@@ -1165,15 +1139,15 @@ mod tests {
         directory.show();
         let text = drawn(&mut directory);
         for control in [
-            "Alt+E rename organization",
-            "Alt+I invite someone",
-            "Alt+A add a member",
-            "Alt+S change a role",
-            "Alt+X remove a member",
-            "Alt+W withdraw an invite",
-            "Alt+U seat usage",
-            "Alt+Y SSO status",
-            "Alt+N set the vault namespace",
+            "[i] invite",
+            "[a] add member",
+            "[s] role",
+            "[x] remove",
+            "[w] withdraw",
+            "[r] rename org",
+            "[n] namespace",
+            "[u] seats",
+            "[y] sso",
         ] {
             assert!(text.contains(control), "missing {control}: {text}");
         }

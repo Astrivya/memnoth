@@ -360,43 +360,104 @@ fn draw_signin(frame: &mut Frame, area: Rect, prompt: Rect, app: &App) {
 /// It covers the transcript rather than sitting in a status line: the whole
 /// point is that the change cannot happen while the person is reading
 /// something else.
+/// A pending write, drawn as the newest card in the conversation rather than a
+/// modal over it.
+///
+/// The decision still blocks the turn, but the reader should not have to find
+/// the question somewhere in the middle of the screen while the work it belongs
+/// to is underneath it. The card sits at the bottom of the transcript, the
+/// width of the column, and the footer repeats the two keys because they are
+/// the whole interaction.
 fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
     if area.width < 20 || area.height < 6 {
         return;
     }
-    let width = ((area.width as u32 * 3 / 4) as u16).clamp(20, area.width);
-    // Tall enough for the text that is actually there, capped so a long diff
-    // cannot cover the screen. A one-line question used to be drawn in a box
-    // three fifths of the terminal high, which looks like a broken layout.
-    let wanted = text.lines().count() as u16 + 2; // + borders
-    let height = wanted
-        .min((area.height as u32 * 3 / 5) as u16)
-        .clamp(6, area.height);
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
+    let t = tokens();
+    let mut lines = text.lines();
+    let title = lines.next().unwrap_or("confirm").trim();
+    let mut body: Vec<&str> = lines.skip_while(|line| line.trim().is_empty()).collect();
+    // The keys are the interaction, so they are pinned under the card rather
+    // than left wherever the diff happens to end.
+    let hint = if body
+        .last()
+        .is_some_and(|line| line.trim_start().starts_with("y "))
+    {
+        body.pop()
+    } else {
+        None
+    };
+
+    // The card is anchored to the bottom of the transcript: it is the latest
+    // thing in the conversation, not a dialog floating in the middle of it.
+    let wanted = body.len() as u16 + u16::from(hint.is_some()) + 2; // + borders
+    let height = wanted.min(area.height).clamp(6, area.height);
+    let card = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(height),
+        area.width,
         height,
     );
-    frame.render_widget(Clear, popup);
-    // A confirmation asks for a decision, so its frame and title carry the
-    // warning role. The two keys are written in the text, not in a colour.
-    let t = tokens();
+    frame.render_widget(Clear, card);
+
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(t.warning))
-        .title(Line::from(Span::styled(
-            " confirm ",
-            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.surface))
+        .title(Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(t.warning)),
+            Span::styled(
+                title.to_string(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · awaiting approval ", Style::default().fg(t.muted)),
+        ]));
+    let inner = block.inner(card);
+    frame.render_widget(block, card);
+
+    let room = inner.height as usize;
+    let body_room = room.saturating_sub(usize::from(hint.is_some()));
+    let mut shown: Vec<Line> = body
+        .iter()
+        .take(body_room)
+        .map(|line| approval_line(line, t))
+        .collect();
+    if body.len() > body_room && body_room > 0 {
+        shown.pop();
+        shown.push(Line::from(Span::styled(
+            format!("  … {} more lines", body.len() - body_room + 1),
+            Style::default().fg(t.muted),
         )));
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    }
+    if let Some(hint) = hint {
+        shown.push(Line::from(Span::styled(
+            hint.to_string(),
+            Style::default().fg(t.muted),
+        )));
+    }
     frame.render_widget(
-        Paragraph::new(text.to_string())
-            .style(Style::default().fg(t.text))
+        Paragraph::new(shown)
+            .style(Style::default().bg(t.surface))
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+/// One line of a pending edit: additions and removals carry their sign *and* a
+/// colour, so the diff reads the same under `NO_COLOR`.
+fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
+    let trimmed = line.trim_start();
+    let (style, text) = if trimmed.starts_with('+') {
+        (Style::default().fg(t.success), line.to_string())
+    } else if trimmed.starts_with('-') {
+        (Style::default().fg(t.error), line.to_string())
+    } else if trimmed.starts_with("@@") {
+        (Style::default().fg(t.accent), line.to_string())
+    } else if trimmed.contains("line(s) →") || line.trim().is_empty() {
+        (Style::default().fg(t.muted), line.to_string())
+    } else {
+        (Style::default().fg(t.text), line.to_string())
+    };
+    Line::from(Span::styled(text, style))
 }
 
 /// One line: the session, anything that needs a person, and where it opened.
@@ -2610,7 +2671,7 @@ mod tests {
             "edit src/a.rs\n\nedit src/a.rs (1 line(s) → 1)\n\ny approve · n reject".to_string(),
         );
         let text = screen(&mut app, 100, 30);
-        assert!(text.contains("confirm"), "{text}");
+        assert!(text.contains("awaiting approval"), "{text}");
         assert!(text.contains("edit src/a.rs"), "{text}");
         assert!(text.contains("y approve"), "{text}");
     }

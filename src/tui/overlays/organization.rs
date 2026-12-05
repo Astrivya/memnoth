@@ -6,7 +6,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use memnoth_cloud_client::{CloudError, OrgInfo};
+use memnoth_cloud_client::{CloudError, MembersResponse, OrgInfo};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -83,9 +83,44 @@ pub(crate) struct OrganizationOverlay {
     projects: Option<ProjectBrowserOverlay>,
     projects_rx: Option<Receiver<ProjectsReply>>,
     projects_error: Option<String>,
+    /// The people the org page is actually for. Read on the same worker
+    /// pattern as the org facts; the client already exposes the call.
+    members: Option<MembersResponse>,
+    members_rx: Option<Receiver<Result<MembersResponse, OrgFailure>>>,
+    members_error: Option<String>,
+    /// Index into the filtered member list, not into the org facts.
+    selected: usize,
+    filtering: bool,
+    /// What was typed to narrow the people list.
+    filter: String,
 }
 
 impl OrganizationOverlay {
+    /// The member under the cursor. Chips that change a person prefill this.
+    pub(crate) fn selected_member_id(&self) -> Option<&str> {
+        self.matches()
+            .get(self.selected)
+            .map(|member| member.user_id.as_str())
+    }
+
+    fn matches(&self) -> Vec<&memnoth_cloud_client::Member> {
+        let needle = self.filter.trim().to_lowercase();
+        self.members
+            .as_ref()
+            .map(|response| {
+                response
+                    .members
+                    .iter()
+                    .filter(|member| {
+                        needle.is_empty()
+                            || member.email.to_lowercase().contains(&needle)
+                            || member.name.to_lowercase().contains(&needle)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             visible: false,
@@ -95,6 +130,12 @@ impl OrganizationOverlay {
             projects: None,
             projects_rx: None,
             projects_error: None,
+            members: None,
+            members_rx: None,
+            members_error: None,
+            selected: 0,
+            filtering: false,
+            filter: String::new(),
         }
     }
 
@@ -119,6 +160,25 @@ impl OrganizationOverlay {
                                 .map_err(|error| OrgFailure::from_setup(format!("{error:#}")))
                         })
                 }
+                Err(error) => Err(OrgFailure::from_setup(format!("{error:#}"))),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    /// Read the member list. This is the page's primary content, not an
+    /// optional detail: the person verbs need a real user id.
+    fn load_members(&mut self) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.members_error = Some("No session cloud context is available.".to_string());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.members_rx = Some(rx);
+        self.members_error = None;
+        std::thread::spawn(move || {
+            let result = match crate::cloud::signed_in_client(&ctx) {
+                Ok(client) => client.members().map_err(OrgFailure::from_cloud),
                 Err(error) => Err(OrgFailure::from_setup(format!("{error:#}"))),
             };
             let _ = tx.send(result);
@@ -164,14 +224,8 @@ impl OrganizationOverlay {
             Line::from(""),
             Self::fact("organization", org.slug.clone()),
             Self::fact("your role", org.role.clone()),
-            // The typed org response carries the effective role but no
-            // direct-vs-inherited provenance. Say so rather than guessing.
-            Self::fact("role grant source", "not reported by the API"),
             Self::fact("plan", org.plan.clone()),
-            Self::fact(
-                "seats",
-                format!("{} used / {} available", org.seats_used, org.seats),
-            ),
+            Self::fact("seats", format!("{} of {} used", org.seats_used, org.seats)),
             Self::fact("members", org.member_count.to_string()),
             Self::fact("teams", org.team_count.to_string()),
             Self::fact("projects", org.project_count.to_string()),
@@ -218,7 +272,9 @@ impl Overlay for OrganizationOverlay {
         self.projects = None;
         self.projects_rx = None;
         self.projects_error = None;
+        self.selected = 0;
         self.reload();
+        self.load_members();
     }
 
     fn on_tick(&mut self, app: &mut App) {
@@ -232,6 +288,20 @@ impl Overlay for OrganizationOverlay {
                     ));
                 }
                 Err(mpsc::TryRecvError::Empty) => self.rx = Some(rx),
+            }
+        }
+
+        if let Some(rx) = self.members_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(members)) => self.members = Some(members),
+                Ok(Err(error)) => {
+                    self.members_error = Some(format!("{}: {}", error.title, error.detail));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.members_error =
+                        Some("The member request ended without a response.".to_string());
+                }
+                Err(mpsc::TryRecvError::Empty) => self.members_rx = Some(rx),
             }
         }
 
@@ -268,6 +338,10 @@ impl Overlay for OrganizationOverlay {
         self.projects_rx = None;
     }
 
+    fn set_filtering(&mut self, on: bool) {
+        self.filtering = on;
+    }
+
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
@@ -286,13 +360,41 @@ impl Overlay for OrganizationOverlay {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Char(ch) if !ctrl && self.filtering => {
+                self.filter.push(ch);
+                self.selected = 0;
+                OverlayAction::None
+            }
+            KeyCode::Backspace if self.filtering => {
+                self.filter.pop();
+                self.selected = 0;
+                OverlayAction::None
+            }
             KeyCode::Esc | KeyCode::Backspace => OverlayAction::Close,
             KeyCode::Char('r') if ctrl => {
                 self.reload();
+                self.load_members();
+                OverlayAction::None
+            }
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                OverlayAction::None
+            }
+            KeyCode::Down => {
+                let last = self.matches().len().saturating_sub(1);
+                self.selected = self.selected.saturating_add(1).min(last);
+                OverlayAction::None
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                OverlayAction::None
+            }
+            KeyCode::End => {
+                self.selected = self.matches().len().saturating_sub(1);
                 OverlayAction::None
             }
             // Teams is a sibling tab; the directory chrome owns that move.
-            KeyCode::Char('p') if !ctrl => {
+            KeyCode::Char('p') if !ctrl && !self.filtering => {
                 self.load_projects();
                 OverlayAction::None
             }
@@ -313,16 +415,13 @@ impl Overlay for OrganizationOverlay {
         }
 
         let right = match &self.state {
-            OrgState::Loading => "loading",
-            // The page shows tenant reads *and* the operations the caller may
-            // use, so "read only" was false for the owners and admins who see
-            // this screen. The heading says what the surface is, not what a
-            // particular role may do with it; a refused command names its
-            // reason when it is run.
-            OrgState::Ready(_) => "directory",
-            OrgState::Failed(_) => "unavailable",
+            OrgState::Loading => "loading".to_string(),
+            OrgState::Ready(org) => {
+                format!("{} · {} of {} seats", org.role, org.seats_used, org.seats)
+            }
+            OrgState::Failed(_) => "unavailable".to_string(),
         };
-        let body_area = directory::render_header(frame, area, DirectoryTab::Organization, right);
+        let body_area = directory::render_header(frame, area, DirectoryTab::Organization, &right);
 
         let body = if self.projects_rx.is_some() {
             vec![Line::from(Span::styled(
@@ -340,7 +439,7 @@ impl Overlay for OrganizationOverlay {
                 Line::from(""),
                 Line::from(error.clone()),
                 Line::from(""),
-                Line::from("Press p to retry."),
+                Line::from("Ctrl+R retries this read."),
             ]
         } else {
             match &self.state {
@@ -363,12 +462,66 @@ impl Overlay for OrganizationOverlay {
                 ],
             }
         };
-        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: true }), body_area);
-
-        directory::render_footer(
-            frame,
-            area,
-            "Alt shortcuts above · Tab switch tabs · Ctrl+R refresh · Esc chat",
+        // The people list is the page: the member verbs need a row to act on.
+        let mut body = body;
+        body.push(Line::from(""));
+        body.push(Line::from(Span::styled(
+            "PEOPLE",
+            Style::default()
+                .fg(tokens().muted)
+                .add_modifier(Modifier::BOLD),
+        )));
+        match (&self.members, &self.members_error) {
+            (Some(_), _) if !self.matches().is_empty() => {
+                for (index, member) in self.matches().into_iter().enumerate() {
+                    let selected = index == self.selected;
+                    let name = if member.name.trim().is_empty() {
+                        member.email.clone()
+                    } else {
+                        format!("{} · {}", member.name, member.email)
+                    };
+                    let style = if selected {
+                        Style::default()
+                            .fg(tokens().accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(tokens().text)
+                    };
+                    body.push(Line::from(vec![
+                        Span::styled(
+                            if selected { "▸ " } else { "  " },
+                            Style::default().fg(tokens().muted),
+                        ),
+                        Span::styled(name, style),
+                        Span::styled(
+                            format!("   {}", member.role),
+                            Style::default().fg(tokens().muted),
+                        ),
+                    ]));
+                }
+            }
+            (Some(_), _) if !self.filter.is_empty() => body.push(Line::from(Span::styled(
+                format!("No person matches \"{}\".", self.filter),
+                Style::default().fg(tokens().muted),
+            ))),
+            (Some(_), _) => body.push(Line::from(Span::styled(
+                "No members reported.",
+                Style::default().fg(tokens().muted),
+            ))),
+            (None, Some(error)) => body.push(Line::from(Span::styled(
+                error.clone(),
+                Style::default().fg(tokens().warning),
+            ))),
+            (None, None) => body.push(Line::from(Span::styled(
+                "Reading members…",
+                Style::default().fg(tokens().muted),
+            ))),
+        }
+        frame.render_widget(
+            Paragraph::new(body)
+                .wrap(Wrap { trim: true })
+                .scroll((0, 0)),
+            body_area,
         );
     }
 
@@ -381,16 +534,16 @@ impl Overlay for OrganizationOverlay {
             ];
         }
         vec![
-            ("p", "browse the organization's projects (read only)"),
+            ("up/down", "move between people"),
+            ("i / a", "invite someone / add an existing account"),
+            ("s / x", "change the selected person's role / remove them"),
+            ("w", "withdraw a pending invite"),
+            ("r", "rename the organization"),
+            ("n", "set the vault namespace"),
+            ("u / y", "seat usage / SSO configuration"),
+            ("p", "browse the organization's projects"),
+            ("ctrl+r", "refresh organization facts and people"),
             ("tab / shift-tab", "switch directory tab"),
-            ("alt+1 / 2 / 3", "jump to projects, teams, organization"),
-            ("ctrl+r", "refresh organization facts"),
-            ("alt+e", "rename the organization"),
-            ("alt+i / alt+a", "invite someone / add an existing account"),
-            ("alt+s / alt+x", "change a role / remove a member"),
-            ("alt+w", "withdraw a pending invite"),
-            ("alt+u / alt+y", "seat usage / SSO configuration"),
-            ("alt+n", "set the vault namespace"),
             ("esc", "return to chat"),
         ]
     }
@@ -447,7 +600,7 @@ mod tests {
             "astrivya",
             "owner",
             "team",
-            "4 used / 10 available",
+            "4 of 10 used",
             "members",
             "projects",
         ] {
@@ -457,8 +610,7 @@ mod tests {
             !text.contains('┌'),
             "the page should not be a dialog: {text}"
         );
-        assert!(text.contains("directory"));
-        assert!(text.contains("Esc chat"));
+        assert!(text.contains("4 of 10 seats"), "{text}");
     }
 
     #[test]
@@ -593,10 +745,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Alpha"), "{text}");
-        assert!(
-            text.contains("Esc org"),
-            "the Esc hint names the return: {text}"
-        );
 
         // Enter inspects, Esc leaves the detail, Esc again leaves the embedded
         // browser and returns to the still-open organization overview.
@@ -618,17 +766,10 @@ mod tests {
     }
 
     #[test]
-    fn overview_admits_role_grant_source_is_not_reported() {
+    fn no_role_grant_source_line_is_printed() {
         let text = draw(OrgState::Ready(org()));
-        assert!(text.contains("role grant source"), "{text}");
-        assert!(
-            text.contains("not reported by the API"),
-            "no direct/inherited field exists on the typed org: {text}"
-        );
-        assert!(
-            !text.contains("inherited grant") && !text.contains("direct grant"),
-            "no provenance is invented: {text}"
-        );
+        assert!(!text.contains("role grant source"), "{text}");
+        assert!(!text.contains("not reported by the API"), "{text}");
     }
 
     #[test]
@@ -652,6 +793,56 @@ mod tests {
             .join("\n");
         assert!(text.contains("Projects unavailable"), "{text}");
         assert!(text.contains("Offline: connection refused"), "{text}");
-        assert!(text.contains("Press p to retry"), "{text}");
+        assert!(text.contains("Ctrl+R retries this read"), "{text}");
+    }
+
+    #[test]
+    fn the_people_list_names_a_user_and_the_selection_moves() {
+        let mut overlay = OrganizationOverlay::new();
+        overlay.show();
+        overlay.state = OrgState::Ready(org());
+        overlay.members = Some(MembersResponse {
+            members: vec![
+                memnoth_cloud_client::Member {
+                    user_id: "u-1".into(),
+                    email: "amruth@example.com".into(),
+                    name: "Amruth".into(),
+                    role: "owner".into(),
+                    joined_at: String::new(),
+                    primary: true,
+                },
+                memnoth_cloud_client::Member {
+                    user_id: "u-2".into(),
+                    email: "priya@example.com".into(),
+                    name: "Priya".into(),
+                    role: "admin".into(),
+                    joined_at: String::new(),
+                    primary: false,
+                },
+            ],
+            demo: false,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &App::new("s", false)))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("PEOPLE"), "{text}");
+        assert!(text.contains("amruth@example.com"), "{text}");
+        assert!(text.contains("priya@example.com"), "{text}");
+        assert_eq!(overlay.selected_member_id(), Some("u-1"));
+
+        let mut app = App::new("s", false);
+        overlay.handle_key(KeyEvent::from(KeyCode::Down), &mut app);
+        assert_eq!(overlay.selected_member_id(), Some("u-2"));
     }
 }
