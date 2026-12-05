@@ -588,18 +588,19 @@ fn org_overview_offers_its_operations_at_eighty_columns() {
     );
     let screen = session.text();
     // The overview is not a read-only card: it carries the organization's
-    // operation strip. The footer names the way back, and every operation the
+    // operation chips. The footer names the way back, and every operation the
     // page offers is visible before a key is pressed.
     assert!(
-        screen.contains("Esc chat") && screen.contains("Ctrl+R refresh"),
+        screen.contains("Esc chat") && screen.contains("? keys"),
         "the org overview did not show its chrome:\n{screen}"
     );
     for operation in [
-        "rename organization",
-        "invite someone",
-        "add a member",
-        "remove a member",
-        "withdraw an invite",
+        "invite",
+        "add member",
+        "role",
+        "remove",
+        "withdraw",
+        "rename org",
     ] {
         assert!(
             screen.contains(operation),

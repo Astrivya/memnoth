@@ -550,7 +550,7 @@ impl DirectoryOverlay {
         } else if let Some(notice) = &self.notice {
             notice.clone()
         } else {
-            "/ filter · ? keys".to_string()
+            "Esc chat · / filter · ? keys".to_string()
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(text, Style::default().fg(t.muted)))),

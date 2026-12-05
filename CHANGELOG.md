@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- **Projects, Teams and Organization are action-first.** Each tenancy page prints one single-key chip per verb and opens a one-line form in place instead of hiding commands behind a palette. The organization page lists and reads members, lists pending invites, and prefills the selected user or invite id for role and withdrawal. `f` starts a file chat for the selected project using the open session, `b` and `p` open the team's board and presence panels, and clicking a row selects it while clicking the selected row opens its detail.
+- **The home masthead says beta.** The version line reads `memnoth v0.2.0 beta` during the beta.
+
+### Changed
+
+- **Telemetry is on by default during the beta.** A fresh install reports session, heartbeat and graph-size metadata until `mn telemetry off` writes `privacy.telemetry_enabled = false`; an explicit `false` still wins. The help text, registry row, generated surfaces and `OPEN_CORE.md` say the same thing.
+- **GitHub Dark Dimmed is the default palette.** The duplicate `/session` surface is gone and the approval overlay is an inline card.
+
+### Fixed
+
+- **Stream truncation no longer edits the answer.** A truncated reply reports once on the stats line instead of ending with a `(stream ended with length)` paragraph in the transcript.
+- **Directory clicks land on the row under the pointer.** List rows render one screen line each and the teams table records its scroll offset, so a click cannot select a wrapped continuation line or a team that has scrolled out of view.
+- **Project use assigns in place.** Applying the selected project assigns the open session instead of echoing a slash command.
+- **The commands overlay keeps full-width command names below 60 columns.**
+
 ## [0.1.8] - 2026-12-04
 
 ### Added
