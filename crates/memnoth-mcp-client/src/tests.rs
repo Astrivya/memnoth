@@ -253,6 +253,7 @@ fn a_config_entry_has_exactly_one_transport() {
 
     let both = ServerConfig {
         name: "both".into(),
+        enabled: true,
         command: Some("x".into()),
         args: Vec::new(),
         env: Default::default(),
@@ -265,12 +266,30 @@ fn a_config_entry_has_exactly_one_transport() {
     assert!(refused.contains("pick one"), "{refused}");
     let neither = ServerConfig {
         name: "neither".into(),
+        enabled: true,
         command: None,
         args: Vec::new(),
         env: Default::default(),
         url: None,
     };
     assert!(neither.transport().is_err());
+}
+
+#[test]
+fn an_entry_without_enabled_is_on_and_a_toggle_survives_a_round_trip() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("servers.json");
+    std::fs::write(&path, r#"{"servers":[{"name":"local","command":"a"}]}"#).unwrap();
+    assert!(load_config(&path).unwrap()[0].enabled);
+
+    crate::config::set_enabled(&path, "local", false).unwrap();
+    let saved = load_config(&path).unwrap();
+    assert!(!saved[0].enabled);
+    assert_eq!(saved[0].command.as_deref(), Some("a"));
+
+    crate::config::set_enabled(&path, "local", true).unwrap();
+    assert!(load_config(&path).unwrap()[0].enabled);
+    assert!(crate::config::set_enabled(&path, "missing", true).is_err());
 }
 
 #[test]

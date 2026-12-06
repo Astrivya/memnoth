@@ -29,6 +29,58 @@ pub trait Transport: Send {
     }
 }
 
+/// The process to start for `command`.
+///
+/// On Windows a package runner is a `.cmd` shim, not an executable, and
+/// `CreateProcess` refuses it directly. Resolve it through `PATHEXT` and run it
+/// under `cmd /D /C`, which is what a shell would do. Every other platform (and
+/// a real `.exe`) keeps the plain spawn.
+fn command_for(command: &str) -> Command {
+    #[cfg(windows)]
+    if let Some(script) = windows_batch(command) {
+        let mut process = Command::new("cmd");
+        process.arg("/D").arg("/C").arg(script);
+        return process;
+    }
+    Command::new(command)
+}
+
+#[cfg(windows)]
+fn windows_batch(command: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    let path = Path::new(command);
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "cmd" | "bat") {
+        return path.is_file().then_some(path.to_path_buf());
+    }
+    // A path with an extension or a separator is already an answer: it is
+    // either a real executable or something we must not guess about.
+    if !ext.is_empty() || command.contains('\\') || command.contains('/') {
+        return None;
+    }
+    let path_env = std::env::var_os("PATH")?;
+    let candidates = [
+        format!("{command}.cmd"),
+        format!("{command}.CMD"),
+        format!("{command}.bat"),
+        format!("{command}.BAT"),
+    ];
+    for dir in std::env::split_paths(&path_env) {
+        for candidate in &candidates {
+            let path: PathBuf = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn reply_id(message: &Value) -> Result<u64> {
     match message.get("id").and_then(Value::as_u64) {
         Some(id) => Ok(id),
@@ -63,7 +115,7 @@ impl StdioTransport {
     /// `env` is additive: the child inherits the parent's environment, and a configured key wins.
     /// That is what lets a user keep `PATH` and still point one server at a different store.
     pub fn spawn(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut child = command_for(command)
             .args(args)
             .envs(env)
             .stdin(Stdio::piped())

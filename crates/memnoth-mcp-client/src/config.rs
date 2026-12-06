@@ -7,16 +7,24 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::transport::{HttpTransport, StdioTransport, Transport};
 
+fn enabled_by_default() -> bool {
+    true
+}
+
 /// One server to talk to.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ServerConfig {
     /// The name this session uses for the server. Required: an unnamed server cannot be reported
     /// on, and two unnamed servers cannot be told apart in a health line.
     pub name: String,
+    /// Whether this session may use the server. Missing means on, so an entry pasted from another
+    /// host keeps working without a field that host does not have.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     /// For stdio: the executable.
     #[serde(default)]
     pub command: Option<String>,
@@ -53,19 +61,14 @@ impl ServerConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct File {
     servers: Vec<ServerConfig>,
 }
 
-/// Read a config file. Secrets stay in the environment block, exactly as the host would pass them.
-pub fn load_config(path: &Path) -> Result<Vec<ServerConfig>> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let file: File = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not a valid server list", path.display()))?;
+fn validate(path: &Path, servers: &[ServerConfig]) -> Result<()> {
     let mut seen: Vec<&str> = Vec::new();
-    for server in &file.servers {
+    for server in servers {
         if server.name.trim().is_empty() {
             bail!("{} has a server with an empty name", path.display());
         }
@@ -78,7 +81,48 @@ pub fn load_config(path: &Path) -> Result<Vec<ServerConfig>> {
         }
         seen.push(&server.name);
     }
+    Ok(())
+}
+
+/// Read a config file. Secrets stay in the environment block, exactly as the host would pass them.
+pub fn load_config(path: &Path) -> Result<Vec<ServerConfig>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let file: File = serde_json::from_str(&text)
+        .with_context(|| format!("{} is not a valid server list", path.display()))?;
+    validate(path, &file.servers)?;
     Ok(file.servers)
+}
+
+/// Write a server list, creating its parent directory.
+///
+/// The temp-then-rename write is deliberate: a half-written list loses every server the person
+/// configured, and this file is edited by a chat tool while a session is running.
+pub fn save_config(path: &Path, servers: &[ServerConfig]) -> Result<()> {
+    validate(path, servers)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&File {
+        servers: servers.to_vec(),
+    })
+    .context("cannot serialize the server list")?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, format!("{text}\n"))
+        .with_context(|| format!("cannot write {}", temp.display()))?;
+    std::fs::rename(&temp, path)
+        .with_context(|| format!("cannot replace {} with the new server list", path.display()))
+}
+
+/// Flip one server's `enabled` flag, leaving every other byte of the list intact.
+pub fn set_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
+    let mut servers = load_config(path)?;
+    let Some(server) = servers.iter_mut().find(|server| server.name == name) else {
+        bail!("{} has no server named `{name}`", path.display());
+    };
+    server.enabled = enabled;
+    save_config(path, &servers)
 }
 
 /// Where the default config lives, next to the rest of the user's memnoth state.

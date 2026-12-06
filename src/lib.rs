@@ -23,6 +23,7 @@
 //! the verb says so by name instead of returning an empty list that reads as
 //! "nothing found".
 
+pub mod agent_mcp;
 pub mod agents;
 pub mod ask;
 pub mod audit_cmd;

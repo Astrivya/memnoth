@@ -1126,7 +1126,10 @@ pub trait Approver {
 
 /// Tools that change something, and therefore always ask first.
 pub fn requires_approval(name: &str) -> bool {
-    matches!(name, "vault_remember" | "edit_file")
+    matches!(
+        name,
+        "vault_remember" | "edit_file" | "mcp_add" | "mcp_call"
+    )
 }
 
 /// Lifecycle of a child the main agent delegated to.
@@ -1192,6 +1195,15 @@ pub struct Toolbox<'a> {
     /// a running child can report each tool call while it still holds the
     /// toolbox.
     subagent_observer: Option<Arc<Mutex<SubagentObserver<'a>>>>,
+    /// Live MCP clients for this turn, keyed by server name, with the config
+    /// fingerprint they were opened for.
+    ///
+    /// A call used to connect, handshake and spawn a process for every single
+    /// `tools/call`, so `mcp_list` followed by one call paid the startup twice
+    /// and a stateful server was cold on every turn. The connection is dropped
+    /// — and the child process killed — when the turn's toolbox is dropped, or
+    /// when the server's config entry changes underneath it.
+    mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -1206,6 +1218,7 @@ impl<'a> Toolbox<'a> {
             hooks,
             hooks_error,
             subagent_observer: None,
+            mcp_clients: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1285,6 +1298,218 @@ impl<'a> Toolbox<'a> {
         record
     }
 
+    /// Every tool on every enabled MCP server, with enough schema for the model
+    /// to form a call.
+    ///
+    /// The list comes from the servers themselves, not from a cached catalogue:
+    /// a tool added by a server upgrade is visible on the next call, and a
+    /// server that fails to start is reported by name instead of looking like a
+    /// server with no tools.
+    fn mcp_list(&mut self) -> Result<String> {
+        // Copied out before the client borrow: the cache write below needs the
+        // context while a client is still checked out of the pool.
+        let ctx = self.ctx;
+        let servers = crate::agent_mcp::all(ctx)?;
+        if servers.is_empty() {
+            return Ok(
+                "No MCP servers are configured for this agent. Use `mcp_add` to connect one from \
+                 chat (stdio: `command` + `args`; HTTP: `url`)."
+                    .to_string(),
+            );
+        }
+        let mut out = String::new();
+        for server in &servers {
+            let label = server
+                .command
+                .as_deref()
+                .or(server.url.as_deref())
+                .unwrap_or("no endpoint");
+            if !server.enabled {
+                out.push_str(&format!(
+                    "{} [off] — disabled in /mcps; space there or ask to enable it. {label}\n",
+                    server.name
+                ));
+                continue;
+            }
+            let client = match self.mcp_client(server) {
+                Ok(client) => client,
+                Err(error) => {
+                    out.push_str(&format!(
+                        "{} [error] — cannot connect via {label}: {error:#}\n",
+                        server.name
+                    ));
+                    continue;
+                }
+            };
+            match client.tools() {
+                Ok([]) => {
+                    out.push_str(&format!(
+                        "{} — connected, but it offers no tools\n",
+                        server.name
+                    ));
+                    let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &[]);
+                }
+                Ok(tools) => {
+                    out.push_str(&format!(
+                        "{} — {} tool{}\n",
+                        server.name,
+                        tools.len(),
+                        if tools.len() == 1 { "" } else { "s" }
+                    ));
+                    for tool in tools {
+                        // A signature, not the raw schema: a tool result is cut
+                        // at `TOOL_RESULT_CHARS`, and 500 characters of JSON per
+                        // tool used up the whole budget after four tools. The
+                        // names, types and requiredness are what a call needs.
+                        let signature = tool_signature(&tool.input_schema);
+                        let description = clip(tool.description.trim(), 200);
+                        out.push_str(&format!("  {}({signature}) — {description}\n", tool.name));
+                    }
+                    // The names feed the next turn's prompt, so the model
+                    // stops needing a discovery call to know what exists.
+                    let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+                    let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &names);
+                }
+                Err(error) => {
+                    let tail = client.stderr_tail();
+                    out.push_str(&format!(
+                        "{} [error] — tools/list failed: {error:#}\n",
+                        server.name
+                    ));
+                    if let Some(line) = tail.last() {
+                        out.push_str(&format!("  stderr: {}\n", clip(line, 220)));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The live client for one server, connected on first use this turn.
+    ///
+    /// Keyed by name with the config fingerprint it was opened for: an entry
+    /// replaced between two calls (`mcp_add` replaces by name) must not be
+    /// served by a process started for the old command.
+    fn mcp_client(
+        &mut self,
+        server: &memnoth_mcp_client::ServerConfig,
+    ) -> Result<&mut memnoth_mcp_client::Client> {
+        use std::collections::btree_map::Entry;
+        let fingerprint = mcp_fingerprint(server);
+        let connect = || {
+            memnoth_mcp_client::Client::connect(server.transport()?, Duration::from_secs(20))
+                .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
+        };
+        match self.mcp_clients.entry(server.name.clone()) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().0 != fingerprint {
+                    let client = connect()?;
+                    entry.insert((fingerprint, client));
+                }
+                Ok(&mut entry.into_mut().1)
+            }
+            Entry::Vacant(entry) => Ok(&mut entry.insert((fingerprint, connect()?)).1),
+        }
+    }
+
+    /// Run one tool on one enabled server. The caller has already asked the
+    /// person; this method only performs the call.
+    fn mcp_call(&mut self, input: &Value) -> Result<String> {
+        let server_name = text_arg("mcp_call", input, "server")?;
+        let tool = text_arg("mcp_call", input, "tool")?;
+        let arguments = match input.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(value) if value.is_object() => value.clone(),
+            Some(_) => bail!("mcp_call needs `arguments` to be a JSON object"),
+        };
+        let servers = crate::agent_mcp::all(self.ctx)?;
+        let Some(server) = servers
+            .into_iter()
+            .find(|server| server.name == server_name)
+        else {
+            bail!(
+                "no MCP server named `{server_name}`; call `mcp_list` to see the connected names"
+            );
+        };
+        if !server.enabled {
+            bail!(
+                "MCP server `{server_name}` is disabled in /mcps; ask the person to enable it there, \
+                 then retry"
+            );
+        }
+        let outcome = match self.mcp_client(&server) {
+            Ok(client) => client.call(&tool, arguments),
+            // A client that could not even be reached must not stay pooled: the
+            // next attempt should start a fresh process, not reuse a dead one.
+            Err(error) => Err(error),
+        }
+        .inspect_err(|_| {
+            self.mcp_clients.remove(&server_name);
+        })
+        .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
+        if outcome.is_error {
+            let text = outcome.text();
+            bail!(
+                "MCP server `{server_name}` reported an error from `{tool}`: {}",
+                if text.trim().is_empty() {
+                    "(no text)".to_string()
+                } else {
+                    text
+                }
+            );
+        }
+        let text = outcome.text();
+        if text.trim().is_empty() {
+            Ok(serde_json::to_string_pretty(&outcome.content)?)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// Write a server into the agent's own list. The caller has already asked
+    /// the person; enabling it is the point of adding it.
+    fn mcp_add(&mut self, input: &Value) -> Result<String> {
+        let name = text_arg("mcp_add", input, "name")?;
+        let command = input.get("command").and_then(Value::as_str);
+        let url = input.get("url").and_then(Value::as_str);
+        let args = match input.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .with_context(|| "mcp_add needs `args` to be an array of strings")
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => bail!("mcp_add needs `args` to be an array of strings"),
+        };
+        let env = match input.get("env") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(Value::Object(values)) => values
+                .iter()
+                .map(|(key, value)| {
+                    let value = value
+                        .as_str()
+                        .with_context(|| format!("mcp_add needs `env.{key}` to be a string"))?;
+                    Ok((key.clone(), value.to_string()))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
+            Some(_) => bail!("mcp_add needs `env` to be an object of strings"),
+        };
+        let server = crate::agent_mcp::add(self.ctx, &name, command, args, env, url)?;
+        Ok(format!(
+            "Connected `{}` to this agent ({}). It is enabled. Call `mcp_list` to see its tools.",
+            server.name,
+            server
+                .command
+                .as_deref()
+                .or(server.url.as_deref())
+                .unwrap_or("no endpoint")
+        ))
+    }
+
     /// Spawn one scoped subagent and run a real model/tool loop for it.
     ///
     /// The child gets its own provider turn with the spec's prompt and tool
@@ -1346,8 +1571,8 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
-        let allowed = self.delegate_tools(spec.as_ref());
-        let prompt = child_prompt(&name, spec.as_ref(), &task);
+        let (allowed, mcp) = Self::delegate_tools(spec.as_ref());
+        let prompt = child_prompt(&name, spec.as_ref(), &task, &mcp);
         self.observe_subagent(SubagentEvent {
             run_id: run_id.clone(),
             name: name.clone(),
@@ -1367,6 +1592,7 @@ impl<'a> Toolbox<'a> {
             name: name.clone(),
             task: task.clone(),
             allowed,
+            mcp,
             calls: 0,
             max_calls,
             observer,
@@ -1458,7 +1684,13 @@ impl<'a> Toolbox<'a> {
     /// exposes. Specs speak the portable vocabulary (`fs_read`, `code_search`);
     /// the model sees the wire names (`read_file`, `kg_search`). Anything with
     /// no runtime equivalent is omitted rather than faked.
-    fn delegate_tools(&self, spec: Option<&memnoth_agent::AgentSpec>) -> Vec<String> {
+    /// The child's tool surface: provider tool names, plus the MCP grants its
+    /// spec declared.
+    ///
+    /// `mcp__server__tool*` used to be dropped here, so a subagent given MCP
+    /// permission silently had none. The grant is returned beside the names
+    /// because the generic `mcp_call` has to enforce the scope itself.
+    fn delegate_tools(spec: Option<&memnoth_agent::AgentSpec>) -> (Vec<String>, Vec<McpGrant>) {
         use memnoth_agent::ToolPattern;
         let runtime = |tool: &str| -> Option<&'static str> {
             match tool {
@@ -1492,13 +1724,28 @@ impl<'a> Toolbox<'a> {
                 ToolPattern::Mcp { .. } => None,
             })
             .collect();
+        let mcp: Vec<McpGrant> = spec
+            .into_iter()
+            .flat_map(|spec| spec.tools.iter())
+            .filter_map(|pattern| match pattern {
+                ToolPattern::Mcp { server, tool } => Some(McpGrant {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        if !mcp.is_empty() {
+            allowed.push("mcp_list".to_string());
+            allowed.push("mcp_call".to_string());
+        }
         allowed.sort();
         allowed.dedup();
         if allowed.is_empty() {
             allowed = vec!["kg_search".to_string(), "read_file".to_string()];
         }
         allowed.sort();
-        allowed
+        (allowed, mcp)
     }
 
     fn kg_index(&mut self, input: &Value) -> Result<String> {
@@ -1596,6 +1843,15 @@ impl<'a> Toolbox<'a> {
         // edit typed by a person is their editor. They are here, under the same
         // confirmation gate as a vault write.
         match name {
+            "mcp_list" => return self.mcp_list(),
+            "mcp_call" => {
+                self.confirm(&approval_for(name, input))?;
+                return self.mcp_call(input);
+            }
+            "mcp_add" => {
+                self.confirm(&approval_for(name, input))?;
+                return self.mcp_add(input);
+            }
             "read_file" => {
                 let path = text_arg(name, input, "path")?;
                 let start = input["start"].as_u64().map(|value| value as usize);
@@ -1649,18 +1905,65 @@ impl<'a> Toolbox<'a> {
 /// A child's view of the parent toolbox: the same files, graph, vault and
 /// approval gate, narrowed to the spec's allowlist and bounded by its tool
 /// budget. Every call is reported to the Deck as it happens.
+/// One MCP tool grant from a subagent spec: a server, and optionally a tool
+/// glob within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpGrant {
+    server: String,
+    tool: Option<String>,
+}
+
+impl McpGrant {
+    /// The grant as a person reads it: `github` or `github__create_*`.
+    fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}__{tool}", self.server),
+            None => self.server.clone(),
+        }
+    }
+
+    fn allows(&self, server: &str, tool: &str) -> bool {
+        self.server == server
+            && self
+                .tool
+                .as_deref()
+                .is_none_or(|glob| memnoth_agent::spec::glob_match(glob, tool))
+    }
+}
+
 struct ChildTools<'a, 'b> {
     inner: &'a mut Toolbox<'b>,
     run_id: String,
     name: String,
     task: String,
     allowed: Vec<String>,
+    /// The MCP servers and tools this child may reach. Enforced here because
+    /// `mcp_call` takes the server and tool as arguments, so a name allowlist
+    /// alone would let a scoped child call any server it liked.
+    mcp: Vec<McpGrant>,
     calls: u32,
     max_calls: u32,
     observer: Option<Arc<Mutex<SubagentObserver<'b>>>>,
 }
 
 impl ChildTools<'_, '_> {
+    /// Refuse an MCP call outside the child's spec before it reaches the server.
+    fn check_mcp(&self, input: &Value) -> Result<()> {
+        let server = input.get("server").and_then(Value::as_str).unwrap_or("");
+        let tool = input.get("tool").and_then(Value::as_str).unwrap_or("");
+        let granted: Vec<String> = self.mcp.iter().map(McpGrant::label).collect();
+        if granted.is_empty() {
+            bail!("this subagent has no MCP tools; its spec grants none");
+        }
+        if !self.mcp.iter().any(|grant| grant.allows(server, tool)) {
+            bail!(
+                "`{server}.{tool}` is not granted to this subagent; its MCP grants are: {}",
+                granted.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     fn report(&self, detail: impl Into<String>) {
         let Some(observer) = self.observer.as_ref() else {
             return;
@@ -1686,6 +1989,9 @@ impl Tools for ChildTools<'_, '_> {
                 "tool `{name}` is not allowed for this subagent; allowed: {}",
                 self.allowed.join(", ")
             );
+        }
+        if name == "mcp_call" {
+            self.check_mcp(input)?;
         }
         self.calls = self.calls.saturating_add(1);
         if self.calls > self.max_calls {
@@ -1848,6 +2154,43 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             body: format!(
                 "Record this in the vault?\n\n{}",
                 clip(input["text"].as_str().unwrap_or(""), 600)
+            ),
+        },
+        "mcp_add" => ApprovalRequest {
+            tool: "mcp_add",
+            title: format!(
+                "connect MCP server {}",
+                input["name"].as_str().unwrap_or("?")
+            ),
+            body: format!(
+                "Add this server to the agent's own MCP list and enable it?\n\n{}",
+                clip(
+                    input
+                        .get("command")
+                        .or_else(|| input.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("(no command or url)"),
+                    300
+                )
+            ),
+        },
+        "mcp_call" => ApprovalRequest {
+            tool: "mcp_call",
+            title: format!(
+                "run MCP {}.{}",
+                input["server"].as_str().unwrap_or("?"),
+                input["tool"].as_str().unwrap_or("?")
+            ),
+            body: format!(
+                "Send this call to the MCP server?\n\n{}",
+                clip(
+                    &input
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(json!({}))
+                        .to_string(),
+                    600
+                )
             ),
         },
         other => ApprovalRequest {
@@ -2208,6 +2551,42 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
+            "mcp_list",
+            "List the MCP servers connected to this agent and every tool each one offers, with the input schema. Use it whenever a request needs an MCP server: docs lookup, issue tracker, browser, database, deploy, monitoring. An enabled server is connected to you; this call is how you see its tools.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        (
+            "mcp_call",
+            "Call one tool on a connected MCP server. The person sees the call and must approve it. Get the server and tool names from `mcp_list`, which lists each tool's arguments and which are required.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server name from `mcp_list`." },
+                    "tool": { "type": "string", "description": "Tool name on that server." },
+                    "arguments": { "type": "object", "description": "The tool's arguments as a JSON object." }
+                },
+                "required": ["server", "tool"]
+            }),
+        ),
+        (
+            "mcp_add",
+            "Connect a new MCP server to this agent from chat. Use `command` + `args` for a local stdio server, or `url` for an HTTP server, never both. The person approves the write; the server is enabled immediately and its tools appear in `mcp_list`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short name for the server, e.g. context7." },
+                    "command": { "type": "string", "description": "Executable for a local stdio server." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the executable." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables for the child." },
+                    "url": { "type": "string", "description": "Endpoint for a Streamable HTTP server." }
+                },
+                "required": ["name"]
+            }),
+        ),
+        (
             "edit_file",
             "Replace one exact snippet in a file, or create a file when `old` is empty and the path does not exist. `old` must occur exactly once. The person sees the change and must approve it before anything is written; a refusal is final.",
             json!({
@@ -2251,7 +2630,17 @@ fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
 
 /// The instructions the model runs under. Paths are absolute so a citation can
 /// be opened by the person reading it.
-fn identity_prompt(root: &Path) -> String {
+fn identity_prompt(root: &Path, mcp_tools: bool) -> String {
+    // A child whose allowlist has no MCP tool must not be told it has one:
+    // naming a tool the wire does not carry is the same defect as omitting a
+    // tool it does.
+    let mcp = if !mcp_tools {
+        "This subagent has no MCP tools; say so if asked and do not promise one.".to_string()
+    } else {
+        crate::context::memnoth_home()
+            .map(|home| crate::agent_mcp::prompt_hint_at(&home))
+            .unwrap_or_else(|error| format!("The MCP server list is unavailable: {error:#}."))
+    };
     format!(
         "You are memnoth, the agent inside the user's terminal session, working in the workspace \
          `{}`.\n\n\
@@ -2262,13 +2651,14 @@ fn identity_prompt(root: &Path) -> String {
          reads fluently is worse than a tool call that returns nothing. Cite what you used: \
          `path:line` for code, the entity name for a vault fact. Say plainly when a store has \
          nothing; do not fill the gap with invention.\n\n\
-         Three tools change state: `kg_index` builds the code graph, `vault_remember` records a \
-         belief and `edit_file` changes a file. Indexing is derived data, so call `kg_index` \
-         yourself whenever the graph is missing or `kg_status` says it is stale — never ask the \
-         person to run `memnoth kg index` for you. The other two the user sees and must approve it \
-         first; if they decline, do not retry it, do not repeat it in different words, and say \
-         what you would have changed. Never claim a change a tool did not make, and never claim to \
-         have run a command — those tools are the only actions you have.\n\n\
+         Tools that change state: `kg_index` builds the code graph, `vault_remember` records a \
+         belief, `edit_file` changes a file, `mcp_add` connects a new MCP server and `mcp_call` \
+         runs a tool on one. Indexing is derived data, so call `kg_index` yourself whenever the \
+         graph is missing or `kg_status` says it is stale — never ask the person to run \
+         `memnoth kg index` for you. Every one of the others is shown to the person and needs \
+         their approval first; if they decline, do not retry it, do not repeat it in different \
+         words, and say what you would have changed. Never claim a change a tool did not make, \
+         and never claim to have run a command — those tools are the only actions you have.\n\n\
          You have subagents: `delegate` spawns a scoped child that runs its own model/tool loop \
          with that role's prompt and allowlist, then reports back here. Reach for it when a task is \
          parallel or independent — a second pass over the codebase, a research slice, a security \
@@ -2279,6 +2669,7 @@ fn identity_prompt(root: &Path) -> String {
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
          snippet.\n\n\
+         {mcp}\n\n\
          Answer as terminal text: short paragraphs or dashed lists, no markdown headings, no \
          preamble about what you are about to do. If the question is ambiguous in a way that \
          changes the answer, ask one specific question.",
@@ -2289,7 +2680,12 @@ fn identity_prompt(root: &Path) -> String {
 /// The task prompt for a scoped child. The spec's own instructions come first;
 /// the assignment and the runtime rules follow, so a specialist knows both its
 /// role and that it cannot delegate again.
-fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str) -> String {
+fn child_prompt(
+    name: &str,
+    spec: Option<&memnoth_agent::AgentSpec>,
+    task: &str,
+    mcp: &[McpGrant],
+) -> String {
     let role = spec
         .map(|spec| spec.prompt.trim())
         .filter(|prompt| !prompt.is_empty())
@@ -2301,9 +2697,21 @@ fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str)
         .filter(|description| !description.is_empty())
         .map(|description| format!("Your role: {name} — {description}\n\n"))
         .unwrap_or_default();
+    let mcp_line = if mcp.is_empty() {
+        "You have no MCP tools this run; do not promise one.".to_string()
+    } else {
+        let grants: Vec<String> = mcp.iter().map(McpGrant::label).collect();
+        format!(
+            "MCP access: {}. Call `mcp_list` for the schemas, then `mcp_call` with the server and \
+             tool names; each call is shown to the person. A server or tool outside this list is \
+             refused.",
+            grants.join(", ")
+        )
+    };
     format!(
         "{description}{role}\n\n\
          Assignment from the main agent:\n{task}\n\n\
+         {mcp_line}\n\n\
          Work autonomously. Use tools before guessing; cite file paths and line numbers. You cannot \
          delegate to another agent, and tools outside your allowlist are refused. Return the result \
          itself, not a description of what you would do."
@@ -2344,11 +2752,17 @@ fn project_policy(root: &Path) -> Option<String> {
         Some(rendered)
     }
 }
-fn prompt_pieces(root: &Path) -> Vec<Piece> {
+fn prompt_pieces(root: &Path, allowed: Option<&[String]>) -> Vec<Piece> {
+    let tools = offered_tools(allowed);
+    // The MCP paragraph is a promise about tools the model can call, so it is
+    // only made when those tools are on this request's wire.
+    let mcp_tools = tools
+        .iter()
+        .any(|name| *name == "mcp_list" || *name == "mcp_call");
     let mut pieces = vec![Piece {
         layer: Layer::Global,
         slot: "identity",
-        text: identity_prompt(root),
+        text: identity_prompt(root, mcp_tools),
     }];
     if let Some(policy) = project_policy(root) {
         pieces.push(Piece {
@@ -2374,15 +2788,39 @@ fn prompt_pieces(root: &Path) -> Vec<Piece> {
             text: vault,
         });
     }
-    // Turn layer: mutable tail, changes per request. A tools hint tells the
-    // model what it can call this turn.
+    // Turn layer: mutable tail, changes per request. The hint is generated
+    // from the same spec the wire is built from: a hand-written list drifted,
+    // and a model that is told it has no MCP tools does not look for them.
     pieces.push(Piece {
         layer: Layer::Turn,
         slot: "tools_hint",
-        text: "Available tools this turn: kg_search, vault_recall, vault_remember, edit_file, delegate, and more. Call them to investigate and modify the workspace. `delegate` spawns a scoped subagent for independent or parallel work."
-            .to_string(),
+        text: tools_hint(&tools),
     });
     pieces
+}
+
+/// The tool names this request offers, in spec order, narrowed by a child's
+/// allowlist.
+fn offered_tools(allowed: Option<&[String]>) -> Vec<&'static str> {
+    spec()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|name| allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name)))
+        .collect()
+}
+
+/// The turn-layer sentence: exactly the tools on the wire, no more.
+fn tools_hint(tools: &[&str]) -> String {
+    if tools.is_empty() {
+        return "No tools are available this turn. Answer from the conversation and say what you \
+                could not check."
+            .to_string();
+    }
+    format!(
+        "Available tools this turn: {}. Call them to investigate and change the workspace; the \
+         ones that change state ask the person first.",
+        tools.join(", ")
+    )
 }
 
 /// The vault as the model should see it: where it is, how much it holds, and
@@ -2441,13 +2879,13 @@ pub fn assemble_system_prompt(root: &Path) -> Assembly {
     assemble_system_prompt_for(root, None)
 }
 
-/// Assemble with an explicit request ceiling.
-///
-/// The authored layers keep their own slot caps; `ceiling` only decides when the
-/// request-level budget runs out. It is never allowed below the sum of the slot
-/// caps, because a ceiling that starves an authored layer would make the prefix
-/// depend on the model rather than on the workspace.
-pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assembly {
+/// Assemble for a request that carries an explicit tool allowlist (a
+/// subagent's), so the prompt and the wire describe the same tools.
+pub fn assemble_system_prompt_with(
+    root: &Path,
+    ceiling: Option<usize>,
+    allowed: Option<&[String]>,
+) -> Assembly {
     let slots: Vec<Slot> = PROMPT_SLOTS
         .iter()
         .map(|(name, max_tokens)| Slot {
@@ -2457,7 +2895,17 @@ pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assemb
         .collect();
     let authored: usize = slots.iter().map(|slot| slot.max_tokens).sum();
     let total = ceiling.unwrap_or(authored).max(authored);
-    assemble(prompt_pieces(root), &slots, &Budget { total })
+    assemble(prompt_pieces(root, allowed), &slots, &Budget { total })
+}
+
+/// Assemble with an explicit request ceiling.
+///
+/// The authored layers keep their own slot caps; `ceiling` only decides when the
+/// request-level budget runs out. It is never allowed below the sum of the slot
+/// caps, because a ceiling that starves an authored layer would make the prefix
+/// depend on the model rather than on the workspace.
+pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assembly {
+    assemble_system_prompt_with(root, ceiling, None)
 }
 
 /// The system prompt as the provider receives it. Only the tests read this
@@ -3151,7 +3599,8 @@ impl<'a> Conversation<'a> {
         attachments: &'a [Attachment],
         allowed_tools: Option<&[String]>,
     ) -> Self {
-        let assembly = assemble_system_prompt_for(root, Some(settings.prompt_budget()));
+        let assembly =
+            assemble_system_prompt_with(root, Some(settings.prompt_budget()), allowed_tools);
         let receipt = assembly.receipt.clone();
         let mut conversation = Self {
             settings,
@@ -3850,6 +4299,65 @@ pub fn clip(text: &str, limit: usize) -> String {
     out
 }
 
+/// One tool's arguments as `name: type` pairs, marking optional ones with `?`.
+///
+/// Read from the server's JSON schema and rendered as text because the tool
+/// result budget is counted in characters: a nested schema document per tool
+/// crowds out the other servers' tools.
+fn tool_signature(schema: &Value) -> String {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for (name, property) in properties {
+        let kind = match property.get("type") {
+            Some(Value::String(kind)) => kind.clone(),
+            Some(Value::Array(kinds)) => kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("|"),
+            _ => "any".to_string(),
+        };
+        let values = property
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .filter(|values| !values.is_empty());
+        let kind = match values {
+            Some(values) => format!("{kind}: {values}"),
+            None => kind,
+        };
+        parts.push(if required.iter().any(|required| required == name) {
+            format!("{name}: {kind}")
+        } else {
+            format!("{name}?: {kind}")
+        });
+    }
+    clip(&parts.join(", "), 400)
+}
+
+/// What a pooled MCP connection was opened for. A change to any of these means
+/// the next call must start a new process.
+fn mcp_fingerprint(server: &memnoth_mcp_client::ServerConfig) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{:?}",
+        server.command, server.args, server.env, server.url
+    )
+}
+
 fn env_string(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -4055,8 +4563,16 @@ mod tests {
             "text": "t", "path": "p", "new": "n"
         });
         for name in tool_names() {
-            let implemented = matches!(name, "read_file" | "edit_file" | "kg_index" | "delegate")
-                || verb_for(name, &input).is_ok();
+            let implemented = matches!(
+                name,
+                "read_file"
+                    | "edit_file"
+                    | "kg_index"
+                    | "delegate"
+                    | "mcp_list"
+                    | "mcp_call"
+                    | "mcp_add"
+            ) || verb_for(name, &input).is_ok();
             assert!(
                 implemented,
                 "{name} is advertised without an implementation"
@@ -4068,6 +4584,8 @@ mod tests {
     fn only_the_write_tools_ask_the_person_first() {
         assert!(requires_approval("vault_remember"));
         assert!(requires_approval("edit_file"));
+        assert!(requires_approval("mcp_add"));
+        assert!(requires_approval("mcp_call"));
         for read_only in [
             "vault_recall",
             "vault_history",
@@ -4396,22 +4914,112 @@ mod tests {
     }
 
     #[test]
+    fn a_pooled_mcp_client_is_invalidated_when_its_entry_changes() {
+        let server = |args: Vec<String>| memnoth_mcp_client::ServerConfig {
+            name: "context7".into(),
+            enabled: true,
+            command: Some("npx".into()),
+            args,
+            env: std::collections::BTreeMap::new(),
+            url: None,
+        };
+        assert_eq!(
+            mcp_fingerprint(&server(vec!["-y".into()])),
+            mcp_fingerprint(&server(vec!["-y".into()]))
+        );
+        // `mcp_add` replaces an entry by name, so a different command must not
+        // be served by the process started for the old one.
+        assert_ne!(
+            mcp_fingerprint(&server(vec!["-y".into()])),
+            mcp_fingerprint(&server(vec!["--yes".into()]))
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_signature_names_arguments_and_marks_the_optional_ones() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "state": { "type": "string", "enum": ["open", "closed"] },
+                "limit": { "type": "integer" }
+            },
+            "required": ["owner"]
+        });
+        // Object keys come back sorted, so the order is stable between runs.
+        assert_eq!(
+            tool_signature(&schema),
+            "limit?: integer, owner: string, state?: string: open|closed"
+        );
+        assert_eq!(tool_signature(&json!({ "type": "object" })), "");
+    }
+
+    #[test]
     fn a_child_spec_maps_portable_tools_onto_runtime_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = test_context(dir.path());
-        let toolbox = Toolbox::new(&ctx);
         let sentinel = memnoth_agent::builtin_specs()
             .into_iter()
             .find(|spec| spec.name == "sentinel")
             .expect("sentinel spec");
-        let allowed = toolbox.delegate_tools(Some(&sentinel));
+        let (allowed, mcp) = Toolbox::delegate_tools(Some(&sentinel));
         assert!(allowed.contains(&"read_file".to_string()), "{allowed:?}");
         assert!(allowed.contains(&"kg_search".to_string()), "{allowed:?}");
         assert!(!allowed.contains(&"delegate".to_string()), "{allowed:?}");
         assert!(!allowed.contains(&"edit_file".to_string()), "{allowed:?}");
+        assert!(
+            mcp.is_empty(),
+            "a spec with no MCP grant gets none: {mcp:?}"
+        );
+        assert!(!allowed.contains(&"mcp_call".to_string()), "{allowed:?}");
 
-        let generic = toolbox.delegate_tools(None);
+        let (generic, mcp) = Toolbox::delegate_tools(None);
         assert_eq!(generic, vec!["kg_search", "read_file"]);
+        assert!(mcp.is_empty());
+    }
+
+    #[test]
+    fn a_child_spec_mcp_grant_reaches_the_child_and_is_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut toolbox = Toolbox::new(&ctx);
+        let mut spec = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "sentinel")
+            .expect("sentinel spec");
+        spec.tools = vec![memnoth_agent::ToolPattern::Mcp {
+            server: "github".into(),
+            tool: Some("create_*".into()),
+        }];
+        let (allowed, mcp) = Toolbox::delegate_tools(Some(&spec));
+        assert!(allowed.contains(&"mcp_call".to_string()), "{allowed:?}");
+        assert!(allowed.contains(&"mcp_list".to_string()), "{allowed:?}");
+        assert_eq!(mcp.len(), 1);
+
+        let child = ChildTools {
+            inner: &mut toolbox,
+            run_id: "run-2".into(),
+            name: "sentinel".into(),
+            task: "open the issue".into(),
+            allowed,
+            mcp,
+            calls: 0,
+            max_calls: 4,
+            observer: None,
+        };
+        // The granted server and glob pass the scope check; the call itself
+        // then fails on approval or connection, not on the grant.
+        assert!(
+            child
+                .check_mcp(&json!({ "server": "github", "tool": "create_issue" }))
+                .is_ok()
+        );
+        let denied = child
+            .check_mcp(&json!({ "server": "github", "tool": "delete_repo" }))
+            .unwrap_err();
+        assert!(format!("{denied:#}").contains("not granted"), "{denied:#}");
+        let other = child
+            .check_mcp(&json!({ "server": "linear", "tool": "create_issue" }))
+            .unwrap_err();
+        assert!(format!("{other:#}").contains("not granted"), "{other:#}");
     }
 
     #[test]
@@ -4425,6 +5033,7 @@ mod tests {
             name: "sentinel".into(),
             task: "audit auth".into(),
             allowed: vec!["read_file".into()],
+            mcp: Vec::new(),
             calls: 0,
             max_calls: 4,
             observer: None,
@@ -4442,10 +5051,18 @@ mod tests {
             .into_iter()
             .find(|spec| spec.name == "sentinel")
             .expect("sentinel spec");
-        let prompt = child_prompt("sentinel", Some(&spec), "audit the auth middleware");
+        let prompt = child_prompt("sentinel", Some(&spec), "audit the auth middleware", &[]);
         assert!(prompt.contains("security reviewer"), "{prompt}");
         assert!(prompt.contains("audit the auth middleware"), "{prompt}");
         assert!(prompt.contains("cannot delegate"), "{prompt}");
+        assert!(prompt.contains("no MCP tools"), "{prompt}");
+
+        let grants = vec![McpGrant {
+            server: "github".into(),
+            tool: None,
+        }];
+        let prompt = child_prompt("sentinel", Some(&spec), "open an issue", &grants);
+        assert!(prompt.contains("MCP access: github"), "{prompt}");
     }
 
     #[test]
@@ -4566,8 +5183,13 @@ mod tests {
     fn the_system_prompt_names_the_workspace_and_the_confirmation_rule() {
         let prompt = system_prompt(Path::new("/work/thing"));
         assert!(prompt.contains("/work/thing"));
-        assert!(prompt.contains("must approve it first"));
+        assert!(prompt.contains("needs their approval first"));
         assert!(prompt.contains("Never claim a change"));
+        // The tools hint is generated, so it names the MCP tools the wire
+        // carries instead of the stale hand-written list it used to show.
+        assert!(prompt.contains("mcp_list"), "{prompt}");
+        assert!(prompt.contains("mcp_call"), "{prompt}");
+        assert!(!prompt.contains("Available tools this turn: kg_search, vault_recall"));
     }
 
     #[test]
