@@ -24,6 +24,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
+use memnoth_mcp_client::ServerConfig;
+
 use crate::context::AppContext;
 use crate::mcp::clients::{
     ClientKind, DiscoveredServer, Registration, Transport as ClientTransport,
@@ -57,17 +59,8 @@ enum Access {
 }
 
 impl Access {
-    fn label(self) -> &'static str {
-        match self {
-            Self::None => "no key",
-            Self::OAuth => "OAuth",
-            Self::ApiKey => "API key",
-            Self::Both => "OAuth/key",
-        }
-    }
-
-    /// The same fact spelled out for the detail block, where the table's
-    /// abbreviation would be ambiguous.
+    /// Spelled out for the detail block: the table no longer carries an
+    /// abbreviation, so this is the only place the fact appears.
     fn detail_label(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -368,14 +361,15 @@ enum Tab {
     Catalog,
     Wired,
     Hosts,
+    Agent,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Catalog, Tab::Wired, Tab::Hosts];
+    const ALL: [Tab; 4] = [Tab::Catalog, Tab::Wired, Tab::Hosts, Tab::Agent];
 
     fn next(self, delta: isize) -> Self {
         let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0) as isize;
-        Self::ALL[(i + delta).rem_euclid(3) as usize]
+        Self::ALL[(i + delta).rem_euclid(4) as usize]
     }
 
     fn label(self) -> &'static str {
@@ -383,6 +377,7 @@ impl Tab {
             Self::Catalog => "Catalog",
             Self::Wired => "Wired in",
             Self::Hosts => "Connect host",
+            Self::Agent => "Agent MCPs",
         }
     }
 }
@@ -421,6 +416,67 @@ struct HostRow {
     enabled: Option<bool>,
 }
 
+/// The result of a key press that changed something, kept in pieces so the
+/// panel can draw a headline and one line per target. One wrapped sentence of
+/// absolute paths in the warning colour read like a failure and buried the
+/// row it described.
+#[derive(Debug, Clone)]
+struct Outcome {
+    title: String,
+    /// A completed change; `false` when nothing was written.
+    ok: bool,
+    lines: Vec<(OutcomeMark, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutcomeMark {
+    Wrote,
+    Skipped,
+    Failed,
+}
+
+impl Outcome {
+    fn done(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ok: true,
+            lines: Vec::new(),
+        }
+    }
+
+    fn warn(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ok: false,
+            lines: Vec::new(),
+        }
+    }
+
+    fn wrote(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((OutcomeMark::Wrote, text.into()));
+        self
+    }
+
+    fn skipped(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((OutcomeMark::Skipped, text.into()));
+        self
+    }
+
+    fn failed(mut self, text: impl Into<String>) -> Self {
+        self.lines.push((OutcomeMark::Failed, text.into()));
+        self
+    }
+}
+
+/// One drawn line of the list: a group rule, or a selectable row by index into
+/// `rows()`. The index is what selection and clicks act on, so a rule never
+/// becomes a row the person can land on.
+#[derive(Debug, Clone)]
+enum ListEntry {
+    Group { label: String, count: usize },
+    Row(usize),
+}
+
 #[derive(Debug, Default)]
 pub struct McpsOverlay {
     visible: bool,
@@ -434,10 +490,19 @@ pub struct McpsOverlay {
     /// Every server each host config names, Memnoth's included. The Catalog
     /// lists these before it suggests anything new.
     servers: Vec<DiscoveredServer>,
+    /// The servers the agent itself connects to, read from
+    /// `~/.memnoth/mcp_servers.json`. These are the rows the Enabled column and
+    /// the click toggle act on for the Agent tab.
+    agent_servers: Vec<ServerConfig>,
     /// Hosts detected on this machine. `None` means detection was unavailable
     /// (no home directory), not "none installed".
     detected: Option<Vec<String>>,
+    /// A one-off sentence (a read error, a clipboard failure). Rendered as
+    /// wrapped warning text.
     note: Option<String>,
+    /// What the last toggle or install changed, drawn as a headline and one
+    /// bullet per target instead of a paragraph of absolute paths.
+    outcome: Option<Outcome>,
     show_help: bool,
     /// Endpoint Memnoth registers, and whether a token was available when the
     /// configs were last read.
@@ -452,6 +517,8 @@ pub struct McpsOverlay {
     tabs_area: Rect,
     rows_area: Rect,
     list_offset: u16,
+    /// Screen columns of the clickable Enabled cell in the last frame.
+    toggle_zone: Option<(u16, u16)>,
     /// Screen columns each tab occupies, in draw order.
     tab_zones: Vec<(u16, u16, Tab)>,
 }
@@ -549,6 +616,28 @@ impl McpsOverlay {
                 })
                 .map(|kind| kind.name().to_string())
                 .collect(),
+            Tab::Agent => self
+                .agent_servers
+                .iter()
+                .filter(|server| {
+                    hit(&[
+                        server.name.as_str(),
+                        if server.url.is_some() {
+                            "http"
+                        } else {
+                            "stdio"
+                        },
+                        server.command.as_deref().unwrap_or(""),
+                        server.url.as_deref().unwrap_or(""),
+                        if server.enabled {
+                            "on enabled"
+                        } else {
+                            "off disabled"
+                        },
+                    ])
+                })
+                .map(|server| server.name.clone())
+                .collect(),
         }
     }
 
@@ -556,15 +645,66 @@ impl McpsOverlay {
         self.rows_for(self.tab)
     }
 
+    /// Keep the row the person acted on selected across a reload.
+    ///
+    /// A server that becomes local moves to the top of the Catalog, and an
+    /// index would land on whatever slid into that slot — so the second press
+    /// of `space` would switch a row the person never chose.
+    fn reselect(&mut self, name: &str) {
+        if let Some(index) = self
+            .rows()
+            .iter()
+            .position(|row| row.eq_ignore_ascii_case(name))
+        {
+            self.selected = index;
+        }
+    }
+
+    /// Drop whatever the last key press reported.
+    fn clear_note(&mut self) {
+        self.note = None;
+        self.outcome = None;
+    }
+
+    /// The list as drawn. The Catalog separates what this machine already has
+    /// from what Memnoth suggests, because the two groups answer different
+    /// questions and used to run together as one list of nineteen rows.
+    fn list_entries(&self) -> Vec<ListEntry> {
+        let rows = self.rows();
+        if self.tab != Tab::Catalog {
+            return (0..rows.len()).map(ListEntry::Row).collect();
+        }
+        let split = rows
+            .iter()
+            .position(|name| self.local_hosts(name).is_none())
+            .unwrap_or(rows.len());
+        let mut entries = Vec::with_capacity(rows.len() + 2);
+        if split > 0 {
+            entries.push(ListEntry::Group {
+                label: "on this machine".to_string(),
+                count: split,
+            });
+        }
+        entries.extend((0..split).map(ListEntry::Row));
+        if rows.len() > split {
+            entries.push(ListEntry::Group {
+                label: "suggested".to_string(),
+                count: rows.len() - split,
+            });
+        }
+        entries.extend((split..rows.len()).map(ListEntry::Row));
+        entries
+    }
+
     /// Re-read host configs and detection. Returns whether the read succeeded;
     /// the error note is set here so every caller reports the same sentence.
     fn reload(&mut self) -> bool {
+        self.clear_note();
         let Some(ctx) = &self.ctx else {
             self.hosts.clear();
             self.detected = None;
             return false;
         };
-        self.note = None;
         match crate::mcp::list(ctx) {
             Ok(report) => {
                 self.endpoint = report.url.clone();
@@ -628,6 +768,18 @@ impl McpsOverlay {
             }
             _ => Vec::new(),
         };
+        self.agent_servers = match &self.ctx {
+            Some(ctx) => match crate::agent_mcp::all(ctx) {
+                Ok(servers) => servers,
+                Err(error) => {
+                    if self.note.is_none() {
+                        self.note = Some(format!("could not read the agent's MCP list: {error:#}"));
+                    }
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
         self.note.is_none()
     }
@@ -689,7 +841,7 @@ impl McpsOverlay {
         if rows.iter().all(|row| row.enabled.is_none()) {
             return "host-side only: no host here has a config field to switch".to_string();
         }
-        "space toggles every host that has a config-level switch".to_string()
+        "t toggles every host that has a config-level switch".to_string()
     }
 
     /// Switch a locally discovered server in every host that supports it.
@@ -726,18 +878,90 @@ impl McpsOverlay {
             }
         }
         self.reload();
-        let verb = if target { "enabled" } else { "disabled" };
-        self.note = Some(if written.is_empty() {
-            format!("{name}: no host here has a config-level switch — use the host's UI.")
-        } else if skipped.is_empty() {
-            format!("{name}: {verb}. Wrote {}.", written.join(", "))
+        self.reselect(name);
+        let verb = if target { "on" } else { "off" };
+        let mut outcome = if written.is_empty() {
+            Outcome::warn(format!("{name} stays as it is"))
+                .skipped("no host here has a config-level switch — use the host's own UI")
         } else {
-            format!(
-                "{name}: {verb} in {}. Skipped {} (host-side switch).",
-                written.join(", "),
-                skipped.join(", ")
-            )
-        });
+            Outcome::done(format!(
+                "{name} switched {verb} in {} host config(s)",
+                written.len()
+            ))
+        };
+        for path in &written {
+            outcome = outcome.wrote(short_path(path));
+        }
+        for host in &skipped {
+            outcome = outcome.skipped(format!("{host} — keeps this switch in its own state"));
+        }
+        self.outcome = Some(outcome);
+    }
+
+    /// The Catalog's Enabled cell: Memnoth's own list, not a host's.
+    ///
+    /// A server the agent already holds gets flipped. A catalog entry it does
+    /// not hold yet is added, because that is a connection this build knows
+    /// how to make. A row that lives only in another app's config has no
+    /// launch command here, so the press says what to do instead of writing a
+    /// guess.
+    fn toggle_agent_switch(&mut self, name: &str) {
+        let Some(ctx) = self.ctx.clone() else {
+            self.note =
+                Some("No workspace context, so the agent's MCP list cannot be edited.".into());
+            return;
+        };
+        if let Some(server) = self.agent_server(name) {
+            let target = !server.enabled;
+            match crate::agent_mcp::set_enabled(&ctx, name, target) {
+                Ok(path) => {
+                    self.reload();
+                    self.reselect(name);
+                    self.outcome = Some(
+                        Outcome::done(format!(
+                            "{name} {} for the agent",
+                            if target { "enabled" } else { "disabled" }
+                        ))
+                        .wrote(short_path(&path.display().to_string())),
+                    );
+                }
+                Err(error) => {
+                    self.note = Some(format!("{name}: could not switch it — {error:#}"));
+                }
+            }
+            return;
+        }
+        let Some(entry) = CATALOG
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        else {
+            self.note = Some(format!(
+                "{name} lives in another app's config and Memnoth has no launch command for it. Add it from chat with mcp_add, or install a catalog entry."
+            ));
+            return;
+        };
+        let (command, args, url) = match entry.install {
+            Install::Http(url) => (None, Vec::new(), Some(url)),
+            Install::Stdio { command, args } => (
+                Some(command),
+                args.iter().map(|arg| (*arg).to_string()).collect(),
+                None,
+            ),
+        };
+        match crate::agent_mcp::add(&ctx, name, command, args, BTreeMap::new(), url) {
+            Ok(server) => {
+                self.reload();
+                self.reselect(name);
+                self.outcome = Some(
+                    Outcome::done(format!("{} connected to the agent", server.name)).wrote(
+                        short_path(&crate::agent_mcp::path(&ctx).display().to_string()),
+                    ),
+                );
+            }
+            Err(error) => {
+                self.note = Some(format!("{name}: could not add it — {error:#}"));
+            }
+        }
     }
 
     fn host_state(&self, client: &str) -> &'static str {
@@ -803,17 +1027,18 @@ impl McpsOverlay {
                         title: name.clone(),
                         subtitle: format!("local · {} host(s)", rows.len()),
                         summary: format!(
-                            "Found in the config of {}. Memnoth did not install it.",
+                            "Found in {}. Memnoth did not install it.",
                             hosts.join(", ")
                         ),
-                        // Two fields, not four: the panel is six lines so the
+                        // Three fields, not five: the panel is six lines so the
                         // list keeps the screen. Hosts are in the summary and
                         // the config path is one `enter` away.
                         fields: vec![
-                            ("State", self.local_state(&name, true)),
+                            ("Enabled", self.agent_state_word(&name)),
+                            ("State", format!("{} · host configs", self.local_state(&name, true))),
                             ("Switch", self.local_switch_hint(&name)),
                         ],
-                        note: "enter copies the config path; suggested entries start below."
+                        note: "space switches the agent's own copy · t switches these host configs · enter copies the path."
                             .to_string(),
                     });
                 }
@@ -841,7 +1066,7 @@ impl McpsOverlay {
                             ("Docs", entry.docs.to_string()),
                         ],
                         note: format!(
-                            "{} Enter installs this entry into detected hosts; space installs and turns it on.",
+                            "{} Enter installs this entry into detected hosts; space connects it to the agent.",
                             entry.note
                         ),
                     })
@@ -903,6 +1128,51 @@ impl McpsOverlay {
                     note: "Local-only command — no account, no key, nothing uploaded. space switches a registered host where the host keeps that in its config.".to_string(),
                 })
             }
+            Tab::Agent => {
+                let server = self.agent_server(&name)?;
+                let endpoint = server
+                    .url
+                    .as_deref()
+                    .or(server.command.as_deref())
+                    .unwrap_or("—");
+                let args = if server.args.is_empty() {
+                    "—".to_string()
+                } else {
+                    server.args.join(" ")
+                };
+                let env = if server.env.is_empty() {
+                    "—".to_string()
+                } else {
+                    server.env.keys().cloned().collect::<Vec<_>>().join(", ")
+                };
+                Some(DetailView {
+                    title: name.clone(),
+                    subtitle: if server.url.is_some() {
+                        "agent · HTTP".to_string()
+                    } else {
+                        "agent · stdio".to_string()
+                    },
+                    summary: "This server is connected to the agent itself, not to another host. \
+                              Its tools are reachable through `mcp_list` and `mcp_call`."
+                        .to_string(),
+                    fields: vec![
+                        ("Endpoint", endpoint.to_string()),
+                        ("Args", args),
+                        ("Env", env),
+                        ("Enabled", self.agent_enabled_cell(&name, true)),
+                        (
+                            "Config",
+                            self.ctx
+                                .as_ref()
+                                .map(|ctx| crate::agent_mcp::path(ctx).display().to_string())
+                                .unwrap_or_else(|| "—".to_string()),
+                        ),
+                    ],
+                    note: "space or a click on Enabled switches this server for the agent's next \
+                           turn. The agent can add servers from chat with mcp_add."
+                        .to_string(),
+                })
+            }
         }
     }
 
@@ -915,6 +1185,7 @@ impl McpsOverlay {
                 Tab::Catalog => "No catalog entries match. Try a name or a task word.".into(),
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.".into(),
                 Tab::Hosts => self.hosts_empty_line().into(),
+                Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.".into(),
             };
         };
         let mut out = format!("{} · {}\n{}", view.title, view.subtitle, view.summary);
@@ -936,6 +1207,7 @@ impl McpsOverlay {
             }
             Tab::Wired => out.push_str("\nEnter copies the config path."),
             Tab::Hosts => {}
+            Tab::Agent => out.push_str("\nspace toggles · enter copies the endpoint."),
         }
         out
     }
@@ -951,6 +1223,7 @@ impl McpsOverlay {
                         name.to_string(),
                         "local".to_string(),
                         hosts.join(", "),
+                        self.agent_enabled_cell(name, plain),
                         self.local_state(name, plain),
                     ];
                 }
@@ -962,10 +1235,8 @@ impl McpsOverlay {
                         .map(|entry| entry.transport.label())
                         .unwrap_or("—")
                         .to_string(),
-                    entry
-                        .map(|entry| entry.auth.label())
-                        .unwrap_or("—")
-                        .to_string(),
+                    self.agent_enabled_cell(name, plain),
+                    "not installed".to_string(),
                 ]
             }
             Tab::Wired => vec![
@@ -978,11 +1249,57 @@ impl McpsOverlay {
                 name.to_string(),
                 self.host_scope_text(name).to_string(),
                 self.server_cell(name, plain),
+                self.agent_enabled_cell(name, plain),
                 self.host_path(name)
                     .filter(|path| !path.is_empty())
                     .unwrap_or("—")
                     .to_string(),
             ],
+            Tab::Agent => {
+                let server = self.agent_server(name);
+                vec![
+                    name.to_string(),
+                    if server.is_some_and(|server| server.url.is_some()) {
+                        "http".to_string()
+                    } else {
+                        "stdio".to_string()
+                    },
+                    self.agent_enabled_cell(name, plain),
+                    server
+                        .and_then(|server| server.url.as_deref().or(server.command.as_deref()))
+                        .unwrap_or("—")
+                        .to_string(),
+                ]
+            }
+        }
+    }
+
+    fn agent_server(&self, name: &str) -> Option<&ServerConfig> {
+        self.agent_servers.iter().find(|server| server.name == name)
+    }
+
+    /// The agent's switch spelled out, for the detail panel: an `—` in the
+    /// table reads as "off" unless something says what it means.
+    fn agent_state_word(&self, name: &str) -> String {
+        match self.agent_server(name) {
+            Some(server) if server.enabled => "on — the agent may call it".to_string(),
+            Some(_) => "off — on the agent's list, switched off".to_string(),
+            None => "not connected to the agent".to_string(),
+        }
+    }
+
+    /// The agent's own switch: the same word the host rows use, so one screen
+    /// does not spell `on` two ways.
+    fn agent_enabled_cell(&self, name: &str, plain: bool) -> String {
+        match self.agent_server(name) {
+            Some(server) if server.enabled && plain => "on".to_string(),
+            Some(server) if !server.enabled && plain => "off".to_string(),
+            Some(server) if server.enabled => "● on".to_string(),
+            Some(_) => "○ off".to_string(),
+            // A server the agent does not hold is off, not unknown: the agent
+            // cannot call it, and `space` is the switch that changes that.
+            None if plain => "off".to_string(),
+            None => "○ off".to_string(),
         }
     }
 
@@ -1080,8 +1397,14 @@ impl McpsOverlay {
         match crate::mcp::clients::set_enabled(kind, &home, Some(&ctx.root), !current) {
             Ok(path) => {
                 self.reload();
-                let verb = if current { "disabled" } else { "enabled" };
-                self.note = Some(format!("{name}: {verb}. Wrote {path}."));
+                self.reselect(&name);
+                self.outcome = Some(
+                    Outcome::done(format!(
+                        "{name} {} in its own config",
+                        if current { "disabled" } else { "enabled" }
+                    ))
+                    .wrote(short_path(&path)),
+                );
             }
             Err(error) => {
                 self.note = Some(format!("{name}: could not switch it — {error:#}"));
@@ -1094,6 +1417,9 @@ impl McpsOverlay {
     /// still copy the whole thing.
     fn detail_lines(&self, width: usize) -> Vec<Line<'static>> {
         let t = tokens();
+        if let Some(outcome) = &self.outcome {
+            return outcome_lines(outcome, width);
+        }
         if let Some(note) = &self.note {
             return note
                 .lines()
@@ -1106,6 +1432,7 @@ impl McpsOverlay {
                 Tab::Catalog => "No catalog entries match. Try a name or a task word.",
                 Tab::Wired => "No hosts are wired in yet. Connect host to link one.",
                 Tab::Hosts => self.hosts_empty_line(),
+                Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
             };
             return vec![Line::from(Span::styled(
                 message,
@@ -1193,7 +1520,7 @@ impl McpsOverlay {
         self.reload();
         // Local rows sort first, so the row that was at this index before the
         // write is not the one the person was looking at. Keep the installed
-        // server selected; the next Space is its off switch.
+        // server selected; the next Enter copies its config.
         if let Some(index) = self
             .rows()
             .iter()
@@ -1201,21 +1528,24 @@ impl McpsOverlay {
         {
             self.selected = index;
         }
-        let mut note = if written.is_empty() {
-            format!("{name} was not installed in any host.")
+        let mut outcome = if written.is_empty() {
+            Outcome::warn(format!("{name} was not installed in any host"))
         } else {
-            format!(
-                "Installed {name} in {}. Restart the host so it reads the new entry.",
-                written.join(", ")
-            )
+            Outcome::done(format!(
+                "{name} installed in {} host config(s) · restart the host to load it",
+                written.len()
+            ))
         };
-        if !failed.is_empty() {
-            note.push_str(&format!(" Failed: {}.", failed.join("; ")));
+        for path in &written {
+            outcome = outcome.wrote(path.clone());
+        }
+        for error in &failed {
+            outcome = outcome.failed(error.clone());
         }
         if matches!(entry.auth, Access::OAuth | Access::Both) {
-            note.push_str(" The host requests OAuth or a key on first use.");
+            outcome = outcome.skipped("the host asks for OAuth or a key on first use");
         }
-        self.note = Some(note);
+        self.outcome = Some(outcome);
         true
     }
 
@@ -1294,6 +1624,17 @@ impl McpsOverlay {
                 format!("mn mcp add --local --clients {name}"),
                 format!("Command copied — run it in a terminal to finish linking {name}"),
             )),
+            Tab::Agent => {
+                let server = self.agent_server(&name)?;
+                Some((
+                    server
+                        .url
+                        .clone()
+                        .or_else(|| server.command.clone())
+                        .unwrap_or_default(),
+                    format!("Endpoint copied for {name}."),
+                ))
+            }
         }
     }
 
@@ -1314,30 +1655,60 @@ impl McpsOverlay {
             .map(str::to_string)
     }
 
-    /// `Space` switches a host's own enable flag on the Connect tab, toggles a
-    /// locally registered server in the Catalog, and installs a suggested row
-    /// (which is its off state) so the next press can turn it off.
+    /// `Space` switches the row's Enabled cell: a host's own enable flag on the
+    /// Connect tab, and the agent's own list everywhere else, so one key means
+    /// one thing on every tab.
     ///
     /// It writes only the field the host documents, never a second config, and
     /// never claims to start or stop a process: a running host is restarted by
     /// its owner, and the note says what was written so the claim is checkable.
     fn space(&mut self) {
         match self.tab {
+            Tab::Agent => self.toggle_agent(),
             Tab::Hosts => self.toggle_enabled(),
             Tab::Catalog => {
                 let Some(name) = self.rows().get(self.selected).cloned() else {
                     self.note = Some("Nothing here to switch; this section is empty.".into());
                     return;
                 };
-                if self.local_hosts(&name).is_some() {
-                    self.toggle_local(&name);
-                } else if self.install_selected() {
-                    // The install note already says what was written. A
-                    // suggested row is off because it is not registered.
-                }
+                self.toggle_agent_switch(&name);
             }
             Tab::Wired => {
                 self.note = Some("This screen cannot start or stop a host-owned server. Enter copies its config path.".into());
+            }
+        }
+    }
+
+    /// Flip the selected agent-owned server. This writes the agent's own list,
+    /// so the change is visible to the next turn without touching a host app.
+    fn toggle_agent(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing to toggle; no agent MCP servers are configured.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note =
+                Some("No workspace context, so the agent MCP list cannot be edited.".into());
+            return;
+        };
+        let Some(server) = self.agent_server(&name) else {
+            return;
+        };
+        let target = !server.enabled;
+        match crate::agent_mcp::set_enabled(&ctx, &name, target) {
+            Ok(path) => {
+                self.reload();
+                self.reselect(&name);
+                self.outcome = Some(
+                    Outcome::done(format!(
+                        "{name} {} for the agent",
+                        if target { "enabled" } else { "disabled" }
+                    ))
+                    .wrote(short_path(&path.display().to_string())),
+                );
+            }
+            Err(error) => {
+                self.note = Some(format!("{name}: could not switch it — {error:#}"));
             }
         }
     }
@@ -1346,7 +1717,7 @@ impl McpsOverlay {
     /// described the row it was on.
     fn step(&mut self, delta: isize) {
         let len = self.rows().len();
-        self.note = None;
+        self.clear_note();
         self.selected = if len == 0 {
             0
         } else {
@@ -1406,7 +1777,7 @@ impl Overlay for McpsOverlay {
         self.tab = Tab::Catalog;
         self.query.clear();
         self.searching = false;
-        self.note = None;
+        self.clear_note();
         self.show_help = false;
     }
 
@@ -1434,10 +1805,10 @@ impl Overlay for McpsOverlay {
                 if self.show_help {
                     self.show_help = false;
                     self.help_scroll = 0;
-                } else if self.note.is_some() {
+                } else if self.note.is_some() || self.outcome.is_some() {
                     // Undo the last thing that changed before closing the
                     // screen: esc dismisses a note, the second press closes.
-                    self.note = None;
+                    self.clear_note();
                 } else if self.searching {
                     self.searching = false;
                     self.query.clear();
@@ -1450,13 +1821,13 @@ impl Overlay for McpsOverlay {
             KeyCode::Tab | KeyCode::Right if !self.searching => {
                 self.tab = self.tab.next(1);
                 self.selected = 0;
-                self.note = None;
+                self.clear_note();
                 OverlayAction::None
             }
             KeyCode::BackTab | KeyCode::Left if !self.searching => {
                 self.tab = self.tab.next(-1);
                 self.selected = 0;
-                self.note = None;
+                self.clear_note();
                 OverlayAction::None
             }
             KeyCode::Char(' ') if !ctrl && !self.searching => {
@@ -1467,19 +1838,19 @@ impl Overlay for McpsOverlay {
                 self.searching = true;
                 self.query.clear();
                 self.selected = 0;
-                self.note = None;
+                self.clear_note();
                 OverlayAction::None
             }
             KeyCode::Char(ch) if self.searching && !ctrl => {
                 self.query.push(ch);
                 self.selected = 0;
-                self.note = None;
+                self.clear_note();
                 OverlayAction::None
             }
             KeyCode::Backspace if self.searching => {
                 self.query.pop();
                 self.selected = 0;
-                self.note = None;
+                self.clear_note();
                 OverlayAction::None
             }
             KeyCode::Enter if self.searching => {
@@ -1507,6 +1878,31 @@ impl Overlay for McpsOverlay {
                     }
                 } else {
                     self.note = Some("The selected row has no documentation URL.".into());
+                }
+                OverlayAction::None
+            }
+            KeyCode::Char('t') if !ctrl && !self.searching => {
+                // The Catalog's Enabled column is the agent's switch, so the
+                // hosts' own flags need their own key rather than a second
+                // meaning for space.
+                if self.tab == Tab::Catalog {
+                    let name = self.rows().get(self.selected).cloned();
+                    match name {
+                        Some(name) if self.local_hosts(&name).is_some() => {
+                            self.toggle_local(&name);
+                        }
+                        Some(name) => {
+                            self.note = Some(format!(
+                                "{name} is not in a host config yet. Enter installs it there."
+                            ));
+                        }
+                        None => {
+                            self.note =
+                                Some("Nothing here to switch; this section is empty.".into());
+                        }
+                    }
+                } else {
+                    self.note = Some("t switches host configs on the Catalog tab.".into());
                 }
                 OverlayAction::None
             }
@@ -1562,7 +1958,7 @@ impl Overlay for McpsOverlay {
                 if self.show_help {
                     self.help_scroll = 0;
                 } else {
-                    self.note = None;
+                    self.clear_note();
                     self.selected = 0;
                 }
                 OverlayAction::None
@@ -1571,7 +1967,7 @@ impl Overlay for McpsOverlay {
                 if self.show_help {
                     self.help_scroll = self.help_max_scroll;
                 } else {
-                    self.note = None;
+                    self.clear_note();
                     self.selected = self.rows().len().saturating_sub(1);
                 }
                 OverlayAction::None
@@ -1617,7 +2013,7 @@ impl Overlay for McpsOverlay {
                 {
                     self.tab = tab;
                     self.selected = 0;
-                    self.note = None;
+                    self.clear_note();
                     self.show_help = false;
                     return OverlayAction::None;
                 }
@@ -1626,10 +2022,22 @@ impl Overlay for McpsOverlay {
                     && mouse.column >= self.rows_area.x
                     && mouse.column < self.rows_area.right()
                 {
-                    let index = self.list_offset as usize + (mouse.row - self.rows_area.y) as usize;
-                    if index < self.rows().len() {
+                    let line = self.list_offset as usize + (mouse.row - self.rows_area.y) as usize;
+                    let index = match self.list_entries().get(line) {
+                        Some(ListEntry::Row(index)) => Some(*index),
+                        // A click on a group rule selects nothing: the rule is
+                        // not a server.
+                        _ => None,
+                    };
+                    if let Some(index) = index {
+                        let on_switch = self.toggle_zone.is_some_and(|(start, end)| {
+                            mouse.column >= start && mouse.column < end
+                        });
                         self.selected = index;
-                        self.note = None;
+                        self.clear_note();
+                        if on_switch {
+                            self.space();
+                        }
                     }
                 }
             }
@@ -1692,7 +2100,7 @@ impl Overlay for McpsOverlay {
         if inner.height < 13 {
             return;
         }
-        // The key page owns the whole panel. Ten keys in a fixed nine-row box
+        // The key page owns the whole panel. Every key in a fixed nine-row box
         // could never show its last line.
         if self.show_help {
             frame.render_widget(
@@ -1871,9 +2279,13 @@ impl Overlay for McpsOverlay {
             format!("/  {}", self.query)
         } else {
             match self.tab {
-                Tab::Catalog => "found on this machine first · suggestions below".to_string(),
+                Tab::Catalog => {
+                    "machine first · Enabled = the agent's own switch · State = host configs"
+                        .to_string()
+                }
                 Tab::Wired => "read from host configs · r re-reads".to_string(),
                 Tab::Hosts => "hosts detected on this machine".to_string(),
+                Tab::Agent => "servers the agent itself can call · space toggles".to_string(),
             }
         };
         frame.render_widget(
@@ -1895,9 +2307,10 @@ impl Overlay for McpsOverlay {
         // visible name; the rest keep a fixed width so the eye can scan a
         // single column instead of re-reading a sentence per row.
         let headers: &[&str] = match self.tab {
-            Tab::Catalog => &["Name", "Kind", "Where", "State"],
+            Tab::Catalog => &["Name", "Kind", "Where", "Enabled", "State"],
             Tab::Wired => &["Host", "Transport", "Scope", "State"],
-            Tab::Hosts => &["Host", "Scope", "Server", "Config"],
+            Tab::Hosts => &["Host", "Scope", "Server", "Enabled", "Config"],
+            Tab::Agent => &["Server", "Transport", "Enabled", "Endpoint"],
         };
         let longest_name = rows
             .iter()
@@ -1921,26 +2334,51 @@ impl Overlay for McpsOverlay {
             list_chunk.height,
         );
         let fixed = match self.tab {
-            Tab::Catalog => 13 + 9 + 12 + 6,
+            Tab::Catalog => 13 + 9 + 9 + 13 + 8,
             Tab::Wired => 9 + 8 + 12 + 6,
-            Tab::Hosts => 8 + 14 + 6,
+            Tab::Hosts => 8 + 14 + 8 + 9,
+            Tab::Agent => 10 + 8 + 9,
         };
         let name_width = longest_name
             .clamp(8, 18)
             .min((list_area.width as usize).saturating_sub(fixed).max(8));
         let widths = match self.tab {
-            Tab::Catalog => vec![name_width, 13, 9, 12],
+            Tab::Catalog => vec![name_width, 13, 9, 9, 13],
             Tab::Wired => vec![name_width, 9, 8, 12],
             Tab::Hosts => {
-                let used = name_width + 2 + 8 + 2 + 14 + 2;
+                let used = name_width + 2 + 8 + 2 + 14 + 2 + 8 + 2;
                 vec![
                     name_width,
                     8,
                     14,
+                    8,
+                    (list_area.width as usize).saturating_sub(used).max(6),
+                ]
+            }
+            Tab::Agent => {
+                let used = name_width + 2 + 10 + 2 + 9 + 2;
+                vec![
+                    name_width,
+                    10,
+                    9,
                     (list_area.width as usize).saturating_sub(used).max(6),
                 ]
             }
         };
+        // The Enabled cell is the only click target that changes something.
+        // Its span is recorded from the same widths the rows use, so a click
+        // cannot drift onto the neighbouring column when a name grows.
+        let toggle_column = match self.tab {
+            Tab::Agent => 2,
+            _ => 3,
+        };
+        let toggle_start = list_area.x
+            + 2
+            + widths[..toggle_column]
+                .iter()
+                .map(|width| width + 2)
+                .sum::<usize>() as u16;
+        self.toggle_zone = Some((toggle_start, toggle_start + widths[toggle_column] as u16));
         let mut headings = vec![Span::raw("  ")];
         for (column, header) in headers.iter().enumerate() {
             if column > 0 {
@@ -1953,8 +2391,32 @@ impl Overlay for McpsOverlay {
         }
         frame.render_widget(Paragraph::new(Line::from(headings)), headings_area);
 
+        let entries = self.list_entries();
         let mut lines = Vec::new();
-        for (index, name) in rows.iter().enumerate() {
+        for entry in &entries {
+            let index = match entry {
+                ListEntry::Group { label, count } => {
+                    // A rule, not a row: the two groups answer different
+                    // questions and used to read as one list.
+                    let head = format!("── {label} · {count} ");
+                    let used = head.chars().count();
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            head,
+                            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "─".repeat((list_area.width as usize).saturating_sub(used + 1)),
+                            Style::default().fg(t.border),
+                        ),
+                    ]));
+                    continue;
+                }
+                ListEntry::Row(index) => *index,
+            };
+            let Some(name) = rows.get(index) else {
+                continue;
+            };
             let selected = index == self.selected;
             let mut spans = vec![Span::styled(
                 if selected {
@@ -1993,23 +2455,31 @@ impl Overlay for McpsOverlay {
                         Tab::Catalog => "No catalog entries match.",
                         Tab::Wired => "No hosts are wired in yet.",
                         Tab::Hosts => self.hosts_empty_line(),
+                        Tab::Agent => "No agent MCP servers yet. Add one from chat with mcp_add.",
                     }
                 ),
                 Style::default().fg(t.muted),
             )));
         }
         let view_height = list_area.height as usize;
-        let offset = if rows.len() <= view_height {
+        // The selection is a row index, the list is drawn in lines: the group
+        // rules take space, so the offset is computed from the selected row's
+        // line, not from its index.
+        let selected_line = entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::Row(index) if *index == self.selected))
+            .unwrap_or(0);
+        let offset = if entries.len() <= view_height {
             0
         } else {
-            self.selected
+            selected_line
                 .saturating_sub(view_height.saturating_sub(1))
-                .min(rows.len() - view_height)
+                .min(entries.len() - view_height)
         };
         self.list_offset = offset as u16;
         frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), list_area);
-        if view_height > 0 && rows.len() > view_height {
-            let mut state = ScrollbarState::new(rows.len())
+        if view_height > 0 && entries.len() > view_height {
+            let mut state = ScrollbarState::new(entries.len())
                 .position(offset)
                 .viewport_content_length(view_height);
             let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -2037,14 +2507,9 @@ impl Overlay for McpsOverlay {
         );
 
         let footer = if plain {
-            "up/down move   enter install/copy   space toggle   / filter   ? all keys"
+            "up/down move   space toggle   t host switch   enter install/copy   ? keys"
         } else {
-            "↑↓ move   enter install/copy   space toggle   / filter   ? all keys"
-        };
-        let footer = if inner.width >= 78 && !plain {
-            "↑↓ move   enter install/copy   space toggle   / filter   ? all keys   esc close"
-        } else {
-            footer
+            "↑↓ move   space toggle   t host switch   enter install/copy   / filter   ? keys"
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -2058,7 +2523,14 @@ impl Overlay for McpsOverlay {
         vec![
             ("↑/↓", "choose entry"),
             ("tab/←→", "switch section"),
-            ("space", "toggle a server on/off; installs a suggested one"),
+            (
+                "space",
+                "switch the Enabled cell: the agent's own copy of a server",
+            ),
+            (
+                "t",
+                "on the catalog, switch this server in the host app configs",
+            ),
             ("/", "filter by name, task or source"),
             (
                 "enter",
@@ -2071,6 +2543,57 @@ impl Overlay for McpsOverlay {
             ("esc", "back"),
         ]
     }
+}
+
+/// The result block: a headline that names the change, then one bullet per
+/// target with the path that was written or the reason it was not.
+fn outcome_lines(outcome: &Outcome, width: usize) -> Vec<Line<'static>> {
+    let t = tokens();
+    let (glyph, tone) = if outcome.ok {
+        ("✓", t.success)
+    } else {
+        ("!", t.warning)
+    };
+    let title_style = Style::default().fg(tone).add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{glyph} "), title_style),
+        Span::styled(outcome.title.clone(), title_style),
+    ])];
+    for (mark, text) in &outcome.lines {
+        let (mark_glyph, mark_style) = match mark {
+            OutcomeMark::Wrote => ("✓", Style::default().fg(t.success)),
+            OutcomeMark::Skipped => ("–", Style::default().fg(t.muted)),
+            OutcomeMark::Failed => ("!", Style::default().fg(t.error)),
+        };
+        let indent = 4;
+        for (index, chunk) in wrap_text(text, width.saturating_sub(indent))
+            .into_iter()
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if index == 0 {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(format!("{mark_glyph} "), mark_style));
+            } else {
+                spans.push(Span::raw("    "));
+            }
+            spans.push(Span::styled(chunk, Style::default().fg(t.text)));
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+/// `C:\Users\me\.codex\config.toml` → `~\.codex\config.toml`. The path is
+/// still the whole path; only the part the reader already knows is dropped.
+fn short_path(path: &str) -> String {
+    if let Some(home) = crate::mcp::clients::home_dir() {
+        let home = home.display().to_string();
+        if let Some(rest) = path.strip_prefix(&home) {
+            return format!("~{rest}");
+        }
+    }
+    path.to_string()
 }
 
 /// Truncate to `width` characters, marking the cut with an ellipsis.
@@ -2174,6 +2697,7 @@ mod tests {
         assert_eq!(Tab::Catalog.label(), "Catalog");
         assert_eq!(Tab::Wired.label(), "Wired in");
         assert_eq!(Tab::Hosts.label(), "Connect host");
+        assert_eq!(Tab::Agent.label(), "Agent MCPs");
         assert!(!Tab::ALL.iter().any(|t| t.label().contains("Installed")));
     }
 
@@ -2483,7 +3007,7 @@ mod tests {
     }
 
     #[test]
-    fn the_full_screen_shows_counts_and_the_three_sections() {
+    fn the_full_screen_shows_counts_and_every_section() {
         let mut overlay = McpsOverlay {
             visible: true,
             ..Default::default()
@@ -2493,6 +3017,7 @@ mod tests {
         assert!(text.contains("Catalog"), "{text}");
         assert!(text.contains("Wired in"), "{text}");
         assert!(text.contains("Connect host"), "{text}");
+        assert!(text.contains("Agent MCPs"), "{text}");
         assert!(text.contains("Context7"), "{text}");
     }
 
@@ -2743,7 +3268,11 @@ mod tests {
         assert!(rows.len() > 2, "suggestions still follow: {rows:?}");
         assert_eq!(overlay.table_cells("context7", true)[1], "local");
         assert_eq!(overlay.table_cells("context7", true)[2], "opencode");
-        assert_eq!(overlay.table_cells("context7", true)[3], "on");
+        // Enabled is the agent's own switch; State is what the host configs
+        // say. A server the agent does not hold yet is not "off" — it is not
+        // there, and the column must say so.
+        assert_eq!(overlay.table_cells("context7", true)[3], "off");
+        assert_eq!(overlay.table_cells("context7", true)[4], "on");
         assert!(
             overlay.detail().contains("Memnoth did not install it"),
             "local detail must not claim ownership"
@@ -2779,7 +3308,7 @@ mod tests {
                 .local_switch_hint("host-side")
                 .contains("host-side only")
         );
-        assert!(overlay.local_switch_hint("mixed").contains("space toggles"));
+        assert!(overlay.local_switch_hint("mixed").contains("t toggles"));
     }
 
     #[test]
@@ -2830,6 +3359,128 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_separates_the_machine_from_the_suggestions() {
+        let mut overlay = McpsOverlay {
+            visible: true,
+            servers: vec![DiscoveredServer {
+                name: "context7".into(),
+                host: "opencode".into(),
+                enabled: Some(true),
+            }],
+            ..Default::default()
+        };
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 110, 32);
+        assert!(text.contains("on this machine · 1"), "{text}");
+        assert!(text.contains("suggested · "), "{text}");
+        // A rule is not a row: the selection starts on the server under it.
+        assert!(matches!(overlay.list_entries()[0], ListEntry::Group { .. }));
+        assert_eq!(overlay.rows()[0], "context7");
+    }
+
+    #[test]
+    fn space_on_the_enabled_cell_connects_a_catalog_entry_to_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = agent_context(dir.path());
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Catalog,
+            ctx: Some(ctx.clone()),
+            ..Default::default()
+        };
+        let name = "Context7".to_string();
+        overlay.selected = overlay
+            .rows()
+            .iter()
+            .position(|row| *row == name)
+            .expect("the catalog still lists Context7");
+        assert_eq!(overlay.agent_enabled_cell(&name, true), "off");
+        overlay.space();
+        let servers = crate::agent_mcp::all(&ctx).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert!(servers[0].enabled);
+        assert_eq!(overlay.agent_enabled_cell(&name, true), "on");
+        let outcome = overlay
+            .outcome
+            .as_ref()
+            .expect("space reports what it wrote");
+        assert!(outcome.ok, "a completed write is not a warning");
+        assert!(outcome.title.contains("connected to the agent"));
+        assert!(
+            outcome.lines[0].1.contains("mcp_servers.json"),
+            "{:?}",
+            outcome.lines
+        );
+        // The second press turns the agent's copy off instead of dropping it.
+        overlay.space();
+        assert!(!crate::agent_mcp::all(&ctx).unwrap()[0].enabled);
+        assert_eq!(overlay.agent_enabled_cell(&name, true), "off");
+    }
+
+    fn agent_context(dir: &std::path::Path) -> AppContext {
+        AppContext {
+            root: dir.to_path_buf(),
+            home: dir.join("state"),
+            vault_path: dir.join("state").join("vault.db"),
+            namespace: "default".into(),
+            graph_path: dir.join(".memnoth").join("graph.db"),
+            sessions_dir: dir.join("state").join("sessions"),
+            config_path: dir.join("state").join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: false,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        }
+    }
+
+    #[test]
+    fn the_agent_tab_lists_its_servers_and_a_click_on_enabled_toggles_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = agent_context(dir.path());
+        crate::agent_mcp::add(
+            &ctx,
+            "context7",
+            Some("npx"),
+            vec!["-y".into(), "@upstash/context7-mcp".into()],
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Agent,
+            ctx: Some(ctx.clone()),
+            ..Default::default()
+        };
+        overlay.reload();
+        assert_eq!(overlay.rows(), vec!["context7"]);
+        assert_eq!(overlay.table_cells("context7", true)[1], "stdio");
+        assert_eq!(overlay.table_cells("context7", true)[2], "on");
+
+        let app = App::new("s", false);
+        let _ = frame_text(&mut overlay, &app, 100, 30);
+        let (start, _) = overlay
+            .toggle_zone
+            .expect("the Enabled cell has a hit area");
+        let mut app = App::new("s", false);
+        overlay.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start,
+                row: overlay.rows_area.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut app,
+        );
+        assert!(
+            !crate::agent_mcp::all(&ctx).unwrap()[0].enabled,
+            "a click on Enabled must write the agent's own list"
+        );
+        assert_eq!(overlay.agent_enabled_cell("context7", true), "off");
+    }
+
+    #[test]
     fn a_click_selects_its_row_and_a_tab_click_switches_section() {
         let mut overlay = McpsOverlay {
             visible: true,
@@ -2849,7 +3500,9 @@ mod tests {
             },
             &mut app,
         );
-        assert_eq!(overlay.selected, 2);
+        // The first line is the "suggested" rule, so the second selectable
+        // row sits one line lower than its index.
+        assert_eq!(overlay.selected, 1);
         let (start, _, tab) = overlay.tab_zones[1];
         assert_eq!(tab, Tab::Wired);
         overlay.handle_mouse(
