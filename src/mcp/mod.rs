@@ -1489,6 +1489,43 @@ fn connect_binary(
     Client::connect(Box::new(transport), CALL_TIMEOUT).context("initialize failed")
 }
 
+/// Whether the host CLI refused because it already holds a `memnoth` entry.
+///
+/// Claude Code exits non-zero with "MCP server memnoth already exists in user
+/// config" when the name is taken, which is the normal state of a machine that
+/// ran `mn setup` before — or one whose vault moved.
+fn host_cli_name_taken(output: &std::process::Output) -> bool {
+    String::from_utf8_lossy(&output.stderr)
+        .to_ascii_lowercase()
+        .contains("already exists")
+}
+
+/// Register through the host's own CLI, replacing an entry it already holds.
+///
+/// `mcp remove` is the documented way to overwrite an entry: the CLI offers no
+/// `--force`, so without this a second `mn setup` on a configured machine failed
+/// with "already exists" and reported the host as not configured. The remove
+/// uses the same `user` scope the add writes, so a project-scoped server of the
+/// same name is left alone.
+fn host_cli_add(
+    binary: &std::path::Path,
+    args: &[String],
+) -> std::io::Result<(std::process::Output, bool)> {
+    let output = clients::run_host_cli(binary, args)?;
+    if output.status.success() || !host_cli_name_taken(&output) {
+        return Ok((output, false));
+    }
+    let remove = [
+        "mcp".to_string(),
+        "remove".to_string(),
+        clients::SERVER_NAME.to_string(),
+        "--scope".to_string(),
+        "user".to_string(),
+    ];
+    clients::run_host_cli(binary, &remove)?;
+    clients::run_host_cli(binary, args).map(|output| (output, true))
+}
+
 fn add_with_host_cli(binary: &std::path::Path, entry: &Entry, dry_run: bool) -> ClientStatus {
     let mut args: Vec<String> = vec![
         "mcp".into(),
@@ -1542,17 +1579,21 @@ fn add_with_host_cli(binary: &std::path::Path, entry: &Entry, dry_run: bool) -> 
         };
     }
 
-    match clients::run_host_cli(binary, &args) {
-        Ok(output) if output.status.success() => ClientStatus {
+    match host_cli_add(binary, &args) {
+        Ok((output, replaced)) if output.status.success() => ClientStatus {
             client: ClientKind::Claude.name().to_string(),
             path: binary.display().to_string(),
             present: true,
             registered: true,
             found: true,
             ok: true,
-            detail: "registered via `claude mcp add`".to_string(),
+            detail: if replaced {
+                "replaced the existing `memnoth` entry via `claude mcp add`".to_string()
+            } else {
+                "registered via `claude mcp add`".to_string()
+            },
         },
-        Ok(output) => {
+        Ok((output, _)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let first = stderr.lines().next().unwrap_or("").trim();
             ClientStatus {
@@ -2715,5 +2756,114 @@ mod tests {
             "the hostname must not be on the wire"
         );
         assert!(first.len() <= 160);
+    }
+
+    /// A machine that already holds a `memnoth` entry cannot add it again:
+    /// Claude Code exits 1 with "already exists" and has no `--force`. The user
+    /// scope entry is removed and the add retried, so a second `mn setup`
+    /// succeeds instead of reporting every configured host as unconfigured.
+    #[test]
+    fn a_taken_name_is_removed_and_the_add_retried() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.txt");
+        let marker = dir.path().join("has-memnoth");
+        std::fs::write(&marker, "seeded\n").expect("seed the taken name");
+        let binary = stateful_host_cli(dir.path(), &log, &marker);
+        let args = [
+            "mcp".to_string(),
+            "add".to_string(),
+            clients::SERVER_NAME.to_string(),
+            "--scope".to_string(),
+            "user".to_string(),
+        ];
+
+        let (output, replaced) = host_cli_add(&binary, &args).expect("run the host cli");
+        assert!(output.status.success(), "{output:?}");
+        assert!(replaced, "a retried add must report the replacement");
+
+        let calls = std::fs::read_to_string(&log).expect("the fake cli must log its calls");
+        let removed = calls
+            .find("mcp remove memnoth")
+            .unwrap_or_else(|| panic!("no remove between the two adds: {calls:?}"));
+        let readded = calls
+            .rfind("mcp add memnoth")
+            .unwrap_or_else(|| panic!("the add was never retried: {calls:?}"));
+        assert!(removed < readded, "{calls:?}");
+        assert!(
+            name_is_taken(&marker),
+            "the retried add must leave the name registered: {calls:?}"
+        );
+    }
+
+    /// The seeded marker says "already registered"; an empty or missing one says
+    /// "not registered". Windows deletes the file, POSIX truncates it.
+    fn name_is_taken(marker: &std::path::Path) -> bool {
+        std::fs::read_to_string(marker)
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    fn stateful_host_cli(
+        dir: &std::path::Path,
+        log: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> std::path::PathBuf {
+        let script = dir.join("claude.cmd");
+        // Only cmd builtins, so the script works off any PATH.
+        let body = format!(
+            "@echo off\r\n\
+             echo %*>>\"{}\"\r\n\
+             if \"%1 %2 %3\"==\"mcp remove memnoth\" goto remove\r\n\
+             if exist \"{}\" (\r\n\
+             \x20 echo MCP server memnoth already exists in user config 1>&2\r\n\
+             \x20 exit /b 1\r\n\
+             )\r\n\
+             >\"{}\" echo seeded\r\n\
+             exit /b 0\r\n\
+             :remove\r\n\
+             if exist \"{}\" del \"{}\"\r\n\
+             exit /b 0\r\n",
+            log.display(),
+            marker.display(),
+            marker.display(),
+            marker.display(),
+            marker.display()
+        );
+        std::fs::write(&script, body).expect("write the fake claude");
+        script
+    }
+
+    #[cfg(not(windows))]
+    fn stateful_host_cli(
+        dir: &std::path::Path,
+        log: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("claude");
+        // Only shell builtins, so the script works off any PATH.
+        let body = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{log}\"\n\
+             case \"$*\" in\n\
+             \x20 *\"mcp remove\"*) : > \"{marker}\"; exit 0 ;;\n\
+             esac\n\
+             if [ -s \"{marker}\" ]; then\n\
+             \x20 echo \"MCP server memnoth already exists in user config\" >&2\n\
+             \x20 exit 1\n\
+             fi\n\
+             echo seeded > \"{marker}\"\n\
+             exit 0\n",
+            log = log.display(),
+            marker = marker.display()
+        );
+        std::fs::write(&script, body).expect("write the fake claude");
+        let mut permissions = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).expect("make the fake claude executable");
+        script
     }
 }

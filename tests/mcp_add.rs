@@ -413,6 +413,116 @@ fn claude_registration_uses_the_host_cli_with_stdio_arguments() {
     }
 }
 
+/// A machine that already has a `memnoth` entry cannot just add it again:
+/// Claude Code refuses the second add and has no `--force`. `mcp add` must
+/// remove the user-scope entry and register again instead of failing, or a
+/// second `mn setup` reports every configured host as "not configured".
+#[test]
+fn existing_claude_registration_is_replaced_instead_of_failing() {
+    let sandbox = Sandbox::new();
+    let log = sandbox.home.join("claude-args.txt");
+    let marker = sandbox.home.join("claude-has-memnoth");
+    std::fs::write(&marker, "seeded\n").unwrap();
+    install_stateful_claude(&sandbox.bin, &log, &marker);
+
+    let output = Command::new(BIN)
+        .arg("--trust-folder")
+        .arg("--root")
+        .arg(&sandbox.root)
+        .args(["mcp", "add", "--local", "--clients", "claude", "--json"])
+        .env("MEMNOTH_HOME", sandbox.home.join(".memnoth"))
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("APPDATA", sandbox.home.join("AppData").join("Roaming"))
+        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+        .env("PATH", &sandbox.bin)
+        .env("MEMNOTH_MCP_BIN", sandbox.bin.join("not-a-server"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    let args = std::fs::read_to_string(&log).expect("fake claude was not called");
+    let removed = args
+        .find("mcp remove memnoth --scope user")
+        .unwrap_or_else(|| panic!("no remove between the two adds: {args:?}"));
+    let readded = args
+        .rfind("mcp add memnoth")
+        .unwrap_or_else(|| panic!("the add was never retried: {args:?}"));
+    assert!(
+        removed < readded,
+        "the remove must come before the retried add: {args:?}"
+    );
+    assert!(
+        marker_is_taken(&marker),
+        "the retried add must leave the name registered: {args:?}"
+    );
+    assert!(
+        Sandbox::text(&output).contains("replaced the existing `memnoth` entry"),
+        "{}",
+        Sandbox::text(&output)
+    );
+}
+
+/// The seeded marker says "already registered"; an empty or missing marker says
+/// "not registered". Windows deletes the file, POSIX truncates it.
+fn marker_is_taken(marker: &Path) -> bool {
+    std::fs::read_to_string(marker)
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn install_stateful_claude(bin: &Path, log: &Path, marker: &Path) {
+    let script = bin.join("claude.cmd");
+    // Only cmd builtins: PATH is the sandbox, so `findstr` would not resolve.
+    let body = format!(
+        "@echo off\r\n\
+         echo %*>>\"{}\"\r\n\
+         if \"%1 %2 %3\"==\"mcp remove memnoth\" goto remove\r\n\
+         if exist \"{}\" (\r\n\
+         \x20 echo MCP server memnoth already exists in user config 1>&2\r\n\
+         \x20 exit /b 1\r\n\
+         )\r\n\
+         >\"{}\" echo seeded\r\n\
+         exit /b 0\r\n\
+         :remove\r\n\
+         if exist \"{}\" del \"{}\"\r\n\
+         exit /b 0\r\n",
+        log.display(),
+        marker.display(),
+        marker.display(),
+        marker.display(),
+        marker.display()
+    );
+    std::fs::write(&script, body).unwrap();
+}
+
+#[cfg(not(windows))]
+fn install_stateful_claude(bin: &Path, log: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = bin.join("claude");
+    // Only shell builtins: PATH is the sandbox, so `rm` would not resolve.
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{log}\"\n\
+         case \"$*\" in\n\
+         \x20 *\"mcp remove\"*) : > \"{marker}\"; exit 0 ;;\n\
+         esac\n\
+         if [ -s \"{marker}\" ]; then\n\
+         \x20 echo \"MCP server memnoth already exists in user config\" >&2\n\
+         \x20 exit 1\n\
+         fi\n\
+         echo seeded > \"{marker}\"\n\
+         exit 0\n",
+        log = log.display(),
+        marker = marker.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+}
+
 #[cfg(windows)]
 fn install_fake_claude(bin: &Path, log: &Path) {
     let script = bin.join("claude.cmd");
