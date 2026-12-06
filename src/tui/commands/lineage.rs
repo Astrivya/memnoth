@@ -257,11 +257,6 @@ fn open_vault(ctx: &AppContext, action: &'static str) -> Result<MemoryEngine, Er
     })
 }
 
-/// Whether this build renders JSON. Kept for signature parity with other TUI
-/// commands; the text path is always produced.
-#[allow(dead_code)]
-fn _json_flag(_json: bool) {}
-
 /// One vault read failed: the same shape every command's error path uses.
 fn vault_failure(action: &'static str, what: &str, error: impl std::fmt::Display) -> ErrorOutcome {
     ErrorOutcome::new(ExitCode::Unexpected, what.to_string())

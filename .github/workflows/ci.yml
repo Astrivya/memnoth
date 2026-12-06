@@ -66,7 +66,7 @@ jobs:
       # `-D warnings` across the workspace and all targets: a new warning fails
       # review here instead of accumulating in a library nobody reads.
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   generated:
     name: generated (surfaces, contracts, policy)
