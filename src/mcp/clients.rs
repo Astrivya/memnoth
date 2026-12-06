@@ -1658,10 +1658,18 @@ pub fn detect(home: &Path) -> Vec<ClientKind> {
 /// (`.cmd`/`.bat`) is returned as-is and the caller wraps it, because
 /// `CreateProcess` cannot start one directly.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    // Test isolation: the setup-wizard tests set this so a real `claude` /
-    // `opencode` shim on PATH cannot intercept a write to a temp config. It does
-    // not touch PATH, so unrelated tests (e.g. kg's `git` calls) keep working.
-    if std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI").is_some() {
+    // Unit tests never resolve a host CLI: Claude Code reads its user config
+    // from the OS rather than from HOME/USERPROFILE, so a test that redirects a
+    // home can still run the real `claude mcp add` and write the real
+    // `~/.claude.json` — which is how a test-binary `memnoth` entry ended up
+    // registered for every project on a developer machine. Integration tests
+    // (`tests/mcp_add.rs`) still exercise the host-CLI path by putting a fake
+    // shim on a private PATH.
+    //
+    // The variable stays as a second latch so a guard can also cover a shim that
+    // a test put on a shared PATH. It does not touch PATH itself, so unrelated
+    // tests (e.g. kg's `git` calls) keep working.
+    if cfg!(test) || std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI").is_some() {
         return None;
     }
     let path = std::env::var_os("PATH")?;

@@ -41,6 +41,12 @@ fn command(fx: &Fixture, skip: Option<&str>, json: bool) -> Command {
     }
     cmd.current_dir(&fx.root)
         .env("MEMNOTH_HOME", &fx.home)
+        // Host configs are resolved from the home directory, and Claude Code
+        // reads its own from the OS rather than from these variables. Both
+        // together keep a `setup` run off the developer's real `~/.claude.json`.
+        .env("HOME", &fx.home)
+        .env("USERPROFILE", &fx.home)
+        .env("MEMNOTH_TEST_NO_HOST_CLI", "1")
         .env_remove("MEMNOTH_VAULT")
         .env_remove("MEMNOTH_GRAPH")
         .env_remove("MEMNOTH_API_KEY")

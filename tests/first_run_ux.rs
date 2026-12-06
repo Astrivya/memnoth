@@ -54,6 +54,9 @@ impl Sandbox {
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
             .env("MEMNOTH_COMPLETION_HOME", self.home())
+            // Not just HOME: Claude Code reads its own config from the OS, so a
+            // real `claude` on PATH would write the developer's `~/.claude.json`.
+            .env("MEMNOTH_TEST_NO_HOST_CLI", "1")
             .env_remove("MEMNOTH_VAULT")
             .env_remove("MEMNOTH_GRAPH")
             .env_remove("MEMNOTH_MCP_BIN")
