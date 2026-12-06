@@ -24,7 +24,9 @@
 //!   r          reload from disk
 //!   esc / q    close
 
-use crate::connect::{get_provider_key, known_providers, probe_provider, remove_provider_key};
+use crate::connect::{
+    get_provider_key, known_providers, probe_provider, remove_provider_key, stored_provider_keys,
+};
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings};
 use crate::tui::app::{App, ModelsLoaded, ProviderTestResult};
@@ -183,6 +185,7 @@ impl ConnectOverlay {
             .map(|row| (row.name, (row.last.clone(), row.model_count)))
             .collect();
 
+        let stored_keys = stored_provider_keys();
         self.rows = known_providers()
             .into_iter()
             .map(|info| {
@@ -193,15 +196,12 @@ impl ConnectOverlay {
                             .map(|kind| kind.eq_ignore_ascii_case(info.kind.name()))
                             .unwrap_or(false));
 
-                let stored = get_provider_key(info.name)
-                    .ok()
-                    .flatten()
-                    .filter(|key| !key.trim().is_empty());
-                let env_set = !info.env_var.is_empty() && std::env::var(info.env_var).is_ok();
-                let (has_key, key_source) = match (&stored, env_set) {
+                let stored = stored_keys.get(info.name);
+                let env = info.env_key();
+                let (has_key, key_source) = match (&stored, &env) {
                     (Some(_), _) => (true, "stored".to_string()),
-                    (None, true) => (true, info.env_var.to_string()),
-                    (None, false) => (false, "—".to_string()),
+                    (None, Some((_, variable))) => (true, variable.clone()),
+                    (None, None) => (false, "—".to_string()),
                 };
 
                 // Only the active provider's endpoint and model are in the
@@ -435,9 +435,8 @@ impl ConnectOverlay {
         {
             Some(key) => key,
             None => {
-                let from_env = Self::preset(row.name)
-                    .filter(|info| !info.env_var.is_empty())
-                    .and_then(|info| std::env::var(info.env_var).ok());
+                let from_env =
+                    Self::preset(row.name).and_then(|info| info.env_key().map(|(key, _)| key));
                 match from_env {
                     Some(key) => key,
                     // Memnoth can hold a token in the account store instead.
@@ -514,6 +513,7 @@ impl ConnectOverlay {
         self.delete_armed = None;
         match remove_provider_key(row.name) {
             Ok(()) => {
+                app.invalidate_models(row.name);
                 self.reload(app);
                 self.ok(format!(
                     "deleted the stored key for {} — press k to set a new one",
@@ -716,8 +716,14 @@ impl Overlay for ConnectOverlay {
                     self.key = Some(form);
                 }
                 KeyInput::Stored => {
+                    let provider = form.provider().to_string();
                     let display = form.display().to_string();
                     self.reload(app);
+                    // Warm the model browser for the provider that just got a
+                    // key. `/models` may not be open, and waiting until it is
+                    // would bring back the "restart to see its models" delay.
+                    app.invalidate_models(&provider);
+                    app.request_provider_models(&provider, true);
                     self.ok(format!(
                         "key stored for {display} — press enter to use it, t to test it"
                     ));

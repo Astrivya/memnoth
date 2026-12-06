@@ -576,6 +576,7 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         // provider on a thread, and the answer lands here rather than inside a
         // draw that would freeze the screen until the request timed out.
         while let Some(result) = app.try_recv_models_loaded() {
+            app.record_models(&result);
             apply_context_metadata(&mut app, &result);
             app.overlay_stack.deliver_models(&result);
         }
@@ -1268,23 +1269,13 @@ fn schedule_context_discovery(app: &mut App, settings: &provider::Settings) {
     }
     app.context_discovery_key = Some(discovery_key);
 
-    let tx = app.models_tx.clone();
     let provider_name = app.context_provider.clone();
-    let kind = settings.kind;
-    let base_url = settings.base_url.clone();
-    let api_key = settings.api_key.clone();
-    std::thread::spawn(move || {
-        let result = provider::fetch_provider_models(kind, &base_url, api_key.as_deref());
-        let (models, error) = match result {
-            Ok(models) => (provider::deduplicate_provider_models(models), None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        };
-        let _ = tx.send(crate::tui::app::ModelsLoaded {
-            provider: provider_name,
-            models,
-            error,
-        });
-    });
+    app.request_models(
+        provider_name,
+        settings.kind,
+        settings.base_url.clone(),
+        settings.api_key.clone(),
+    );
 }
 
 /// A live provider value outranks the built-in catalogue, while an explicit
@@ -5212,6 +5203,7 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "KILO_API_KEY",
+            "KILOCODE_API_KEY",
             "MEMNOTH_PROVIDER",
             "MEMNOTH_MODEL",
         ]

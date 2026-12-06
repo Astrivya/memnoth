@@ -9,7 +9,7 @@
 //! whitespace, understands `--flag value` / `--flag=value`, and refuses
 //! everything else by name. A line that does not parse becomes an error entry in
 //! the transcript, never a panic and never a silent no-op.
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -1136,6 +1136,18 @@ pub struct App {
     /// freeze for the length of an eight-second timeout.
     pub models_tx: mpsc::Sender<ModelsLoaded>,
     pub models_rx: mpsc::Receiver<ModelsLoaded>,
+    /// The last list each provider published, shared by every surface that
+    /// needs it. The overlay used to own the only copy, so opening it again
+    /// threw the list away and asked the network a second time.
+    pub model_cache: BTreeMap<String, CachedModels>,
+    /// Providers with a list request in flight, so a keypress cannot spawn a
+    /// second request for the same list.
+    pub models_inflight: BTreeSet<String>,
+    /// Monotonic request id, and the newest id issued per provider. A response
+    /// older than the newest request is stale: invalidating a cache on a key
+    /// change must not let the pre-key 401 overwrite the post-key list.
+    model_request_seq: u64,
+    model_latest: BTreeMap<String, u64>,
     /// Verbs run off the UI thread, and their answers come back here.
     ///
     /// `/stats` makes two cloud calls with a 30-second timeout each. On the UI
@@ -1182,9 +1194,27 @@ pub struct ProviderTestResult {
     pub timestamp: String,
 }
 
+/// How long a fetched model list stays authoritative before the next open
+/// refreshes it. Long enough that browsing does not hit the network each time,
+/// short enough that a changed catalogue is seen the same day.
+pub const MODEL_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One provider's last model list, including the failure that replaced it.
+#[derive(Debug, Clone)]
+pub struct CachedModels {
+    pub models: Vec<crate::provider::ProviderModel>,
+    /// `Some` when the last request failed; `models` is then the previous
+    /// successful answer, not an empty list that reads as "no models".
+    pub error: Option<String>,
+    pub fetched_at: std::time::Instant,
+}
+
 /// One provider's own `GET /models`, as it came back.
 #[derive(Debug, Clone)]
 pub struct ModelsLoaded {
+    /// Request that produced this answer, so a superseded request cannot write
+    /// over a newer one.
+    pub request_id: u64,
     /// Preset name the list belongs to (`kilo`, `anthropic`, …).
     pub provider: String,
     pub models: Vec<crate::provider::ProviderModel>,
@@ -1656,6 +1686,10 @@ impl App {
             provider_test_rx,
             models_tx,
             models_rx,
+            model_cache: BTreeMap::new(),
+            models_inflight: BTreeSet::new(),
+            model_request_seq: 0,
+            model_latest: BTreeMap::new(),
             back_stack: Vec::new(),
             focus_owner: "chat".to_string(),
             keymap: None,
@@ -2495,6 +2529,139 @@ impl App {
     /// Try to receive a provider's model list without blocking.
     pub fn try_recv_models_loaded(&mut self) -> Option<ModelsLoaded> {
         self.models_rx.try_recv().ok()
+    }
+
+    /// The last list for a provider, fresh or stale.
+    pub fn cached_models(&self, provider: &str) -> Option<&CachedModels> {
+        self.model_cache.get(provider)
+    }
+
+    /// Whether a provider's list is recent enough to open without a request.
+    pub fn models_are_fresh(&self, provider: &str) -> bool {
+        self.model_cache
+            .get(provider)
+            .is_some_and(|cached| cached.fetched_at.elapsed() < MODEL_LIST_TTL)
+    }
+
+    /// Forget one provider's list. Called when its key changes, because the
+    /// list a keyless request could see is not the list that key can see.
+    ///
+    /// Any request already in flight is superseded, not merely forgotten: its
+    /// answer may have been produced with the old key, so it must not land.
+    pub fn invalidate_models(&mut self, provider: &str) {
+        self.model_cache.remove(provider);
+        self.models_inflight.remove(provider);
+        self.model_request_seq = self.model_request_seq.saturating_add(1);
+        self.model_latest
+            .insert(provider.to_string(), self.model_request_seq);
+    }
+
+    /// Store a finished request and clear its in-flight mark. An answer older
+    /// than the newest request for that provider is discarded.
+    pub fn record_models(&mut self, result: &ModelsLoaded) {
+        let latest = self
+            .model_latest
+            .get(&result.provider)
+            .copied()
+            .unwrap_or(0);
+        if result.request_id < latest {
+            return;
+        }
+        self.models_inflight.remove(&result.provider);
+        // A failed refresh keeps the last successful list: replacing it with an
+        // empty vector would turn "the endpoint is down" into "this provider
+        // has no models" on the very next draw.
+        let previous = self
+            .model_cache
+            .get(&result.provider)
+            .map(|cached| cached.models.clone())
+            .unwrap_or_default();
+        let models = if result.error.is_some() && result.models.is_empty() {
+            previous
+        } else {
+            result.models.clone()
+        };
+        self.model_cache.insert(
+            result.provider.clone(),
+            CachedModels {
+                models,
+                error: result.error.clone(),
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// Ask one provider for its list, unless a request is already in flight or
+    /// the cached answer is still fresh. Returns whether a thread was started.
+    pub fn request_models(
+        &mut self,
+        provider: String,
+        kind: crate::provider::Kind,
+        base_url: String,
+        key: Option<String>,
+    ) -> bool {
+        if self.models_inflight.contains(&provider) || self.models_are_fresh(&provider) {
+            return false;
+        }
+        self.models_inflight.insert(provider.clone());
+        self.model_request_seq = self.model_request_seq.saturating_add(1);
+        let request_id = self.model_request_seq;
+        self.model_latest.insert(provider.clone(), request_id);
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::provider::fetch_provider_models(kind, &base_url, key.as_deref());
+            let (models, error) = match result {
+                Ok(models) => (crate::provider::deduplicate_provider_models(models), None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let _ = tx.send(ModelsLoaded {
+                request_id,
+                provider,
+                models,
+                error,
+            });
+        });
+        true
+    }
+
+    /// Ask for a preset's list by name. Used by the rail and by the key form,
+    /// where the provider being connected is not necessarily the configured one.
+    /// `force` discards a fresh cache first (an explicit refresh, or a new key).
+    pub fn request_provider_models(&mut self, provider: &str, force: bool) -> bool {
+        let Some(info) = crate::connect::known_providers()
+            .into_iter()
+            .find(|info| info.name == provider)
+        else {
+            return false;
+        };
+        let configured = self
+            .config
+            .provider
+            .as_ref()
+            .filter(|section| section.name.as_deref() == Some(provider));
+        let base_url = configured
+            .and_then(|section| section.base_url.clone())
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                (!info.default_base_url.is_empty()).then(|| info.default_base_url.to_string())
+            });
+        let Some(base_url) = base_url else {
+            return false;
+        };
+        let key = configured
+            .and_then(|_| crate::provider::Settings::load(&self.config).ok())
+            .and_then(|settings| settings.api_key)
+            .or_else(|| {
+                crate::connect::get_provider_key(provider)
+                    .ok()
+                    .flatten()
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .or_else(|| crate::connect::provider_env_key(provider).map(|(key, _)| key));
+        if force {
+            self.invalidate_models(provider);
+        }
+        self.request_models(provider.to_string(), info.kind, base_url, key)
     }
 
     /// Try to receive a finished verb without blocking.

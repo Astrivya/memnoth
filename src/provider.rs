@@ -49,7 +49,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{KgArgs, KgCommand, VaultArgs, VaultCommand, Verb};
 use crate::context::Config;
-use memnoth_auth::{account_key_sync, get_credential_sync};
+use memnoth_auth::{KeyringCredentialStore, account_key_sync, get_credential_sync};
 
 /// Tokens a single reply may spend. Enough for a real answer, small enough that
 /// a runaway turn is cheap. Reasoning tokens count against this budget, so the
@@ -545,7 +545,9 @@ impl Settings {
                     Kind::Anthropic
                 } else if std::env::var_os("OPENAI_API_KEY").is_some() {
                     Kind::OpenAi
-                } else if std::env::var_os("KILO_API_KEY").is_some() {
+                } else if std::env::var_os("KILO_API_KEY").is_some()
+                    || std::env::var_os("KILOCODE_API_KEY").is_some()
+                {
                     Kind::Kilo
                 } else {
                     Kind::Anthropic
@@ -697,10 +699,19 @@ impl Settings {
 /// stored under the kind's own name.
 fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, Option<String>) {
     let stored = |name: &str| {
-        get_credential_sync(&format!("provider_api_key_{name}"))
+        let credential = format!("provider_api_key_{name}");
+        get_credential_sync(&credential)
             .ok()
             .flatten()
-            .filter(|key| !key.trim().is_empty())
+            .and_then(|key| (!key.trim().is_empty()).then_some(key))
+            // The file is the fallback store; a key can be in the OS keychain
+            // only when the file write failed. `/models` already counted that
+            // key as present, so the turn path must see it too.
+            .or_else(|| {
+                KeyringCredentialStore::memnoth()
+                    .get_blocking(&credential)
+                    .and_then(|key| (!key.trim().is_empty()).then_some(key))
+            })
     };
 
     if let Some(name) = provider_name
@@ -717,6 +728,16 @@ fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, 
 
     if let Some(key) = env_string("MEMNOTH_API_KEY") {
         return (Some(key), Some("MEMNOTH_API_KEY".to_string()));
+    }
+
+    // A preset may have its own variable even when the wire shape collapses
+    // several gateways into one `Kind` (OpenRouter, DeepSeek and OpenAI are all
+    // `openai` on the wire). Reading the preset's variable here is what keeps
+    // the rail's "ready" and the turn path's key the same key.
+    if let Some(name) = provider_name
+        && let Some((key, source)) = crate::connect::provider_env_key(name)
+    {
+        return (Some(key), Some(source));
     }
 
     if matches!(kind, Kind::Kilo) {

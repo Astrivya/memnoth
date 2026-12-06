@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
@@ -40,6 +41,7 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_base_url: "https://api.anthropic.com",
             default_model: "claude-3-5-sonnet-20241022",
             env_var: "ANTHROPIC_API_KEY",
+            alt_env_var: "",
         },
         ProviderInfo {
             name: "openai",
@@ -48,6 +50,7 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_base_url: "https://api.openai.com/v1",
             default_model: "gpt-4o",
             env_var: "OPENAI_API_KEY",
+            alt_env_var: "",
         },
         ProviderInfo {
             name: "kilo",
@@ -56,6 +59,8 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_base_url: "https://ai-gateway.kilo.ai/api/v1",
             default_model: "anthropic/claude-sonnet-4.5",
             env_var: "KILO_API_KEY",
+            // Kilo Code's own tooling has long exported this spelling.
+            alt_env_var: "KILOCODE_API_KEY",
         },
         ProviderInfo {
             name: "openrouter",
@@ -64,6 +69,16 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_base_url: "https://openrouter.ai/api/v1",
             default_model: "anthropic/claude-3.5-sonnet",
             env_var: "OPENROUTER_API_KEY",
+            alt_env_var: "",
+        },
+        ProviderInfo {
+            name: "deepseek",
+            display_name: "DeepSeek",
+            kind: Kind::OpenAi,
+            default_base_url: "https://api.deepseek.com/v1",
+            default_model: "deepseek-chat",
+            env_var: "DEEPSEEK_API_KEY",
+            alt_env_var: "",
         },
         ProviderInfo {
             name: "custom",
@@ -72,6 +87,7 @@ pub(crate) fn known_providers() -> Vec<ProviderInfo> {
             default_base_url: "",
             default_model: "",
             env_var: "",
+            alt_env_var: "",
         },
     ]
 }
@@ -84,6 +100,29 @@ pub(crate) struct ProviderInfo {
     pub(crate) default_base_url: &'static str,
     pub(crate) default_model: &'static str,
     pub(crate) env_var: &'static str,
+    /// A second spelling for the same key that some of the provider's own
+    /// tooling uses (`KILOCODE_API_KEY`). Empty when there is none.
+    pub(crate) alt_env_var: &'static str,
+}
+
+impl ProviderInfo {
+    /// The key named in the environment, with the variable it came from.
+    ///
+    /// One place, so readiness, key prompts and the turn path cannot disagree
+    /// about which alias counts.
+    pub(crate) fn env_key(&self) -> Option<(String, String)> {
+        for variable in [self.env_var, self.alt_env_var] {
+            if variable.is_empty() {
+                continue;
+            }
+            if let Ok(key) = std::env::var(variable)
+                && !key.trim().is_empty()
+            {
+                return Some((key, variable.to_string()));
+            }
+        }
+        None
+    }
 }
 
 /// Credential key prefix for provider API keys
@@ -111,6 +150,39 @@ pub(crate) fn get_provider_key(name: &str) -> Result<Option<String>> {
     let rt = Runtime::new()?;
     rt.block_on(async { store.get(&key_name).await })
         .context("Failed to retrieve API key")
+}
+
+/// The environment key for a preset, using both accepted spellings.
+pub(crate) fn provider_env_key(name: &str) -> Option<(String, String)> {
+    known_providers()
+        .into_iter()
+        .find(|info| info.name == name)
+        .and_then(|info| info.env_key())
+}
+
+/// Every stored provider key, read with one credential store and one runtime.
+///
+/// `/models` asks whether six providers are connected on every open. Doing that
+/// with six separate `get_provider_key` calls built six Tokio runtimes and six
+/// stores on the UI thread. One snapshot is the same information for a fraction
+/// of the work.
+pub(crate) fn stored_provider_keys() -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
+    let Ok(rt) = Runtime::new() else {
+        return keys;
+    };
+    let Ok(store) = rt.block_on(async { MultiCredentialStore::default().await }) else {
+        return keys;
+    };
+    for info in known_providers() {
+        let key_name = format!("{}{}", PROVIDER_KEY_PREFIX, info.name);
+        if let Ok(Some(key)) = rt.block_on(async { store.get(&key_name).await })
+            && !key.trim().is_empty()
+        {
+            keys.insert(info.name.to_string(), key);
+        }
+    }
+    keys
 }
 
 /// Remove a provider's API key
@@ -373,12 +445,14 @@ fn get_api_key_tui(
     provider_info: &ProviderInfo,
 ) -> Result<String> {
     let mut input = String::new();
-    let env_var = provider_info.env_var;
+    let env_var = provider_info
+        .env_key()
+        .map(|(_, variable)| variable)
+        .unwrap_or_default();
 
-    // Check if key exists in environment
-    if !env_var.is_empty()
-        && let Ok(env_key) = std::env::var(env_var)
-    {
+    // Check if key exists in environment, including a provider's alternate
+    // spelling (Kilo accepts KILO_API_KEY and KILOCODE_API_KEY).
+    if let Some((env_key, _)) = provider_info.env_key() {
         input = env_key;
     }
 
@@ -393,7 +467,7 @@ fn get_api_key_tui(
                 "•".repeat(input.len().min(50))
             };
 
-            let hint = if !env_var.is_empty() && std::env::var(env_var).is_ok() {
+            let hint = if !env_var.is_empty() && std::env::var(&env_var).is_ok() {
                 format!(" (detected from ${})", env_var)
             } else {
                 "".to_string()
@@ -1261,13 +1335,18 @@ mod tests {
     #[test]
     fn test_known_providers() {
         let providers = known_providers();
-        assert_eq!(providers.len(), 5);
+        assert_eq!(providers.len(), 6);
         assert!(providers.iter().any(|p| p.name == "anthropic"));
         assert!(providers.iter().any(|p| p.name == "openai"));
         assert!(providers.iter().any(|p| p.name == "kilo"));
         assert!(providers.iter().any(|p| p.name == "openrouter"));
+        assert!(providers.iter().any(|p| p.name == "deepseek"));
         assert!(providers.iter().any(|p| p.name == "custom"));
         assert!(!providers.iter().any(|p| p.name == "memnoth"));
+        let kilo = providers.iter().find(|p| p.name == "kilo").unwrap();
+        assert_eq!(kilo.alt_env_var, "KILOCODE_API_KEY");
+        let deepseek = providers.iter().find(|p| p.name == "deepseek").unwrap();
+        assert_eq!(deepseek.default_base_url, "https://api.deepseek.com/v1");
     }
 
     #[test]

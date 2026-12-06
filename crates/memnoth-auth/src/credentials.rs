@@ -499,20 +499,52 @@ impl MultiCredentialStore {
         Ok(None)
     }
 
-    /// Store a credential - writes to all stores (best effort).
+    /// Store a credential — writes to every store and reports only if none
+    /// accepted it.
+    ///
+    /// This used to swallow every backend error and return `Ok(())`, so a
+    /// locked keychain plus an unwritable file still produced "key stored".
+    /// Writing to one store is enough; writing to none is a failure.
     pub async fn set(&self, key: &str, value: String) -> Result<()> {
+        let mut stored = false;
+        let mut first_error = None;
         for store in &self.stores {
-            let _ = store.set(key, value.clone()).await;
+            match store.set(key, value.clone()).await {
+                Ok(()) => stored = true,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        if stored {
+            Ok(())
+        } else {
+            Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
+        }
     }
 
-    /// Delete a credential from all stores.
+    /// Delete a credential from all stores, failing only when none accepted
+    /// the delete.
     pub async fn delete(&self, key: &str) -> Result<()> {
+        let mut deleted = false;
+        let mut first_error = None;
         for store in &self.stores {
-            let _ = store.delete(key).await;
+            match store.delete(key).await {
+                Ok(()) => deleted = true,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        if deleted {
+            Ok(())
+        } else {
+            Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
+        }
     }
 
     /// List all credential keys from all stores.

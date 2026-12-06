@@ -1,13 +1,12 @@
 //! ModelsOverlay: the one model surface — browse, search, compare, switch.
 //!
-//! The list is the provider's own. When the session has a key, opening this
-//! screen asks that provider for `GET /models` on a worker thread and replaces
-//! its rows with the answer, so nothing is typed and nothing is guessed: what is
-//! on screen is what the endpoint will accept. The compiled-in catalogue is drawn
-//! first — a browser that opens empty while a request is in flight is worse than
-//! one that opens with rows it labels as the built-in list — and is the whole
-//! answer when there is no key, or when the endpoint refuses to list (which is
-//! said on screen rather than shown as "no models").
+//! The list is the provider's own. Each provider's `GET /models` answer is
+//! cached in [`App`](crate::tui::app::App) and shared by every open of this
+//! screen, so a list fetched once does not have to be fetched again. Opening
+//! asks only for lists that are missing or stale. Storing a key invalidates that
+//! provider's cache and starts its request immediately, whichever provider the
+//! session happens to be configured for — that is what removes the old
+//! "restart before the new provider's models appear" step.
 //!
 //! The fetch is asynchronous because a synchronous one blocks the draw: the old
 //! `R` froze the frame for up to eight seconds, timeout included.
@@ -36,7 +35,7 @@
 //!   alt+f                    favorite (persisted in `[ui]`)
 //!   alt+c                    compare with the current model
 //!   alt+i                    details
-//!   alt+r / ctrl+R           fetch the provider's live list
+//!   alt+r / ctrl+R           refresh the provider you are viewing
 //!   esc                      clear the filter, then close
 
 /// One compiled-in catalogue row: id, label, provider, context window, max
@@ -89,6 +88,20 @@ pub(crate) struct ModelRow {
     /// Came from the provider's own `GET /models`, not from this build.
     pub live: bool,
     pub connected: bool,
+    /// Lowercase id + label + provider, built once so typing does not allocate
+    /// three strings per row per keystroke.
+    search_key: String,
+}
+
+impl ModelRow {
+    fn refresh_search_key(&mut self) {
+        self.search_key = format!(
+            "{} {} {}",
+            self.id.to_ascii_lowercase(),
+            self.label.to_ascii_lowercase(),
+            self.provider.to_ascii_lowercase()
+        );
+    }
 }
 
 /// The catalogue this build ships.
@@ -199,7 +212,7 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
         .map(
             |(id, label, provider, context, max_output, tools, vision, json)| {
                 let pricing = builtin_price(id);
-                ModelRow {
+                let mut row = ModelRow {
                     id: id.to_string(),
                     label: label.to_string(),
                     provider: provider.to_string(),
@@ -214,7 +227,10 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
                     deprecated: false,
                     live: false,
                     connected: false,
-                }
+                    search_key: String::new(),
+                };
+                row.refresh_search_key();
+                row
             },
         )
         .collect()
@@ -302,6 +318,9 @@ pub(crate) struct RailEntry {
     pub display: String,
     pub ready: bool,
     pub count: usize,
+    /// Whether that count came from the provider's own list rather than the
+    /// compiled-in catalogue. An unknown count is not a count of one.
+    pub loaded: bool,
     pub active: bool,
 }
 
@@ -343,11 +362,11 @@ pub struct ModelsOverlay {
     details: Option<usize>,
     compare: Option<usize>,
     note: Option<(bool, String)>,
-    /// Provider whose own list has replaced its catalogue rows.
-    live_for: Option<String>,
-    live_count: usize,
-    /// Provider being asked for its list right now.
-    loading: Option<String>,
+    /// Providers whose own list has replaced their catalogue rows.
+    live_for: std::collections::BTreeSet<String>,
+    /// Providers being asked for their list right now. A set, not one slot:
+    /// two providers can be loading at once and both are true.
+    loading: std::collections::BTreeSet<String>,
     /// The model the session is using, read once per open. Reading the config
     /// in `render` meant a file and credential-store hit on every frame.
     current: Option<String>,
@@ -380,17 +399,17 @@ impl ModelsOverlay {
             details: None,
             compare: None,
             note: None,
-            live_for: None,
-            live_count: 0,
-            loading: None,
+            live_for: std::collections::BTreeSet::new(),
+            loading: std::collections::BTreeSet::new(),
             current: None,
         }
     }
 
     /// Fill the browser: catalogue + saved preferences. Offline, so opening the
     /// overlay cannot hang on a provider that is down.
-    fn reload(&mut self, app: &App) {
+    fn reload(&mut self, app: &mut App) {
         let settings = Settings::load(&app.config).ok();
+        let stored = crate::connect::stored_provider_keys();
 
         self.favorites = app
             .config
@@ -411,39 +430,55 @@ impl ModelsOverlay {
         }
 
         self.rows = catalogue();
-        seed_connectivity(&mut self.rows, app, settings.as_ref());
-        self.live_for = None;
-        self.live_count = 0;
+        seed_connectivity(&mut self.rows, &stored, settings.as_ref());
+        self.live_for.clear();
+        self.loading.clear();
 
-        // With a key, the provider's own list is the truth and it is already on
-        // its way; the catalogue above is what fills the screen until it lands.
-        match settings.as_ref().filter(|settings| settings.ready()) {
-            Some(settings) => {
-                let provider = settings
-                    .provider_name
-                    .clone()
-                    .unwrap_or_else(|| settings.kind.name().to_string());
-                if self.tab == Tab::All && self.rows.iter().any(|row| row.connected) {
-                    self.tab = Tab::Connected;
-                }
-                self.begin_fetch(
-                    app,
-                    provider,
-                    settings.kind,
-                    settings.base_url.clone(),
-                    settings.api_key.clone(),
-                );
-            }
-            None => {
-                self.loading = None;
-                self.note = Some((
-                    false,
-                    "no provider has a key yet — enter on a model connects it here".to_string(),
-                ));
-            }
+        // Every list this process has already fetched is reused before any
+        // request is considered. Reopening the screen is not a reason to ask
+        // the provider again.
+        self.apply_cached_models(app);
+
+        // The configured provider's list is the first thing the screen wants,
+        // because that is the model a turn would use.
+        if let Some(settings) = settings.as_ref().filter(|settings| settings.ready()) {
+            let provider = settings
+                .provider_name
+                .clone()
+                .unwrap_or_else(|| settings.kind.name().to_string());
+            self.begin_fetch(
+                app,
+                provider,
+                settings.kind,
+                settings.base_url.clone(),
+                settings.api_key.clone(),
+            );
         }
 
-        self.rebuild_rail(app, settings.as_ref());
+        self.rebuild_rail(&stored, settings.as_ref());
+
+        // A key can arrive before this process starts (`mn connect add`) or
+        // through `/connect`; opening the browser should still show that
+        // provider's real list rather than a rail entry with a catalogue count.
+        let ready: Vec<String> = self
+            .rail
+            .iter()
+            .filter(|entry| entry.ready)
+            .map(|entry| entry.name.clone())
+            .collect();
+        for name in ready {
+            self.begin_preset_fetch(app, &name, settings.as_ref(), &stored);
+        }
+
+        if settings.as_ref().is_none_or(|settings| !settings.ready())
+            && !self.rail.iter().any(|entry| entry.ready)
+        {
+            self.note = Some((
+                false,
+                "no provider has a key yet — enter on a model connects it here".to_string(),
+            ));
+        }
+
         self.apply_filters();
         // The cursor starts on what the session is actually using, not on
         // whichever id sorts first.
@@ -452,9 +487,29 @@ impl ModelsOverlay {
         }
     }
 
+    /// Put every cached provider's rows back before the catalogue is shown.
+    /// `replace_live_rows` keeps catalogue metadata for matching ids, so this
+    /// is the merge, not a replacement of the screen.
+    fn apply_cached_models(&mut self, app: &App) {
+        let cached: Vec<(String, Vec<crate::provider::ProviderModel>)> = app
+            .model_cache
+            .iter()
+            .filter(|(_, entry)| !entry.models.is_empty())
+            .map(|(provider, entry)| (provider.clone(), entry.models.clone()))
+            .collect();
+        for (provider, models) in cached {
+            self.replace_live_rows(&provider, &models);
+            self.live_for.insert(provider);
+        }
+    }
+
     /// Fill the rail: every provider this build knows, whether it has a key, how
     /// many of its models are listed, and which one the session is using.
-    fn rebuild_rail(&mut self, app: &App, settings: Option<&Settings>) {
+    fn rebuild_rail(
+        &mut self,
+        stored: &std::collections::BTreeMap<String, String>,
+        settings: Option<&Settings>,
+    ) {
         let active = settings
             .filter(|settings| settings.ready())
             .and_then(|settings| settings.provider_name.clone());
@@ -463,12 +518,13 @@ impl ModelsOverlay {
             .map(|info| RailEntry {
                 name: info.name.to_string(),
                 display: info.display_name.to_string(),
-                ready: provider_ready(app, settings, info.name),
+                ready: provider_ready(stored, settings, info.name),
                 count: self
                     .rows
                     .iter()
                     .filter(|row| row.provider == info.name)
                     .count(),
+                loaded: self.live_for.contains(info.name),
                 active: active.as_deref() == Some(info.name),
             })
             .collect();
@@ -485,29 +541,58 @@ impl ModelsOverlay {
     /// Ask one provider for its own list, on a thread, and report to the host.
     ///
     /// The answer arrives in the event loop and is handed back through
-    /// `on_models_loaded`, so the draw never waits on an endpoint.
+    /// `on_models_loaded`, so the draw never waits on an endpoint. A fresh
+    /// cached list means no request is started at all.
     fn begin_fetch(
         &mut self,
-        app: &App,
+        app: &mut App,
         provider: String,
         kind: Kind,
         base_url: String,
         key: Option<String>,
     ) {
-        self.loading = Some(provider.clone());
-        let tx = app.models_tx.clone();
-        std::thread::spawn(move || {
-            let result = crate::provider::fetch_provider_models(kind, &base_url, key.as_deref());
-            let (models, error) = match result {
-                Ok(models) => (crate::provider::deduplicate_provider_models(models), None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-            };
-            let _ = tx.send(ModelsLoaded {
-                provider,
-                models,
-                error,
-            });
+        let started = app.request_models(provider.clone(), kind, base_url, key);
+        if started || app.models_inflight.contains(&provider) {
+            self.loading.insert(provider);
+        }
+    }
+
+    /// Fetch a preset by name, using the config's endpoint when it is the active
+    /// one and the stored/environment key otherwise.
+    fn begin_preset_fetch(
+        &mut self,
+        app: &mut App,
+        name: &str,
+        settings: Option<&Settings>,
+        stored: &std::collections::BTreeMap<String, String>,
+    ) {
+        let Some(info) = crate::connect::known_providers()
+            .into_iter()
+            .find(|info| info.name == name)
+        else {
+            return;
+        };
+        let configured = settings.filter(|settings| {
+            settings
+                .provider_name
+                .as_deref()
+                .map(|provider| provider == name)
+                .unwrap_or(false)
         });
+        let base_url = configured
+            .filter(|settings| !settings.base_url.trim().is_empty())
+            .map(|settings| settings.base_url.clone())
+            .or_else(|| {
+                (!info.default_base_url.is_empty()).then(|| info.default_base_url.to_string())
+            });
+        let Some(base_url) = base_url else {
+            return;
+        };
+        let key = configured
+            .and_then(|settings| settings.api_key.clone())
+            .or_else(|| stored.get(name).cloned())
+            .or_else(|| info.env_key().map(|(key, _)| key));
+        self.begin_fetch(app, name.to_string(), info.kind, base_url, key);
     }
 
     /// Put the cursor on one id, if it is in the current view.
@@ -529,34 +614,73 @@ impl ModelsOverlay {
     /// browser lose its content every time a gateway answered.
     fn replace_live_rows(&mut self, provider: &str, models: &[crate::provider::ProviderModel]) {
         let keep = self.selected_id();
+        // The catalogue row for the same id is the best metadata available: the
+        // models endpoint lists ids, not prices or capabilities. Keeping it
+        // means a model does not appear less capable after its real list lands.
+        let known: std::collections::BTreeMap<String, ModelRow> = self
+            .rows
+            .iter()
+            .filter(|row| row.provider == provider && !row.live)
+            .cloned()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let capabilities = memnoth_provider_registry::provider_by_name(provider);
         self.rows.retain(|row| row.provider != provider);
         for model in models {
-            let pricing = builtin_price(&model.id);
-            self.rows.push(ModelRow {
+            let previous = known.get(&model.id);
+            let pricing = builtin_price(&model.id).or_else(|| {
+                previous.and_then(|row| {
+                    row.input_per_mtok
+                        .zip(row.output_per_mtok)
+                        .map(|(input, output)| crate::provider::Pricing {
+                            input_per_mtok: input,
+                            output_per_mtok: output,
+                        })
+                })
+            });
+            let mut row = ModelRow {
                 id: model.id.clone(),
-                // The id is the label: it is what the endpoint accepts, and a
-                // prettified name would be a second spelling to get wrong.
-                label: model.id.clone(),
+                // The catalogue's label is prettier; the id is still what the
+                // endpoint accepts.
+                label: previous
+                    .map(|row| row.label.clone())
+                    .unwrap_or_else(|| model.id.clone()),
                 provider: provider.to_string(),
-                // A models endpoint lists ids, not context windows or prices;
-                // `—` is honest about that where a guess would not be.
-                context: model.context_window.unwrap_or_else(|| {
-                    memnoth_provider_registry::context_window_for(&model.id).unwrap_or(0)
-                }),
-                max_output: 0,
+                context: model
+                    .context_window
+                    .or_else(|| {
+                        previous
+                            .map(|row| row.context)
+                            .filter(|context| *context > 0)
+                    })
+                    .or_else(|| memnoth_provider_registry::context_window_for(&model.id))
+                    .unwrap_or(0),
+                max_output: previous.map(|row| row.max_output).unwrap_or(0),
                 input_per_mtok: pricing.map(|price| price.input_per_mtok),
                 output_per_mtok: pricing.map(|price| price.output_per_mtok),
                 variants: model
                     .reasoning_efforts
                     .clone()
+                    .or_else(|| previous.map(|row| row.variants.clone()))
                     .unwrap_or_else(|| variants_for(&model.id, provider)),
-                tools: false,
-                vision: false,
-                json: false,
-                deprecated: false,
+                tools: previous.map(|row| row.tools).unwrap_or_else(|| {
+                    capabilities.is_some_and(|provider| {
+                        provider.has_capability(memnoth_provider_registry::Capability::ToolCalling)
+                    })
+                }),
+                vision: previous.map(|row| row.vision).unwrap_or_else(|| {
+                    capabilities.is_some_and(|provider| {
+                        provider.has_capability(memnoth_provider_registry::Capability::Vision)
+                    })
+                }),
+                json: previous.map(|row| row.json).unwrap_or(false),
+                deprecated: previous.map(|row| row.deprecated).unwrap_or(false),
                 live: true,
                 connected: true,
-            });
+                search_key: String::new(),
+            };
+            row.refresh_search_key();
+            self.rows.push(row);
         }
         self.apply_filters();
         // Rows were replaced underneath the cursor; put it back on the same id,
@@ -567,6 +691,18 @@ impl ModelsOverlay {
             .or_else(|| self.current.clone());
         if let Some(id) = back {
             self.focus(&id);
+        }
+    }
+
+    /// Keep one rail row honest after its live list lands.
+    fn sync_rail_entry(&mut self, provider: &str) {
+        if let Some(entry) = self.rail.iter_mut().find(|entry| entry.name == provider) {
+            entry.count = self
+                .rows
+                .iter()
+                .filter(|row| row.provider == provider)
+                .count();
+            entry.loaded = self.live_for.contains(provider);
         }
     }
 
@@ -584,11 +720,7 @@ impl ModelsOverlay {
             {
                 continue;
             }
-            if !needle.is_empty()
-                && !row.id.to_ascii_lowercase().contains(&needle)
-                && !row.label.to_ascii_lowercase().contains(&needle)
-                && !row.provider.to_ascii_lowercase().contains(&needle)
-            {
+            if !needle.is_empty() && !row.search_key.contains(&needle) {
                 continue;
             }
             let keep = match self.tab {
@@ -803,33 +935,59 @@ impl ModelsOverlay {
         }
     }
 
-    /// Ask the configured provider for its own list again.
+    /// Ask the provider the person is looking at for its list again.
+    ///
+    /// The target is the filtered provider first, then the rail selection, then
+    /// the configured provider. It used to always mean "configured", so
+    /// filtering to Kilo and pressing alt+r refreshed Anthropic.
     fn refresh_live(&mut self, app: &mut App) {
-        let settings = match Settings::load(&app.config) {
-            Ok(settings) => settings,
-            Err(error) => {
-                self.note = Some((false, format!("cannot read the config: {error:#}")));
-                return;
-            }
-        };
-        if !settings.ready() {
+        let settings = Settings::load(&app.config).ok();
+        let stored = crate::connect::stored_provider_keys();
+        let preferred = self
+            .provider_filter
+            .clone()
+            .or_else(|| {
+                (self.focus == FocusZone::Rail)
+                    .then(|| {
+                        self.rail
+                            .get(self.rail_selected)
+                            .map(|entry| entry.name.clone())
+                    })
+                    .flatten()
+            })
+            .filter(|name| {
+                self.rail
+                    .iter()
+                    .any(|entry| &entry.name == name && entry.ready)
+            });
+
+        if let Some(name) = preferred {
+            app.invalidate_models(&name);
+            self.begin_preset_fetch(app, &name, settings.as_ref(), &stored);
+            self.note = Some((true, format!("asking {name} for its models…")));
+            return;
+        }
+
+        let Some(settings) = settings.filter(|settings| settings.ready()) else {
             self.note = Some((
                 false,
                 "no provider has a key yet — open /connect to add one".to_string(),
             ));
             return;
-        }
+        };
         let provider = settings
             .provider_name
             .clone()
             .unwrap_or_else(|| settings.kind.name().to_string());
+        app.invalidate_models(&provider);
         self.begin_fetch(
             app,
-            provider,
+            provider.clone(),
             settings.kind,
             settings.base_url.clone(),
             settings.api_key.clone(),
         );
+        self.note = Some((true, format!("asking {provider} for its models…")));
     }
 
     /// Move the rail selection, clamped to the ends.
@@ -846,7 +1004,7 @@ impl ModelsOverlay {
     ///
     /// Same two outcomes Enter has everywhere else on this screen — use what is
     /// highlighted, or make it usable — in the order the rail can do them.
-    fn enter_rail(&mut self) {
+    fn enter_rail(&mut self, app: &mut App) {
         let Some(entry) = self.rail.get(self.rail_selected).cloned() else {
             return;
         };
@@ -854,10 +1012,19 @@ impl ModelsOverlay {
         self.apply_filters();
         if entry.ready {
             self.focus = FocusZone::Table;
-            self.note = Some((
-                true,
-                format!("{} · {} models listed", entry.display, entry.count),
-            ));
+            if !entry.loaded || !app.models_are_fresh(&entry.name) {
+                let settings = Settings::load(&app.config).ok();
+                let stored = crate::connect::stored_provider_keys();
+                self.begin_preset_fetch(app, &entry.name, settings.as_ref(), &stored);
+            }
+            self.note = Some(if self.loading.contains(&entry.name) {
+                (true, format!("{} · asking for its models…", entry.display))
+            } else {
+                (
+                    true,
+                    format!("{} · {} models listed", entry.display, entry.count),
+                )
+            });
             return;
         }
         // A provider with no key is the one thing the rail can fix itself.
@@ -890,6 +1057,13 @@ impl ModelsOverlay {
                 Style::default().fg(t.text)
             };
             let name_room = area.width.saturating_sub(11) as usize;
+            let count = if self.loading.contains(&entry.name) {
+                "…".to_string()
+            } else if entry.loaded {
+                entry.count.to_string()
+            } else {
+                "?".to_string()
+            };
             lines.push(Line::from(vec![
                 // The active provider is marked even when it is not the
                 // highlighted row: those are two different facts.
@@ -899,7 +1073,7 @@ impl ModelsOverlay {
                 ),
                 Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
                 Span::styled(ellipsize(&entry.display, name_room), style),
-                Span::styled(format!(" {}", entry.count), Style::default().fg(t.muted)),
+                Span::styled(format!(" {count}"), Style::default().fg(t.muted)),
             ]));
         }
         // Untested counts are not worth a blank rail: say why it is empty.
@@ -976,13 +1150,36 @@ impl ModelsOverlay {
     /// or the compiled-in fallback. Said in the border rather than in a row of
     /// its own, because it is a caption for the table under it.
     fn title(&self) -> String {
-        match (&self.loading, &self.live_for) {
-            (Some(provider), _) => format!(" Models — asking {provider} for its list… "),
-            (None, Some(provider)) => format!(
-                " Models — {provider} · {} from the provider ",
-                self.live_count
+        if let Some(provider) = self
+            .provider_filter
+            .as_ref()
+            .filter(|provider| self.loading.contains(*provider))
+        {
+            return format!(" Models — asking {provider} for its list… ");
+        }
+        if let Some(provider) = self
+            .provider_filter
+            .as_ref()
+            .filter(|provider| self.live_for.contains(*provider))
+        {
+            let count = self
+                .rows
+                .iter()
+                .filter(|row| self.provider_filter.as_deref() == Some(row.provider.as_str()))
+                .count();
+            return format!(" Models — {provider} · {count} from the provider ");
+        }
+        match self.loading.len() {
+            0 if self.live_for.is_empty() => " Models — built-in list ".to_string(),
+            0 => format!(
+                " Models — live lists for {} provider(s) ",
+                self.live_for.len()
             ),
-            (None, None) => " Models — built-in list ".to_string(),
+            1 => format!(
+                " Models — asking {} for its list… ",
+                self.loading.iter().next().expect("one provider")
+            ),
+            count => format!(" Models — asking {count} providers for their lists… "),
         }
     }
 
@@ -1018,7 +1215,7 @@ impl ModelsOverlay {
             FocusZone::Tabs => "←→ tabs · ↑↓ models/tabs · tab focus · enter use · esc close",
             FocusZone::Rail => "↑↓ providers · enter filter or connect · alt+p models · esc models",
             FocusZone::Table => {
-                "type to filter · ↑↓ models · ←→ reasoning · enter use · alt+p providers · esc close"
+                "type to filter · ↑↓ models · ←→ reasoning · enter use · alt+r refresh · alt+p providers"
             }
         }
     }
@@ -1077,20 +1274,20 @@ fn display_name(provider: &str) -> String {
         .unwrap_or_else(|| provider.to_string())
 }
 
-fn provider_ready(_app: &App, settings: Option<&Settings>, provider: &str) -> bool {
-    let preset = crate::connect::known_providers()
+fn provider_ready(
+    stored: &std::collections::BTreeMap<String, String>,
+    settings: Option<&Settings>,
+    provider: &str,
+) -> bool {
+    // The preset's own environment variable is what the turn path reads, so it
+    // is what the rail reads. Kilo accepts a second spelling; the helper knows
+    // both rather than this screen inventing a third rule.
+    if let Some(info) = crate::connect::known_providers()
         .into_iter()
-        .find(|info| info.name == provider);
-
-    if let Some(info) = &preset {
-        if !info.env_var.is_empty() && std::env::var(info.env_var).is_ok() {
-            return true;
-        }
-        if let Ok(Some(key)) = crate::connect::get_provider_key(info.name)
-            && !key.trim().is_empty()
-        {
-            return true;
-        }
+        .find(|info| info.name == provider)
+        && (info.env_key().is_some() || stored.contains_key(info.name))
+    {
+        return true;
     }
 
     let Some(settings) = settings.filter(|settings| settings.ready()) else {
@@ -1108,14 +1305,19 @@ fn provider_ready(_app: &App, settings: Option<&Settings>, provider: &str) -> bo
         && settings.api_key.is_some()
 }
 
-/// Fill `connected` once per provider, not once per row: reading the credential
-/// store is a blocking call, and six of them is already enough per open.
-fn seed_connectivity(rows: &mut [ModelRow], app: &App, settings: Option<&Settings>) {
+/// Fill `connected` once per provider, not once per row. The caller hands in one
+/// credential snapshot, so this is pure bookkeeping rather than a keyring call
+/// per row.
+fn seed_connectivity(
+    rows: &mut [ModelRow],
+    stored: &std::collections::BTreeMap<String, String>,
+    settings: Option<&Settings>,
+) {
     let mut cache: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
     for row in rows.iter_mut() {
         let ready = *cache
             .entry(row.provider.clone())
-            .or_insert_with(|| provider_ready(app, settings, &row.provider));
+            .or_insert_with(|| provider_ready(stored, settings, &row.provider));
         row.connected = ready;
     }
 }
@@ -1184,17 +1386,14 @@ impl Overlay for ModelsOverlay {
     }
 
     fn on_models_loaded(&mut self, result: &ModelsLoaded) {
-        // Another open browser may have asked too; only the answer to the
-        // request this screen is waiting on changes what it shows.
-        if self.loading.as_deref() != Some(result.provider.as_str()) {
-            return;
-        }
-        self.loading = None;
+        // Any finished request can update the rows: a list fetched by startup
+        // metadata discovery is just as real as one this screen asked for.
+        self.loading.remove(&result.provider);
         match &result.error {
             None => {
                 self.replace_live_rows(&result.provider, &result.models);
-                self.live_count = result.models.len();
-                self.live_for = Some(result.provider.clone());
+                self.live_for.insert(result.provider.clone());
+                self.sync_rail_entry(&result.provider);
                 self.note = Some((
                     true,
                     format!(
@@ -1205,11 +1404,11 @@ impl Overlay for ModelsOverlay {
                 ));
             }
             Some(error) => {
-                self.live_for = None;
+                self.sync_rail_entry(&result.provider);
                 self.note = Some((
                     false,
                     format!(
-                        "{} did not list its models ({error}) — showing the built-in list",
+                        "{} did not list its models ({error}) — showing the last known list",
                         result.provider
                     ),
                 ));
@@ -1252,6 +1451,12 @@ impl Overlay for ModelsOverlay {
                 KeyInput::Stored => {
                     let provider = form.provider().to_string();
                     let display = form.display().to_string();
+                    // The key makes a different catalogue visible, so the old
+                    // list is not evidence any more. Invalidate and ask for the
+                    // provider that was just connected, not the configured one:
+                    // this is the step that used to require a restart.
+                    app.invalidate_models(&provider);
+                    app.request_provider_models(&provider, true);
                     // Re-read connectivity from the credential store before
                     // anything else: the row this key was for has to stop
                     // saying "no key" before it is used.
@@ -1262,6 +1467,16 @@ impl Overlay for ModelsOverlay {
                         Some(id) => {
                             self.focus(&id);
                             self.apply_selection(app);
+                        }
+                        None if self
+                            .provider_filter
+                            .as_ref()
+                            .is_some_and(|provider| self.loading.contains(provider)) =>
+                        {
+                            self.note = Some((
+                                true,
+                                format!("key stored for {display} — loading its models…"),
+                            ));
                         }
                         None => {
                             self.note =
@@ -1350,7 +1565,7 @@ impl Overlay for ModelsOverlay {
                 FocusZone::Rail => self.rail_by(1),
             },
             KeyCode::Enter => match self.focus {
-                FocusZone::Rail => self.enter_rail(),
+                FocusZone::Rail => self.enter_rail(app),
                 _ => self.apply_selection(app),
             },
             // Typing searches, so the one-letter actions moved behind alt:
@@ -1439,7 +1654,7 @@ impl Overlay for ModelsOverlay {
                         if index < self.rail.len() {
                             self.rail_selected = index;
                             self.focus = FocusZone::Rail;
-                            self.enter_rail();
+                            self.enter_rail(app);
                         }
                     }
                 } else if self.tabs_area.contains(Position::new(position, row)) {
@@ -1741,7 +1956,10 @@ impl Overlay for ModelsOverlay {
             ("Alt+f", "Favorite (persisted)"),
             ("Alt+c", "Compare with the current model"),
             ("Alt+i", "Details"),
-            ("Alt+r, Ctrl+r", "Ask the provider for its list again"),
+            (
+                "Alt+r, Ctrl+r",
+                "Refresh the provider you are viewing (rail, filter, or active)",
+            ),
             ("wheel / click", "Scroll, pick a tab, pick a model, use it"),
             ("esc", "Clear the filter, then close"),
         ]
@@ -1988,6 +2206,7 @@ mod tests {
                 display: "Anthropic (Claude)".into(),
                 ready: true,
                 count: 3,
+                loaded: true,
                 active: false,
             },
             RailEntry {
@@ -1995,6 +2214,7 @@ mod tests {
                 display: "OpenAI".into(),
                 ready: false,
                 count: 2,
+                loaded: false,
                 active: false,
             },
         ];
@@ -2123,6 +2343,148 @@ mod tests {
         };
         overlay.handle_mouse(wheel, &mut app);
         assert!(overlay.selected > 0, "the wheel moved the selection");
+    }
+
+    /// A stored key is enough for the rail, even when the session is configured
+    /// for a different provider. This is the state `/models` sees right after a
+    /// key is written for a provider it is not currently using.
+    #[test]
+    fn a_stored_key_makes_its_provider_ready() {
+        let stored =
+            std::collections::BTreeMap::from([("custom".to_string(), "sk-test".to_string())]);
+        assert!(provider_ready(&stored, None, "custom"));
+        assert!(!provider_ready(
+            &std::collections::BTreeMap::new(),
+            None,
+            "custom"
+        ));
+    }
+
+    /// The provider's list supplies ids; the catalogue still supplies the label,
+    /// price and capabilities for an id both know. Losing them made a live model
+    /// look less capable than the built-in row it replaced.
+    #[test]
+    fn live_rows_keep_catalogue_metadata() {
+        let mut overlay = opened_overlay();
+        overlay.rail = vec![RailEntry {
+            name: "kilo".into(),
+            display: "Kilo Gateway".into(),
+            ready: true,
+            count: 1,
+            loaded: false,
+            active: false,
+        }];
+        let models = vec![crate::provider::ProviderModel {
+            id: "anthropic/claude-sonnet-4.5".into(),
+            context_window: None,
+            reasoning_efforts: None,
+        }];
+
+        overlay.replace_live_rows("kilo", &models);
+        overlay.live_for.insert("kilo".into());
+        overlay.sync_rail_entry("kilo");
+
+        let row = overlay
+            .rows
+            .iter()
+            .find(|row| row.id == "anthropic/claude-sonnet-4.5")
+            .expect("the live row is present");
+        assert!(row.live);
+        assert_eq!(row.label, "Claude Sonnet 4.5 (gateway)");
+        assert_eq!(row.input_per_mtok, Some(3.0));
+        assert!(row.tools && row.vision, "capabilities survived the merge");
+        assert_eq!(row.context, 200_000);
+        assert_eq!(overlay.rail[0].count, 1);
+        assert!(overlay.rail[0].loaded);
+    }
+
+    /// Reopening the browser restores every list this process already fetched;
+    /// the old overlay-owned cache was dropped with the overlay.
+    #[test]
+    fn cached_lists_are_restored_on_open() {
+        let mut app = App::new("s", false);
+        app.record_models(&ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "kilo/live-model".into(),
+                context_window: None,
+                reasoning_efforts: None,
+            }],
+            error: None,
+        });
+        let mut overlay = opened_overlay();
+        overlay.apply_cached_models(&app);
+
+        assert!(overlay.live_for.contains("kilo"));
+        assert!(
+            overlay
+                .rows
+                .iter()
+                .any(|row| row.id == "kilo/live-model" && row.live),
+            "the cached live row came back"
+        );
+    }
+
+    /// Invalidating a cache supersedes a request already in flight: the
+    /// pre-key answer must not land after the new key was accepted.
+    #[test]
+    fn a_superseded_request_cannot_write_the_cache() {
+        let mut app = App::new("s", false);
+        app.invalidate_models("kilo");
+        app.record_models(&ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "old/answer".into(),
+                context_window: None,
+                reasoning_efforts: None,
+            }],
+            error: None,
+        });
+        assert!(
+            app.cached_models("kilo").is_none(),
+            "the answer from before the invalidation was written"
+        );
+    }
+
+    /// The cache survives a refresh failure: "the endpoint is down" must not
+    /// become "this provider has no models".
+    #[test]
+    fn a_failed_refresh_keeps_the_last_model_list() {
+        let mut app = App::new("s", false);
+        let ok = ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "kilo/model".into(),
+                context_window: Some(1000),
+                reasoning_efforts: None,
+            }],
+            error: None,
+        };
+        app.record_models(&ok);
+        assert!(app.models_are_fresh("kilo"));
+        assert!(!app.request_models(
+            "kilo".into(),
+            Kind::Kilo,
+            "https://127.0.0.1:1".into(),
+            None
+        ));
+
+        let failed = ModelsLoaded {
+            request_id: 1,
+            provider: "kilo".into(),
+            models: Vec::new(),
+            error: Some("offline".into()),
+        };
+        app.record_models(&failed);
+        let cached = app.cached_models("kilo").expect("cached");
+        assert_eq!(cached.models.len(), 1);
+        assert!(cached.error.is_some());
+
+        app.invalidate_models("kilo");
+        assert!(!app.models_are_fresh("kilo"));
     }
 
     #[test]
