@@ -3,6 +3,8 @@
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::cli::{
     ActionArgs, ActionCommand, ActionInitArgs, CiArgs, CiCommand, CiDetectArgs, CiIndexArgs,
@@ -177,42 +179,119 @@ jobs:
     )
 }
 
-/// `mn hooks install` — install pre-commit hook for kg index.
+/// Marker that identifies the commit-msg hook this project owns.
+const MEMNOTH_COMMIT_MSG_MARKER: &str = "memnoth commit-msg hook";
+
+/// Generate the `commit-msg` hook that removes AI attribution.
+///
+/// A foreign hook is preserved as `commit-msg.local` and run first, so
+/// installing this hook never silently discards a person's own checks. The
+/// hook exits 0 unless the preserved hook fails: cleanup must not block a
+/// commit. `--no-verify` remains Git's documented escape hatch.
+fn commit_msg_hook_content() -> String {
+    r#"#!/bin/sh
+# memnoth commit-msg hook
+# Removes AI attribution (co-author trailers, generated-with signatures) from
+# the message before Git records it. Human co-authors, DCO sign-offs and other
+# trailers are kept; author and committer identity are never touched.
+# Installed by `mn automation hooks install`. Skip once with: git commit --no-verify
+
+hook_dir=$(dirname "$0")
+if [ -x "$hook_dir/commit-msg.local" ]; then
+    "$hook_dir/commit-msg.local" "$@" || exit $?
+fi
+
+if command -v mn >/dev/null 2>&1; then
+    mn commit-msg --file "$1" || echo "memnoth: commit-msg cleanup failed (non-blocking)" >&2
+else
+    # Best effort without the binary: drop the common AI trailer and
+    # signature lines, and keep every other line exactly as written.
+    grep -Eiv '^(co-authored-by|co-developed-by|generated-by):.*(anthropic|openai|claude|codex|copilot|gemini|codebuff|memnoth)|^🤖' "$1" > "$1.memnoth-tmp" 2>/dev/null || true
+    if [ -s "$1.memnoth-tmp" ]; then
+        mv "$1.memnoth-tmp" "$1"
+    else
+        rm -f "$1.memnoth-tmp"
+    fi
+fi
+
+exit 0
+"#
+    .to_string()
+}
+
+/// Resolve the directory Git actually reads hooks from.
+///
+/// `core.hooksPath` and linked worktrees both move this away from
+/// `<root>/.git/hooks`, so `git rev-parse --git-path hooks` is the only answer
+/// that is correct in all three layouts.
+fn git_hooks_dir(root: &Path) -> Result<PathBuf> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--git-path", "hooks"])
+        .output()
+        .context("Failed to run `git rev-parse --git-path hooks`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow::anyhow!("Not a git repository: {}", stderr.trim()));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Err(anyhow::anyhow!("git returned no hooks path"));
+    }
+    let path = PathBuf::from(&raw);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
+
+/// `mn automation hooks install` — install the kg pre-commit, receipt
+/// post-commit and clean `commit-msg` hooks.
 fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
     let root = &ctx.root;
-    let git_dir = root.join(".git");
-    let hooks_dir = git_dir.join("hooks");
+    // `core.hooksPath` and linked worktrees both move the hooks directory
+    // away from `<root>/.git/hooks`; ask Git where it really is.
+    let hooks_dir = git_hooks_dir(root)?;
     let pre_commit_path = hooks_dir.join("pre-commit");
+    let commit_msg_path = hooks_dir.join("commit-msg");
+    let commit_msg_local_path = hooks_dir.join("commit-msg.local");
 
-    // Check if we're in a git repo
-    if !git_dir.exists() {
-        return Err(anyhow::anyhow!(
-            "Not a git repository (no .git directory found)"
-        ));
-    }
+    fs::create_dir_all(&hooks_dir).context("Failed to create the Git hooks directory")?;
 
-    // Create hooks directory if needed
-    fs::create_dir_all(&hooks_dir).context("Failed to create .git/hooks directory")?;
-
-    let hook_content = pre_commit_hook_content();
-
-    // Check if hook already exists
-    if pre_commit_path.exists() {
-        let existing = fs::read_to_string(&pre_commit_path)
-            .context("Failed to read existing pre-commit hook")?;
-
-        if existing.contains("memnoth kg index") && !args.force {
-            let text =
-                "Pre-commit hook already contains memnoth kg index. Use --force to overwrite.";
+    // Refuse before touching anything when preserving the person's own
+    // commit-msg hook would mean overwriting an earlier preserved one.
+    let mut commit_msg_status = "installed";
+    if commit_msg_path.exists() {
+        let existing = fs::read_to_string(&commit_msg_path)
+            .context("Failed to read existing commit-msg hook")?;
+        if existing.contains(MEMNOTH_COMMIT_MSG_MARKER) {
+            if !args.force {
+                commit_msg_status = "already_installed";
+            }
+        } else if commit_msg_local_path.exists() && !args.force {
+            let text = "A commit-msg hook and a preserved commit-msg.local both exist. Move one aside, or use --force to replace the preserved copy. Nothing was installed.";
             let data = json!({
                 "installed": false,
-                "reason": "already_exists",
-                "path": pre_commit_path.display().to_string(),
+                "reason": "commit_msg_hook_conflict",
+                "commit_msg_hook_path": commit_msg_path.display().to_string(),
+                "preserved_hook_path": commit_msg_local_path.display().to_string(),
             });
             return Ok(Outcome::new("hooks.install", text, data));
         }
+    }
 
-        if !args.force {
+    let hook_content = pre_commit_hook_content();
+
+    // Keep an existing pre-commit hook, but continue installing the rest:
+    // `hooks install` must be idempotent, not stop at its first hook.
+    let mut pre_commit_status = "installed";
+    if pre_commit_path.exists() {
+        let existing = fs::read_to_string(&pre_commit_path)
+            .context("Failed to read existing pre-commit hook")?;
+        if existing.contains("memnoth kg index") && !args.force {
+            pre_commit_status = "already_installed";
+        } else if !args.force {
             // Backup existing hook
             let backup_path = pre_commit_path.with_extension("pre-commit.backup");
             fs::copy(&pre_commit_path, &backup_path)
@@ -220,16 +299,15 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
         }
     }
 
-    // Write the hook
-    fs::write(&pre_commit_path, hook_content).context("Failed to write pre-commit hook")?;
-
-    // Make executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&pre_commit_path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&pre_commit_path, perms)?;
+    if pre_commit_status != "already_installed" {
+        fs::write(&pre_commit_path, hook_content).context("Failed to write pre-commit hook")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&pre_commit_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&pre_commit_path, perms)?;
+        }
     }
 
     // The receipt needs the commit id, so it is written after the commit.
@@ -251,6 +329,34 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
         }
     }
 
+    // commit-msg: strip AI attribution from every commit, whoever makes it.
+    // A foreign hook is preserved as `commit-msg.local` and chained, never
+    // silently discarded.
+    if commit_msg_status == "installed" {
+        if commit_msg_path.exists() {
+            let existing = fs::read_to_string(&commit_msg_path)
+                .context("Failed to read existing commit-msg hook")?;
+            if !existing.contains(MEMNOTH_COMMIT_MSG_MARKER) {
+                if commit_msg_local_path.exists() {
+                    fs::remove_file(&commit_msg_local_path)
+                        .context("Failed to replace the preserved commit-msg hook")?;
+                }
+                fs::rename(&commit_msg_path, &commit_msg_local_path)
+                    .context("Failed to preserve the existing commit-msg hook")?;
+                commit_msg_status = "installed_chained";
+            }
+        }
+        fs::write(&commit_msg_path, commit_msg_hook_content())
+            .context("Failed to write commit-msg hook")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&commit_msg_path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&commit_msg_path, perms)?;
+        }
+    }
+
     // Also write .pre-commit-hooks.yaml for pre-commit framework
     let hooks_yaml_path = root.join(".pre-commit-hooks.yaml");
     if !hooks_yaml_path.exists() || args.force {
@@ -259,14 +365,20 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
     }
 
     let text = format!(
-        "Installed pre-commit hook at {}\nInstalled post-commit receipt hook at {}\nAlso wrote .pre-commit-hooks.yaml for pre-commit framework",
+        "Installed commit-msg hook at {} ({})\nInstalled pre-commit hook at {} ({})\nInstalled post-commit receipt hook at {}\nAlso wrote .pre-commit-hooks.yaml for pre-commit framework",
+        commit_msg_path.display(),
+        commit_msg_status,
         pre_commit_path.display(),
+        pre_commit_status,
         post_commit_path.display()
     );
 
     let data = json!({
         "installed": true,
         "hook_path": pre_commit_path.display().to_string(),
+        "pre_commit_status": pre_commit_status,
+        "commit_msg_hook_path": commit_msg_path.display().to_string(),
+        "commit_msg_status": commit_msg_status,
         "receipt_hook_path": post_commit_path.display().to_string(),
         "hooks_yaml_path": hooks_yaml_path.display().to_string(),
     });

@@ -1,5 +1,5 @@
 {
-  "command_count": 167,
+  "command_count": 168,
   "commands": [
     {
       "cli_path": [
@@ -6690,6 +6690,79 @@
       "streaming": false,
       "tags": [
         "automation"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "commit-msg"
+      ],
+      "handler": "commit_msg",
+      "id": "commit-msg",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "automation.hooks.install"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "automation"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Remove AI attribution from one commit message file",
+        "examples": [
+          "commit-msg --file .git/COMMIT_EDITMSG"
+        ],
+        "hidden": true,
+        "long_description": "Installed as the Git `commit-msg` hook by `mn automation hooks install`. Removes AI co-author trailers and generated-with signatures, keeps human co-authors, DCO sign-offs and other trailers, and prints an advisory Conventional Commits note. Author and committer identity are never touched.",
+        "name": "commit-msg",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Commit message file Git passed to the hook",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "file",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Refuse the commit instead of rewriting the file",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "strict",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "automation",
+        "git"
       ],
       "timeout_secs": null
     },

@@ -1133,6 +1133,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Automation(args) => {
             automation::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
         }
+        Verb::CommitMsg(args) => crate::commit_msg::run(ctx, args),
         Verb::Worktree(args) => worktree::run(ctx, args),
         Verb::Batch(args) => worktree::run_batch_cmd(ctx, args),
         Verb::Parallel(args) => worktree::run_parallel(ctx, args),

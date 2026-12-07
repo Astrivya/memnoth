@@ -50,6 +50,7 @@ pub mod budget;
 pub mod checkpoint;
 pub mod cloud;
 pub mod commands;
+pub mod commit_msg;
 pub mod completion;
 pub mod confidence_calibration;
 pub mod config_cmd;

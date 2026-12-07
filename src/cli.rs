@@ -171,6 +171,9 @@ pub enum Verb {
     /// Automation: git hooks, GitHub Actions and CI indexing.
     #[command(hide = true)]
     Automation(AutomationArgs),
+    /// Remove AI attribution from one commit message file.
+    #[command(hide = true)]
+    CommitMsg(CommitMsgArgs),
     /// Git worktrees: create, list, clean and diff.
     #[command(hide = true)]
     Worktree(WorktreeArgs),
@@ -3231,6 +3234,22 @@ pub struct HookInstallArgs {
     /// Overwrite existing hook.
     #[arg(long)]
     pub force: bool,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// `mn commit-msg` — clean one commit message file.
+#[derive(Debug, Args)]
+pub struct CommitMsgArgs {
+    /// The message file Git passes to the commit-msg hook.
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+
+    /// Refuse the commit instead of rewriting the file.
+    #[arg(long)]
+    pub strict: bool,
 
     /// Output as JSON.
     #[arg(long, global = true)]
