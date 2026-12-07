@@ -292,8 +292,10 @@ fn hook_install(ctx: &AppContext, args: &HookInstallArgs) -> Result<Outcome> {
         if existing.contains("memnoth kg index") && !args.force {
             pre_commit_status = "already_installed";
         } else if !args.force {
-            // Backup existing hook
-            let backup_path = pre_commit_path.with_extension("pre-commit.backup");
+            // Backup existing hook under a predictable name. `with_extension`
+            // on a file without an extension produces `pre-commit.pre-commit
+            // .backup`, which is not the name a person looks for.
+            let backup_path = hooks_dir.join("pre-commit.backup");
             fs::copy(&pre_commit_path, &backup_path)
                 .context("Failed to backup existing pre-commit hook")?;
         }

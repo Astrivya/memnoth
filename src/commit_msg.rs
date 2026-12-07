@@ -112,18 +112,37 @@ fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         .unwrap_or_else(|| "message".to_string());
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let temporary: PathBuf = parent.join(format!(".{name}.memnoth-tmp"));
+    // Renaming a file replaces its inode, so the new one must carry the old
+    // permissions: a message file the person made private must stay private.
+    let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
 
     {
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
     }
+    if let Some(permissions) = permissions {
+        std::fs::set_permissions(&temporary, permissions)?;
+    }
 
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
-            Err(error)
+    let renamed = replace(&temporary, path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    renamed
+}
+
+/// Move `temporary` over `path`.
+///
+/// Windows refuses to rename onto an existing file; removing the destination
+/// first is the only portable sequence there. Unix keeps the atomic rename so
+/// a reader never sees a half-written message.
+fn replace(temporary: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            std::fs::remove_file(path)?;
         }
     }
+    std::fs::rename(temporary, path)
 }

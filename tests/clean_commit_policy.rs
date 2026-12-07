@@ -365,6 +365,60 @@ fn strict_mode_refuses_and_leaves_the_message_untouched() {
 
 #[cfg(unix)]
 #[test]
+fn an_existing_pre_commit_hook_is_backed_up_under_a_predictable_name() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo();
+    init_repo(&repo);
+
+    let hooks = repo.join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks).expect("hooks dir");
+    std::fs::write(hooks.join("pre-commit"), "#!/bin/sh\necho mine\n").expect("pre-commit");
+
+    assert!(install_hooks(&sandbox, &repo).status.success());
+
+    let backup = hooks.join("pre-commit.backup");
+    assert!(backup.exists(), "pre-commit.backup was not written");
+    assert!(read(&backup).contains("echo mine"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rewriting_preserves_the_message_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let repo = sandbox.repo();
+    init_repo(&repo);
+
+    let message_path = repo.join("msg.txt");
+    std::fs::write(
+        &message_path,
+        "feat: x\n\nCo-Authored-By: Codex <codex@openai.com>\n",
+    )
+    .expect("message file");
+    std::fs::set_permissions(&message_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 600");
+
+    let cleaned = mn(
+        &sandbox,
+        &repo,
+        &[
+            "commit-msg",
+            "--file",
+            message_path.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(cleaned.status.success());
+
+    let mode = std::fs::metadata(&message_path)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "rewrite changed the file permissions");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_linked_worktree_installs_into_the_shared_hooks_directory() {
     let sandbox = Sandbox::new();
     let repo = sandbox.repo();

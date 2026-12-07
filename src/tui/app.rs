@@ -3744,6 +3744,21 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         "batch" => parse_batch(&args),
         "parallel" => parse_parallel(&args),
         "automation" => parse_automation(&args),
+        "commit-msg" => {
+            // Hidden CLI verb installed as the Git hook. It still resolves here
+            // so every registry row remains reachable from the session parser.
+            let (flags, positional) = split_flags(&args);
+            let file = flags
+                .get("file")
+                .or_else(|| positional.first())
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            Parsed::Run(Verb::CommitMsg(crate::cli::CommitMsgArgs {
+                file,
+                strict: flags.contains_key("strict"),
+                json: false,
+            }))
+        }
         "docs" => parse_docs(&args),
         "serve" => match parse_serve(&args) {
             Parsed::Run(Verb::Serve(serve)) => Parsed::Info(format!(

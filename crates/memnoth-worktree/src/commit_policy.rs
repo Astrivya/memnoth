@@ -92,12 +92,74 @@ const ATTRIBUTION_TOKENS: &[&str] = &[
     "written-by",
 ];
 
-/// Substrings that identify an AI tool, model or vendor in a trailer value or
-/// signature line. Matching is case-insensitive and deliberately broad: the
-/// cost of missing one is a commit that lies about who wrote it.
-const AI_MARKERS: &[&str] = &[
+/// Product and vendor names strong enough to identify an AI co-author in a
+/// trailer value.
+///
+/// Bare human first names are deliberately absent. `Co-authored-by: Devin
+/// Smith` and `Co-authored-by: Claude Martin` are real people, and removing
+/// them would violate the rule this module exists to protect: attribute the
+/// work to the human who did it. Vendor domains are matched separately so a
+/// bare `Claude <noreply@anthropic.com>` is still caught.
+const AI_TRAILER_MARKERS: &[&str] = &[
+    "anthropic",
+    "claude code",
+    "claude ai",
+    "claude assistant",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "github copilot",
+    "copilot",
+    "gemini",
+    "codex",
+    "codebuff",
+    "cursor",
+    "windsurf",
+    "aider",
+    "devin ai",
+    "cognition",
+    "memnoth",
+    "tabnine",
+    "codeium",
+    "sourcegraph cody",
+    "amazon q",
+    "jetbrains ai",
+    "replit ai",
+    "continue.dev",
+    "deepseek",
+    "qwen",
+    "mistral",
+    "llama",
+    "grok",
+    "perplexity",
+];
+
+/// Mail domains that belong to AI vendors. A trailer value naming one is an
+/// AI attribution even when the display name is a person-like word.
+const AI_VENDOR_DOMAINS: &[&str] = &[
+    "@anthropic.com",
+    "@openai.com",
+    "@cognition.ai",
+    "@codeium.com",
+    "@tabnine.com",
+    "@sourcegraph.com",
+    "@cursor.com",
+    "@windsurf.com",
+    "@aider.chat",
+    "@codebuff.com",
+    "@devin.ai",
+    "@memnoth.ai",
+];
+
+/// Substrings that identify an AI attribution in a signature line.
+///
+/// This list is broader than [`AI_TRAILER_MARKERS`] on purpose: a line such as
+/// `Written by Claude` makes the attribution explicit, while the same word in
+/// a trailer may be a person's name.
+const AI_SIGNATURE_MARKERS: &[&str] = &[
     "anthropic",
     "claude",
+    "devin",
     "openai",
     "chatgpt",
     "gpt-",
@@ -107,7 +169,6 @@ const AI_MARKERS: &[&str] = &[
     "windsurf",
     "aider",
     "codebuff",
-    "devin",
     "memnoth",
     "large language model",
     "llm",
@@ -261,7 +322,7 @@ fn attribution_reason(line: &str) -> Option<&'static str> {
 
     if let Some((token, value)) = split_trailer(trimmed)
         && ATTRIBUTION_TOKENS.contains(&token.to_ascii_lowercase().as_str())
-        && contains_ai_marker(value)
+        && is_ai_trailer_value(value)
     {
         return Some("AI attribution trailer");
     }
@@ -285,7 +346,7 @@ fn attribution_reason(line: &str) -> Option<&'static str> {
     if (lower.contains("generated with")
         || lower.contains("made with")
         || lower.contains("written by"))
-        && contains_ai_marker(&lower)
+        && contains_signature_marker(&lower)
     {
         return Some("AI signature");
     }
@@ -317,9 +378,22 @@ fn split_trailer(line: &str) -> Option<(&str, &str)> {
     Some((token, value.trim()))
 }
 
-fn contains_ai_marker(value: &str) -> bool {
+/// Whether a trailer value names an AI vendor, by domain or product name.
+fn is_ai_trailer_value(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    AI_MARKERS.iter().any(|marker| lower.contains(marker))
+    AI_VENDOR_DOMAINS
+        .iter()
+        .any(|domain| lower.contains(domain))
+        || AI_TRAILER_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+fn contains_signature_marker(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    AI_SIGNATURE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 #[cfg(test)]
@@ -441,5 +515,45 @@ mod tests {
         assert!(classify_subject("feat: x").advisory().is_none());
         assert!(classify_subject("Merge branch 'x'").advisory().is_none());
         assert!(classify_subject("random words").advisory().is_some());
+    }
+
+    #[test]
+    fn keeps_human_coauthors_with_model_like_names() {
+        // Both names are real people. A trailer is not AI attribution just
+        // because part of the display name matches a model's name.
+        let raw = "feat: x\n\nCo-authored-by: Devin Smith <devin@example.com>\nCo-authored-by: Claude Martin <claude@example.com>\n";
+        let out = sanitize_message(raw);
+        assert_eq!(out.message, raw);
+        assert!(out.removed.is_empty());
+    }
+
+    #[test]
+    fn removes_trailers_from_more_model_vendors() {
+        for value in [
+            "DeepSeek <bot@deepseek.com>",
+            "Qwen <qwen@example.com>",
+            "Tabnine <support@tabnine.com>",
+            "Claude <noreply@anthropic.com>",
+        ] {
+            let raw = format!("feat: x\n\nCo-authored-by: {value}\n");
+            let out = sanitize_message(&raw);
+            assert_eq!(out.message, "feat: x\n", "not removed: {value}");
+            assert_eq!(out.removed.len(), 1, "not removed: {value}");
+        }
+    }
+
+    #[test]
+    fn removes_a_signature_that_names_a_person_like_model() {
+        let raw = "feat: x\n\nWritten by Claude.\n";
+        let out = sanitize_message(raw);
+        assert_eq!(out.message, "feat: x\n");
+    }
+
+    #[test]
+    fn normalizes_crlf_messages() {
+        let raw = "feat: x\r\n\r\nBody.\r\n\r\nCo-Authored-By: Codex <codex@openai.com>\r\n";
+        let out = sanitize_message(raw);
+        assert_eq!(out.message, "feat: x\n\nBody.\n");
+        assert!(!out.message.contains('\r'));
     }
 }
