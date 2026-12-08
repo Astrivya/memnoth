@@ -30,66 +30,43 @@ use ratatui::backend::CrosstermBackend;
 
 /// Known provider configurations with defaults.
 ///
-/// One list for the whole binary: `mn connect` and the `/connect` overlay both
-/// read it, so a preset added here is offered in both places.
+/// The standard catalogue lives in `memnoth-provider-registry`. This function
+/// projects it into the shape the screens and the `connect` command use; it is
+/// deliberately the only bridge, so a preset added to the catalogue appears in
+/// `mn connect`, `/connect`, `/models` and the first-run tour at once. The one
+/// row that is not a preset is the custom endpoint escape hatch at the end.
 pub(crate) fn known_providers() -> Vec<ProviderInfo> {
-    vec![
-        ProviderInfo {
-            name: "anthropic",
-            display_name: "Anthropic (Claude)",
-            kind: Kind::Anthropic,
-            default_base_url: "https://api.anthropic.com",
-            default_model: "claude-3-5-sonnet-20241022",
-            env_var: "ANTHROPIC_API_KEY",
-            alt_env_var: "",
-        },
-        ProviderInfo {
-            name: "openai",
-            display_name: "OpenAI",
-            kind: Kind::OpenAi,
-            default_base_url: "https://api.openai.com/v1",
-            default_model: "gpt-4o",
-            env_var: "OPENAI_API_KEY",
-            alt_env_var: "",
-        },
-        ProviderInfo {
-            name: "kilo",
-            display_name: "Kilo Gateway",
-            kind: Kind::Kilo,
-            default_base_url: "https://ai-gateway.kilo.ai/api/v1",
-            default_model: "anthropic/claude-sonnet-4.5",
-            env_var: "KILO_API_KEY",
-            // Kilo Code's own tooling has long exported this spelling.
-            alt_env_var: "KILOCODE_API_KEY",
-        },
-        ProviderInfo {
-            name: "openrouter",
-            display_name: "OpenRouter",
-            kind: Kind::OpenAi,
-            default_base_url: "https://openrouter.ai/api/v1",
-            default_model: "anthropic/claude-3.5-sonnet",
-            env_var: "OPENROUTER_API_KEY",
-            alt_env_var: "",
-        },
-        ProviderInfo {
-            name: "deepseek",
-            display_name: "DeepSeek",
-            kind: Kind::OpenAi,
-            default_base_url: "https://api.deepseek.com/v1",
-            default_model: "deepseek-chat",
-            env_var: "DEEPSEEK_API_KEY",
-            alt_env_var: "",
-        },
-        ProviderInfo {
-            name: "custom",
-            display_name: "Custom OpenAI-compatible",
-            kind: Kind::OpenAi,
-            default_base_url: "",
-            default_model: "",
-            env_var: "",
-            alt_env_var: "",
-        },
-    ]
+    let mut list: Vec<ProviderInfo> = memnoth_provider_registry::KNOWN_PROVIDERS
+        .iter()
+        .map(|p| ProviderInfo {
+            name: p.name,
+            display_name: p.display_name,
+            kind: Kind::parse(p.wire_format.name())
+                .expect("the catalogue's wire format is a runtime provider kind"),
+            default_base_url: p.base_url,
+            default_model: p.default_models.first().copied().unwrap_or(""),
+            env_var: p.api_key_env_var,
+            alt_env_var: p.alt_key_env_var.unwrap_or(""),
+            requires_key: p.requires_api_key,
+            is_local: p.is_local,
+            models_endpoint: p.models_endpoint,
+            auth_style: p.auth_header_format.style_name(),
+        })
+        .collect();
+    list.push(ProviderInfo {
+        name: "custom",
+        display_name: "Custom endpoint (local or gateway)",
+        kind: Kind::OpenAi,
+        default_base_url: "",
+        default_model: "",
+        env_var: "",
+        alt_env_var: "",
+        requires_key: false,
+        is_local: true,
+        models_endpoint: "/models",
+        auth_style: "bearer",
+    });
+    list
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +80,14 @@ pub(crate) struct ProviderInfo {
     /// A second spelling for the same key that some of the provider's own
     /// tooling uses (`KILOCODE_API_KEY`). Empty when there is none.
     pub(crate) alt_env_var: &'static str,
+    /// Whether a credential is needed. Local presets are keyless.
+    pub(crate) requires_key: bool,
+    /// A server on this machine: plain http and no key are expected here.
+    pub(crate) is_local: bool,
+    /// Path used to discover models, relative to the base URL.
+    pub(crate) models_endpoint: &'static str,
+    /// The config spelling of the auth header style.
+    pub(crate) auth_style: &'static str,
 }
 
 impl ProviderInfo {
@@ -1336,7 +1321,8 @@ mod tests {
     #[test]
     fn test_known_providers() {
         let providers = known_providers();
-        assert_eq!(providers.len(), 6);
+        // Twenty standard presets plus the custom endpoint escape hatch.
+        assert_eq!(providers.len(), 21);
         assert!(providers.iter().any(|p| p.name == "anthropic"));
         assert!(providers.iter().any(|p| p.name == "openai"));
         assert!(providers.iter().any(|p| p.name == "kilo"));
@@ -1348,6 +1334,11 @@ mod tests {
         assert_eq!(kilo.alt_env_var, "KILOCODE_API_KEY");
         let deepseek = providers.iter().find(|p| p.name == "deepseek").unwrap();
         assert_eq!(deepseek.default_base_url, "https://api.deepseek.com/v1");
+        let ollama = providers.iter().find(|p| p.name == "ollama").unwrap();
+        assert!(!ollama.requires_key, "a local server needs no credential");
+        assert!(ollama.is_local);
+        assert_eq!(ollama.auth_style, "none");
+        assert_eq!(ollama.models_endpoint, "/models");
     }
 
     #[test]

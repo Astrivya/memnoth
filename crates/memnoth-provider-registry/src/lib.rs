@@ -37,6 +37,21 @@ impl AuthHeaderFormat {
         }
     }
 
+    /// The stable config spelling of this auth style.
+    ///
+    /// Written into `[provider] auth_style` by `mn connect add` and read back by
+    /// the runtime, so a preset and a hand-edited config use the same words.
+    pub fn style_name(&self) -> &'static str {
+        match self {
+            AuthHeaderFormat::Bearer => "bearer",
+            AuthHeaderFormat::Token => "token",
+            AuthHeaderFormat::XApiKey => "x-api-key",
+            AuthHeaderFormat::ApiKey => "api-key",
+            AuthHeaderFormat::None => "none",
+            AuthHeaderFormat::Custom(name) => name,
+        }
+    }
+
     /// Returns the header value prefix (e.g., "Bearer " for Bearer auth).
     pub fn value_prefix(&self) -> &'static str {
         match self {
