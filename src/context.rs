@@ -160,6 +160,10 @@ pub struct Config {
     /// `[ui]`: presentation preferences that outlive a single session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiConfig>,
+    /// `[onboarding]`: which stages of the tour were finished, and which were
+    /// left for later. Written once, when the flow is dismissed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<OnboardingRecord>,
     /// `[tools]`: what the chat agent may not do. The one gate that is a
     /// person's decision rather than a code path's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,6 +232,25 @@ pub struct UiConfig {
     /// different useful orders.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team_sort: Option<String>,
+}
+
+/// What the tour left behind, one entry per stage.
+///
+/// The two lists are what a later screen — the set page, `mn doctor`, a future
+/// replay — reads to say "you skipped this" without asking the machine again.
+/// Names are stable strings (`trust`, `prove`, `model`, `code`, `agents`), not
+/// indices: a stage inserted in the middle must not relabel an old file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OnboardingRecord {
+    /// The tour version this record belongs to.
+    #[serde(default)]
+    pub version: u32,
+    /// Stages that reached their end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    /// Stages skipped with `s` or `esc`, and therefore still worth naming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 /// Sync configuration
