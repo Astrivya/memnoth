@@ -158,9 +158,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // The Work surface takes the composer's place: while it is up the chatbox is
     // hidden and its band grows to hold the panel. Up closes it and the composer
     // returns (symmetric with Down on an empty composer, which opened it).
-    let work_docked = app
+    let activity_docked = app
         .overlay_stack
         .top_is(crate::tui::overlays::OverlayKind::Activity);
+    // A question takes the composer's place for the same reason the Work panel
+    // does: it is the thing being answered, and a floating card over the
+    // transcript leaves the composer underneath looking live when it is not.
+    let questions_docked = app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Questions);
+    let work_docked = activity_docked || questions_docked;
     // The composer grows with what is typed into it, up to a cap. A long
     // question used to wrap into one clipped row — the text past the right edge
     // was simply not drawn — and a pasted page must not take the whole frame.
@@ -169,7 +176,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // a turn runs, so an idle screen keeps the space it had; the footer below
     // the composer is chrome and stays one row tall.
     let live_row = u16::from(app.busy && !splash && !work_docked);
-    let band = if work_docked {
+    let band = if questions_docked {
+        // Question, answers, custom row, then the key row. Capped so the
+        // transcript above still shows what is being clarified.
+        (area.height.saturating_sub(3)).clamp(8, 15)
+    } else if activity_docked {
         // The panel needs room for filters, the list, a detail block and a
         // footer. Cap it so the transcript above always keeps a few rows.
         (area.height.saturating_sub(3)).clamp(
@@ -183,7 +194,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         composer + u16::from(!app.attachments.is_empty()) + 5 + live_row
     };
     let rows = Layout::vertical([
-        Constraint::Length(if splash { 0 } else { 1 }),
+        // A narrow terminal drops the row rather than truncating it: at 80
+        // columns the masthead and its state cannot both survive, and half a
+        // header is worse than one more line of transcript.
+        Constraint::Length(if splash || area.width < HEADER_MIN_WIDTH {
+            0
+        } else {
+            1
+        }),
         Constraint::Min(3),
         Constraint::Length(band),
     ])
@@ -234,7 +252,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Progress is a transient, dismissible layer over the finished frame —
     // never text written into the transcript. It is drawn last so no other
     // widget can overwrite a stage row.
-    draw_progress(frame, area, app);
+    draw_progress(frame, area, rows[2], app);
 
     // A write is waiting on the person. Drawn last, over everything, because a
     // question about changing a file must not be mistaken for transcript text.
@@ -262,6 +280,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
 /// Most rows the composer takes before the text scrolls inside it.
 const MAX_COMPOSER_ROWS: u16 = 8;
+
+/// Below this width the header row is not drawn at all.
+const HEADER_MIN_WIDTH: u16 = 90;
 
 /// Characters inside the frame after its inset and prompt gutter.
 fn composer_width(width: u16) -> usize {

@@ -48,13 +48,17 @@ pub enum OverlayKind {
     /// `/mcps`: recommended MCP services and Memnoth host registrations.
     Mcps,
     Permissions,
+    /// The agent's clarifying questions, as a card of choices.
+    Questions,
+    /// `/vault`: beliefs you can see, with their windows and origin.
+    Vault,
     Help,
     Feedback,
     /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
     Issue,
     Palette,
-    /// `/onboarding`: the four-move capability card, replayable without
-    /// changing the first-run flag.
+    /// `/onboarding`: the five-stage tour, replayable without changing the
+    /// first-run flag.
     Onboarding,
     /// `/commands`: the whole registry, grouped, with no row limit.
     Commands,
@@ -334,6 +338,11 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Focus => Box::new(crate::tui::agents::focus::AgentFocus::new()),
         OverlayKind::Trace => Box::new(crate::tui::agents::trace::AgentTrace::new()),
         OverlayKind::Checkpoints => Box::new(checkpoints::CheckpointsOverlay::new()),
+        // Usually opened with a request and a reply channel, which is why it
+        // has its own constructor; a bare one says there is nothing to ask
+        // rather than rendering an empty card.
+        OverlayKind::Questions => Box::new(QuestionOverlay::empty()),
+        OverlayKind::Vault => Box::new(VaultOverlay::new()),
         OverlayKind::Goal => Box::new(crate::tui::agents::goal::GoalOverlay::new()),
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
@@ -376,6 +385,10 @@ mod organization;
 mod checkpoints;
 pub(crate) mod palette;
 mod permissions;
+mod questions;
+pub use questions::QuestionOverlay;
+mod vault;
+pub use vault::VaultOverlay;
 pub(crate) mod popover;
 /// Bespoke windows for the verb families whose rows are worth more than their
 /// fields: one file per family, dispatched from `spec_for`.

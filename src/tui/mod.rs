@@ -101,6 +101,12 @@ enum TurnEvent {
         /// `true` to do it, `false` to refuse.
         reply: mpsc::Sender<bool>,
     },
+    /// The agent needs the person's answer before it can continue. The worker
+    /// blocks until `reply` answers.
+    Question {
+        request: provider::QuestionRequest,
+        reply: mpsc::Sender<provider::Answers>,
+    },
     /// The turn finished, successfully or not, with what it wrote.
     Done(Box<TurnOutcome>),
     /// One lifecycle event from the turn, already in the harness API's shape.
@@ -451,6 +457,11 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
                             reply,
                             title: request.title,
                         });
+                    }
+                    Ok(TurnEvent::Question { request, reply }) => {
+                        app.overlay_stack.push(Box::new(
+                            crate::tui::overlays::QuestionOverlay::new(request, reply),
+                        ));
                     }
                     Ok(TurnEvent::Done(result)) => {
                         running = false;
