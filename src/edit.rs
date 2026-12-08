@@ -933,8 +933,13 @@ mod tests {
         let (root, _guard) = workspace();
         for bad in ["../outside.txt", "a/../../outside.txt", "/etc/passwd"] {
             let error = resolve(&root, bad).unwrap_err().to_string();
+            // A path is refused by where it lands, not by its spelling: an
+            // absolute path is fine inside the root and refused outside it.
+            // Name the way to widen the root rather than the rejected syntax.
             assert!(
-                error.contains("..") || error.contains("absolute") || error.contains("relative"),
+                error.contains("outside this session's workspace")
+                    || error.contains("..")
+                    || error.contains("relative"),
                 "{bad}: {error}"
             );
         }
@@ -956,7 +961,7 @@ mod tests {
         std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
 
         let error = read(&root, "link.txt", None, None).unwrap_err().to_string();
-        assert!(error.contains("outside the workspace"), "{error}");
+        assert!(error.contains("outside this session's workspace"), "{error}");
         assert!(resolve(&root, "link.txt").is_err());
     }
 
