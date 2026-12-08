@@ -4,7 +4,7 @@
 //! removing, and testing model provider configurations. API keys are stored
 //! securely using memnoth-auth's credential store (OS keychain with file fallback).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -110,6 +110,85 @@ impl ProviderInfo {
     }
 }
 
+/// Parse repeated `--header NAME=VALUE` arguments.
+///
+/// An empty name or a newline is refused here: a header that cannot be sent
+/// should fail while configuring, not halfway through a model turn.
+fn parse_headers(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    for entry in raw {
+        let Some((name, value)) = entry.split_once('=') else {
+            bail!("--header needs NAME=VALUE, got {entry:?}");
+        };
+        let name = name.trim();
+        if name.is_empty() || name.contains('\n') || name.contains('\r') {
+            bail!("--header has an invalid name in {entry:?}");
+        }
+        headers.insert(name.to_string(), value.trim().to_string());
+    }
+    Ok(headers)
+}
+
+/// Write the shared `[provider]` section for both the non-interactive and the
+/// interactive add flow, so the two spellings cannot drift apart.
+fn write_provider_config(
+    ctx: &AppContext,
+    info: &ProviderInfo,
+    args: &crate::cli::ConnectAddArgs,
+    model: Option<String>,
+) -> Result<Value> {
+    let config_path = &ctx.config_path;
+    let mut config: Config = if config_path.exists() {
+        let content = std::fs::read_to_string(config_path)?;
+        toml::from_str(&content).context("Failed to parse config.toml")?
+    } else {
+        Config::default()
+    };
+
+    let mut provider_config = config.provider.unwrap_or_default();
+    provider_config.kind = Some(info.kind.name().to_string());
+    provider_config.name = Some(info.name.to_string());
+    let model = model
+        .or_else(|| args.model.clone())
+        .unwrap_or_else(|| info.default_model.to_string());
+    let base_url = args
+        .base_url
+        .clone()
+        .unwrap_or_else(|| info.default_base_url.to_string());
+    if base_url.trim().is_empty() {
+        bail!("--base-url is required for a custom endpoint");
+    }
+    provider_config.model = Some(model.clone());
+    provider_config.base_url = Some(base_url.clone());
+    provider_config.auth_style = Some(args.auth_style.clone().unwrap_or_else(|| {
+        // A custom endpoint with no style given is keyless: the person has not
+        // supplied a credential, so sending an empty Bearer header is worse
+        // than sending none. They can ask for bearer explicitly when needed.
+        if info.is_local && info.auth_style == "bearer" {
+            "none".to_string()
+        } else {
+            info.auth_style.to_string()
+        }
+    }));
+    provider_config.headers = parse_headers(&args.header)?;
+    provider_config.models_endpoint = args
+        .models_endpoint
+        .clone()
+        .or_else(|| (!info.models_endpoint.is_empty()).then(|| info.models_endpoint.to_string()));
+    provider_config.allow_local_network = args.allow_local_network.then_some(true);
+
+    config.provider = Some(provider_config);
+    config.save(config_path)?;
+
+    Ok(json!({
+        "provider": info.name,
+        "kind": info.kind.name(),
+        "model": model,
+        "base_url": base_url,
+        "config_path": config_path.to_string_lossy(),
+    }))
+}
+
 /// Credential key prefix for provider API keys
 const PROVIDER_KEY_PREFIX: &str = "provider_api_key_";
 
@@ -208,62 +287,31 @@ fn connect_add_non_interactive(
         .provider
         .as_ref()
         .context("--provider is required in non-interactive mode")?;
-    let api_key = args
-        .api_key
-        .as_ref()
-        .context("--api-key is required in non-interactive mode")?;
-
     let providers = known_providers();
     let provider_info = providers
         .iter()
         .find(|p| p.name == provider_name.as_str())
         .context(format!("Unknown provider: {}", provider_name))?;
 
-    // Store API key
-    store_provider_key(provider_name, api_key)?;
+    let api_key = args.api_key.as_deref().filter(|key| !key.trim().is_empty());
+    let keyless =
+        args.no_key || args.auth_style.as_deref() == Some("none") || !provider_info.requires_key;
+    if api_key.is_none() && !keyless {
+        bail!(
+            "--api-key is required for {} (use --no-key only for an endpoint that needs no credential)",
+            provider_info.display_name
+        );
+    }
+    if let Some(key) = api_key {
+        store_provider_key(provider_name, key)?;
+    }
 
-    // Update config.toml
-    let config_path = &ctx.config_path;
-    let mut config: Config = if config_path.exists() {
-        let content = std::fs::read_to_string(config_path)?;
-        toml::from_str(&content).context("Failed to parse config.toml")?
-    } else {
-        Config::default()
-    };
-
-    let mut provider_config = config.provider.unwrap_or_default();
-    provider_config.kind = Some(provider_info.kind.name().to_string());
-    provider_config.name = Some(provider_info.name.to_string());
-    provider_config.model = args
-        .model
-        .clone()
-        .or_else(|| Some(provider_info.default_model.to_string()));
-    provider_config.base_url = args
-        .base_url
-        .clone()
-        .or_else(|| Some(provider_info.default_base_url.to_string()));
-
-    // The report describes what was written, so it is read before the value
-    // moves into the config.
-    let model = provider_config.model.clone();
-    let base_url = provider_config.base_url.clone();
-
-    config.provider = Some(provider_config);
-    config.save(config_path)?;
-
+    let data = write_provider_config(ctx, provider_info, args, None)?;
     let text = format!(
         "Provider '{}' configured successfully.\nConfig updated: {}",
         provider_name,
-        config_path.display()
+        ctx.config_path.display()
     );
-
-    let data = json!({
-        "provider": provider_name,
-        "kind": provider_info.kind.name(),
-        "model": model,
-        "base_url": base_url,
-        "config_path": config_path.to_string_lossy(),
-    });
 
     Ok(Outcome::new("connect.add", text, data))
 }
@@ -304,35 +352,13 @@ fn connect_add_interactive(ctx: &AppContext, args: &crate::cli::ConnectAddArgs) 
         anyhow::bail!("Cancelled by user");
     }
 
-    // Store API key
-    store_provider_key(provider_info.name, &api_key)?;
+    // A keyless local server must not get an empty credential written to the
+    // keyring; an entered key is still stored for gateways that ask for one.
+    if !api_key.trim().is_empty() {
+        store_provider_key(provider_info.name, &api_key)?;
+    }
 
-    // Update config.toml
-    let config_path = &ctx.config_path;
-    let mut config: Config = if config_path.exists() {
-        let content = std::fs::read_to_string(config_path)?;
-        toml::from_str(&content).context("Failed to parse config.toml")?
-    } else {
-        Config::default()
-    };
-
-    let mut provider_config = config.provider.unwrap_or_default();
-    provider_config.kind = Some(provider_info.kind.name().to_string());
-    provider_config.name = Some(provider_info.name.to_string());
-    provider_config.model = args
-        .model
-        .clone()
-        .or_else(|| Some(provider_info.default_model.to_string()));
-    provider_config.base_url = args
-        .base_url
-        .clone()
-        .or_else(|| Some(provider_info.default_base_url.to_string()));
-
-    let model = provider_config.model.clone();
-    let base_url = provider_config.base_url.clone();
-
-    config.provider = Some(provider_config);
-    config.save(config_path)?;
+    let data = write_provider_config(ctx, provider_info, args, None)?;
 
     // Cleanup terminal
     disable_raw_mode()?;
@@ -342,16 +368,8 @@ fn connect_add_interactive(ctx: &AppContext, args: &crate::cli::ConnectAddArgs) 
     let text = format!(
         "Provider '{}' configured successfully.\nConfig updated: {}",
         provider_info.name,
-        config_path.display()
+        ctx.config_path.display()
     );
-
-    let data = json!({
-        "provider": provider_info.name,
-        "kind": provider_info.kind.name(),
-        "model": model,
-        "base_url": base_url,
-        "config_path": config_path.to_string_lossy(),
-    });
 
     Ok(Outcome::new("connect.add", text, data))
 }
@@ -444,7 +462,14 @@ fn get_api_key_tui(
     loop {
         terminal.draw(|f| {
             let area = f.area();
-            let title = format!("Enter API Key for {}", provider_info.display_name);
+            let title = if provider_info.requires_key {
+                format!("Enter API Key for {}", provider_info.display_name)
+            } else {
+                format!(
+                    "API Key for {} (optional — Enter for none)",
+                    provider_info.display_name
+                )
+            };
 
             let masked = if input.is_empty() {
                 "".to_string()
@@ -495,7 +520,9 @@ fn get_api_key_tui(
                     input.pop();
                 }
                 KeyCode::Enter => {
-                    if !input.is_empty() {
+                    // A local preset needs no key; Enter with an empty field is
+                    // a real answer, not a prompt that cannot be dismissed.
+                    if !input.is_empty() || !provider_info.requires_key {
                         return Ok(input);
                     }
                 }

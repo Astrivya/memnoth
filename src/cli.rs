@@ -516,6 +516,23 @@ pub struct ConnectAddArgs {
     /// Model ID to use with this provider.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
+    /// Connect without a credential (local servers and routers that need none).
+    #[arg(long)]
+    pub no_key: bool,
+    /// How the credential is sent: bearer, token, x-api-key, api-key, none,
+    /// or header:<name>. Defaults to the preset's own style.
+    #[arg(long, value_name = "STYLE")]
+    pub auth_style: Option<String>,
+    /// Extra request header as NAME=VALUE; repeat for more than one.
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
+    /// Model discovery path, relative to the base URL (default /models).
+    #[arg(long, value_name = "PATH")]
+    pub models_endpoint: Option<String>,
+    /// Allow a private-network endpoint you control (LAN, Tailscale). Loopback
+    /// needs no flag. Off by default.
+    #[arg(long)]
+    pub allow_local_network: bool,
     /// Run in non-interactive mode (requires --provider and --api-key).
     #[arg(long)]
     pub non_interactive: bool,
