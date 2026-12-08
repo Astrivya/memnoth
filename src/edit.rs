@@ -8,7 +8,8 @@
 //!    parent is canonicalised before the check so a symlink cannot turn
 //!    `src/link` into `/etc`.
 //! 2. **A change it cannot misfire.** `edit_file` replaces one exact snippet
-//!    that must occur exactly once. Zero matches means the model guessed the
+//!    that must occur exactly once, line endings aside (a CRLF file and an LF
+//!    snippet are the same text). Zero matches means the model guessed the
 //!    text and must read the file; two matches means the model has not said
 //!    which one, and picking one is the change nobody reviewed.
 //! 3. **A preview a person can read before it happens.** [`Preview`] carries both
@@ -30,6 +31,13 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 /// Lines a `read_file` returns when no range is asked for.
 pub const MAX_READ_LINES: usize = 2000;
+
+/// How much of a file a read will look at.
+///
+/// Larger than [`MAX_FILE_BYTES`] on purpose: the write cap exists so the
+/// preview stays reviewable, and a read has no such cost. This is the ceiling
+/// that keeps a stray 2 GB log from being read into memory.
+pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Lines of diff shown in a confirmation, per side.
 pub const PREVIEW_LINES: usize = 14;
@@ -191,69 +199,94 @@ fn clip_lines(text: &str, limit: usize) -> Vec<String> {
 }
 
 /// Resolve a model-supplied path under `root`, or refuse it by name.
+///
+/// A path may name a file whose parent directories do not exist yet: writing
+/// `a/b/c.txt` creates them, because otherwise "make a folder" would need a
+/// shell the agent does not have, and the person would be told to do the one
+/// step the tool existed to do.
+///
+/// What is checked is where the path **lands**. The deepest part that already
+/// exists is canonicalised — so a symlink on any component it passes through is
+/// resolved — and it must sit inside the workspace. The names below it are
+/// created afterwards and cannot point anywhere: they are plain components of a
+/// path whose anchor is already known to be inside.
 pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     let trimmed = relative.trim();
     if trimmed.is_empty() {
         bail!("the path is empty");
     }
     let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        bail!("{trimmed} is absolute; give a path relative to the workspace");
-    }
-    for component in candidate.components() {
-        match component {
-            Component::ParentDir => {
-                bail!("{trimmed} contains `..`; the agent stays inside the workspace")
+    if !candidate.is_absolute() {
+        for component in candidate.components() {
+            match component {
+                Component::ParentDir => {
+                    bail!("{trimmed} contains `..`; the agent stays inside the workspace")
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    bail!("{trimmed} is not a relative path")
+                }
+                _ => {}
             }
-            Component::RootDir | Component::Prefix(_) => {
-                bail!("{trimmed} is not a relative path")
-            }
-            _ => {}
         }
     }
-    if let Some(first) = candidate.components().next()
-        && let Component::Normal(name) = first
-        && (name == ".git" || name == ".memnoth")
-    {
-        bail!("{trimmed} is inside tool state; the agent does not edit it");
-    }
 
-    let path = root.join(candidate);
-    // Canonicalise the parent, not the file: the file may be about to be
-    // created. If the parent is a symlink out of the workspace, this is where
-    // that is caught rather than after the write.
-    let parent = path.parent().unwrap_or(root);
-    let parent = parent
-        .canonicalize()
-        .with_context(|| format!("{} does not exist", parent.display()))?;
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("workspace {} is unreadable", root.display()))?;
-    if !parent.starts_with(&canonical_root) {
+    // An absolute path is accepted when it lands inside the workspace: people
+    // and models name files that way, and refusing the spelling instead of the
+    // location is a failure with no cause the reader can act on.
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+
+    let mut existing = absolute.clone();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|name| name.to_os_string()) else {
+            bail!("{trimmed} cannot be resolved inside the workspace");
+        };
+        missing.push(name);
+        if !existing.pop() {
+            bail!("{trimmed} cannot be resolved inside the workspace");
+        }
+    }
+    missing.reverse();
+
+    // `existing` is either the file itself or its deepest existing ancestor.
+    // Canonicalising it is what refuses a symlink out of the workspace, and
+    // what makes a drive letter's case stop mattering.
+    let anchor = existing
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", existing.display()))?;
+    if !anchor.starts_with(&canonical_root) {
+        // Name the root and the one flag that widens it. "Outside the workspace"
+        // on its own left the model with no next step but telling the person to
+        // move the file by hand, which is the one thing they asked it to do.
         bail!(
-            "{trimmed} resolves outside the workspace ({}), so it is refused",
-            parent.display()
+            "{trimmed} resolves outside this session's workspace ({}). A path outside the root \
+             cannot be read or written. To work there, start the session from that directory or \
+             pass `--root <dir>` to `memnoth`.",
+            canonical_root.display()
         );
     }
-    let name = path
-        .file_name()
-        .with_context(|| format!("{trimmed} does not name a file"))?;
-    let resolved = parent.join(name);
-
-    // Canonicalising the parent is not enough on its own: `src/link` may be a
-    // symlink *file* that points at `/etc/passwd`, and a read would follow it.
-    // The target is checked too, so reading and writing agree that the path
-    // lands inside the workspace.
-    if resolved.exists() {
-        let target = resolved
-            .canonicalize()
-            .with_context(|| format!("{trimmed} cannot be resolved"))?;
-        if !target.starts_with(&canonical_root) {
-            bail!(
-                "{trimmed} resolves outside the workspace ({}), so it is refused",
-                target.display()
-            );
+    let mut resolved = anchor;
+    for name in &missing {
+        if name == ".." {
+            bail!("{trimmed} is not a plain path");
         }
+        resolved.push(name);
+    }
+
+    // Tool state is not work in progress: an agent editing `.memnoth/graph.db`
+    // or `.git/` is damaging the tools that describe the code.
+    if let Ok(inside) = resolved.strip_prefix(&canonical_root)
+        && let Some(Component::Normal(first)) = inside.components().next()
+        && (first == ".git" || first == ".memnoth")
+    {
+        bail!("{trimmed} is inside tool state; the agent does not edit it");
     }
     Ok(resolved)
 }
@@ -269,26 +302,56 @@ pub fn read(
     end: Option<usize>,
 ) -> Result<String> {
     let path = resolve(root, relative)?;
-    let text = read_utf8(&path)?;
-    let total = text.lines().count();
+    // A read is not an edit: a file too large to rewrite is still a file the
+    // model may need a hundred lines of. Reading its beginning, and saying that
+    // it did, beats refusing the whole thing — the old cap turned every large
+    // generated file into a tool failure.
+    let (text, truncated) = read_prefix(&path, MAX_READ_BYTES, relative)?;
+    if text.trim().is_empty() && !truncated {
+        return Ok(format!(
+            "({relative} is empty. To fill it, call edit_file with `old` set to \"\" and the content in `new`.)"
+        ));
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let more = if truncated { "+" } else { "" };
+    // `lines()` drops the final newline; a read that reaches the end of the file
+    // should end the way the file does, or an `old` snippet copied from it will
+    // not match on the last line.
+    let join = |from: usize, to: usize| {
+        let mut out = lines[from..to].join("\n");
+        if to == total && text.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    };
 
     if start.is_none() && end.is_none() {
-        return Ok(text);
+        let shown = total.min(MAX_READ_LINES);
+        let mut out = join(0, shown);
+        if shown < total || truncated {
+            out.push_str(&format!(
+                "\n… ({shown} line(s) shown{})",
+                if shown < total {
+                    format!(" of {total}{more}; ask for a range to read further")
+                } else if truncated {
+                    "; the file is larger than the part that was read".to_string()
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        return Ok(out);
     }
 
     let first = start.unwrap_or(1).max(1);
-    let last = end.unwrap_or(total).max(first).min(total);
     if first > total {
-        bail!("{relative} has {total} line(s); line {first} does not exist");
+        bail!("{relative} has {total}{more} line(s); line {first} does not exist");
     }
-    let body: Vec<&str> = text
-        .lines()
-        .skip(first - 1)
-        .take(last - first + 1)
-        .collect();
-    let mut out = body.join("\n");
-    if last < total {
-        out.push_str(&format!("\n… (lines {first}–{last} of {total})"));
+    let last = end.unwrap_or(total).max(first).min(total);
+    let mut out = join(first - 1, last);
+    if last < total || truncated {
+        out.push_str(&format!("\n… (lines {first}–{last} of {total}{more})"));
     }
     Ok(out)
 }
@@ -314,9 +377,9 @@ pub fn preview_edit(root: &Path, relative: &str, old: &str, new: &str) -> Result
         if exists {
             bail!("{relative} already exists; give the text to replace as `old`");
         }
-        if new.is_empty() {
-            bail!("refusing to create an empty file; give content in `new`");
-        }
+        // An empty file is a real request: `.keep`, a placeholder module, a
+        // lock file a tool will fill later. Refusing it made the model reach
+        // for a workaround, and there was nothing to reach for.
         return Ok(Preview {
             path,
             parent,
@@ -333,19 +396,15 @@ pub fn preview_edit(root: &Path, relative: &str, old: &str, new: &str) -> Result
         bail!("{relative} does not exist; read the file or create it with an empty `old`");
     }
     let before = read_utf8(&path)?;
-
-    let matches = before.matches(old).count();
-    match matches {
-        0 => bail!(
-            "the text in `old` does not appear in {relative}; read the file and copy the exact snippet"
-        ),
-        1 => {}
-        many => bail!(
-            "the text in `old` appears {many} times in {relative}; include enough surrounding text to make it unique"
-        ),
-    }
-
-    let after = before.replacen(old, new, 1);
+    let range = locate(&before, old, relative)?;
+    // The replacement is written in the file's own ending, so a CRLF file stays
+    // CRLF instead of growing a second convention.
+    let replacement = with_ending(new, ending_for(&before));
+    let after = format!(
+        "{}{replacement}{}",
+        &before[..range.start],
+        &before[range.end..]
+    );
     if after == before {
         bail!("`new` is identical to `old`, so there is nothing to change");
     }
@@ -378,22 +437,33 @@ pub fn preview_edit(root: &Path, relative: &str, old: &str, new: &str) -> Result
 ///    writer would otherwise be silently overwritten by a change that was
 ///    approved against the old file.
 pub fn apply(preview: &Preview) -> Result<String> {
-    let parent = preview
+    let parent_path = preview
         .path
         .parent()
-        .with_context(|| format!("{} has no directory", preview.path.display()))?
+        .with_context(|| format!("{} has no directory", preview.path.display()))?;
+    // A create may name directories that do not exist yet. This is the tool that
+    // makes them: after the approval, and below the anchor `resolve` already
+    // proved was inside the workspace.
+    if !parent_path.exists() {
+        std::fs::create_dir_all(parent_path)
+            .with_context(|| format!("cannot create {}", parent_path.display()))?;
+    }
+    let parent = parent_path
         .canonicalize()
         .with_context(|| format!("{} does not exist", preview.path.display()))?;
     if parent != preview.parent {
         bail!(
-            "{} moved while the change was being confirmed; nothing was written",
-            preview.display
+            "{} resolved to {} while the change was being confirmed; nothing was written",
+            preview.display,
+            parent.display()
         );
     }
-    if preview.path.exists()
-        && std::fs::symlink_metadata(&preview.path)
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false)
+    // Checked even when the path does not resolve, because a *broken* symlink
+    // reports "does not exist" and a write through it would land wherever it
+    // points.
+    if std::fs::symlink_metadata(&preview.path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
     {
         bail!(
             "{} is a symlink, and a write through it would land outside the workspace; \
@@ -415,9 +485,13 @@ pub fn apply(preview: &Preview) -> Result<String> {
         .with_context(|| format!("cannot write {}", preview.path.display()))?;
     if preview.created {
         Ok(format!(
-            "created {} ({} lines). The code graph is stale for this path until `memnoth kg index`.",
+            "created {} ({}). The code graph is stale for this path until `memnoth kg index`.",
             preview.display,
-            preview.after.lines().count()
+            if preview.after.is_empty() {
+                "empty file".to_string()
+            } else {
+                format!("{} lines", preview.after.lines().count())
+            }
         ))
     } else {
         Ok(format!(
@@ -425,6 +499,163 @@ pub fn apply(preview: &Preview) -> Result<String> {
             preview.display, preview.removed, preview.added
         ))
     }
+}
+
+/// Read up to `limit` bytes of a UTF-8 file, reporting whether it was cut.
+///
+/// A cut may land mid-character and mid-line. The partial character is dropped
+/// (a valid prefix stays lossless) and so is the partial line, because a line
+/// the model only half saw is not a line it can quote back as `old`.
+fn read_prefix(path: &Path, limit: u64, label: &str) -> Result<(String, bool)> {
+    use std::io::Read;
+
+    // Every message names the path as the caller gave it. The filesystem's own
+    // spelling is `\\?\D:\...`, and an agent reading that has to parse a UNC
+    // prefix to learn what it already asked for.
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("cannot read {label}; check the path, or list the directory"))?;
+    if !meta.is_file() {
+        bail!("{label} is not a file; list the directory or ask the code graph about it instead");
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("cannot read {label}"))?;
+    let truncated = meta.len() > limit;
+    let mut bytes = Vec::new();
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {label}"))?;
+    if bytes.is_empty() {
+        return Ok((String::new(), false));
+    }
+    let valid = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    if valid == 0 {
+        bail!("{label} is binary, not UTF-8 text");
+    }
+    if !truncated && valid < bytes.len() {
+        bail!("{label} is not UTF-8 text, so it cannot be read here");
+    }
+    let mut text = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+    if truncated && let Some(at) = text.rfind('\n') {
+        text.truncate(at + 1);
+    }
+    Ok((text, truncated))
+}
+
+/// The line ending a file actually uses.
+///
+/// A file is one document. Inserting LF lines into a CRLF file makes every
+/// later diff noisy and every later exact match harder, and this workspace is
+/// CRLF throughout, so the dominant ending decides.
+fn ending_for(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count();
+    if crlf > 0 && crlf * 2 >= lf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// `text` with every line ending rewritten to `ending`.
+fn with_ending(text: &str, ending: &str) -> String {
+    let bare = text.replace("\r\n", "\n");
+    if ending == "\n" {
+        bare
+    } else {
+        bare.replace('\n', "\r\n")
+    }
+}
+
+/// The same text with CRLF folded to LF, plus a map from a byte index in it
+/// back to the byte index in the original.
+fn lf_view(text: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+            continue;
+        }
+        map.push(at);
+        out.push(ch);
+    }
+    map.push(text.len());
+    (out, map)
+}
+
+/// Find `old` in `before` exactly once, tolerating a line-ending difference.
+///
+/// A CRLF file and an LF snippet describe the same text, so the edit either side
+/// would land is identical; refusing it over an invisible `\r` is a failure with
+/// no cause the reader can act on. The exact match is tried first, so a snippet
+/// that already matches never moves.
+fn locate(before: &str, old: &str, relative: &str) -> Result<std::ops::Range<usize>> {
+    let direct: Vec<usize> = before.match_indices(old).map(|(at, _)| at).collect();
+    match direct.len() {
+        1 => return Ok(direct[0]..direct[0] + old.len()),
+        0 => {}
+        many => bail!(
+            "the text in `old` appears {many} times in {relative}; include enough surrounding text to make it unique"
+        ),
+    }
+
+    let (normalised, map) = lf_view(before);
+    let needle = old.replace("\r\n", "\n");
+    let hits: Vec<usize> = normalised
+        .match_indices(&needle)
+        .map(|(at, _)| at)
+        .collect();
+    match hits.len() {
+        0 => bail!(
+            "the text in `old` does not appear in {relative}; read the file and copy the exact snippet"
+        ),
+        1 => {
+            let at = hits[0];
+            let (start, end) = (map[at], map[at + needle.len()]);
+            // The mapping skips the carriage returns, so a boundary that lands
+            // between `\r` and `\n` has to move back onto the pair: otherwise
+            // the splice leaves a bare CR in the file.
+            let bytes = before.as_bytes();
+            let start = if start > 0 && bytes[start] == b'\n' && bytes[start - 1] == b'\r' {
+                start - 1
+            } else {
+                start
+            };
+            let end =
+                if end > 0 && end < bytes.len() && bytes[end] == b'\n' && bytes[end - 1] == b'\r' {
+                    end - 1
+                } else {
+                    end
+                };
+            Ok(start..end)
+        }
+        many => bail!(
+            "the text in `old` appears {many} times in {relative}; include enough surrounding text to make it unique"
+        ),
+    }
+}
+
+/// Create a directory, making every missing parent on the way.
+///
+/// Approval for this is the caller's: the tool asks before it is called.
+pub fn create_dir(root: &Path, relative: &str) -> Result<String> {
+    let path = resolve(root, relative)?;
+    if path.is_dir() {
+        return Ok(format!("{} already exists", relative.trim()));
+    }
+    if path.exists() {
+        bail!(
+            "{} exists and is not a directory; nothing was created",
+            relative.trim()
+        );
+    }
+    std::fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
+    Ok(format!(
+        "created {}/",
+        relative.trim().trim_end_matches('/')
+    ))
 }
 
 fn read_utf8(path: &Path) -> Result<String> {
@@ -475,6 +706,131 @@ mod tests {
         assert!(message.contains("kg index"), "a stale graph must be named");
         let written = std::fs::read_to_string(root.join("src/a.rs")).unwrap();
         assert_eq!(written, "fn a() {}\r\nfn b() { todo!() }\r\n");
+    }
+
+    #[test]
+    fn a_create_makes_its_missing_parent_directories() {
+        // The reported failure: `edit_file` on `mem-temp/.keep` with no
+        // `mem-temp` answered "does not exist" and there was no tool that could
+        // create it, so the model could only tell the person to do it.
+        let (root, _guard) = workspace();
+        let preview = preview_edit(&root, "mem-temp/.keep", "", "").unwrap();
+        assert!(preview.created);
+        assert!(!root.join("mem-temp").exists());
+
+        apply(&preview).unwrap();
+        assert!(root.join("mem-temp").is_dir(), "the parent was created");
+        assert!(root.join("mem-temp/.keep").is_file());
+
+        let deep = preview_edit(&root, "a/b/c/d.txt", "", "body\n").unwrap();
+        apply(&deep).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/b/c/d.txt")).unwrap(),
+            "body\n"
+        );
+    }
+
+    #[test]
+    fn an_edit_tolerates_a_crlf_file_and_keeps_its_line_endings() {
+        // A model reads a CRLF file and quotes it back with LF. The text is the
+        // same text; refusing it over an invisible `\r` was a failure with no
+        // cause the reader could act on, on a workspace that is CRLF throughout.
+        let (root, _guard) = workspace();
+        std::fs::write(root.join("a.rs"), "fn a() {}\r\nfn b() {}\r\n").unwrap();
+
+        let preview = preview_edit(
+            &root,
+            "a.rs",
+            "fn a() {}\nfn b() {}",
+            "fn a() {}\nfn z() {}",
+        )
+        .unwrap();
+        apply(&preview).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.rs")).unwrap(),
+            "fn a() {}\r\nfn z() {}\r\n",
+            "the replacement is written in the file's own ending"
+        );
+    }
+
+    #[test]
+    fn an_absolute_path_inside_the_workspace_is_accepted() {
+        let (root, _guard) = workspace();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        let absolute = root.join("a.txt");
+        assert_eq!(
+            read(&root, absolute.to_str().unwrap(), None, None).unwrap(),
+            "one\n"
+        );
+
+        let outside = root.parent().unwrap().join("elsewhere.txt");
+        let refused = read(&root, outside.to_str().unwrap(), None, None).unwrap_err();
+        let message = refused.to_string();
+        assert!(
+            message.contains("outside this session's workspace"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--root"),
+            "the refusal must name the way to widen the root: {message}"
+        );
+    }
+
+    #[test]
+    fn a_long_file_reads_its_first_lines_instead_of_failing() {
+        let (root, _guard) = workspace();
+        let body: String = (1..=2500).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(root.join("big.txt"), body).unwrap();
+
+        let text = read(&root, "big.txt", None, None).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("line "))
+                .count(),
+            MAX_READ_LINES
+        );
+        assert!(
+            text.ends_with("… (2000 line(s) shown of 2500; ask for a range to read further)"),
+            "{}…",
+            &text[text.len().saturating_sub(80)..]
+        );
+
+        // A range past the front is still reachable.
+        let tail = read(&root, "big.txt", Some(2490), Some(2495)).unwrap();
+        assert!(tail.starts_with("line 2490\nline 2491"), "{tail}");
+    }
+
+    #[test]
+    fn a_truncated_read_drops_the_half_line_it_cut() {
+        let (root, _guard) = workspace();
+        std::fs::write(root.join("a.txt"), "first line\nsecond line\n").unwrap();
+        let (text, truncated) = read_prefix(&root.join("a.txt"), 12, "a.txt").unwrap();
+        assert!(truncated);
+        assert_eq!(text, "first line\n", "a cut line is not a line it read");
+    }
+
+    #[test]
+    fn an_empty_file_read_names_the_way_to_fill_it() {
+        let (root, _guard) = workspace();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let text = read(&root, "a.txt", None, None).unwrap();
+        assert!(text.contains("is empty"), "{text}");
+        assert!(text.contains("edit_file"), "{text}");
+    }
+
+    #[test]
+    fn create_dir_makes_the_directory_once_and_refuses_a_file_in_its_place() {
+        let (root, _guard) = workspace();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert_eq!(create_dir(&root, "mem-temp").unwrap(), "created mem-temp/");
+        assert!(root.join("mem-temp").is_dir());
+        assert!(
+            create_dir(&root, "mem-temp")
+                .unwrap()
+                .contains("already exists")
+        );
+        let refused = create_dir(&root, "a.txt").unwrap_err();
+        assert!(refused.to_string().contains("not a directory"), "{refused}");
     }
 
     #[test]
@@ -627,10 +983,21 @@ mod tests {
 
         std::fs::write(
             root.join("big.txt"),
-            "x".repeat(MAX_FILE_BYTES as usize + 1),
+            "x".repeat(MAX_READ_BYTES as usize + 1),
         )
         .unwrap();
-        let error = read(&root, "big.txt", None, None).unwrap_err().to_string();
+        // A read is not an edit: a file too large to rewrite is still readable,
+        // and it says how much it gave.
+        let text = read(&root, "big.txt", None, None).unwrap();
+        assert!(
+            text.contains("the file is larger than the part that was read"),
+            "{text:.200}"
+        );
+        // The write path still refuses, because a preview nobody can review is
+        // not an approval.
+        let error = preview_edit(&root, "big.txt", "x", "y")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("bytes"), "{error}");
     }
 }
