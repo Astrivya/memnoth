@@ -125,7 +125,7 @@ impl std::error::Error for StreamError {}
 pub(crate) fn post_stream(
     client: &reqwest::blocking::Client,
     url: &str,
-    headers: Vec<(&'static str, String)>,
+    headers: Vec<(String, String)>,
     body: &Value,
     kind: Kind,
     on_delta: &mut dyn FnMut(Delta),

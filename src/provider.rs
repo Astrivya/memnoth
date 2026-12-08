@@ -32,6 +32,7 @@
 //! something the model can talk its way around: the gate lives in the tool, not
 //! in the instructions.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -181,6 +182,71 @@ impl std::fmt::Display for Kind {
     }
 }
 
+/// How the credential is placed on an outbound request.
+///
+/// Every OpenAI-compatible gateway takes a Bearer token, but a surprising
+/// number take `x-api-key` or `api-key` instead, and a local server often takes
+/// none. This is config, not a wire shape: it changes the header, not the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStyle {
+    Bearer,
+    Token,
+    XApiKey,
+    ApiKey,
+    None,
+    /// A named header, written in config as `header:<name>`.
+    Custom(String),
+}
+
+impl AuthStyle {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        // The keyword is case-insensitive; the header name after `header:` is
+        // kept as written, because that is what the person will see in a proxy
+        // log and what a case-sensitive gateway may compare against.
+        match raw.to_ascii_lowercase().as_str() {
+            "bearer" | "authorization" => Ok(AuthStyle::Bearer),
+            "token" => Ok(AuthStyle::Token),
+            "x-api-key" | "xapikey" => Ok(AuthStyle::XApiKey),
+            "api-key" | "apikey" => Ok(AuthStyle::ApiKey),
+            "none" | "off" | "keyless" => Ok(AuthStyle::None),
+            _ => match raw
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("header:"))
+                .map(|_| &raw[7..])
+            {
+                Some(name)
+                    if !name.trim().is_empty()
+                        && !name.trim().eq_ignore_ascii_case("authorization") =>
+                {
+                    Ok(AuthStyle::Custom(name.trim().to_string()))
+                }
+                _ => bail!(
+                    "unknown auth style {raw:?}; use bearer, token, x-api-key, api-key, none, or header:<name>"
+                ),
+            },
+        }
+    }
+
+    pub fn header_name(&self) -> Option<&str> {
+        match self {
+            AuthStyle::Bearer | AuthStyle::Token => Some("authorization"),
+            AuthStyle::XApiKey => Some("x-api-key"),
+            AuthStyle::ApiKey => Some("api-key"),
+            AuthStyle::None => None,
+            AuthStyle::Custom(name) => Some(name),
+        }
+    }
+
+    pub fn value_prefix(&self) -> &'static str {
+        match self {
+            AuthStyle::Bearer => "Bearer ",
+            AuthStyle::Token => "Token ",
+            _ => "",
+        }
+    }
+}
+
 /// Whether a model's API accepts `reasoning_effort`.
 ///
 /// The wire shape says nothing about the model: a gateway (Kilo, OpenRouter)
@@ -273,6 +339,20 @@ pub struct ProviderConfig {
     /// Endpoint base; a gateway or a local server goes here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// How the credential is sent. `none` makes a local server keyless.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_style: Option<String>,
+    /// Extra headers for a gateway that needs its own routing metadata.
+    /// Values are written to the request only; they are never printed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Model discovery path, when a gateway does not serve `/models`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_endpoint: Option<String>,
+    /// Explicit consent to reach a private-network endpoint (LAN, Tailscale).
+    /// Off by default; loopback never needs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_local_network: Option<bool>,
     /// Reply budget, in tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
@@ -480,6 +560,16 @@ pub struct Settings {
     /// `MEMNOTH_API_KEY`, then the provider's own variable. `None` means the
     /// session keeps answering from the stores and says why.
     pub api_key: Option<String>,
+    /// How the credential is sent, and whether there is one at all.
+    pub auth_style: AuthStyle,
+    /// No credential is needed: a local server with `auth_style = "none"`.
+    pub keyless: bool,
+    /// Extra headers in addition to the auth header.
+    pub headers: BTreeMap<String, String>,
+    /// Model discovery path override.
+    pub models_endpoint: Option<String>,
+    /// Explicit consent to reach a private-network endpoint.
+    pub allow_local_network: bool,
     /// Rates for the cost estimate, when the model is priced.
     pub pricing: Option<Pricing>,
     /// The preset the key is stored under, when the config names one.
@@ -555,12 +645,36 @@ impl Settings {
             }
         };
 
+        // The preset is the identity for defaults the wire kind cannot carry:
+        // auth style and whether a credential is needed at all. An environment
+        // override names a wire shape, not a preset, so it gets plain defaults.
+        let preset_name = if env_kind.is_some() {
+            None
+        } else {
+            section.name.clone()
+        };
+        let preset = preset_name
+            .as_deref()
+            .and_then(memnoth_provider_registry::provider_by_name);
+        let auth_style = match section.auth_style.as_deref() {
+            Some(raw) => AuthStyle::parse(raw)?,
+            None => match preset {
+                Some(p) => AuthStyle::parse(p.auth_header_format.style_name())?,
+                None => AuthStyle::Bearer,
+            },
+        };
+        let keyless = auth_style == AuthStyle::None || preset.is_some_and(|p| !p.requires_api_key);
+        let allow_local_network = section.allow_local_network.unwrap_or(false);
+        let headers = section.headers.clone();
+        let models_endpoint = section.models_endpoint.clone();
+
         let base_url = env_string("MEMNOTH_PROVIDER_BASE_URL")
             .or(section.base_url)
             .unwrap_or_else(|| kind.default_base_url().to_string());
         // The endpoint receives the prompt. Refuse an unsafe shape or literal
-        // address here; a domain is re-checked immediately before a request.
-        crate::net_guard::validate_configured_url(&base_url)
+        // address here; a private-network host is allowed only when the person
+        // explicitly opted in. A domain is re-checked before every request.
+        crate::net_guard::validate_provider_url(&base_url, allow_local_network)
             .map_err(|error| anyhow::anyhow!("provider.base_url is not allowed: {error}"))?;
         let model = env_string("MEMNOTH_MODEL")
             .or(section.model)
@@ -596,11 +710,7 @@ impl Settings {
         // connection reports the same one a turn would use. An environment
         // override means "not the configured preset", so its stored key is not
         // the one this turn should use.
-        let provider_name = if env_kind.is_some() {
-            None
-        } else {
-            section.name.clone()
-        };
+        let provider_name = preset_name;
         let (api_key, key_source) = resolve_api_key(kind, provider_name.as_deref());
 
         // An explicit pair of rates is a statement about what this deployment
@@ -621,6 +731,11 @@ impl Settings {
             max_tokens,
             context_window_override,
             api_key,
+            auth_style,
+            keyless,
+            headers,
+            models_endpoint,
+            allow_local_network,
             pricing,
             provider_name,
             temperature: section.temperature,
@@ -643,7 +758,8 @@ impl Settings {
         // and will give a helpful error if credits are exhausted.
         match self.kind {
             Kind::Memnoth => true,
-            _ => self.api_key.is_some(),
+            // A local server that needs no credential is ready with no key.
+            _ => self.keyless || self.api_key.is_some(),
         }
     }
 
@@ -3580,7 +3696,7 @@ pub fn run_turn_attached(
         let (body, url, headers) = conversation.request();
         // The URL can carry a model-supplied endpoint; resolve it now, with the
         // network about to be used, and refuse a private answer.
-        crate::net_guard::validate_before_request(&url)
+        crate::net_guard::validate_provider_before_request(&url, settings.allow_local_network)
             .map_err(|error| anyhow::anyhow!("refusing the provider request: {error}"))?;
         conversation.provider_requests = conversation.provider_requests.saturating_add(1);
         // The stream is tried first; a gateway that never starts one falls
@@ -4005,6 +4121,31 @@ struct ProviderUsage {
     cache_write: Option<u64>,
 }
 
+/// The credential header plus any configured extras.
+///
+/// One place, so a turn and the one final request after the tool budget cannot
+/// disagree about how a gateway authenticates. A keyless local server sends no
+/// auth header at all rather than an empty `Bearer `.
+fn request_headers(settings: &Settings) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if !settings.keyless
+        && let Some(key) = settings
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+        && let Some(name) = settings.auth_style.header_name()
+    {
+        headers.push((
+            name.to_string(),
+            format!("{}{}", settings.auth_style.value_prefix(), key),
+        ));
+    }
+    for (name, value) in &settings.headers {
+        headers.push((name.clone(), value.clone()));
+    }
+    headers
+}
+
 struct Conversation<'a> {
     settings: &'a Settings,
     history: &'a [Exchange],
@@ -4174,7 +4315,7 @@ impl<'a> Conversation<'a> {
         body
     }
 
-    fn request(&self) -> (Value, String, Vec<(&'static str, String)>) {
+    fn request(&self) -> (Value, String, Vec<(String, String)>) {
         match self.settings.kind {
             Kind::Anthropic => {
                 let body = self.sampled(json!({
@@ -4185,13 +4326,22 @@ impl<'a> Conversation<'a> {
                     "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
                 }));
                 let url = format!("{}/v1/messages", self.settings.base_url);
-                let headers = vec![
-                    ("anthropic-version", "2023-06-01".to_string()),
-                    (
-                        "x-api-key",
-                        self.settings.api_key.clone().unwrap_or_default(),
-                    ),
-                ];
+                let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+                // Anthropic's messages API takes the credential in `x-api-key`,
+                // not the OpenAI-style Authorization header. A configurable
+                // auth style is for OpenAI-compatible gateways, not this wire.
+                if !self.settings.keyless
+                    && let Some(key) = self
+                        .settings
+                        .api_key
+                        .as_deref()
+                        .filter(|key| !key.trim().is_empty())
+                {
+                    headers.push(("x-api-key".to_string(), key.to_string()));
+                }
+                for (name, value) in &self.settings.headers {
+                    headers.push((name.clone(), value.clone()));
+                }
                 (body, url, headers)
             }
             Kind::OpenAi | Kind::Kilo => {
@@ -4203,14 +4353,7 @@ impl<'a> Conversation<'a> {
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
-                let headers = vec![(
-                    "authorization",
-                    format!(
-                        "Bearer {}",
-                        self.settings.api_key.clone().unwrap_or_default()
-                    ),
-                )];
-                (body, url, headers)
+                (body, url, request_headers(self.settings))
             }
             Kind::Memnoth => {
                 let body = self.sampled(json!({
@@ -4221,14 +4364,7 @@ impl<'a> Conversation<'a> {
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
-                let headers = vec![(
-                    "authorization",
-                    format!(
-                        "Bearer {}",
-                        self.settings.api_key.clone().unwrap_or_default()
-                    ),
-                )];
-                (body, url, headers)
+                (body, url, request_headers(self.settings))
             }
         }
     }
@@ -4241,7 +4377,7 @@ impl<'a> Conversation<'a> {
     /// the user turn rather than a new system prompt, so it cannot rewrite the
     /// cached prefix, and it does not add a second consecutive message the way
     /// Anthropic refuses.
-    fn request_final(&self) -> (Value, String, Vec<(&'static str, String)>) {
+    fn request_final(&self) -> (Value, String, Vec<(String, String)>) {
         const NOTE: &str = "You have no tool calls left in this turn. Answer the question from \
              the tool results already in this conversation. Do not ask for another tool.";
         let (mut body, url, headers) = self.request();
@@ -4668,7 +4804,7 @@ fn streaming_body(body: &Value, settings: &Settings) -> Value {
 fn post_json(
     client: &reqwest::blocking::Client,
     url: &str,
-    headers: Vec<(&'static str, String)>,
+    headers: Vec<(String, String)>,
     body: &Value,
     kind: Kind,
     secret: Option<&str>,

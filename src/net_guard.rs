@@ -32,13 +32,28 @@ pub fn strip_proxy_env() {
 
 /// Validate a URL at config/registration time. Performs no DNS query.
 pub fn validate_configured_url(raw: &str) -> Result<reqwest::Url, String> {
-    validate(raw, false)
+    validate_with(raw, false, false)
 }
 
 /// Validate a URL immediately before a request. Resolves a domain and refuses
 /// a private or loopback answer.
 pub fn validate_before_request(raw: &str) -> Result<reqwest::Url, String> {
-    validate(raw, true)
+    validate_with(raw, true, false)
+}
+
+/// A provider endpoint the person explicitly allowed onto their local network.
+/// This is provider-only: an MCP URL written into another program's config
+/// still goes through the strict checker above. Loopback never needs the flag.
+pub fn validate_provider_url(raw: &str, allow_local_network: bool) -> Result<reqwest::Url, String> {
+    validate_with(raw, false, allow_local_network)
+}
+
+/// The request-time half of [`validate_provider_url`].
+pub fn validate_provider_before_request(
+    raw: &str,
+    allow_local_network: bool,
+) -> Result<reqwest::Url, String> {
+    validate_with(raw, true, allow_local_network)
 }
 
 /// A redirect is a new URL chosen by the server, so it gets the same literal
@@ -54,7 +69,11 @@ pub fn redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-fn validate(raw: &str, resolve: bool) -> Result<reqwest::Url, String> {
+fn validate_with(
+    raw: &str,
+    resolve: bool,
+    allow_local_network: bool,
+) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw).map_err(|error| format!("not a URL: {error}"))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(
@@ -73,21 +92,22 @@ fn validate(raw: &str, resolve: bool) -> Result<reqwest::Url, String> {
 
     match url.scheme() {
         "https" => {}
-        "http" if explicit_local => {}
+        "http" if explicit_local || allow_local_network => {}
         other => {
             return Err(format!(
-                "scheme {other:?} is not allowed; use https (http is allowed only for an explicit loopback host)"
+                "scheme {other:?} is not allowed; use https, or a loopback host, or opt in to a local-network provider"
             ));
         }
     }
 
     if let Some(ip) = literal {
-        if explicit_local {
+        if explicit_local || (allow_local_network && !is_metadata_or_unusable(ip)) {
             return Ok(url);
         }
         if is_disallowed(ip) {
             return Err(format!(
-                "host {host} is a private, link-local, reserved or unspecified address"
+                "host {host} is a private, link-local, reserved or unspecified address; \
+                 set provider.allow_local_network = true only for an endpoint you control"
             ));
         }
         return Ok(url);
@@ -106,7 +126,13 @@ fn validate(raw: &str, resolve: bool) -> Result<reqwest::Url, String> {
             .next()
             .ok_or_else(|| format!("{host} resolved to no addresses"))?;
         for addr in std::iter::once(first).chain(addrs) {
-            if addr.ip().is_loopback() || is_disallowed(addr.ip()) {
+            // A loopback answer to a *name* is always refused: only a literal
+            // loopback address is an explicit local endpoint. Metadata and
+            // other unusable ranges stay refused even with the local opt-in.
+            if addr.ip().is_loopback()
+                || is_metadata_or_unusable(addr.ip())
+                || (!allow_local_network && is_disallowed(addr.ip()))
+            {
                 return Err(format!(
                     "{host} resolves to a private or loopback address; refusing the request"
                 ));
@@ -115,6 +141,21 @@ fn validate(raw: &str, resolve: bool) -> Result<reqwest::Url, String> {
     }
 
     Ok(url)
+}
+
+/// Ranges that are never an ordinary service endpoint, even for an opted-in
+/// local provider: link-local metadata, broadcast, multicast and documentation.
+fn is_metadata_or_unusable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+        }
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local(),
+    }
 }
 
 /// Private, link-local, multicast, unspecified, broadcast and documentation
