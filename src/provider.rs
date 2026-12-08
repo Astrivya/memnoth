@@ -1119,6 +1119,112 @@ pub struct ApprovalRequest {
 /// Implemented by the session, which has a screen and a keyboard. A caller
 /// without one supplies no approver — and then every write is refused rather
 /// than performed silently, because "no one could be asked" is not consent.
+/// One choice a question offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    /// The trade-off, in one line. Never a restatement of the label.
+    pub description: String,
+    /// The model's own preference, shown so the person is not made to re-derive
+    /// an opinion the model already holds.
+    pub recommended: bool,
+}
+
+/// One question, with the answers it accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// A two-word chip: `Scope`, `Format`.
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    /// Whether several options may be picked at once.
+    pub multi_select: bool,
+}
+
+/// A set of questions the agent needs answered before it can continue.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuestionRequest {
+    pub questions: Vec<Question>,
+}
+
+/// The person's answers, in question order. An empty string means skipped.
+pub type Answers = Vec<String>;
+
+/// Something that can show questions to the person and come back with answers.
+///
+/// `None` means nobody could be asked: a headless session, a script. That is a
+/// refusal, not a default answer — the agent must then state its assumptions
+/// instead of inventing a preference and calling it the person's.
+pub trait Questioner {
+    fn ask(&mut self, request: &QuestionRequest) -> Option<Answers>;
+}
+
+/// The shape a tool call must have to be a question set.
+///
+/// Validated here rather than in the overlay: a model that sends one option, or
+/// six questions, gets a message it can act on instead of a card that cannot be
+/// answered.
+pub fn parse_questions(input: &Value) -> Result<QuestionRequest> {
+    let Some(items) = input.get("questions").and_then(Value::as_array) else {
+        bail!("ask_user needs a `questions` array of one to four questions");
+    };
+    if items.is_empty() || items.len() > 4 {
+        bail!(
+            "ask_user takes one to four questions; this call had {} — ask the most important ones",
+            items.len()
+        );
+    }
+    let mut questions = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let question = item["question"].as_str().unwrap_or("").trim().to_string();
+        if question.is_empty() {
+            bail!("question {} has no text", at + 1);
+        }
+        let header = item["header"]
+            .as_str()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Q{}", at + 1));
+        let Some(options) = item.get("options").and_then(Value::as_array) else {
+            bail!(
+                "question {} needs an `options` array; a question with no choices is prose, not a choice",
+                at + 1
+            )
+        };
+        if options.len() < 2 || options.len() > 6 {
+            bail!(
+                "question {} offers {} option(s); give two to six",
+                at + 1,
+                options.len()
+            );
+        }
+        let mut parsed = Vec::new();
+        for option in options {
+            let label = option["label"].as_str().unwrap_or("").trim().to_string();
+            if label.is_empty() {
+                bail!("question {} has an option with no label", at + 1);
+            }
+            parsed.push(QuestionOption {
+                label,
+                description: option["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                recommended: option["recommended"].as_bool().unwrap_or(false),
+            });
+        }
+        questions.push(Question {
+            header,
+            question,
+            options: parsed,
+            multi_select: item["multi_select"].as_bool().unwrap_or(false),
+        });
+    }
+    Ok(QuestionRequest { questions })
+}
+
 pub trait Approver {
     /// `true` to perform the change, `false` to refuse it.
     fn approve(&mut self, request: &ApprovalRequest) -> bool;
