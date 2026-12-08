@@ -2,8 +2,8 @@
 """Statically prove that the CI test matrix covers every workspace member and
 every integration test exactly once.
 
-The workflow has one `test` matrix; each entry builds and runs its own scope
-(no archive/execution split). Stdlib only, no network, no PyYAML. A focused
+The workflow has one `test` matrix per OS; each entry runs its own scope against
+a prebuilt archive. Stdlib only, no network, no PyYAML. A focused
 YAML reader handles the block style used by .github/workflows/ci.yml; cargo
 semantics are inferred from the argument tokens. Paths default relative to the
 CLI repository root (the parent of scripts/), so this works from CLI/, from the
@@ -360,8 +360,14 @@ def analyze(
 
     data = parse_yaml(ci_text)
     jobs = data.get("jobs", {})
-    # Each entry both builds and executes its scope, so there is one list.
-    matrix_entries = _dig(jobs, "test", "strategy", "matrix", "include") or []
+    # One execute-only matrix per OS. Keeping them separate lets each slice
+    # start as soon as its own archive is ready instead of waiting for the
+    # slowest OS archive in a single matrix job.
+    matrix_entries: list = []
+    test_jobs = [name for name in jobs if name == "test" or name.startswith("test-")]
+    for name in sorted(test_jobs):
+        entries = _dig(jobs, name, "strategy", "matrix", "include") or []
+        matrix_entries.extend(entries)
     scopes = [parse_scope(e) for e in matrix_entries if isinstance(e, dict)]
     windows = [s for s in scopes if WINDOWS_MARKER in s.os.lower()]
 
@@ -542,7 +548,10 @@ def analyze(
             c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.run and the archive"))
         else:
             c5_rows.append(row("execution wiring", "FAIL", "no step consumes matrix.run from the archive"))
-        if re.search(r"needs:\s*prepare-test-archives", ci_text):
+        per_os = ["archive-linux", "archive-macos", "archive-windows"]
+        if all(re.search(r"needs:\s*" + name, ci_text) for name in per_os):
+            c5_rows.append(row("archive dependency", "PASS", "each OS test job needs its own archive"))
+        elif re.search(r"needs:\s*prepare-test-archives", ci_text):
             c5_rows.append(row("archive dependency", "PASS", "test jobs need prepare-test-archives"))
         else:
             c5_rows.append(row("archive dependency", "FAIL", "test jobs can start before the archive exists"))

@@ -1,9 +1,9 @@
 name: CI
 
-# Push CI is the correctness gate, not the evaluation lab. It runs one archive
-# build per OS, then seven execute-only slices. Test jobs declare `needs` on the
-# archive job: without that edge GitHub starts them before the artifact exists,
-# which is exactly how a green archive became fourteen red downloads.
+# Push CI is the correctness gate, not the evaluation lab. It builds one archive
+# per OS, then runs execute-only slices against it. Each test job needs only its
+# own OS archive, so the Linux and Windows slices are not held behind a slow
+# macOS runner; a test job without that edge can start before its artifact exists.
 #
 # Expensive, non-deterministic work (release-size budget, recall benchmark,
 # model-free benchmarks, pinned-model evaluation) lives in evaluation.yml on a
@@ -135,22 +135,12 @@ jobs:
   # not package count, so a shared dependency is not repeated more than needed.
   # Before this split the four macOS slices and six Windows CLI slices each
   # rebuilt the workspace; that repeated compile was the wall clock.
-  prepare-test-archives:
-    name: archive (${{ matrix.group }})
-    runs-on: ${{ matrix.os }}
+  archive-linux:
+    name: archive (linux)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            group: linux
-          - os: macos-latest
-            group: macos
-          - os: windows-latest
-            group: windows
     steps:
       - uses: actions/checkout@v4
 
@@ -159,7 +149,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
-          key: archive-${{ matrix.group }}
+          key: archive-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install nextest
@@ -172,7 +162,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-${{ matrix.group }}-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
 
       - name: Build the test archive once
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -185,7 +175,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-${{ matrix.group }}-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
@@ -195,34 +185,165 @@ jobs:
       # Doctests compile separately from nextest binaries. One platform is
       # enough, and this job already has the workspace warm.
       - name: Run workspace doctests
-        if: matrix.group == 'linux'
         run: cargo test --workspace --doc --locked
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nextest-${{ matrix.group }}
+          name: nextest-linux
           path: nextest-archive.tar.zst
           if-no-files-found: error
           retention-days: 7
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mcp-${{ matrix.group }}
+          name: mcp-linux
           path: |
             target/debug/memnoth-mcp
             target/debug/memnoth-mcp.exe
           if-no-files-found: error
           retention-days: 7
 
-  test:
-    name: test (${{ matrix.scope }})
-    needs: prepare-test-archives
-    runs-on: ${{ matrix.os }}
+  archive-macos:
+    name: archive (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: archive-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Restore cached test archive
+        id: archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
+      - name: Build the test archive once
+        if: steps.archive-cache.outputs.cache-hit != 'true'
+        run: >-
+          cargo nextest archive --locked --workspace --tests
+          --archive-file nextest-archive.tar.zst --zstd-level -1
+
+      - name: Save test archive
+        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
+      # tests/bench_mcp.rs spawns the real server, and the archive carries test
+      # binaries rather than bins; ship the server beside it.
+      - name: Build memnoth-mcp for live MCP tests
+        run: cargo build --locked -p memnoth-mcp
+
+      # Doctests compile separately from nextest binaries. One platform is
+      # enough, and this job already has the workspace warm.
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-macos
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-macos
+          path: |
+            target/debug/memnoth-mcp
+            target/debug/memnoth-mcp.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  archive-windows:
+    name: archive (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: "true"
+          key: archive-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Restore cached test archive
+        id: archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
+      - name: Build the test archive once
+        if: steps.archive-cache.outputs.cache-hit != 'true'
+        run: >-
+          cargo nextest archive --locked --workspace --tests
+          --archive-file nextest-archive.tar.zst --zstd-level -1
+
+      - name: Save test archive
+        if: github.ref == 'refs/heads/main' && steps.archive-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: nextest-archive.tar.zst
+          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+
+      # tests/bench_mcp.rs spawns the real server, and the archive carries test
+      # binaries rather than bins; ship the server beside it.
+      - name: Build memnoth-mcp for live MCP tests
+        run: cargo build --locked -p memnoth-mcp
+
+      # Doctests compile separately from nextest binaries. One platform is
+      # enough, and this job already has the workspace warm.
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-windows
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-windows
+          path: |
+            target/debug/memnoth-mcp
+            target/debug/memnoth-mcp.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  test-linux:
+    name: test (linux/${{ matrix.scope }})
+    needs: archive-linux
+    runs-on: ubuntu-latest
     # Execute-only: download, extract, run. A hang should fail in minutes, not
     # keep a runner for over an hour. The macOS runners are capacity-constrained
     # and both test slices need longer than the Linux/Windows execute budget;
     # only those get the extra room.
-    timeout-minutes: ${{ matrix.group == 'macos' && 35 || 15 }}
+    timeout-minutes: 15
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -236,6 +357,90 @@ jobs:
             args: --workspace
             run: ""
 
+    steps:
+      - uses: actions/checkout@v4
+
+      # The archive was compiled once on this OS by `prepare-test-archives`.
+      # This job only extracts it: no cargo build, no rust-cache restore, and
+      # no second compile of the dependency graph.
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-linux
+          path: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-linux
+          path: mcp
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Point live MCP tests at the built server
+        shell: bash
+        run: |
+          set -euo pipefail
+          server="$(find "$PWD/mcp" -type f \( -name memnoth-mcp -o -name memnoth-mcp.exe \) -print -quit)"
+          if [ -z "$server" ]; then
+            echo "memnoth-mcp was not found under $PWD/mcp" >&2
+            find "$PWD/mcp" -maxdepth 3 -type f -print >&2 || true
+            exit 1
+          fi
+          # upload-artifact does not preserve the Unix executable bit.
+          chmod +x "$server" 2>/dev/null || true
+          echo "MEMNOTH_MCP_BIN=$server" >> "$GITHUB_ENV"
+
+      # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
+      # test executes it. Parse it on Windows so syntax stays a required check.
+      - name: Windows installer parses
+        if: matrix.cli
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'scripts/install.ps1'), [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
+          # archive over the workspace so those paths (target/debug/...) exist;
+          # a temporary extract directory leaves every subprocess test unable
+          # to find the binary.
+          args=(--archive-file nextest/nextest-archive.tar.zst
+            --extract-to "$GITHUB_WORKSPACE"
+            --extract-overwrite
+            --workspace-remap "$GITHUB_WORKSPACE")
+          if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
+          if [ -n "${{ matrix.run }}" ]; then
+            read -r -a slices <<< "${{ matrix.run }}"
+            args+=("${slices[@]}")
+          fi
+          cargo nextest run "${args[@]}" --no-tests=fail \
+            --status-level fail --final-status-level fail
+
+  test-macos:
+    name: test (macos/${{ matrix.scope }})
+    needs: archive-macos
+    runs-on: macos-latest
+    # Execute-only: download, extract, run. A hang should fail in minutes, not
+    # keep a runner for over an hour. The macOS runners are capacity-constrained
+    # and both test slices need longer than the Linux/Windows execute budget;
+    # only those get the extra room.
+    timeout-minutes: 35
+    env:
+      # Test binaries do not need full DWARF; this cuts link time and disk.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - os: macos-latest
             group: macos
             scope: macos-1
@@ -247,6 +452,90 @@ jobs:
             args: --workspace --partition slice:2/2
             run: "--partition slice:2/2"
 
+    steps:
+      - uses: actions/checkout@v4
+
+      # The archive was compiled once on this OS by `prepare-test-archives`.
+      # This job only extracts it: no cargo build, no rust-cache restore, and
+      # no second compile of the dependency graph.
+      - uses: actions/download-artifact@v4
+        with:
+          name: nextest-macos
+          path: nextest
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcp-macos
+          path: mcp
+
+      - name: Install nextest
+        uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: nextest@0.9.150
+
+      - name: Point live MCP tests at the built server
+        shell: bash
+        run: |
+          set -euo pipefail
+          server="$(find "$PWD/mcp" -type f \( -name memnoth-mcp -o -name memnoth-mcp.exe \) -print -quit)"
+          if [ -z "$server" ]; then
+            echo "memnoth-mcp was not found under $PWD/mcp" >&2
+            find "$PWD/mcp" -maxdepth 3 -type f -print >&2 || true
+            exit 1
+          fi
+          # upload-artifact does not preserve the Unix executable bit.
+          chmod +x "$server" 2>/dev/null || true
+          echo "MEMNOTH_MCP_BIN=$server" >> "$GITHUB_ENV"
+
+      # The Windows installer is shipped and run as PowerShell 5.1, but no Rust
+      # test executes it. Parse it on Windows so syntax stays a required check.
+      - name: Windows installer parses
+        if: matrix.cli
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'scripts/install.ps1'), [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Tests use Cargo's compile-time CARGO_BIN_EXE_* paths. Extract the
+          # archive over the workspace so those paths (target/debug/...) exist;
+          # a temporary extract directory leaves every subprocess test unable
+          # to find the binary.
+          args=(--archive-file nextest/nextest-archive.tar.zst
+            --extract-to "$GITHUB_WORKSPACE"
+            --extract-overwrite
+            --workspace-remap "$GITHUB_WORKSPACE")
+          if [ -n "${{ matrix.filter }}" ]; then args+=(-E "${{ matrix.filter }}"); fi
+          if [ -n "${{ matrix.run }}" ]; then
+            read -r -a slices <<< "${{ matrix.run }}"
+            args+=("${slices[@]}")
+          fi
+          cargo nextest run "${args[@]}" --no-tests=fail \
+            --status-level fail --final-status-level fail
+
+  test-windows:
+    name: test (windows/${{ matrix.scope }})
+    needs: archive-windows
+    runs-on: windows-latest
+    # Execute-only: download, extract, run. A hang should fail in minutes, not
+    # keep a runner for over an hour. The macOS runners are capacity-constrained
+    # and both test slices need longer than the Linux/Windows execute budget;
+    # only those get the extra room.
+    timeout-minutes: 15
+    env:
+      # Test binaries do not need full DWARF; this cuts link time and disk.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - os: windows-latest
             group: windows
             scope: windows-core
@@ -295,11 +584,11 @@ jobs:
       # no second compile of the dependency graph.
       - uses: actions/download-artifact@v4
         with:
-          name: nextest-${{ matrix.group }}
+          name: nextest-windows
           path: nextest
       - uses: actions/download-artifact@v4
         with:
-          name: mcp-${{ matrix.group }}
+          name: mcp-windows
           path: mcp
 
       - name: Install nextest
