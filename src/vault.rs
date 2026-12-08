@@ -809,17 +809,15 @@ pub fn remember(
             true,
         ),
     };
-    // A recall hit without a statement is a name and a score: the agent
-    // "remembers" nothing, and the person sees a blank column. `add_entity`
+    // A brand-new entity has no statement to show in recall: `add_entity`
     // cannot take a summary, so the first fact becomes the entity's summary
-    // through the same supersede route the importer uses — only when the entity
-    // has none, because the summary is what the entity is *about*, not the last
-    // thing said about it.
-    let unsummarised = match existing.first() {
-        Some(entity) => entity.summary.as_deref().unwrap_or("").trim().is_empty(),
-        None => true,
-    };
-    if unsummarised {
+    // through the same supersede route the importer uses. An entity that
+    // already exists is never superseded here: superseding closes its row and
+    // leaves every belief already accepted on that closed version, so
+    // `asof --name` would answer with none of them. A summary derived from one
+    // remembered fact is not worth breaking the history of the facts already
+    // in the vault.
+    if created {
         let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
         if !summary.trim().is_empty() {
             // `supersede_entity` closes the row and opens the next version, so
