@@ -780,6 +780,7 @@ pub fn remember(
             .with_fix("use concept, person, file, symbol, decision, project, tool, event or other")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
+    let kind_value = entity_kind;
 
     let engine = ctx.open_vault().map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to open vault")
@@ -794,7 +795,7 @@ pub fn remember(
             .with_fix("check the entity name spelling")
             .with_docs_url(crate::context::docs_url("vault/remember"))
     })?;
-    let (entity_id, created) = match existing.first() {
+    let (mut entity_id, created) = match existing.first() {
         Some(entity) => (entity.id, false),
         None => (
             engine
@@ -808,6 +809,41 @@ pub fn remember(
             true,
         ),
     };
+    // A recall hit without a statement is a name and a score: the agent
+    // "remembers" nothing, and the person sees a blank column. `add_entity`
+    // cannot take a summary, so the first fact becomes the entity's summary
+    // through the same supersede route the importer uses — only when the entity
+    // has none, because the summary is what the entity is *about*, not the last
+    // thing said about it.
+    let unsummarised = match existing.first() {
+        Some(entity) => entity.summary.as_deref().unwrap_or("").trim().is_empty(),
+        None => true,
+    };
+    if unsummarised {
+        let summary = ellipsize(content.lines().next().unwrap_or(content), 120);
+        if !summary.trim().is_empty() {
+            // `supersede_entity` closes the row and opens the next version, so
+            // it *is* the new entity id: carrying the old one into the
+            // observation would file the fact against a closed version. The
+            // kind and name travel with it, or the version would read as a
+            // nameless stranger to `asof`.
+            entity_id = engine
+                .supersede_entity(
+                    entity_id,
+                    Some(kind_value),
+                    Some(name),
+                    Some(&summary),
+                    Some(confidence),
+                    "vault remember summary",
+                    now,
+                )
+                .map_err(|e| {
+                    ErrorOutcome::new(ExitCode::Unexpected, "failed to attach the entity summary")
+                        .with_cause(e.to_string())
+                        .with_docs_url(crate::context::docs_url("vault/remember"))
+                })?;
+        }
+    }
     // Provenance names the person, not just "the CLI". A shared vault whose
     // facts only say an agent wrote them cannot answer the first question a
     // team asks about a belief: who decided this.
