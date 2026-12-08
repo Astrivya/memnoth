@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The first-run model page lists the whole provider catalogue.** The ladder is searchable with `/`, scrolls with a rail, and includes the local routers; keyless presets activate without asking for a key. Hosted presets outside the original three can now take a pasted key.
+- **The tour's progress hairline carries the `memnoth` brand and uses short dashed station marks**, so the bar stays one quiet row.
+
 ## [0.2.1] - 2026-12-08
 
 ### Added

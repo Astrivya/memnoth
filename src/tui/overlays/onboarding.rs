@@ -153,7 +153,10 @@ enum LadderRow {
     },
     /// A key already in the credential store.
     Stored { provider: &'static str },
-    /// Ask for one, on the key page.
+    /// A provider from the standard catalogue. Keyless local presets activate
+    /// straight away; the rest open the key page with this preset selected.
+    Preset { provider: &'static str },
+    /// Ask for a key, on the key page.
     Paste,
     /// Nothing at all, and the tour carries on.
     Skip,
@@ -164,6 +167,11 @@ impl LadderRow {
         match self {
             LadderRow::Env { variable, .. } => variable.clone(),
             LadderRow::Stored { provider } => (*provider).to_string(),
+            LadderRow::Preset { provider } => known_providers()
+                .into_iter()
+                .find(|info| info.name == *provider)
+                .map(|info| info.display_name.to_string())
+                .unwrap_or_else(|| provider.to_string()),
             LadderRow::Paste => "paste a key".to_string(),
             LadderRow::Skip => "skip".to_string(),
         }
@@ -173,11 +181,20 @@ impl LadderRow {
         match self {
             LadderRow::Env { .. } => "in this shell".to_string(),
             LadderRow::Stored { .. } => "already stored".to_string(),
-            LadderRow::Paste => providers_for_paste()
-                .iter()
-                .map(|preset| preset.name)
-                .collect::<Vec<_>>()
-                .join(" · "),
+            LadderRow::Preset { provider } => known_providers()
+                .into_iter()
+                .find(|info| info.name == *provider)
+                .map(|info| {
+                    if !info.requires_key {
+                        "keyless · runs on this machine".to_string()
+                    } else if info.env_var.is_empty() {
+                        "paste a key".to_string()
+                    } else {
+                        info.env_var.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "provider".to_string()),
+            LadderRow::Paste => format!("{} presets · any key", providers_for_paste().len()),
             LadderRow::Skip => "stay keyless for now".to_string(),
         }
     }
@@ -219,6 +236,9 @@ pub struct OnboardingOverlay {
     /// The model ladder, rebuilt when the page opens.
     ladder: Vec<LadderRow>,
     selected: usize,
+    /// `/` on the model page starts a search; the query filters the ladder.
+    query: String,
+    searching: bool,
     /// The provider the paste row is currently pointed at, moved with `←→`.
     paste: usize,
     /// The field, when the key page is asking.
@@ -254,6 +274,8 @@ impl OnboardingOverlay {
             stage: Stage::Trust,
             ladder: Vec::new(),
             selected: 0,
+            query: String::new(),
+            searching: false,
             paste: 0,
             key: None,
             key_provider: None,
@@ -302,6 +324,19 @@ impl OnboardingOverlay {
                     provider: info.name,
                 });
             }
+        }
+        // The whole standard catalogue is searchable here. `custom` is left to
+        // the Paste row because it needs a base URL this page cannot ask for.
+        for info in known_providers() {
+            if info.name == "custom"
+                || from_env.contains(&info.name)
+                || stored.contains_key(info.name)
+            {
+                continue;
+            }
+            rows.push(LadderRow::Preset {
+                provider: info.name,
+            });
         }
         rows.push(LadderRow::Paste);
         rows.push(LadderRow::Skip);
@@ -452,30 +487,47 @@ impl OnboardingOverlay {
         Ok(())
     }
 
+    /// Open the key page with a preset already chosen.
+    fn open_key_page(&mut self, preset: &ProviderInfo) {
+        self.key = Some(KeyForm::new(preset.name, preset.display_name));
+        self.key_provider = Some(preset.name);
+        self.probe = Probe::Idle;
+        self.note = None;
+        self.stage = Stage::Key;
+    }
+
     /// Enter on the ladder.
     fn take_ladder_row(&mut self, app: &mut App) -> OverlayAction {
         let Some(row) = self.ladder.get(self.selected).cloned() else {
             return OverlayAction::None;
         };
         let provider_name = match &row {
-            LadderRow::Env { provider, .. } | LadderRow::Stored { provider } => Some(*provider),
+            LadderRow::Env { provider, .. }
+            | LadderRow::Stored { provider }
+            | LadderRow::Preset { provider } => Some(*provider),
             LadderRow::Paste | LadderRow::Skip => None,
         };
         if let Some(name) = provider_name {
             if let Some(preset) = known_providers().into_iter().find(|info| info.name == name) {
-                match Self::activate(app, &preset) {
-                    Ok(()) => {
-                        self.record("model");
-                        self.stage = Stage::Code;
-                        if let Some(ctx) = app.ctx.as_ref() {
-                            self.refresh_code(ctx);
+                if matches!(row, LadderRow::Preset { .. }) && preset.requires_key {
+                    // A hosted preset still needs a credential; the local
+                    // ones and rows with a key already present go straight in.
+                    self.open_key_page(&preset);
+                } else {
+                    match Self::activate(app, &preset) {
+                        Ok(()) => {
+                            self.record("model");
+                            self.stage = Stage::Code;
+                            if let Some(ctx) = app.ctx.as_ref() {
+                                self.refresh_code(ctx);
+                            }
+                            self.note = Some((
+                                false,
+                                format!("{} is active — nothing was copied", preset.display_name),
+                            ));
                         }
-                        self.note = Some((
-                            false,
-                            format!("{} is active — nothing was copied", preset.display_name),
-                        ));
+                        Err(error) => self.note = Some((true, error)),
                     }
-                    Err(error) => self.note = Some((true, error)),
                 }
             }
             return OverlayAction::None;
@@ -487,11 +539,7 @@ impl OnboardingOverlay {
                     .nth(self.paste)
                     .or_else(|| providers_for_paste().into_iter().next());
                 if let Some(preset) = preset {
-                    self.key = Some(KeyForm::new(preset.name, preset.display_name));
-                    self.key_provider = Some(preset.name);
-                    self.probe = Probe::Idle;
-                    self.note = None;
-                    self.stage = Stage::Key;
+                    self.open_key_page(&preset);
                 }
             }
             LadderRow::Skip => {
@@ -609,12 +657,33 @@ impl OnboardingOverlay {
         }
     }
 
+    /// Ladder positions that match the current search. The selection is always
+    /// one of these, so Enter cannot act on a row the person cannot see.
+    fn visible_indices(&self) -> Vec<usize> {
+        let query = self.query.trim().to_ascii_lowercase();
+        self.ladder
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                query.is_empty()
+                    || row.label().to_ascii_lowercase().contains(&query)
+                    || row.detail().to_ascii_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     fn move_ladder(&mut self, delta: isize) {
-        if self.ladder.is_empty() {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
             return;
         }
-        let count = self.ladder.len() as isize;
-        self.selected = ((self.selected as isize + delta).rem_euclid(count)) as usize;
+        let at = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(0);
+        let next = (at as isize + delta).rem_euclid(visible.len() as isize) as usize;
+        self.selected = visible[next];
     }
 
     /// `←→` on the key page: which provider the paste is for.
@@ -652,6 +721,8 @@ impl Overlay for OnboardingOverlay {
         // it is drawn first.
         self.ladder.clear();
         self.selected = 0;
+        self.query.clear();
+        self.searching = false;
         self.key = None;
         self.key_provider = None;
         self.probe = Probe::Idle;
@@ -761,6 +832,40 @@ impl Overlay for OnboardingOverlay {
             return OverlayAction::None;
         }
 
+        // Search owns the keyboard while it is open: every letter belongs to
+        // the query, including the ones that are movement keys elsewhere.
+        if self.stage == Stage::Model && self.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    self.searching = false;
+                    self.query.clear();
+                }
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    if self.query.is_empty() {
+                        self.searching = false;
+                    }
+                    self.selected = self.visible_indices().first().copied().unwrap_or(0);
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.move_ladder(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.move_ladder(1),
+                KeyCode::Enter => {
+                    self.searching = false;
+                    return self.take_ladder_row(app);
+                }
+                KeyCode::Char(ch)
+                    if !key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    self.query.push(ch);
+                    self.selected = self.visible_indices().first().copied().unwrap_or(0);
+                }
+                _ => {}
+            }
+            return OverlayAction::None;
+        }
+
         match key.code {
             KeyCode::Esc => return self.skip_rest(app),
             KeyCode::Char('s') if self.stage != Stage::Key => return self.skip_current(app),
@@ -813,6 +918,11 @@ impl Overlay for OnboardingOverlay {
                 }
             }
             Stage::Model => match key.code {
+                KeyCode::Char('/') => {
+                    self.searching = true;
+                    self.query.clear();
+                    self.selected = self.visible_indices().first().copied().unwrap_or(0);
+                }
                 KeyCode::Up | KeyCode::Char('k') => self.move_ladder(-1),
                 KeyCode::Down | KeyCode::Char('j') => self.move_ladder(1),
                 KeyCode::Left | KeyCode::Right => {
@@ -898,11 +1008,21 @@ impl Overlay for OnboardingOverlay {
         // belongs to is the only one in the accent. Behind it the rule is
         // quiet; ahead of it, dashed. A tick at every boundary means the count
         // can be read off the line without finding the number on the right.
-        let width = area.width as usize;
+        // The brand sits on the same row as the rule: one line of UI, no extra
+        // vertical space. Dashed stations read as short marks instead of the
+        // full-height bars a solid `│` draws on a terminal.
+        let brand = "▌ memnoth ";
+        let brand_width = brand.chars().count();
+        let width = (area.width as usize).saturating_sub(brand_width);
         let stops = 5usize;
         let segment = width / stops;
         let current = self.stage.order().min(stops - 1);
-        let mut rule: Vec<Span> = Vec::new();
+        let mut rule: Vec<Span> = Vec::with_capacity(stops + 1);
+        rule.push(Span::styled("▌ ", Style::default().fg(t.accent)));
+        rule.push(Span::styled(
+            "memnoth ",
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ));
         for index in 0..stops {
             let from = index * segment;
             let to = if index + 1 == stops {
@@ -912,7 +1032,7 @@ impl Overlay for OnboardingOverlay {
             };
             let mut cells = to.saturating_sub(from);
             if index > 0 {
-                rule.push(Span::styled("│", Style::default().fg(t.border)));
+                rule.push(Span::styled("┆", Style::default().fg(t.border)));
                 cells = cells.saturating_sub(1);
             }
             let (glyph, style) = if index == current {
@@ -1074,6 +1194,8 @@ impl Overlay for OnboardingOverlay {
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("enter", "continue, or act on the selected line"),
+            ("/", "search the provider list on the model page"),
+            ("↑↓", "move through the provider list"),
             ("b", "the previous page"),
             ("s", "skip this stage"),
             ("esc", "leave the tour; nothing is written except the skip"),
@@ -1125,6 +1247,10 @@ impl OnboardingOverlay {
         let count = self.hosts.len() as isize;
         self.host_cursor = ((self.host_cursor as isize + delta).rem_euclid(count)) as usize;
     }
+
+    /// How many provider rows the ladder shows at once. The block is clipped
+    /// to the space above the caption, so a short terminal reads fewer.
+    const LADDER_WINDOW: usize = 7;
 
     fn page(&self, app: &App) -> Page {
         let t = tokens();
@@ -1219,8 +1345,12 @@ impl OnboardingOverlay {
                         .to_string(),
                     "to your OS keyring, never to config.".to_string(),
                 ],
-                block: self.ladder_lines(),
-                caption: vec!["Change this any time with /connect.".to_string()],
+                block: self.ladder_lines(Self::LADDER_WINDOW),
+                caption: vec![if self.searching || !self.query.is_empty() {
+                    format!("/{}  · esc clears", self.query)
+                } else {
+                    "/  search providers · change any time with /connect".to_string()
+                }],
                 action: "↵  use the selected line".to_string(),
                 left: "↑↓  move".to_string(),
                 right: "esc  skip".to_string(),
@@ -1445,7 +1575,7 @@ impl OnboardingOverlay {
         format!("{git} · {vault}")
     }
 
-    fn ladder_lines(&self) -> Vec<Line<'static>> {
+    fn ladder_lines(&self, room: usize) -> Vec<Line<'static>> {
         let t = tokens();
         let label = Style::default().fg(t.muted);
         let mut lines = Vec::new();
@@ -1458,9 +1588,51 @@ impl OnboardingOverlay {
         } else {
             &self.ladder
         };
-        for (index, row) in rows.iter().enumerate() {
+        let visible: Vec<usize> = if self.ladder.is_empty() {
+            vec![0, 1]
+        } else {
+            self.visible_indices()
+        };
+        if visible.is_empty() {
+            return vec![Line::from(Span::styled(
+                "no provider matches · esc clears the search",
+                label,
+            ))];
+        }
+        // One window on the catalogue, with a rail that shows where the window
+        // sits in the whole list. Twenty presets must not push the action row
+        // off a short terminal.
+        let max = room.max(1);
+        let at = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(0);
+        let start = if visible.len() <= max {
+            0
+        } else {
+            at.saturating_sub(max - 1).min(visible.len() - max)
+        };
+        let end = (start + max).min(visible.len());
+        let thumb = if visible.len() > max {
+            at * max / visible.len()
+        } else {
+            usize::MAX
+        };
+        for (slot, &index) in visible[start..end].iter().enumerate() {
+            let row = &rows[index];
             let selected = index == self.selected;
-            let marker = if selected { "▸  " } else { "   " };
+            let marker = if selected { "▸" } else { " " };
+            let rail = if visible.len() <= max {
+                " "
+            } else if slot == 0 && start > 0 {
+                "▲"
+            } else if slot + 1 == end - start && end < visible.len() {
+                "▼"
+            } else if slot == thumb {
+                "█"
+            } else {
+                "┆"
+            };
             let name = Style::default().fg(if selected { t.accent } else { t.text });
             let name = if selected {
                 name.add_modifier(Modifier::BOLD)
@@ -1469,6 +1641,7 @@ impl OnboardingOverlay {
             };
             lines.push(Line::from(vec![
                 Span::styled(marker, Style::default().fg(t.accent)),
+                Span::styled(format!("{rail} "), Style::default().fg(t.border)),
                 Span::styled(format!("{:<22}", row.label()), name),
                 Span::styled(row.detail(), label),
             ]));
@@ -1640,13 +1813,12 @@ fn wrapped_rows(lines: &[String], width: usize) -> usize {
     total
 }
 
-/// The three presets a paste can target: the two first-party APIs and the
-/// gateway that fronts both.
+/// Every preset that takes a credential can be the target of a pasted key.
+/// Keyless local presets are selected directly from the ladder instead.
 fn providers_for_paste() -> Vec<ProviderInfo> {
-    const NAMES: [&str; 3] = ["anthropic", "openai", "kilo"];
     known_providers()
         .into_iter()
-        .filter(|info| NAMES.contains(&info.name))
+        .filter(|info| !info.env_var.is_empty())
         .collect()
 }
 
@@ -1763,6 +1935,48 @@ mod tests {
         tour.ladder.clear();
         tour.move_ladder(1);
         assert_eq!(tour.selected, 0);
+    }
+
+    /// The model page is the whole catalogue, searchable; a local router is
+    /// one row away instead of being hidden behind `/connect`.
+    #[test]
+    fn the_model_page_lists_every_preset_and_searches_them() {
+        let mut tour = OnboardingOverlay::first_run();
+        tour.rebuild_ladder();
+        assert!(
+            tour.ladder.len() > 20,
+            "the catalogue did not reach the tour: {} rows",
+            tour.ladder.len()
+        );
+        assert!(
+            tour.ladder
+                .iter()
+                .any(|row| matches!(row, LadderRow::Preset { provider } if *provider == "ollama"))
+        );
+
+        tour.stage = Stage::Model;
+        tour.query = "ollama".to_string();
+        let visible = tour.visible_indices();
+        assert_eq!(visible.len(), 1, "search did not narrow the ladder");
+        assert!(matches!(
+            tour.ladder[visible[0]],
+            LadderRow::Preset { provider } if provider == "ollama"
+        ));
+
+        tour.query.clear();
+        let window = tour.ladder_lines(7);
+        assert_eq!(window.len(), 7, "the ladder does not scroll");
+        assert!(
+            window.iter().any(|line| {
+                let text: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                text.contains('┆') || text.contains('█') || text.contains('▲') || text.contains('▼')
+            }),
+            "the scroll rail is missing"
+        );
     }
 
     /// A finished stage is not also reported as skipped, whichever order the
@@ -1900,7 +2114,8 @@ mod tests {
                 "{stage:?} lost the way out:\n{text}"
             );
             assert!(
-                rows.first().is_some_and(|row| row.starts_with('━')),
+                rows.first()
+                    .is_some_and(|row| { row.starts_with("▌ memnoth ") && row.contains('━') }),
                 "{stage:?} lost the progress hairline:\n{text}"
             );
             // The measure is a column, not the whole terminal: nothing but the
@@ -1940,11 +2155,12 @@ mod tests {
             "the eyebrow is letter-spaced again:\n{text}"
         );
         let top = text.lines().next().unwrap_or_default();
-        assert_eq!(top.chars().filter(|ch| *ch == '━').count(), 20);
+        assert!(top.contains("▌ memnoth"), "the brand is gone: {top}");
+        assert_eq!(top.chars().filter(|ch| *ch == '━').count(), 18);
         let last = frame_text(Stage::Agents, 100, 28);
         let top = last.lines().next().unwrap_or_default();
-        assert_eq!(top.chars().filter(|ch| *ch == '━').count(), 96);
-        assert_eq!(top.matches('│').count(), 4, "the stations are gone: {top}");
+        assert_eq!(top.chars().filter(|ch| *ch == '━').count(), 86);
+        assert_eq!(top.matches('┆').count(), 4, "the stations are gone: {top}");
     }
 
     /// The hairline is five stations, not a thermometer: the stage you are on
@@ -1960,15 +2176,15 @@ mod tests {
                 .to_string()
         };
         for (stage, filled) in [
-            (Stage::Trust, 20),
-            (Stage::Prove, 39),
-            (Stage::Model, 58),
-            (Stage::Code, 77),
-            (Stage::Agents, 96),
+            (Stage::Trust, 18),
+            (Stage::Prove, 35),
+            (Stage::Model, 52),
+            (Stage::Code, 69),
+            (Stage::Agents, 86),
         ] {
             let text = rule(stage);
             assert_eq!(
-                text.matches('│').count(),
+                text.matches('┆').count(),
                 4,
                 "{stage:?} lost a station: {text}"
             );
@@ -1982,7 +2198,7 @@ mod tests {
         // The last stop is `Set`; it must not fall off the end of the rule.
         let set = rule(Stage::Set);
         assert_eq!(set.chars().count(), 100);
-        assert_eq!(set.matches('│').count(), 4);
+        assert_eq!(set.matches('┆').count(), 4);
     }
 
     /// 80 columns is a supported window: the body keeps its authored lines
