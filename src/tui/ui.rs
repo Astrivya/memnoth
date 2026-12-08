@@ -1072,24 +1072,25 @@ fn draw_diff_rail(frame: &mut Frame, area: Rect, app: &mut App) {
 /// A bounded, animated progress layer for an in-process verb. Raw progress
 /// lines arrive on a channel and are folded into stages here; nothing is ever
 /// written to stderr while the TUI owns the terminal.
-fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_progress(frame: &mut Frame, area: Rect, band: Rect, app: &App) {
     if app.progress_hidden
         || app.running_verb.is_none()
         || app.progress_lines.is_empty()
         || area.height < 12
-        || area.width < 46
+        || area.width < 40
     {
         return;
     }
     let t = tokens();
     let lines = &app.progress_lines;
     let last = lines.back().map(String::as_str).unwrap_or("");
-    let started = app.turn_started_ms.max(1);
-    let elapsed_ms = crate::session::now_ms().saturating_sub(started);
-    let secs = elapsed_ms / 1000;
+    let elapsed_ms = crate::session::now_ms().saturating_sub(app.turn_started_ms.max(1));
+    let elapsed = std::time::Duration::from_millis(elapsed_ms.max(0) as u64);
+    let glyph = app.motion.live_glyph(elapsed);
 
-    // The known kg stages, in order. A line matching a stage marks it done when
-    // a later stage has begun, active while it is the last one seen.
+    // The known kg stages, in order. A line matching a stage marks it done once
+    // a later stage has begun, and active while it is the last one seen. The
+    // words come from the operation, so an unstarted stage stays unmarked.
     const STAGES: [(&str, &str); 5] = [
         ("walk", "Walk files"),
         ("extract", "Extract symbols"),
@@ -1097,78 +1098,56 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
         ("index", "Index"),
         ("reference", "References"),
     ];
-    let mut active = 0usize;
-    for (i, (needle, _)) in STAGES.iter().enumerate() {
-        if lines
+    let seen = |needle: &str| {
+        lines
             .iter()
             .any(|line| line.to_ascii_lowercase().contains(needle))
-        {
-            active = i;
+    };
+    let mut active = 0usize;
+    for (index, (needle, _)) in STAGES.iter().enumerate() {
+        if seen(needle) {
+            active = index;
         }
     }
-    let stage_count = STAGES
-        .iter()
-        .filter(|(needle, _)| {
-            lines
-                .iter()
-                .any(|line| line.to_ascii_lowercase().contains(needle))
-        })
-        .count()
-        .max(1);
-    let fraction = (active + 1) as f64 / (STAGES.len() + 1) as f64;
-    let _ = stage_count;
 
-    // Braille spinner advances on a wall-clock tick: ~80 ms per frame, no SGR
-    // blink, no color-only state.
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let frame_index = ((elapsed_ms / 80) as usize) % FRAMES.len();
-    let spinner = FRAMES[frame_index];
-
-    let width = area.width.saturating_sub(8).min(66);
-    let height = (STAGES.len() + 4).min(area.height.saturating_sub(4) as usize) as u16;
-    let x = area.x + (area.width - width) / 2;
-    let y = area.y + 2;
-    let rect = Rect::new(x, y, width, height);
-    frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(t.border))
-            .style(Style::default().bg(t.surface)),
-        rect,
-    );
-    let inner = Rect::new(
-        rect.x + 2,
-        rect.y + 1,
-        rect.width.saturating_sub(4),
-        rect.height.saturating_sub(2),
-    );
-
-    let title = Line::from(vec![
+    // Plain rows above the composer, never a modal box: the box is this
+    // design's danger chrome, and a rounded frame here also claimed a fixed
+    // height and a title it did not own. No percentage either — motion's rule
+    // is "stages and counts", never a fraction assembled from which line
+    // happened to print last.
+    let title = app
+        .running_verb
+        .clone()
+        .unwrap_or_else(|| "working".to_string());
+    let mut rows = vec![Line::from(vec![
+        Span::styled(format!("{glyph} "), Style::default().fg(t.accent)),
         Span::styled(
-            "Indexing code graph",
+            ellipsize(&title, area.width.saturating_sub(16) as usize),
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {spinner} {}s", secs),
-            Style::default().fg(t.accent),
+            format!(" · {}s", elapsed_ms / 1000),
+            Style::default().fg(t.muted),
         ),
-    ]);
-    let mut body = vec![title];
-    for (i, (_, label)) in STAGES.iter().enumerate() {
-        let (glyph, style) = if i < active {
-            ("✓", Style::default().fg(t.success))
-        } else if i == active {
-            (spinner, Style::default().fg(t.accent))
+    ])];
+    for (index, (needle, label)) in STAGES.iter().enumerate() {
+        // The list stops one stage ahead of what has been reported: a run that
+        // never reaches "References" does not promise it.
+        if !seen(needle) && index > active + 1 {
+            break;
+        }
+        let (marker, style) = if index < active {
+            ("✓".to_string(), Style::default().fg(t.success))
+        } else if index == active {
+            (glyph.to_string(), Style::default().fg(t.accent))
         } else {
-            ("○", Style::default().fg(t.muted))
+            ("·".to_string(), Style::default().fg(t.border))
         };
-        body.push(Line::from(vec![
-            Span::styled(format!(" {glyph} "), style),
+        rows.push(Line::from(vec![
+            Span::styled(format!("  {marker} "), style),
             Span::styled(
                 (*label).to_string(),
-                if i == active {
+                if index == active {
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(t.muted)
@@ -1176,25 +1155,27 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
     }
-    // Gauge last, then the current item and the honest key hints.
-    let gauge = ratatui::widgets::LineGauge::default()
-        .filled_style(Style::default().fg(t.accent))
-        .unfilled_style(Style::default().fg(t.border))
-        .ratio(fraction.clamp(0.0, 1.0))
-        .label(format!(" {:.0}% ", fraction * 100.0));
-    let gauge_area = Rect::new(inner.x, inner.y + body.len() as u16, inner.width, 1);
-    let detail = Rect::new(inner.x, gauge_area.y + 1, inner.width, 1);
-    if detail.y < rect.y + rect.height {
-        frame.render_widget(
-            Paragraph::new(ellipsize(last, inner.width as usize)),
-            detail,
-        );
+    if !last.trim().is_empty() {
+        rows.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                ellipsize(last, area.width.saturating_sub(8) as usize)
+            ),
+            Style::default().fg(t.muted),
+        )));
     }
-    if gauge_area.y < rect.y + rect.height {
-        frame.render_widget(gauge, gauge_area);
+
+    let width = area.width.saturating_sub(8).min(80);
+    let height = (rows.len() as u16).min(area.height.saturating_sub(2));
+    let bottom = band.y.min(area.y + area.height);
+    let y = bottom.saturating_sub(height + 1).max(area.y);
+    let rect = Rect::new(area.x + 4, y, width, height);
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
-    body.truncate((inner.height).saturating_sub(2) as usize);
-    frame.render_widget(Paragraph::new(body), inner);
+    rows.truncate(rect.height as usize);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(rows), rect);
 }
 
 fn draw_completions(
@@ -1886,28 +1867,43 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
         format!("{}m {:02}s", elapsed_ms / 60_000, (elapsed_ms / 1000) % 60)
     };
 
+    // A stall is named, not implied. "Thinking" beside a moving frame for a
+    // model that stopped producing is the one status lie this row can tell,
+    // and an honest label is cheaper than a timeout dialog.
+    let stalled = app.stream_stalled() && phase != crate::tui::app::TurnPhase::WaitingForApproval;
     let (glyph, glyph_style) = if phase == crate::tui::app::TurnPhase::WaitingForApproval {
         (
             "!",
             Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
         )
+    } else if stalled {
+        (crate::motion::STATIC_GLYPH, Style::default().fg(t.muted))
     } else {
-        let frame = if app.motion.should_show_spinner(elapsed) {
-            app.motion.spinner_frame(elapsed)
-        } else {
-            ""
-        };
-        if frame.is_empty() {
-            ("·", Style::default().fg(t.muted))
-        } else {
-            (frame, Style::default().fg(t.accent))
-        }
+        (
+            app.motion.live_glyph(elapsed),
+            Style::default().fg(t.accent),
+        )
     };
 
+    // While a tool runs, the row names the work itself ("Reading
+    // src/tui/app.rs") instead of the category it belongs to. Same producer as
+    // the transcript row, so one call cannot read two ways.
+    let label = if stalled {
+        "Waiting on the model".to_string()
+    } else if phase == crate::tui::app::TurnPhase::RunningTools {
+        app.live_tool_label()
+            .unwrap_or_else(|| phase.label().to_string())
+    } else {
+        phase.label().to_string()
+    };
+
+    // The label is the part that gives way: the clock and the way out must
+    // survive at 80 columns, where a tool's path can be longer than the row.
+    let label = ellipsize(&label, area.width.saturating_sub(16) as usize);
     let mut spans = vec![
         Span::styled(format!("{glyph} "), glyph_style),
         Span::styled(
-            phase.label().to_string(),
+            label,
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!(" · {seconds}"), Style::default().fg(t.muted)),
@@ -1923,14 +1919,23 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(t.muted),
             ));
         }
-    }
-    if phase == crate::tui::app::TurnPhase::RunningTools
-        && let Some(name) = app.live_tool_name()
-    {
-        spans.push(Span::styled(
-            format!(" · {name}"),
-            Style::default().fg(t.muted),
-        ));
+        // How fast the answer is arriving, right now: eight half-seconds,
+        // oldest on the left. A paused stream decays instead of freezing, which
+        // is the picture the token count cannot give. Silent under reduced
+        // motion — the count and the clock still carry it — and dropped once the
+        // row has said the turn stalled, because a frozen meter would repeat
+        // the lie the spinner was telling.
+        let wave = if stalled {
+            String::new()
+        } else {
+            app.live_wave()
+        };
+        if !wave.is_empty() && area.width >= 60 {
+            spans.push(Span::styled(
+                format!(" {wave}"),
+                Style::default().fg(t.muted),
+            ));
+        }
     }
     if !app.command_queue.is_empty() {
         spans.push(Span::styled(
@@ -2536,15 +2541,22 @@ mod tests {
         app.set_paths("D:/ws".into(), "D:/state/vault.db".into());
         app.push(EntryRole::User, "what changed?");
         app.push(EntryRole::Answer, "a fact from the vault");
-        // 80 columns is the baseline: no rail, so every line on screen is the
-        // screen's own text.
-        let text = screen(&mut app, 80, 30);
+        // Wide enough for the masthead; the narrow case is asserted below.
+        let text = screen(&mut app, 120, 30);
+        let narrow = screen(&mut app, 80, 30);
+        assert!(
+            !narrow.lines().next().is_some_and(|line| line.contains('▌')),
+            "below the header width the row is dropped, not truncated: {narrow}"
+        );
         // The header carries the session and the place, and nothing that cannot
         // change your next action: no version, no `(resumed)`.
-        assert!(text.contains("session \"payments\""), "{text}");
+        // The header names the workspace and the session you chose — not the
+        // absolute path, not the word "session", not a turn count.
+        assert!(text.contains("payments"), "{text}");
+        assert!(text.contains("ws"), "{text}");
+        assert!(!text.contains("session \""), "{text}");
         assert!(!text.contains("(resumed)"), "{text}");
         assert!(!text.contains("graph missing"), "{text}");
-        assert!(text.contains("D:/ws"), "{text}");
         // The runtime rides on the one row under the composer at every width.
         assert!(text.contains("default model · effort auto"), "{text}");
         assert!(text.contains("what changed?"), "{text}");
@@ -2941,15 +2953,21 @@ mod tests {
         // The draw spends two columns on the gutter and one on the scrollbar
         // column it reserves; `visual_lines` then takes the glyph off that.
         let wrapped = crate::tui::app::wrap_text(long, 60 - 2 - 1 - crate::tui::app::GUTTER);
+        // The masthead is the first row on a wide screen and absent on a narrow
+        // one, so the transcript starts after a row only when there is one.
+        let first = usize::from(text.lines().next().is_some_and(|line| line.contains('▌')));
         let rows: Vec<&str> = text
             .lines()
-            .skip(1)
+            .skip(first)
             .take_while(|line| !line.trim().is_empty())
             .collect();
         assert_eq!(rows.len(), wrapped.len(), "{text}");
-        // Four columns is the screen's gutter plus the row's glyph.
-        for (row, chunk) in rows.iter().zip(&wrapped) {
-            assert_eq!(row.trim_end(), format!("    {chunk}"), "{text}");
+        // Four columns is the screen's gutter plus the row's glyph. The first
+        // line carries the answer's `◆`; its continuation lines keep the
+        // gutter blank so a wrapped paragraph still reads as one block.
+        for (index, (row, chunk)) in rows.iter().zip(&wrapped).enumerate() {
+            let lead = if index == 0 { "  ◆ " } else { "    " };
+            assert_eq!(row.trim_end(), format!("{lead}{chunk}"), "{text}");
         }
     }
 
@@ -2961,12 +2979,17 @@ mod tests {
         app.push_tool("kg refs   RETRY_CAP");
 
         let running = screen(&mut app, 100, 24);
-        assert!(running.contains("searching code graph"), "{running}");
+        assert!(running.contains("Querying the code graph"), "{running}");
 
         app.resolve_tools(from);
         let done = screen(&mut app, 100, 24);
         assert!(done.contains("interrupted (result not observed)"), "{done}");
-        assert!(!done.contains('▌'), "no row is left running: {done}");
+        assert!(
+            !crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| done.contains(frame)),
+            "no row is left running: {done}"
+        );
     }
 
     #[test]
@@ -3161,13 +3184,100 @@ mod tests {
         app.turn_started_ms = crate::session::now_ms() - 2_000;
         app.motion = crate::motion::MotionPolicy::default();
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Waiting for model"), "{text}");
+        assert!(text.contains("Reaching the model"), "{text}");
         assert!(text.contains("2s"), "{text}");
         assert!(
             !crate::motion::SPINNER_FRAMES
                 .iter()
                 .any(|frame| text.contains(frame)),
             "reduced motion must not draw a braille frame: {text}"
+        );
+    }
+
+    #[test]
+    fn the_rail_names_the_session_root() {
+        // A refusal that says "outside the workspace" is only understood when the
+        // screen says where that workspace is.
+        let mut app = App::new("s", false);
+        app.root = "E:/memnoth-prod/CLI".into();
+        let text = screen(&mut app, 160, 50);
+        assert!(text.contains("root "), "{text}");
+        assert!(
+            text.contains("memnoth-prod"),
+            "the root is on screen: {text}"
+        );
+
+        // A path too long for the rail keeps its end: the tail is what tells
+        // two checkouts apart.
+        let mut long = App::new("s", false);
+        long.root = format!("{}/CLI", "x".repeat(240));
+        let text = screen(&mut long, 160, 50);
+        assert!(
+            text.contains("…"),
+            "a long root is clipped, not wrapped: {text}"
+        );
+        assert!(text.contains("x/CLI"), "the end survives: {text}");
+    }
+
+    #[test]
+    fn a_stalled_stream_says_so_instead_of_spinning() {
+        // A frozen spinner beside "Thinking" is the one status lie this row can
+        // tell: it cannot distinguish a model that is working from one whose
+        // connection is gone. Past the threshold the row says what is true.
+        let mut app = App::new("s", false);
+        app.busy = true;
+        app.turn_started_ms = crate::session::now_ms() - 9_000;
+        app.motion = crate::motion::MotionPolicy::from_signals(crate::motion::MotionSignals {
+            is_tty: true,
+            screen_reader: false,
+            ci: false,
+            term_dumb: false,
+            no_color: false,
+            no_motion: false,
+            motion_opt_in: false,
+        });
+        app.append_reasoning_delta("a thought");
+        app.stream_last_ms = crate::session::now_ms() - crate::tui::app::STALL_AFTER_MS - 1;
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Waiting on the model"), "{text}");
+        assert!(
+            !crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| text.contains(frame)),
+            "a stalled turn must not keep a moving frame: {text}"
+        );
+    }
+
+    #[test]
+    fn the_progress_strip_names_stages_and_never_a_percentage() {
+        // The old layer was a rounded modal that printed a fraction assembled
+        // from "which stage printed last". Motion's rule is stages and counts,
+        // and a box in this design is the danger chrome.
+        let mut app = App::new("s", false);
+        app.running_verb = Some("/kg index".to_string());
+        app.turn_started_ms = crate::session::now_ms() - 1_500;
+        app.progress_lines
+            .push_back("walking E:\\memnoth-prod".to_string());
+        app.progress_lines
+            .push_back("extracting symbols from 12 file(s)".to_string());
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("/kg index"), "{text}");
+        assert!(text.contains("Walk files"), "{text}");
+        assert!(text.contains("Extract symbols"), "{text}");
+        assert!(!text.contains('%'), "no invented fraction: {text}");
+        // Plain rows on the content gutter, not a box: the box is the danger
+        // chrome here, and a frame also claims a height the run does not own.
+        let walk = text
+            .lines()
+            .find(|line| line.contains("Walk files"))
+            .expect("the walk stage is drawn");
+        assert!(
+            !walk.contains('│') && !walk.contains('╭'),
+            "the strip is not a modal box: {walk:?}"
+        );
+        assert!(
+            walk.starts_with("    "),
+            "the strip sits on the content gutter: {walk:?}"
         );
     }
 
@@ -3213,7 +3323,7 @@ mod tests {
         app.home = Some(example_home());
         app.push(EntryRole::User, "what changed?");
         app.open_home();
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal

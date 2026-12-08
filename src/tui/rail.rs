@@ -41,7 +41,7 @@ impl RailState {
     fn glyph(self) -> &'static str {
         match self {
             RailState::Ok => "✓",
-            RailState::Waiting => "…",
+            RailState::Waiting => "⋯",
             RailState::Warning => "!",
         }
     }

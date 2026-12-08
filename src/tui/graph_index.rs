@@ -69,16 +69,18 @@ impl Stage {
 impl Live {
     /// The row's value: a spinner, the stage, real counts, and the bar those
     /// counts earn — trimmed to `room` by [`stage_value`].
-    pub fn value(&self, room: usize) -> String {
+    pub fn value(&self, room: usize, motion: &crate::motion::MotionPolicy) -> String {
         if let Some(report) = &self.settled {
             return settle_value(report, room);
         }
+        let elapsed = self.started.elapsed();
         stage_value(
             self.stage.label(),
             self.done,
             self.total,
-            self.started.elapsed(),
+            elapsed,
             room,
+            motion.live_glyph(elapsed),
         )
     }
 
@@ -133,10 +135,9 @@ pub(crate) fn stage_value(
     total: usize,
     elapsed: Duration,
     room: usize,
+    glyph: &str,
 ) -> String {
-    const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let frame = SPINNER[(elapsed.as_millis() / 120) as usize % SPINNER.len()];
-    let mut value = format!("{frame} {stage}");
+    let mut value = format!("{glyph} {stage}");
     let base = value.chars().count();
     let clock = format!(" · {:.1}s", elapsed.as_secs_f64());
     let counts = (total > 0).then(|| format!(" {done}/{total}"));
@@ -202,8 +203,9 @@ impl VerbRow {
         self.label
     }
 
-    pub fn value(&self, room: usize) -> String {
-        stage_value(self.stage, 0, 0, self.started.elapsed(), room)
+    pub fn value(&self, room: usize, motion: &crate::motion::MotionPolicy) -> String {
+        let elapsed = self.started.elapsed();
+        stage_value(self.stage, 0, 0, elapsed, room, motion.live_glyph(elapsed))
     }
 }
 

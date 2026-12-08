@@ -739,7 +739,11 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                 }
             })
             .context("cannot draw the session")?;
-        if event::poll(Duration::from_millis(150)).context("cannot poll the keyboard")? {
+        // Animation gets the frame cadence; an idle screen keeps the cheaper
+        // poll. Sampling an 80 ms spinner every 150 ms skipped every other
+        // frame, which reads as a stutter rather than as rotation.
+        let poll_ms = if app.animating() { 80 } else { 150 };
+        if event::poll(Duration::from_millis(poll_ms)).context("cannot poll the keyboard")? {
             match event::read().context("cannot read the keyboard")? {
                 // Focus and resize carry no command; the panes pick up the new
                 // size on the next draw. Paste is text: the open overlay

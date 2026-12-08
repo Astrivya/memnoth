@@ -41,12 +41,12 @@ impl AgentStatus {
     /// Glyph for the status, used in deck rows and trace nodes.
     pub fn glyph(self) -> &'static str {
         match self {
-            AgentStatus::Starting => "…",
+            AgentStatus::Starting => "⋯",
             AgentStatus::Running => "▌",
             AgentStatus::Waiting => "?",
             AgentStatus::Done => "✓",
             AgentStatus::Failed => "✗",
-            AgentStatus::Killed => "☓",
+            AgentStatus::Killed => "⊘",
             AgentStatus::Orphaned => "!",
             AgentStatus::Parked => "‖",
         }

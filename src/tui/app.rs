@@ -563,11 +563,11 @@ pub enum TurnPhase {
 impl TurnPhase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "Waiting for model",
+            Self::Waiting => "Reaching the model",
             Self::Thinking => "Thinking",
-            Self::Streaming => "Streaming",
+            Self::Streaming => "Writing",
             Self::RunningTools => "Running tools",
-            Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForApproval => "Waiting on you",
         }
     }
 }
@@ -1056,6 +1056,15 @@ pub struct App {
     pub stream_reasoning_boundary: Option<usize>,
     /// When the turn in flight started, for the busy line's elapsed time.
     pub turn_started_ms: i64,
+    /// Characters that arrived in each of the last eight half-seconds, oldest
+    /// first: the live output waveform. Fixed width, so a long turn cannot
+    /// grow it; the newest bucket is always the last one.
+    pub stream_wave: [u32; crate::motion::WAVE_BUCKETS],
+    /// When the newest waveform bucket opened.
+    pub stream_wave_at: i64,
+    /// When the last delta landed, for the stall read. Zero when the turn has
+    /// produced nothing yet.
+    pub stream_last_ms: i64,
     /// A write waiting for the person's yes, rendered as a modal.
     pub approval: Option<String>,
     /// The rendered context pane (legacy string).
@@ -1591,39 +1600,15 @@ fn tool_result_summary(output: &str, failed: bool) -> String {
 
 /// The one row a finished run of calls folds into. It counts what happened,
 /// not how many lines each tool happened to print.
-fn finished_tool_summary(run: &[Entry]) -> String {
-    let count = |prefix: &str| {
-        run.iter()
-            .filter(|entry| entry.text.starts_with(prefix))
-            .count()
-    };
-    let reads = count("Read ");
-    let edits = count("Edit ");
-    let searches = count("Search ");
-    let mut parts = vec![format!("{} steps", run.len())];
-    if reads > 0 {
-        parts.push(if reads == 1 {
-            "1 read".to_string()
-        } else {
-            format!("{reads} reads")
-        });
-    }
-    if edits > 0 {
-        parts.push(if edits == 1 {
-            "1 edit".to_string()
-        } else {
-            format!("{edits} edits")
-        });
-    }
-    if searches > 0 {
-        parts.push(if searches == 1 {
-            "1 search".to_string()
-        } else {
-            format!("{searches} searches")
-        });
-    }
-    parts.join(" · ")
+/// One waveform bucket in milliseconds. The width itself is defined once, in
+/// [`crate::motion::WAVE_BUCKET`]; this is only the arithmetic form.
+fn bucket_ms() -> i64 {
+    (crate::motion::WAVE_BUCKET.as_millis() as i64).max(1)
 }
+
+/// How long a live turn may be silent before the status row says it is
+/// waiting on the model instead of implying progress.
+pub const STALL_AFTER_MS: i64 = 6_000;
 
 fn clip_plain(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -1632,6 +1617,25 @@ fn clip_plain(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// The one line of reasoning a collapsed header can afford.
+///
+/// The first sentence that actually says something: markdown markers and code
+/// fences stripped, the opening connective kept (it is how thought reads), and
+/// cut at the first sentence boundary. `None` for a block with nothing usable,
+/// so the header falls back to its duration instead of printing a stray dash.
+fn reasoning_gist(text: &str) -> Option<String> {
+    let body = text
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_start_matches(['#', '-', '*', '>', '`', ' ']))
+        .find(|line| line.chars().count() >= 12)?;
+    let end = body
+        .find(['.', '!', '?', ':'])
+        .map_or(body.len(), |at| at + 1);
+    let gist = body[..end].trim();
+    (!gist.is_empty()).then(|| gist.to_string())
 }
 
 fn bounded_tool_detail(text: &str) -> String {
@@ -1654,11 +1658,14 @@ impl App {
     /// While a rebuild runs, the manual `/kg index` step is not offered — it is
     /// already happening.
     pub fn sync_live(&mut self, room: usize) {
-        let graph = self.graph_index.live().map(|live| live.value(room));
+        let graph = self
+            .graph_index
+            .live()
+            .map(|live| live.value(room, &self.motion));
         let row = self
             .verb_row
             .as_ref()
-            .map(|row| (row.label(), row.value(room)));
+            .map(|row| (row.label(), row.value(room, &self.motion)));
         let Some(home) = &mut self.home else {
             return;
         };
@@ -1854,6 +1861,9 @@ impl App {
             stream_answer_first: None,
             stream_think: None,
             stream_reasoning_boundary: None,
+            stream_wave: [0; crate::motion::WAVE_BUCKETS],
+            stream_wave_at: 0,
+            stream_last_ms: 0,
             turn_started_ms: 0,
             approval: None,
             context: String::new(),
@@ -2188,6 +2198,7 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.note_stream(piece.chars().count());
         // Deliberately no `follow = true` here: a token is not a request to
         // look at it. Forcing the view back to the bottom on every delta
         // yanked the viewport out from under anyone who had scrolled up to
@@ -2249,6 +2260,69 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.note_stream(piece.chars().count());
+    }
+
+    /// Record arrival for the waveform and the stall read.
+    ///
+    /// Buckets are half a second wide: fast enough to show a burst, slow
+    /// enough that the waveform reads as cadence instead of as a flicker. A
+    /// gap longer than the window empties it, which is the honest picture of
+    /// a model that has stopped producing.
+    fn note_stream(&mut self, chars: usize) {
+        let now = crate::session::now_ms();
+        if self.stream_wave_at == 0 {
+            self.stream_wave_at = now;
+        }
+        let step = bucket_ms();
+        let missed = ((now - self.stream_wave_at) / step).clamp(0, self.stream_wave.len() as i64);
+        for _ in 0..missed {
+            self.stream_wave.rotate_left(1);
+            self.stream_wave[self.stream_wave.len() - 1] = 0;
+            self.stream_wave_at += step;
+        }
+        let last = self.stream_wave.len() - 1;
+        self.stream_wave[last] =
+            self.stream_wave[last].saturating_add(chars.min(u32::MAX as usize) as u32);
+        self.stream_last_ms = now;
+    }
+
+    /// The waveform for the live output, shifted to the present so a paused
+    /// stream visibly decays instead of freezing on its last frame.
+    pub fn live_wave(&self) -> String {
+        if self.stream_wave_at == 0 {
+            return String::new();
+        }
+        let now = crate::session::now_ms();
+        let step = bucket_ms();
+        let since = (now - self.stream_wave_at).max(0);
+        let gap = (since / step).clamp(0, self.stream_wave.len() as i64);
+        let mut shifted = self.stream_wave;
+        for _ in 0..gap {
+            shifted.rotate_left(1);
+            let last = shifted.len() - 1;
+            shifted[last] = 0;
+        }
+        // The bucket the clock is inside has already begun to age: decay is
+        // continuous, so the bar falls between frames instead of stepping down
+        // only when the next bucket opens.
+        let newest_age = std::time::Duration::from_millis(since.rem_euclid(step) as u64);
+        crate::motion::waveform_aged(&shifted, newest_age, self.motion.enabled)
+    }
+
+    /// The model has gone quiet mid-turn, long enough that "still working"
+    /// would be a guess. The status row says what is actually true instead of
+    /// letting a spinner imply progress that is not happening.
+    pub fn stream_stalled(&self) -> bool {
+        self.stream_last_ms != 0
+            && (self.stream_answer.is_some() || self.stream_think.is_some())
+            && crate::session::now_ms().saturating_sub(self.stream_last_ms) >= STALL_AFTER_MS
+    }
+
+    /// Whether anything on screen is moving, so the run loop can poll at the
+    /// frame cadence instead of the idle one.
+    pub fn animating(&self) -> bool {
+        self.busy || self.graph_index.live().is_some() || self.running_verb.is_some()
     }
 
     /// Whether an entry has a detail body the transcript can open.
@@ -2343,9 +2417,15 @@ impl App {
         }
     }
 
-    /// Reasoning has stopped. Freeze its real duration before the block is
-    /// tucked away; a header that says “Thought for 4s” must not read the
-    /// clock again on every later frame.
+    /// Reasoning has stopped. Freeze its real duration and stop the live tail;
+    /// a header that says “Thought for 4s” must not read the clock again on
+    /// every later frame.
+    ///
+    /// It deliberately does **not** clear `expanded`. The block is born
+    /// collapsed, so the default needs no enforcement — and forcing it here
+    /// meant a person who opened the reasoning mid-turn had it slammed shut by
+    /// the next token. A default that fights the one gesture meant to override
+    /// it is not a default, it is a bug.
     pub fn finish_reasoning(&mut self) {
         if let Some(index) = self.stream_think
             && let Some(entry) = self.entries.get_mut(index)
@@ -2353,15 +2433,34 @@ impl App {
             if entry.live && entry.duration_ms.is_none() {
                 entry.duration_ms = Some(crate::session::now_ms().saturating_sub(entry.at_ms));
             }
-            entry.expanded = false;
             entry.live = false;
         }
     }
 
-    /// When the first answer piece lands, the thinking that produced it tucks
-    /// itself away: one row until the person asks for it.
+    /// When the answer begins, the thinking that produced it tucks away: one
+    /// row until the person asks for it. Called once per answer segment, not
+    /// once per token.
     pub fn collapse_thinking(&mut self) {
         self.finish_reasoning();
+    }
+
+    /// Leave the reasoning of this turn open.
+    ///
+    /// A turn that ended without an answer — failed, stopped, cancelled — has
+    /// no artifact to explain it, and the reasoning is then the only record of
+    /// what the model was doing. Collapsing it would hide the one piece of
+    /// evidence the person needs, which is exactly where an auditable agent
+    /// differs from a chat window.
+    pub fn reveal_reasoning(&mut self) {
+        let from = self.turn_started_ms;
+        if let Some(index) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::Thinking && entry.at_ms >= from)
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.expanded = true;
+        }
     }
 
     /// End the turn's streaming: the live answer and thinking entries stop
@@ -2377,6 +2476,20 @@ impl App {
         self.stream_answer_first = None;
         self.stream_think = None;
         self.stream_reasoning_boundary = None;
+        self.stream_wave = [0; crate::motion::WAVE_BUCKETS];
+        self.stream_wave_at = 0;
+        self.stream_last_ms = 0;
+        // A turn that ended with nothing to show has no artifact to explain it.
+        // Leave the reasoning open: it is the only record of what the model was
+        // doing, and hiding it is how an agent stops being auditable.
+        let answered = self.entries.iter().any(|entry| {
+            entry.role == EntryRole::Answer
+                && entry.at_ms >= self.turn_started_ms
+                && !entry.text.trim().is_empty()
+        });
+        if !answered {
+            self.reveal_reasoning();
+        }
     }
 
     /// Attach concrete follow-ups to a finished answer, stamped to this entry.
