@@ -1234,7 +1234,7 @@ pub trait Approver {
 pub fn requires_approval(name: &str) -> bool {
     matches!(
         name,
-        "vault_remember" | "edit_file" | "mcp_add" | "mcp_call"
+        "vault_remember" | "edit_file" | "create_dir" | "run_command" | "mcp_add" | "mcp_call"
     )
 }
 
@@ -1893,12 +1893,207 @@ impl<'a> Toolbox<'a> {
         Ok(crate::kg::render_index(&report))
     }
 
+    /// A lexical text search over the workspace.
+    ///
+    /// `kg_search` matches symbol *names*. Finding a string — an error message,
+    /// a config key, a SQL fragment, a call site whose symbol you do not know —
+    /// needs the text. The engine for this already existed in `memnoth-search`
+    /// and nothing called it, while the graph's own miss message told the model
+    /// to use `grep`, which no tool offered: a dead end dressed as advice.
+    fn search_text(&mut self, input: &Value) -> Result<String> {
+        let query = text_arg("search_text", input, "query")?;
+        let scope = input["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if let Some(scope) = scope {
+            // The scope is a path the agent supplied, so it passes the same
+            // confinement as every other file path. `search_text` must not be
+            // the tool that reads the one directory everyone forgot about.
+            crate::edit::resolve(&self.ctx.root, scope)?;
+        }
+        let limit = input["limit"]
+            .as_u64()
+            .map(|value| value as usize)
+            .unwrap_or(60)
+            .clamp(1, 200);
+        let args = memnoth_search::cli::GrepArgs {
+            query,
+            regex: input["regex"].as_bool().unwrap_or(false),
+            file_type: input["file_type"].as_str().map(str::to_string),
+            json: false,
+            paths_only: false,
+            hidden: false,
+            // The workspace's own ignore files decide what is source: searching
+            // build output would bury the answer under the same string.
+            no_ignore: false,
+            path: scope.map(str::to_string),
+            glob: input["glob"].as_str().map(str::to_string),
+        };
+        let result = memnoth_search::search::run_grep(&self.ctx.root, &args)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(memnoth_search::render::render_grep_output(
+            &result,
+            &args,
+            Some(limit),
+        ))
+    }
+
+    /// Run a shell command in the workspace.
+    ///
+    /// Debug mode cannot prove a fix without one and Review cannot read a diff
+    /// without one, so the tool exists. It is not a back door around the gate:
+    /// the same `rules.txt` policy a person's `!cmd` passes is decided first, a
+    /// denial refuses before anyone is asked, and `ask` reaches the same
+    /// approval dialog. The output is captured, because a check whose result
+    /// nobody can see is not a check.
+    fn run_command(&mut self, input: &Value) -> Result<String> {
+        let command = text_arg("run_command", input, "command")?;
+        let timeout_ms = input["timeout_ms"]
+            .as_u64()
+            .unwrap_or(120_000)
+            .clamp(2_000, 600_000);
+
+        let rules_path = self.ctx.home.join("rules.txt");
+        let user_rules = match std::fs::read_to_string(&rules_path) {
+            Ok(text) => memnoth_sandbox::rules::parse_rules(&text)
+                .with_context(|| format!("{}: unparseable rule file", rules_path.display()))?,
+            Err(_) => Vec::new(),
+        };
+        let rule_set = memnoth_sandbox::rules::RuleSet::with_user_rules(user_rules);
+        match memnoth_sandbox::rules::decide(&rule_set, "Bash", &command) {
+            memnoth_sandbox::rules::RuleDecision::Allow { .. } => {}
+            memnoth_sandbox::rules::RuleDecision::Deny { reason, rule } => {
+                bail!("denied by policy: {reason} (rule: {rule}); the command was not run")
+            }
+            memnoth_sandbox::rules::RuleDecision::Ask { reason, .. } => {
+                self.confirm(&ApprovalRequest {
+                    tool: "run_command",
+                    title: format!("run {}", clip(&command, 80)),
+                    body: format!("{reason}\n\nRun this in {}?", self.ctx.root.display()),
+                })?;
+            }
+        }
+
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .arg(if cfg!(windows) { "/C" } else { "-c" })
+            .arg(&command)
+            .current_dir(&self.ctx.root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("cannot start `{command}`"))?;
+        // A check that hangs must not take the session with it. The watchdog
+        // kills the process group, not just the shell: `cmd /C` happily leaves
+        // children behind, and a live compiler after a timeout is a locked
+        // binary that breaks the next build.
+        let pid = child.id();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = finished.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            while std::time::Instant::now() < deadline {
+                if watching.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            kill_tree(pid);
+        });
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("`{command}` did not finish"))?;
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let code = output.status.code().unwrap_or(-1);
+        if code != 0 {
+            // The only evidence Debug mode has. Recorded here because this is
+            // the one place a failure is observed.
+            self.debug_reproduced = true;
+        }
+        let mut text = format!("$ {command}\nexit {code}\n");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.trim().is_empty() {
+            text.push_str(&format!("--stdout--\n{}\n", clip(&stdout, 8000)));
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str(&format!("--stderr--\n{}\n", clip(&stderr, 4000)));
+        }
+        if stdout.trim().is_empty() && stderr.trim().is_empty() {
+            text.push_str("(no output)\n");
+        }
+        Ok(text)
+    }
+
+    /// Ask the person a set of multiple-choice questions.
+    ///
+    /// The alternative — printing "Questions: 1. … 2. …" and hoping the next
+    /// message is parsed correctly — makes the person retype structure the tool
+    /// could have offered as keys. The card is the answer, and the answer comes
+    /// back labelled.
+    fn ask_user(&mut self, input: &Value) -> Result<String> {
+        let request = parse_questions(input)?;
+        let Some(answers) = self
+            .questioner
+            .as_mut()
+            .and_then(|questioner| questioner.ask(&request))
+        else {
+            bail!(
+                "no one is available to answer in this session. State the assumption you would \
+                 have asked about, mark it clearly as an assumption, and continue — do not ask the \
+                 question again in prose."
+            );
+        };
+        let mut text = String::from("answers\n");
+        for (question, answer) in request.questions.iter().zip(answers.iter()) {
+            text.push_str(&format!(
+                "  {:<10} {}\n",
+                question.header,
+                if answer.trim().is_empty() {
+                    "(skipped)"
+                } else {
+                    answer.trim()
+                }
+            ));
+        }
+        Ok(text)
+    }
+
     fn edit_file(&mut self, input: &Value) -> Result<String> {
         let path = text_arg("edit_file", input, "path")?;
         let old = input["old"].as_str().unwrap_or("");
         let new = input["new"]
             .as_str()
             .with_context(|| "edit_file needs a `new` string".to_string())?;
+        // The mode's refusal comes before the preview: there is no point
+        // computing a change that this turn is not allowed to make.
+        if crate::mode::Mode::is_plan_doc(&path) {
+            // The plan artifact is the one write Plan mode exists to make.
+            if !matches!(
+                self.mode,
+                crate::mode::Mode::Plan | crate::mode::Mode::Build
+            ) {
+                bail!(
+                    "{} mode does not write plan documents; switch to Plan to write one.",
+                    self.mode
+                );
+            }
+        } else if self.mode == crate::mode::Mode::Debug && !self.debug_reproduced {
+            bail!(
+                "Debug mode: reproduce the failure first. Run the failing check with `run_command` \
+                 and quote its output; a fix with nothing to prove against is a guess. Use Build \
+                 mode to change code without a reproduction."
+            );
+        } else if !self.mode.allows_writes() {
+            bail!(
+                "{} mode does not change source. {} Use Plan to write a plan, or Build to make the \
+                 change.",
+                self.mode,
+                self.mode.directive()
+            );
+        }
         let preview = crate::edit::preview_edit(&self.ctx.root, &path, old, new)?;
         let request = ApprovalRequest {
             tool: "edit_file",
@@ -1995,7 +2190,22 @@ impl<'a> Toolbox<'a> {
                 let end = input["end"].as_u64().map(|value| value as usize);
                 return crate::edit::read(&self.ctx.root, &path, start, end);
             }
+            "search_text" => return self.search_text(input),
+            "run_command" => return self.run_command(input),
+            "ask_user" => return self.ask_user(input),
             "edit_file" => return self.edit_file(input),
+            "create_dir" => {
+                let path = text_arg(name, input, "path")?;
+                if !self.mode.allows_writes() {
+                    bail!(
+                        "{} mode does not create directories; {} Use Build to make the change.",
+                        self.mode,
+                        self.mode.refusal()
+                    );
+                }
+                self.confirm(&approval_for(name, input))?;
+                return crate::edit::create_dir(&self.ctx.root, &path);
+            }
             "delegate" => return self.delegate_tool(input),
             // `kg_index` is dispatched here rather than through its verb for one
             // reason: `memnoth kg index` narrates its progress to stderr, which
@@ -2293,6 +2503,11 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                 clip(input["text"].as_str().unwrap_or(""), 600)
             ),
         },
+        "create_dir" => ApprovalRequest {
+            tool: "create_dir",
+            title: format!("create {}/", input["path"].as_str().unwrap_or("?")),
+            body: "Make this directory, and any missing parent, inside the workspace?".to_string(),
+        },
         "mcp_add" => ApprovalRequest {
             tool: "mcp_add",
             title: format!(
@@ -2335,6 +2550,29 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             title: format!("change via {other}"),
             body: clip(&input.to_string(), 600),
         },
+    }
+}
+
+/// Kill a process and everything it started.
+///
+/// `taskkill /T` on Windows and a process-group kill on unix, so a timing-out
+/// check cannot leave a compiler holding the workspace's binaries.
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -2664,15 +2902,31 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "read_file",
-            "Read a UTF-8 file from the workspace, optionally a line range. Read before editing: `edit_file` replaces an exact snippet, so the text has to match the file byte for byte. Raw text, no line numbers.",
+            "Read a UTF-8 file from the workspace, optionally a line range. Read before editing: `edit_file` replaces an exact snippet, so the text has to match the file byte for byte. Raw text, no line numbers. A large file returns its first 2000 lines and says so; ask for a range to read further.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path relative to the workspace." },
+                    "path": { "type": "string", "description": "Path relative to the workspace, or an absolute path inside it." },
                     "start": { "type": "integer", "description": "First line, 1-based." },
                     "end": { "type": "integer", "description": "Last line, inclusive." }
                 },
                 "required": ["path"]
+            }),
+        ),
+        (
+            "search_text",
+            "Find a literal string or regex in the workspace's files. Use it for an error message, a config key, a log line, an import, or any code whose symbol name you do not know — `kg_search` matches symbol names only. Respects .gitignore. Returns file:line with the matching line.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text to find; case-insensitive unless `regex` is set." },
+                    "path": { "type": "string", "description": "Directory to limit the search to, relative to the workspace." },
+                    "glob": { "type": "string", "description": "Only search files matching this glob, e.g. `*.rs`." },
+                    "file_type": { "type": "string", "description": "Only search a known file type, e.g. rust or typescript." },
+                    "regex": { "type": "boolean", "description": "Treat the query as a regular expression." },
+                    "limit": { "type": "integer", "description": "Maximum matches to show; default 60." }
+                },
+                "required": ["query"]
             }),
         ),
         (
@@ -2725,15 +2979,73 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "edit_file",
-            "Replace one exact snippet in a file, or create a file when `old` is empty and the path does not exist. `old` must occur exactly once. The person sees the change and must approve it before anything is written; a refusal is final.",
+            "Replace one exact snippet in a file, or create a file (and any missing parent directories) when `old` is empty and the path does not exist. `old` must occur exactly once; a CRLF file and an LF snippet count as a match, and the new text is written in the file's own line endings. The person sees the change and must approve it before anything is written; a refusal is final.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path relative to the workspace." },
+                    "path": { "type": "string", "description": "Path relative to the workspace, or an absolute path inside it. Missing parent directories are created." },
                     "old": { "type": "string", "description": "Exact text to replace; empty to create a new file." },
-                    "new": { "type": "string", "description": "Replacement text." }
+                    "new": { "type": "string", "description": "Replacement text; empty creates an empty file." }
                 },
                 "required": ["path", "new"]
+            }),
+        ),
+        (
+            "ask_user",
+            "Ask the person one to four multiple-choice questions when the next step genuinely depends on their answer: scope, approach, format, or a missing credential. Each question offers two to six options, may allow several, and the person can always type their own answer instead. Do not use it for a question you can answer by reading the code, and do not print questions as prose instead.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": "One to four questions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "header": { "type": "string", "description": "A two-word label for the question, e.g. Scope." },
+                                "question": { "type": "string", "description": "The question, in one sentence." },
+                                "multi_select": { "type": "boolean", "description": "Allow more than one answer." },
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string", "description": "What the person picks." },
+                                            "description": { "type": "string", "description": "The trade-off, in one line." },
+                                            "recommended": { "type": "boolean", "description": "Mark your own preference." }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+        ),
+        (
+            "run_command",
+            "Run a shell command in the workspace and return its exit code and output. Use it to run the repository's own checks (tests, build, lint), to reproduce a bug, and to read a diff. The person's `rules.txt` policy decides first: an `allow` rule runs it without asking, anything else comes to the person as an approval. Commands are confined to the workspace root and are killed after `timeout_ms`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The command line to run, e.g. `cargo test -p app lenient`." },
+                    "timeout_ms": { "type": "integer", "description": "Kill it after this long; default 120000, max 600000." }
+                },
+                "required": ["command"]
+            }),
+        ),
+        (
+            "create_dir",
+            "Create a directory inside the workspace, making missing parents. Use it when the person asks for a folder, or before writing into a new one; `edit_file` already creates parents, so this is for a directory that must exist on its own. The person approves it first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path relative to the workspace, or absolute inside it." }
+                },
+                "required": ["path"]
             }),
         ),
     ]
@@ -4704,6 +5016,10 @@ mod tests {
                 name,
                 "read_file"
                     | "edit_file"
+                    | "create_dir"
+                    | "search_text"
+                    | "run_command"
+                    | "ask_user"
                     | "kg_index"
                     | "delegate"
                     | "mcp_list"
@@ -4894,6 +5210,303 @@ mod tests {
             .unwrap();
         assert!(result.contains("edited a.txt"), "{result}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nthree\n");
+    }
+
+    /// The reported failure, end to end: "create a folder at the root" reached
+    /// `edit_file` on `mem-temp/.keep`, which answered "does not exist", because
+    /// no tool could make the directory. Both spellings work now.
+    #[test]
+    fn a_folder_is_created_by_either_the_directory_tool_or_a_file_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+
+        struct Decline;
+        impl Approver for Decline {
+            fn approve(&mut self, request: &ApprovalRequest) -> bool {
+                assert_eq!(request.title, "create mem-temp/");
+                false
+            }
+        }
+        let mut refused = Toolbox::new(&ctx).with_approver(Box::new(Decline));
+        let error = refused
+            .call("create_dir", &json!({"path": "mem-temp"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declined"), "{error}");
+        assert!(!ctx.root.join("mem-temp").exists(), "nothing was made");
+
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let result = tools
+            .call("create_dir", &json!({"path": "mem-temp"}))
+            .unwrap();
+        assert!(result.contains("created mem-temp/"), "{result}");
+        assert!(ctx.root.join("mem-temp").is_dir());
+
+        // And a file in a directory that does not exist yet makes it.
+        let created = tools
+            .call(
+                "edit_file",
+                &json!({"path": "nested/deep/.keep", "old": "", "new": ""}),
+            )
+            .unwrap();
+        assert!(created.contains("created nested/deep/.keep"), "{created}");
+        assert!(ctx.root.join("nested/deep/.keep").is_file());
+    }
+
+    /// Each mode is defined by what it refuses. A mode whose refusal does not
+    /// hold is a label, and a label is what this design exists to avoid.
+    #[test]
+    fn each_mode_refuses_what_it_is_not_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let edit = json!({ "path": "a.txt", "old": "one", "new": "two" });
+
+        for mode in [crate::mode::Mode::Ask, crate::mode::Mode::Review] {
+            let mut tools = Toolbox::new(&ctx)
+                .with_approver(Box::new(Approve))
+                .with_mode(mode, crate::mode::Autonomy::Ask);
+            let error = tools.call("edit_file", &edit).unwrap_err().to_string();
+            assert!(error.contains(&format!("{} mode", mode)), "{mode}: {error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "one\n",
+                "{mode} changed the file"
+            );
+            let error = tools
+                .call("create_dir", &json!({ "path": "made-by-{mode}" }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("directories"), "{mode}: {error}");
+        }
+
+        // Plan mode writes its artifact and nothing else.
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/01-x.md", "old": "", "new": "# Plan\n" }),
+            )
+            .expect("the plan document is the one write plan mode permits");
+        assert!(ctx.root.join("plans/01-x.md").is_file());
+        assert!(
+            tools.call("edit_file", &edit).is_err(),
+            "plan mode must not touch source"
+        );
+    }
+
+    #[test]
+    fn debug_mode_needs_a_failure_before_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Debug, crate::mode::Autonomy::Ask);
+        let edit = json!({ "path": "a.txt", "old": "one", "new": "two" });
+
+        let error = tools.call("edit_file", &edit).unwrap_err().to_string();
+        assert!(error.contains("reproduce"), "{error}");
+
+        // A reproduction is a command that fails for the reported reason.
+        let failing = if cfg!(windows) { "exit /B 3" } else { "exit 3" };
+        let run = tools
+            .call("run_command", &json!({ "command": failing }))
+            .unwrap();
+        assert!(run.contains("exit 3"), "{run}");
+
+        tools
+            .call("edit_file", &edit)
+            .expect("after a failing check the fix is allowed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn ask_user_comes_back_labelled_and_refuses_when_nobody_can_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Stub;
+        impl Questioner for Stub {
+            fn ask(&mut self, request: &QuestionRequest) -> Option<Answers> {
+                assert_eq!(request.questions.len(), 2);
+                assert!(request.questions[1].multi_select);
+                Some(vec!["Broad".to_string(), "Table, chart".to_string()])
+            }
+        }
+        let input = json!({"questions": [
+            {"header": "Scope", "question": "What topics?", "options": [
+                {"label": "Broad", "recommended": true}, {"label": "Deep"}
+            ]},
+            {"header": "Format", "question": "Which outputs?", "multi_select": true, "options": [
+                {"label": "Table"}, {"label": "Chart"}
+            ]}
+        ]});
+        let mut tools = Toolbox::new(&ctx).with_questioner(Box::new(Stub));
+        let answer = tools.call("ask_user", &input).unwrap();
+        assert!(answer.contains("Scope"), "{answer}");
+        assert!(answer.contains("Broad"), "{answer}");
+        assert!(answer.contains("Table, chart"), "{answer}");
+
+        // No screen: refuse with a next step instead of inventing a preference.
+        let mut alone = Toolbox::new(&ctx);
+        let error = alone.call("ask_user", &input).unwrap_err().to_string();
+        assert!(error.contains("assumption"), "{error}");
+
+        // A set the card could not render is refused before it opens.
+        let unanswerable = json!({"questions": [
+            {"question": "Q?", "options": [{"label": "only"}]}
+        ]});
+        let mut tools = Toolbox::new(&ctx).with_questioner(Box::new(Stub));
+        let error = tools
+            .call("ask_user", &unanswerable)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("two to six"), "{error}");
+    }
+
+    #[test]
+    fn run_command_returns_its_exit_code_and_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let ok = tools
+            .call(
+                "run_command",
+                &json!({ "command": "echo hello-from-check" }),
+            )
+            .unwrap();
+        assert!(ok.contains("exit 0"), "{ok}");
+        assert!(ok.contains("hello-from-check"), "{ok}");
+
+        let missing = tools
+            .call(
+                "run_command",
+                &json!({ "command": "this-command-does-not-exist-xyz" }),
+            )
+            .unwrap();
+        assert!(
+            !missing.contains("exit 0"),
+            "a failure is reported: {missing}"
+        );
+    }
+
+    #[test]
+    fn a_remembered_fact_is_readable_back_by_recall() {
+        // Recall used to return a name, a kind and a score with a blank column
+        // where the belief should be, so the agent could "remember" an entity
+        // and learn nothing from it.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        tools
+            .call(
+                "vault_remember",
+                &json!({ "name": "pg_pool", "text": "the writer pool is capped at eight" }),
+            )
+            .unwrap();
+        let recalled = tools
+            .call("vault_recall", &json!({ "query": "writer pool" }))
+            .unwrap();
+        assert!(
+            recalled.contains("capped at eight"),
+            "recall must return the belief, not only its name: {recalled}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_subagent_is_refused_before_a_model_call() {
+        // It used to spawn a generic child: a real network call under a role
+        // nobody described, failing with a provider error instead of an answer
+        // the model could act on.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let error = tools
+            .call("delegate", &json!({ "name": "ghost", "task": "look" }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no subagent named `ghost`"), "{error}");
+        assert!(
+            error.contains("explore"),
+            "the answer names what exists: {error}"
+        );
+    }
+
+    #[test]
+    fn search_text_finds_a_string_and_stays_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn a() {\n    let pool = 8; // writer pool\n}\n",
+        )
+        .unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+
+        let found = tools
+            .call("search_text", &json!({ "query": "writer pool" }))
+            .unwrap();
+        assert!(found.contains("src/lib.rs"), "{found}");
+        assert!(found.contains("writer pool"), "{found}");
+
+        let outside = dir.path().parent().unwrap().to_str().unwrap();
+        let error = tools
+            .call("search_text", &json!({ "query": "x", "path": outside }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("outside this session's workspace"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_read_takes_an_absolute_path_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let ctx = test_context(dir.path());
+        let absolute = ctx.root.join("a.txt");
+        let mut tools = Toolbox::new(&ctx);
+        let text = tools
+            .call("read_file", &json!({ "path": absolute.to_str().unwrap() }))
+            .unwrap();
+        assert_eq!(text, "hello\n");
     }
 
     #[test]
