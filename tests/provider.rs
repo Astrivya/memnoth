@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
 
-use memnoth::provider::{Answer, Exchange, Kind, Settings, Tools, run_turn};
+use memnoth::provider::{Answer, AuthStyle, Exchange, Kind, Settings, Tools, run_turn};
 
 /// A server that answers `responses` in order, on loopback, then stops.
 struct Mock {
@@ -125,6 +125,11 @@ fn settings(kind: Kind, base_url: &str) -> Settings {
         base_url: base_url.to_string(),
         max_tokens: 128,
         api_key: Some("test-key".into()),
+        auth_style: AuthStyle::Bearer,
+        keyless: false,
+        headers: std::collections::BTreeMap::new(),
+        models_endpoint: None,
+        allow_local_network: false,
         pricing: None,
         provider_name: None,
         temperature: None,

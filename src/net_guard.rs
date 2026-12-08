@@ -229,6 +229,29 @@ mod tests {
     }
 
     #[test]
+    fn a_local_network_provider_can_opt_in_but_metadata_stays_refused() {
+        for allowed in [
+            "http://192.168.1.10:11434/v1",
+            "http://10.0.0.5:4000/v1",
+            "http://router.home:4000/v1",
+        ] {
+            assert!(
+                validate_provider_url(allowed, true).is_ok(),
+                "{allowed} should be allowed with an explicit opt-in"
+            );
+            assert!(
+                validate_provider_url(allowed, false).is_err(),
+                "{allowed} must stay refused without the opt-in"
+            );
+        }
+        // Opt-in widens the network, not the threat model: metadata endpoints
+        // and loopback answers to a name remain refused.
+        assert!(validate_provider_url("https://169.254.169.254/latest/meta-data", true).is_err());
+        assert!(validate_provider_url("http://0.0.0.0:4000/v1", true).is_err());
+        assert!(validate_provider_url("http://127.0.0.1:4000/v1", false).is_ok());
+    }
+
+    #[test]
     fn credentials_in_a_url_are_refused() {
         let error = validate_configured_url("https://user:secret@api.example.com").unwrap_err();
         assert!(error.contains("credentials"), "{error}");

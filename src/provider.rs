@@ -4986,6 +4986,11 @@ mod tests {
             max_tokens: 512,
             context_window_override: None,
             api_key: Some("k".into()),
+            auth_style: AuthStyle::Bearer,
+            keyless: false,
+            headers: BTreeMap::new(),
+            models_endpoint: None,
+            allow_local_network: false,
             pricing: None,
             provider_name: None,
             temperature: None,
@@ -4994,6 +4999,49 @@ mod tests {
             reasoning_efforts: Vec::new(),
             key_source: Some("test".into()),
         }
+    }
+
+    #[test]
+    fn auth_styles_parse_to_the_header_they_send() {
+        assert_eq!(
+            AuthStyle::parse("bearer").unwrap().header_name(),
+            Some("authorization")
+        );
+        assert_eq!(AuthStyle::parse("x-api-key").unwrap().value_prefix(), "");
+        assert_eq!(AuthStyle::parse("none").unwrap().header_name(), None);
+        assert_eq!(
+            AuthStyle::parse("header:X-Router-Key")
+                .unwrap()
+                .header_name(),
+            Some("X-Router-Key")
+        );
+        assert!(AuthStyle::parse("turbo").is_err());
+    }
+
+    #[test]
+    fn a_keyless_local_server_is_ready_without_a_credential() {
+        let mut settings = settings(Kind::OpenAi);
+        settings.keyless = true;
+        settings.api_key = None;
+        assert!(settings.ready());
+        assert!(request_headers(&settings).is_empty());
+
+        settings.keyless = false;
+        assert!(!settings.ready());
+
+        settings.api_key = Some("a-key".into());
+        settings.headers.insert("X-Router".into(), "main".into());
+        let headers = request_headers(&settings);
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "authorization" && value == "Bearer a-key")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "X-Router" && value == "main")
+        );
     }
 
     #[test]
