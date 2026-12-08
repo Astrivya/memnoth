@@ -11,9 +11,9 @@ name = "memnoth_skills"
 path = "src/lib.rs"
 
 [dependencies]
-memnoth-command = { version = "0.2.0", path = "../memnoth-command" }
-memnoth-capability = { version = "0.2.0", path = "../memnoth-capability" }
-memnoth-context = { version = "0.2.0", path = "../memnoth-context" }
+memnoth-command = { version = "0.2.1", path = "../memnoth-command" }
+memnoth-capability = { version = "0.2.1", path = "../memnoth-capability" }
+memnoth-context = { version = "0.2.1", path = "../memnoth-context" }
 regex = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
