@@ -425,11 +425,11 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
     match role {
         EntryRole::User => (
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            "▶",
+            "❯",
         ),
         EntryRole::Answer => (
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            "▶",
+            "◆",
         ),
         EntryRole::Info => (
             Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
@@ -443,10 +443,10 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
         EntryRole::Tool => (Style::default().fg(t.accent), "▌"),
         EntryRole::ToolDone => (Style::default().fg(t.success), "✓"),
         EntryRole::ToolFailed => (Style::default().fg(t.error), "✗"),
-        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "·"),
+        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "⊘"),
         EntryRole::Thinking => (
             Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-            "▸",
+            "◇",
         ),
         EntryRole::Agent => (
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
@@ -503,15 +503,15 @@ mod tests {
     fn role_styles_use_tokens_and_keep_their_glyphs() {
         let t = tokens();
         let expected = [
-            (EntryRole::User, t.accent, "▶"),
-            (EntryRole::Answer, t.text, "▶"),
+            (EntryRole::User, t.accent, "❯"),
+            (EntryRole::Answer, t.text, "◆"),
             (EntryRole::Info, t.muted, "ℹ"),
             (EntryRole::Error, t.error, "✗"),
             (EntryRole::Tool, t.accent, "▌"),
             (EntryRole::ToolDone, t.success, "✓"),
             (EntryRole::ToolFailed, t.error, "✗"),
-            (EntryRole::ToolInterrupted, t.muted, "·"),
-            (EntryRole::Thinking, t.muted, "▸"),
+            (EntryRole::ToolInterrupted, t.muted, "⊘"),
+            (EntryRole::Thinking, t.muted, "◇"),
             (EntryRole::Agent, t.text, "↳"),
         ];
         for (role, color, glyph) in expected {

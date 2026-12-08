@@ -168,15 +168,15 @@ impl ColorScheme {
         selected: bool,
     ) -> (Style, &'static str) {
         let (base_color, glyph) = match role {
-            crate::tui::app::EntryRole::User => (self.user, "▶"),
-            crate::tui::app::EntryRole::Answer => (self.assistant, "▶"),
+            crate::tui::app::EntryRole::User => (self.user, "❯"),
+            crate::tui::app::EntryRole::Answer => (self.assistant, "◆"),
             crate::tui::app::EntryRole::Info => (self.info, "ℹ"),
             crate::tui::app::EntryRole::Error => (self.error, "✗"),
             // A tool row's glyph is its state, so it is not themed away.
             crate::tui::app::EntryRole::Tool => (self.tool, "▌"),
             crate::tui::app::EntryRole::ToolDone => (self.success, "✓"),
             crate::tui::app::EntryRole::ToolFailed => (self.error, "✗"),
-            crate::tui::app::EntryRole::ToolInterrupted => (self.dim, "·"),
+            crate::tui::app::EntryRole::ToolInterrupted => (self.dim, "⊘"),
             crate::tui::app::EntryRole::Thinking => (self.dim, "◇"),
             crate::tui::app::EntryRole::Agent => (self.assistant, "↳"),
         };
