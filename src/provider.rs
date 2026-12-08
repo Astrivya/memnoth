@@ -1657,7 +1657,17 @@ impl<'a> Toolbox<'a> {
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
         let name = text_arg("delegate", input, "name")?;
         let task = text_arg("delegate", input, "task")?;
-        let spec = self.delegate_spec(&name);
+        let set = self.delegate_set();
+        // An unknown name used to spawn a *generic* child: a real model call,
+        // under a role nobody described and with tool grants nobody chose, and
+        // the operator saw a provider error instead of "there is no such agent".
+        // Refuse before anything starts.
+        let Some(spec) = set.get(&name).cloned() else {
+            bail!(
+                "no subagent named `{name}`; this workspace offers {}. A project spec lives in .memnoth/agents.",
+                set.names().join(", ")
+            );
+        };
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
@@ -1689,7 +1699,7 @@ impl<'a> Toolbox<'a> {
                 bail!("{detail}");
             }
         };
-        if let Some(model) = spec.as_ref().and_then(|spec| spec.model.as_str()) {
+        if let Some(model) = spec.model.as_str() {
             settings.model = model.to_string();
         }
         if !settings.ready() {
@@ -1708,8 +1718,8 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
-        let (allowed, mcp) = Self::delegate_tools(spec.as_ref());
-        let prompt = child_prompt(&name, spec.as_ref(), &task, &mcp);
+        let (allowed, mcp) = Self::delegate_tools(Some(&spec));
+        let prompt = child_prompt(&name, Some(&spec), &task, &mcp);
         self.observe_subagent(SubagentEvent {
             run_id: run_id.clone(),
             name: name.clone(),
@@ -1720,7 +1730,7 @@ impl<'a> Toolbox<'a> {
             at_ms: memnoth_engine::now_ms(),
         });
         let observer = self.subagent_observer.clone();
-        let max_calls = spec.as_ref().map(|spec| spec.max_tool_calls).unwrap_or(80);
+        let max_calls = spec.max_tool_calls;
         let root = self.ctx.root.clone();
         let wire_tools = allowed.clone();
         let mut child_tools = ChildTools {
@@ -1807,14 +1817,14 @@ impl<'a> Toolbox<'a> {
         }
     }
 
-    /// The resolved spec for a delegated name, if one exists. Built-ins are
-    /// always available; project and user specs override them by precedence.
-    fn delegate_spec(&self, name: &str) -> Option<memnoth_agent::AgentSpec> {
+    /// The agent specs this workspace resolves: built-ins first, then user, then
+    /// project, with the later layer winning a shared name.
+    fn delegate_set(&self) -> memnoth_agent::spec::SpecSet {
         use memnoth_agent::spec::SpecSet;
         let mut set = SpecSet::discover(None, Some(&self.ctx.root))
             .unwrap_or_else(|_| SpecSet::with_builtins());
         let _ = set.load_dir(&self.ctx.home.join("agents"), memnoth_agent::Layer::User);
-        set.get(name).cloned()
+        set
     }
 
     /// Resolve a spec's tool names onto the tools this runtime actually
@@ -1833,6 +1843,8 @@ impl<'a> Toolbox<'a> {
             match tool {
                 "fs_read" | "read_file" => Some("read_file"),
                 "fs_write" | "edit_file" => Some("edit_file"),
+                "fs_mkdir" | "create_dir" => Some("create_dir"),
+                "command" | "bash" | "shell" | "run_command" => Some("run_command"),
                 "code_search" | "grep" | "glob_search" => Some("kg_search"),
                 "kg_search" => Some("kg_search"),
                 "kg_impact" => Some("kg_impact"),
