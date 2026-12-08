@@ -200,6 +200,19 @@ fn copy_selection(app: &mut App, text: &str) {
 }
 
 pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
+    run_inner(ctx, name, false)
+}
+
+/// `mn onboarding`: the same launch, with the tour open over the brief.
+///
+/// An explicit request is a replay — current state, no record written — except
+/// on a machine that has never finished the tour, where the first-run tour is
+/// already opening and a second copy would stack two of them.
+pub fn run_tour(ctx: &AppContext, name: &str) -> Result<()> {
+    run_inner(ctx, name, true)
+}
+
+fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
 
@@ -222,9 +235,10 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
     }
     app.config = ctx.config.clone();
     app.config_path = ctx.config_path.clone();
-    // The four-move card is shown once. Showing it is not dismissing it: the
-    // flag is written by the overlay on skip or completion, so a crash before
-    // either brings the card back. `/onboarding` replays it without writing.
+    // The tour is shown once. Showing it is not leaving it: the flag and the
+    // `[onboarding]` record are written by the overlay on the way out, so a
+    // crash before that brings the tour back. `/onboarding` replays it without
+    // writing.
     let onboarded = app
         .config
         .ui
@@ -245,6 +259,11 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         crate::tui::overlays::present(
             &mut app,
             Box::new(crate::tui::overlays::OnboardingOverlay::first_run()),
+        );
+    } else if tour {
+        crate::tui::overlays::present(
+            &mut app,
+            Box::new(crate::tui::overlays::OnboardingOverlay::replay()),
         );
     }
     // The ranking and the run counts are what this machine actually does, so

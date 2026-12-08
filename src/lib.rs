@@ -225,8 +225,18 @@ pub fn run() -> ExitCode {
     // naming a session chooses which conversation sits behind the brief, it does
     // not skip the screen. No invocation may land a person in the middle of last
     // Tuesday's transcript as their first frame; `esc` is the way in.
-    if interactive && matches!(cli.verb, None | Some(Verb::Session(_))) {
-        return match tui::run(&ctx, &session_name) {
+    // `mn onboarding` is the same terminal one screen further: the tour opens
+    // over the brief, so the way out of it is still a session. In a pipe or
+    // with `--json` there is nothing to draw, and the verb keeps its honest
+    // "no text form" answer there.
+    let tour = matches!(cli.verb, Some(Verb::Onboarding));
+    if interactive && (tour || matches!(cli.verb, None | Some(Verb::Session(_)))) {
+        let result = if tour {
+            tui::run_tour(&ctx, &session_name)
+        } else {
+            tui::run(&ctx, &session_name)
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => fail(false, &ErrorOutcome::from_anyhow(&err)),
         };
@@ -287,7 +297,10 @@ fn needs_trust(verb: Option<&Verb>) -> bool {
         None => true,
         Some(verb) => matches!(
             verb,
+            // `mn onboarding` opens a session with the tour on top of it, so it
+            // reads the folder exactly like one and needs the same answer first.
             Verb::Session(_)
+                | Verb::Onboarding
                 | Verb::Ask(_)
                 | Verb::Kg(_)
                 | Verb::Mcp(_)

@@ -473,7 +473,7 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/onboarding",
-            "The four moves, replayed",
+            "The tour, replayed",
             "opens a surface",
             "read-only",
         ),

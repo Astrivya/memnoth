@@ -132,6 +132,45 @@ impl Overlay for PaletteOverlay {
         self.visible = false;
     }
 
+    /// The way back to the tour, in the palette, once the tour has been through.
+    ///
+    /// Before that, naming `/onboarding` would duplicate a screen that opens by
+    /// itself on every launch; after it, this is the one place that says the
+    /// tour can be seen again without knowing the command by heart.
+    fn on_open(&mut self, app: &mut App) {
+        // The reasoning display is a preference, not a verb with arguments, so
+        // the palette is where it is found without knowing the word. The note
+        // carries the mode it is on now, so the row answers "what is it set
+        // to" before anyone cycles it.
+        if !self
+            .palette
+            .config
+            .rows
+            .iter()
+            .any(|row| row.label == "Thinking")
+        {
+            self.palette.config.rows.push(PaletteRow {
+                label: "Thinking".into(),
+                value: "/thinking".into(),
+                note: format!("{} · cycle", app.thinking_view.as_str()),
+            });
+        }
+        if app.config.onboarding.is_some()
+            && !self
+                .palette
+                .config
+                .rows
+                .iter()
+                .any(|row| row.label == "Tour")
+        {
+            self.palette.config.rows.push(PaletteRow {
+                label: "Tour".into(),
+                value: "/onboarding".into(),
+                note: "replay".into(),
+            });
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
         if !self.visible {
             return OverlayAction::None;
@@ -579,5 +618,55 @@ mod tests {
         for (item, row) in overlay.palette.config.items.iter().zip(projected.iter()) {
             assert_eq!(item.command, row.command);
         }
+    }
+
+    /// After the tour has been finished or skipped, the palette names the way
+    /// back to it. Before that it stays out of the rows: the tour opens by
+    /// itself, and a second door to the screen in front of you is noise.
+    #[test]
+    fn the_palette_names_the_way_back_to_the_tour_once_it_is_done() {
+        let mut app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        palette.on_open(&mut app);
+        assert!(
+            !palette
+                .palette
+                .config
+                .rows
+                .iter()
+                .any(|row| row.value == "/onboarding"),
+            "a first-run machine has no tour to replay yet"
+        );
+
+        app.config.onboarding = Some(crate::context::OnboardingRecord {
+            version: 2,
+            completed: vec!["trust".to_string()],
+            skipped: Vec::new(),
+        });
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        palette.on_open(&mut app);
+        let row = palette
+            .palette
+            .config
+            .rows
+            .iter()
+            .find(|row| row.value == "/onboarding");
+        assert!(row.is_some(), "the palette does not name the tour");
+        assert_eq!(row.unwrap().label, "Tour");
+
+        // Opening again does not stack a second row.
+        palette.on_open(&mut app);
+        assert_eq!(
+            palette
+                .palette
+                .config
+                .rows
+                .iter()
+                .filter(|row| row.value == "/onboarding")
+                .count(),
+            1
+        );
     }
 }
