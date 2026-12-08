@@ -47,6 +47,21 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         value_type: "string (URL)",
     },
     ConfigKey {
+        key: "provider.auth_style",
+        description: "Credential header: bearer, token, x-api-key, api-key, none or header:<name>",
+        value_type: "string",
+    },
+    ConfigKey {
+        key: "provider.models_endpoint",
+        description: "Model discovery path relative to the base URL (default /models)",
+        value_type: "string (path)",
+    },
+    ConfigKey {
+        key: "provider.allow_local_network",
+        description: "Allow a private-network provider endpoint you control; loopback needs no flag",
+        value_type: "boolean",
+    },
+    ConfigKey {
         key: "provider.max_tokens",
         description: "Maximum tokens per response",
         value_type: "integer",
@@ -191,6 +206,24 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
             }
             (json!(Value::Null), "default")
         }
+        "provider.auth_style" => config
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.auth_style.as_ref())
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(Value::Null), "preset or bearer")),
+        "provider.models_endpoint" => config
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.models_endpoint.as_ref())
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(Value::Null), "default")),
+        "provider.allow_local_network" => config
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.allow_local_network)
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(false), "default")),
         "provider.max_tokens" => {
             if let Some(ref p) = config.provider
                 && let Some(v) = p.max_tokens
@@ -244,6 +277,23 @@ fn get_config_file_value(config: &Config, key: &str) -> Option<Value> {
         "provider.kind" => config.provider.as_ref()?.kind.clone().map(|v| json!(v)),
         "provider.model" => config.provider.as_ref()?.model.clone().map(|v| json!(v)),
         "provider.base_url" => config.provider.as_ref()?.base_url.clone().map(|v| json!(v)),
+        "provider.auth_style" => config
+            .provider
+            .as_ref()?
+            .auth_style
+            .clone()
+            .map(|v| json!(v)),
+        "provider.models_endpoint" => config
+            .provider
+            .as_ref()?
+            .models_endpoint
+            .clone()
+            .map(|v| json!(v)),
+        "provider.allow_local_network" => config
+            .provider
+            .as_ref()?
+            .allow_local_network
+            .map(|v| json!(v)),
         "provider.max_tokens" => config.provider.as_ref()?.max_tokens.map(|v| json!(v)),
         "provider.context_window" => config.provider.as_ref()?.context_window.map(|v| json!(v)),
         "provider.reasoning_efforts" => config
@@ -386,34 +436,35 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
     let key_info = validate_key(&args.key)?;
 
     // Parse the value based on the expected type
-    let parsed_value: Value = if key_info.key == "ui.onboarded" {
-        json!(matches!(
-            args.value.to_ascii_lowercase().as_str(),
-            "true" | "yes" | "1" | "on"
-        ))
-    } else if key_info.key == "provider.reasoning_efforts" {
-        json!(
-            args.value
-                .split(',')
-                .map(|value| value.trim().to_ascii_lowercase())
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>()
-        )
-    } else if key_info.key.contains("max_tokens") || key_info.key == "provider.context_window" {
-        json!(
-            args.value
-                .parse::<u32>()
-                .context("max_tokens must be an integer")?
-        )
-    } else if key_info.key.contains("per_mtok") {
-        json!(
-            args.value
-                .parse::<f64>()
-                .context("per_mtok values must be a number")?
-        )
-    } else {
-        json!(args.value)
-    };
+    let parsed_value: Value =
+        if key_info.key == "ui.onboarded" || key_info.key == "provider.allow_local_network" {
+            json!(matches!(
+                args.value.to_ascii_lowercase().as_str(),
+                "true" | "yes" | "1" | "on"
+            ))
+        } else if key_info.key == "provider.reasoning_efforts" {
+            json!(
+                args.value
+                    .split(',')
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect::<Vec<_>>()
+            )
+        } else if key_info.key.contains("max_tokens") || key_info.key == "provider.context_window" {
+            json!(
+                args.value
+                    .parse::<u32>()
+                    .context("max_tokens must be an integer")?
+            )
+        } else if key_info.key.contains("per_mtok") {
+            json!(
+                args.value
+                    .parse::<f64>()
+                    .context("per_mtok values must be a number")?
+            )
+        } else {
+            json!(args.value)
+        };
 
     // Load current config
     let mut config = Config::load(&ctx.config_path)?;
@@ -450,6 +501,22 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
         }
         "provider.base_url" => {
             config.provider.get_or_insert_default().base_url = Some(args.value.clone())
+        }
+        "provider.auth_style" => {
+            // Validate the spelling here so a typo fails at config time rather
+            // than as a confusing missing-header error on the first turn.
+            crate::provider::AuthStyle::parse(&args.value)?;
+            config.provider.get_or_insert_default().auth_style = Some(args.value.clone());
+        }
+        "provider.models_endpoint" => {
+            if !args.value.starts_with('/') {
+                bail!("provider.models_endpoint must start with /");
+            }
+            config.provider.get_or_insert_default().models_endpoint = Some(args.value.clone());
+        }
+        "provider.allow_local_network" => {
+            let value = parsed_value.as_bool().unwrap_or(false);
+            config.provider.get_or_insert_default().allow_local_network = Some(value);
         }
         "provider.max_tokens" => {
             let val = args
