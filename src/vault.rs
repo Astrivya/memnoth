@@ -3720,3 +3720,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ── The Vault surface's read model ─────────────────────────────────────────
+//
+// A surface must not parse command prose back into fields: a hand-written
+// mirror of a real type is exactly how `UsageTotals` drifted from the wire.
+// These rows are the fields, read once per open.
+
+/// One belief, as the Vault surface draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaultBelief {
+    pub id: i64,
+    pub kind: String,
+    pub content: String,
+    /// `None` means it was never recorded — not zero.
+    pub confidence: Option<f64>,
+    pub valid_from: i64,
+    /// `None` = still believed.
+    pub valid_to: Option<i64>,
+}
+
+/// One entity and the beliefs attached to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaultEntry {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub summary: String,
+    pub beliefs: Vec<VaultBelief>,
+}
+
+/// The whole vault, as a browse surface needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VaultListing {
+    pub entries: Vec<VaultEntry>,
+    pub entities: usize,
+    pub total_beliefs: usize,
+    /// Closed beliefs: counted, never listed. History belongs behind explicit
+    /// inspection, not as struck-through rows in the current view.
+    pub superseded: usize,
+}
+
+/// Read the vault through the CLI's own context.
+pub fn listing(ctx: &AppContext, limit: usize) -> Result<VaultListing> {
+    listing_with(&open_existing(ctx)?, limit)
+}
+
+/// Read the vault from an open engine. `limit` caps entities, and every
+/// entity's beliefs come with it so the surface never issues a query per row
+/// while drawing.
+pub fn listing_with(engine: &memnoth_engine::MemoryEngine, limit: usize) -> Result<VaultListing> {
+    let conn = engine.connection();
+    let mut entities = conn.prepare(
+        "SELECT id, kind, name, COALESCE(summary, '')
+         FROM entities
+         WHERE valid_to IS NULL
+         ORDER BY name COLLATE NOCASE
+         LIMIT ?1",
+    )?;
+    let rows = entities
+        .query_map([limit as i64], |row| {
+            Ok(VaultEntry {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                name: row.get(2)?,
+                summary: row.get(3)?,
+                beliefs: Vec::new(),
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut beliefs = conn.prepare(
+        "SELECT id, kind, content, confidence, valid_from, valid_to
+         FROM observations
+         WHERE entity_id = ?1
+         ORDER BY valid_from DESC",
+    )?;
+    let mut entries = Vec::with_capacity(rows.len());
+    let mut total_beliefs = 0;
+    for mut entry in rows {
+        let found = beliefs
+            .query_map([entry.id], |row| {
+                Ok(VaultBelief {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    content: row.get(2)?,
+                    confidence: row.get(3)?,
+                    valid_from: row.get(4)?,
+                    valid_to: row.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        total_beliefs += found.len();
+        entry.beliefs = found;
+        entries.push(entry);
+    }
+
+    let superseded: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM observations WHERE valid_to IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(VaultListing {
+        entities: entries.len(),
+        entries,
+        total_beliefs,
+        superseded: superseded as usize,
+    })
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn a_listing_is_fields_not_prose() {
+        let engine = memnoth_engine::MemoryEngine::open_in_memory().expect("in-memory vault");
+        engine
+            .add_entity(memnoth_engine::EntityKind::Concept, "alpha", 0.9, 1)
+            .expect("entity");
+        let listing = listing_with(&engine, 10).expect("listing");
+        assert_eq!(listing.entities, 1);
+        assert_eq!(listing.entries[0].name, "alpha");
+        assert_eq!(listing.entries[0].kind, "concept");
+        assert_eq!(listing.total_beliefs, 0, "the belief list starts empty");
+        assert_eq!(listing.superseded, 0);
+    }
+}
