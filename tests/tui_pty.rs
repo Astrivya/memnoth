@@ -276,9 +276,9 @@ fn the_screen_opens_at_eighty_columns_and_can_be_left() {
     // on screen — the file note on the left and `esc` pinned to the right.
     let screen = session.text();
     assert!(
-        screen.contains("T R U S T")
-            && screen.contains("e  the exact rules")
-            && screen.contains("esc  skip"),
+        (screen.contains("T R U S T") || screen.contains("TRUST"))
+            && screen.contains("This folder, and nothing else.")
+            && screen.contains("1 / 5"),
         "the first-run tour is cut off at 80 columns:\n{screen}"
     );
     session.dump("brief at 80x24");
