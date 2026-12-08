@@ -187,7 +187,7 @@ pub fn render_impact(report: &ImpactReport) -> String {
 /// The report `kg search` prints.
 pub fn render_search(hits: &[SymbolHit]) -> String {
     if hits.is_empty() {
-        return "no symbol name matches; `kg search` matches names only — a lexical text search is `grep`.\n"
+        return "no symbol name matches; `kg search` matches names only — a lexical text search is `search_text`.\n"
             .to_string();
     }
     let mut out = format!("symbols ({})\n", hits.len());
