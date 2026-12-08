@@ -1223,6 +1223,7 @@ fn connect_pass(
                         local: true,
                         allow_writes: false,
                         dry_run: false,
+                        home: None,
                     },
                 );
                 match added {

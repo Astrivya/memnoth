@@ -586,6 +586,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                         team: team.as_deref(),
                         allow_writes: *allow_writes,
                         dry_run: *dry_run,
+                        home: None,
                     },
                 )
                 .map_err(|e| ErrorOutcome::from_anyhow(&e))?;

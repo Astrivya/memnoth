@@ -638,6 +638,11 @@ pub struct AddOptions<'a> {
     pub local: bool,
     pub allow_writes: bool,
     pub dry_run: bool,
+    /// Where client configs live. `None` reads HOME/USERPROFILE, which is the
+    /// only thing `memnoth mcp add` itself needs; a caller that already
+    /// resolved the directory (the setup wizard, and its tests) passes it here
+    /// rather than mutating the process environment to redirect a write.
+    pub home: Option<PathBuf>,
 }
 
 /// `memnoth mcp add`.
@@ -652,6 +657,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         team,
         allow_writes,
         dry_run,
+        home,
     } = options;
     let profile = profile.unwrap_or(if local {
         Profile::Memory
@@ -718,9 +724,12 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         let entry = Entry::http(url.clone(), token.clone());
         (url, token, entry, None, None)
     };
-    let home = clients::home_dir().context(
-        "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
-    )?;
+    let home = match home {
+        Some(home) => home,
+        None => clients::home_dir().context(
+            "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
+        )?,
+    };
 
     // An explicitly named client is a promise; a detected one is an
     // observation. One unreadable config among detected clients (Zed's
@@ -2380,6 +2389,7 @@ pub fn add_client(ctx: &AppContext, args: &crate::cli::McpCommand) -> Result<Add
                 team: team.as_deref(),
                 allow_writes: *allow_writes,
                 dry_run: *dry_run,
+                home: None,
             },
         )
     } else {
@@ -2695,6 +2705,7 @@ mod tests {
                 team: Some("acme"),
                 allow_writes: false,
                 dry_run: true,
+                home: None,
             },
         )
         .unwrap();
