@@ -706,9 +706,137 @@ static PALETTE_LABELS: [&str; 19] = [
     "No Color",
 ];
 
+// ── Contrast, measured rather than assumed ────────────────────────────────
+//
+// Every theme in the registry is hand-picked from a published scheme, and a
+// published scheme is designed for a terminal emulator, not for a dense TUI:
+// the same colour can sit on the canvas, on a raised panel and under a selected
+// row. WCAG 2 puts numbers on that — 4.5:1 for text, 3:1 for large text and UI
+// shapes — and the numbers are checkable, so they are checked instead of
+// trusted. Lightness is the only thing adjusted: hue and chroma are what makes
+// a theme recognisable, and moving them would turn "dimmed GitHub" into "some
+// dark theme".
+
+/// WCAG relative luminance of a true-colour cell.
+fn luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    let channel = |value: u8| {
+        let value = value as f64 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
+}
+
+/// The WCAG contrast ratio of two colours, 1:1 to 21:1.
+///
+/// `None` when either side is not a true colour: an ANSI name or `Reset` has no
+/// luminance, and guessing one would be worse than skipping the check.
+pub fn contrast(a: Color, b: Color) -> Option<f64> {
+    let (a, b) = (luminance(a)?, luminance(b)?);
+    let (high, low) = (a.max(b), a.min(b));
+    Some((high + 0.05) / (low + 0.05))
+}
+
+/// Lift `color` toward `toward` until it clears `ratio` against `against`.
+///
+/// Straight-line mixing in sRGB, in small steps, so the result is the smallest
+/// change that passes rather than a jump to white or black.
+fn lift(color: Color, against: Color, toward: Color, ratio: f64) -> Color {
+    if contrast(color, against).is_none_or(|found| found >= ratio) {
+        return color;
+    }
+    let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (color, toward) else {
+        return color;
+    };
+    let mix = |a: u8, b: u8, step: f64| (a as f64 + (b as f64 - a as f64) * step).round() as u8;
+    for step in 1..=32 {
+        let at = step as f64 / 32.0;
+        let candidate = Color::Rgb(mix(r, tr, at), mix(g, tg, at), mix(b, tb, at));
+        if contrast(candidate, against).is_some_and(|found| found >= ratio) {
+            return candidate;
+        }
+    }
+    toward
+}
+
+/// Make a text/background pair readable, moving whichever side has to move.
+///
+/// Solarized's blue selection is the case that forces this: `#002b36` on
+/// `#268bd2` is 3.68:1, white on it is 3.5:1, and no amount of text nudging
+/// clears 4.5. The chip has to deepen, which keeps the blue the theme is known
+/// for while making the row legible.
+fn readable_pair(fg: Color, bg: Color, ratio: f64) -> (Color, Color) {
+    if contrast(fg, bg).is_none_or(|found| found >= ratio) {
+        return (fg, bg);
+    }
+    let white = Color::Rgb(255, 255, 255);
+    let black = Color::Rgb(0, 0, 0);
+    for toward in [white, black] {
+        let lifted = lift(fg, bg, toward, ratio);
+        if contrast(lifted, bg).is_some_and(|found| found >= ratio) {
+            return (lifted, bg);
+        }
+    }
+    // Neither direction of ink works, so the surface moves away from the ink.
+    let ink = if contrast(white, bg).unwrap_or(0.0) >= contrast(black, bg).unwrap_or(0.0) {
+        lift(fg, bg, white, ratio)
+    } else {
+        lift(fg, bg, black, ratio)
+    };
+    let away = if ink == black { white } else { black };
+    (ink, lift(bg, ink, away, ratio))
+}
+
 impl Tokens {
     pub fn for_palette(palette: Palette) -> Self {
-        PALETTES[palette_index(palette) as usize].tokens
+        PALETTES[palette_index(palette) as usize]
+            .tokens
+            .harmonized()
+    }
+
+    /// The same palette, with every role lifted until it is readable on both
+    /// surfaces it can appear on.
+    ///
+    /// A theme keeps its hues; only lightness moves, and only where a measured
+    /// ratio was short. That is what makes "composer colours match the theme"
+    /// true for all nineteen themes rather than for the three that were checked
+    /// by eye.
+    pub fn harmonized(self) -> Self {
+        if !self.colored() {
+            return self;
+        }
+        // A dark canvas needs lighter ink; a light canvas needs darker ink.
+        let toward = if luminance(self.canvas).unwrap_or(0.0) < 0.5 {
+            Color::Rgb(255, 255, 255)
+        } else {
+            Color::Rgb(0, 0, 0)
+        };
+        let ink = |color: Color, ratio: f64| {
+            let color = lift(color, self.canvas, toward, ratio);
+            lift(color, self.surface, toward, ratio)
+        };
+        let selection = readable_pair(self.selected_fg, self.selected_bg, 4.5);
+        Self {
+            // Body text carries the reading load, so it gets AAA rather than AA.
+            text: ink(self.text, 7.0),
+            muted: ink(self.muted, 3.0),
+            border: lift(self.border, self.surface, toward, 1.6),
+            accent: ink(self.accent, 3.0),
+            success: ink(self.success, 3.0),
+            warning: ink(self.warning, 3.0),
+            error: ink(self.error, 3.0),
+            // A selection can be a light chip on a dark canvas (Solarized does
+            // exactly that), so the pair is fixed as a pair.
+            selected_fg: selection.0,
+            selected_bg: selection.1,
+            ..self
+        }
     }
 
     /// Whether these tokens carry any colour at all.
@@ -756,6 +884,69 @@ mod token_tests {
 
     const fn rgb(r: u8, g: u8, b: u8) -> Color {
         Color::Rgb(r, g, b)
+    }
+
+    #[test]
+    fn every_palette_is_readable_where_it_is_drawn() {
+        for &p in Palette::all() {
+            let t = Tokens::for_palette(p);
+            if p == Palette::NoColor {
+                continue;
+            }
+            let floor = |what: &str, a: Color, b: Color, need: f64| {
+                let Some(found) = contrast(a, b) else {
+                    return; // an ANSI name has no luminance to check
+                };
+                assert!(
+                    found >= need,
+                    "{p:?}: {what} is {found:.2}:1, needs {need:.1}:1"
+                );
+            };
+            floor("text on canvas", t.text, t.canvas, 7.0);
+            floor("text on surface", t.text, t.surface, 7.0);
+            floor("muted on canvas", t.muted, t.canvas, 3.0);
+            floor("muted on surface", t.muted, t.surface, 3.0);
+            floor("accent on surface", t.accent, t.surface, 3.0);
+            floor("success on surface", t.success, t.surface, 3.0);
+            floor("warning on surface", t.warning, t.surface, 3.0);
+            floor("error on surface", t.error, t.surface, 3.0);
+            floor("border on surface", t.border, t.surface, 1.5);
+            floor(
+                "selected text on selection",
+                t.selected_fg,
+                t.selected_bg,
+                4.5,
+            );
+        }
+    }
+
+    #[test]
+    fn a_palette_that_fails_contrast_is_lifted_rather_than_replaced() {
+        // A near-invisible theme: every ink close to its canvas. This is what a
+        // hand-picked scheme looks like when it was tuned for one surface.
+        let broken = Tokens {
+            canvas: rgb(20, 20, 24),
+            surface: rgb(30, 30, 36),
+            text: rgb(40, 40, 44),
+            muted: rgb(52, 52, 58),
+            border: rgb(45, 45, 50),
+            accent: rgb(60, 90, 200),
+            success: rgb(40, 80, 50),
+            warning: rgb(90, 80, 40),
+            error: rgb(90, 40, 40),
+            selected_bg: rgb(50, 50, 60),
+            selected_fg: rgb(70, 70, 80),
+        };
+        let fixed = broken.harmonized();
+        assert!(contrast(fixed.text, fixed.canvas).unwrap() >= 7.0);
+        assert!(contrast(fixed.muted, fixed.surface).unwrap() >= 3.0);
+        assert!(contrast(fixed.accent, fixed.surface).unwrap() >= 3.0);
+        assert!(contrast(fixed.selected_fg, fixed.selected_bg).unwrap() >= 4.5);
+        // Lightness moved; hue did not. A blue accent must still be blue.
+        let Color::Rgb(r, _, b) = fixed.accent else {
+            panic!("accent stays a true colour");
+        };
+        assert!(b > r, "the accent keeps its blue bias");
     }
 
     #[test]
@@ -1123,8 +1314,10 @@ mod token_tests {
                 },
             ),
         ];
+        // The lock is on the declared values: harmonisation may lift a colour
+        // that fails contrast, but it must never silently rewrite the table.
         for (p, want) in expected {
-            assert_eq!(Tokens::for_palette(p), want, "{p:?}");
+            assert_eq!(PALETTES[palette_index(p) as usize].tokens, want, "{p:?}");
         }
     }
 
@@ -1180,7 +1373,7 @@ mod token_tests {
             assert_eq!(palette_index(p), idx as u8);
             assert!(ids.insert(p.id()), "duplicate id: {}", p.id());
             assert!(labels.insert(p.label()), "duplicate label: {}", p.label());
-            assert_eq!(Tokens::for_palette(p), PALETTES[idx].tokens);
+            assert_eq!(Tokens::for_palette(p), PALETTES[idx].tokens.harmonized());
         }
         assert_eq!(ids.len(), PALETTES.len());
         assert_eq!(labels.len(), PALETTES.len());
