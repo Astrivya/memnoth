@@ -961,7 +961,10 @@ mod tests {
         std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
 
         let error = read(&root, "link.txt", None, None).unwrap_err().to_string();
-        assert!(error.contains("outside this session's workspace"), "{error}");
+        assert!(
+            error.contains("outside this session's workspace"),
+            "{error}"
+        );
         assert!(resolve(&root, "link.txt").is_err());
     }
 
