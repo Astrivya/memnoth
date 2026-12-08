@@ -205,7 +205,7 @@ jobs:
 
   archive-macos:
     name: archive (macos)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -428,7 +428,7 @@ jobs:
   test-macos:
     name: test (macos/${{ matrix.scope }})
     needs: archive-macos
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     # Execute-only: download, extract, run. A hang should fail in minutes, not
     # keep a runner for over an hour. The macOS runners are capacity-constrained
     # and both test slices need longer than the Linux/Windows execute budget;
@@ -441,12 +441,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             group: macos
             scope: macos-1
             args: --workspace --partition slice:1/2
             run: "--partition slice:1/2"
-          - os: macos-latest
+          - os: macos-15-intel
             group: macos
             scope: macos-2
             args: --workspace --partition slice:2/2
