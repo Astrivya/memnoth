@@ -76,6 +76,11 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         description: "Whether the first-run panel has been shown (set false to show it again)",
         value_type: "boolean",
     },
+    ConfigKey {
+        key: "ui.thinking",
+        description: "How much reasoning the transcript shows: auto, always or never",
+        value_type: "string",
+    },
 ];
 
 /// Validate that a key is known.
@@ -94,6 +99,23 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
             let stored = config.ui.as_ref().and_then(|ui| ui.onboarded);
             (
                 json!(stored.unwrap_or(false)),
+                if stored.is_some() {
+                    "config"
+                } else {
+                    "default"
+                },
+            )
+        }
+        "ui.thinking" => {
+            let stored = config.ui.as_ref().and_then(|ui| ui.thinking.clone());
+            (
+                json!(
+                    stored
+                        .clone()
+                        .unwrap_or_else(|| crate::tui::app::ThinkingView::Auto
+                            .as_str()
+                            .to_string())
+                ),
                 if stored.is_some() {
                     "config"
                 } else {
@@ -492,6 +514,11 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
                 _ => bail!("ui.onboarded must be true or false"),
             };
             config.ui.get_or_insert_default().onboarded = Some(shown);
+        }
+        "ui.thinking" => {
+            let view = crate::tui::app::ThinkingView::parse(&args.value)
+                .map_err(|message| anyhow::anyhow!(message))?;
+            config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
         }
         _ => bail!("unknown configuration key: {}", args.key),
     }

@@ -257,6 +257,15 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
         if let Some(mode) = ui.screen_reader.as_deref() {
             app.screen_reader = crate::tui::app::ScreenReaderMode::parse(mode).unwrap_or_default();
         }
+        if let Some(view) = ui.thinking.as_deref() {
+            app.thinking_view = crate::tui::app::ThinkingView::parse(view).unwrap_or_default();
+        }
+        if let Some(mode) = ui.mode.as_deref() {
+            app.mode = crate::mode::Mode::parse(mode).unwrap_or_default();
+        }
+        if let Some(level) = ui.autonomy.as_deref() {
+            app.autonomy = crate::mode::Autonomy::parse(level).unwrap_or_default();
+        }
     }
     app.refresh_motion();
     // `NO_COLOR` and `TERM=dumb` are requests about *this* terminal, so they

@@ -69,6 +69,65 @@ pub enum ScreenReaderMode {
     Plain, // Plain text output for mn ask
 }
 
+/// How much of the model's reasoning the transcript shows.
+///
+/// `Auto` is the temporal rule the field has settled on: the block is worth
+/// screen space while it is happening, and noise once the answer exists. The
+/// other two are the honest extremes, and both are persisted, because a display
+/// preference that resets every launch is not a preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingView {
+    /// Tail while it streams; one header once the answer starts.
+    #[default]
+    Auto,
+    /// The body stays under the header, in the same fixed three-line tail.
+    Always,
+    /// The header alone, until the person opens it with `ctrl-r` or a click.
+    Never,
+}
+
+impl ThinkingView {
+    /// The spelling `[ui] thinking` and `/thinking` accept.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Parse a display mode, naming the valid set on a miss.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "auto" => Ok(Self::Auto),
+            "always" | "show" => Ok(Self::Always),
+            "never" | "hide" => Ok(Self::Never),
+            other => Err(format!(
+                "unknown thinking display `{other}`; use auto, always or never"
+            )),
+        }
+    }
+
+    /// The next mode, for a bare `/thinking`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::Always,
+            Self::Always => Self::Never,
+            Self::Never => Self::Auto,
+        }
+    }
+
+    /// The sentence the confirmation row prints: what the mode actually does,
+    /// not its name twice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto — tail while it streams, one row once the answer starts",
+            Self::Always => "always — the reasoning stays under its header",
+            Self::Never => "never — the header alone, unless you open it",
+        }
+    }
+}
+
 impl Theme {
     /// The spelling `mn set-theme` and `[ui] theme` accept, and the one saved.
     pub fn as_str(self) -> &'static str {
@@ -1056,6 +1115,8 @@ pub struct App {
     pub theme: Theme,
     /// Screen reader mode
     pub screen_reader: ScreenReaderMode,
+    /// How much reasoning the transcript shows: the `[ui] thinking` key.
+    pub thinking_view: ThinkingView,
     /// Motion policy for live rows. Resolved from the terminal and the stored
     /// accessibility preferences, then read by every draw; no spinner is
     /// advanced by a timer of its own.
@@ -1541,6 +1602,45 @@ impl App {
             .filter(|name| !name.is_empty())
     }
 
+    /// Set the reasoning display and persist it.
+    ///
+    /// One place writes the preference, so the slash command, the palette row
+    /// and `mn config set ui.thinking` cannot end up with three answers. The
+    /// return value says whether it outlived the session.
+    pub fn set_thinking(&mut self, view: ThinkingView) -> bool {
+        self.thinking_view = view;
+        self.config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Set the mode and persist it, so a restart does not silently drop the
+    /// person back into Build while they believe they are in Review.
+    pub fn set_mode(&mut self, mode: crate::mode::Mode) -> bool {
+        self.mode = mode;
+        self.config.ui.get_or_insert_default().mode = Some(mode.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Set the autonomy level and persist it.
+    pub fn set_autonomy(&mut self, autonomy: crate::mode::Autonomy) -> bool {
+        self.autonomy = autonomy;
+        self.config.ui.get_or_insert_default().autonomy = Some(autonomy.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// The present-tense label of the call the turn is waiting on, when there
+    /// is one: the status row names the work, not the tool's function. This is
+    /// the same producer the folded transcript row uses, so the two can never
+    /// describe one call in two tenses.
+    pub fn live_tool_label(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.live && entry.role == EntryRole::Tool)
+            .map(live_call_label)
+            .filter(|label| !label.is_empty())
+    }
+
     /// Approximate output tokens for the turn in flight: streamed answer and
     /// reasoning characters divided by four. It is labelled with `~` where it
     /// is shown, because a character count is not a provider token count.
@@ -1649,6 +1749,7 @@ impl App {
             surface_keymap: crate::tui::keymap::Keymap::new(),
             theme: Theme::Default,
             screen_reader: ScreenReaderMode::Off,
+            thinking_view: ThinkingView::Auto,
             motion: crate::motion::MotionPolicy::default(),
             transcript_pane: TranscriptPane::new(),
             tasks_pane: TasksPane::new(),

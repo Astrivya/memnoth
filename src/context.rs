@@ -191,6 +191,17 @@ pub struct UiConfig {
     /// `off` or `plain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_reader: Option<String>,
+    /// `auto`, `always` or `never`: how much of the model's reasoning the
+    /// transcript shows. `None` is `auto`, so an untouched config file stays
+    /// free of a key that only states the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// `ask`, `plan`, `build`, `debug` or `review`: what the next turn is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// `ask`, `accept-edits` or `auto`: how much runs unasked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
     /// Whether the first-run card has been dismissed on this machine.
     ///
     /// `None` means it has not. Merely showing the card is not dismissal: `s`,
