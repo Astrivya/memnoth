@@ -18,6 +18,8 @@ pub enum AuthHeaderFormat {
     XApiKey,
     /// `api-key: <token>`
     ApiKey,
+    /// No auth header at all: a local server that needs no credential.
+    None,
     /// Custom header name (stored as the header name itself)
     Custom(&'static str),
 }
@@ -30,6 +32,7 @@ impl AuthHeaderFormat {
             AuthHeaderFormat::Token => "Authorization",
             AuthHeaderFormat::XApiKey => "x-api-key",
             AuthHeaderFormat::ApiKey => "api-key",
+            AuthHeaderFormat::None => "",
             AuthHeaderFormat::Custom(name) => name,
         }
     }
@@ -41,7 +44,26 @@ impl AuthHeaderFormat {
             AuthHeaderFormat::Token => "Token ",
             AuthHeaderFormat::XApiKey => "",
             AuthHeaderFormat::ApiKey => "",
+            AuthHeaderFormat::None => "",
             AuthHeaderFormat::Custom(_) => "",
+        }
+    }
+}
+
+/// The wire protocol a preset speaks. This is the only thing that changes how
+/// a request is built; the preset name is the identity, not the wire shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFormat {
+    Anthropic,
+    OpenAi,
+}
+
+impl WireFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            WireFormat::Anthropic => "anthropic",
+            WireFormat::OpenAi => "openai",
         }
     }
 }
@@ -88,6 +110,12 @@ pub struct Provider {
     pub base_url: &'static str,
     /// Models list endpoint path (relative to base_url)
     pub models_endpoint: &'static str,
+    /// Wire protocol: what the runtime actually sends on the request.
+    pub wire_format: WireFormat,
+    /// A second spelling for the same key, if the provider's own tools use one.
+    pub alt_key_env_var: Option<&'static str>,
+    /// A server on this machine; keyless and plain http are the default here.
+    pub is_local: bool,
     /// Authentication header format
     pub auth_header_format: AuthHeaderFormat,
     /// Capabilities supported by this provider
@@ -151,6 +179,10 @@ impl Provider {
 pub const KNOWN_PROVIDERS: &[Provider] = &[
     Provider {
         name: "openai",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "OpenAI",
         base_url: "https://api.openai.com/v1",
         models_endpoint: "/models",
@@ -181,6 +213,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "anthropic",
+        wire_format: WireFormat::Anthropic,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Anthropic",
         base_url: "https://api.anthropic.com/v1",
         models_endpoint: "/models",
@@ -205,6 +241,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "deepseek",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
         models_endpoint: "/models",
@@ -222,6 +262,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "kilo",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: Some("KILOCODE_API_KEY"),
+        is_local: false,
+
         display_name: "Kilo Gateway",
         base_url: "https://ai-gateway.kilo.ai/api/v1",
         models_endpoint: "/models",
@@ -237,9 +281,9 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
             Capability::OpenAICompatible,
         ],
         default_models: &[
+            "anthropic/claude-sonnet-4.5",
             "inclusionai/ling-3.0-flash-vl:free",
             "google/gemini-flash-1.5",
-            "anthropic/claude-sonnet-4.5",
             "anthropic/claude-3.5-sonnet",
             "openai/gpt-4o",
             "meta-llama/llama-3.1-405b-instruct",
@@ -251,6 +295,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "google",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Google (Vertex AI / AI Studio)",
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         models_endpoint: "/models",
@@ -277,6 +325,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "cohere",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Cohere",
         base_url: "https://api.cohere.ai/v1",
         models_endpoint: "/models",
@@ -302,6 +354,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "mistral",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Mistral AI",
         base_url: "https://api.mistral.ai/v1",
         models_endpoint: "/models",
@@ -327,6 +383,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "groq",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
         models_endpoint: "/models",
@@ -351,6 +411,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "together",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Together AI",
         base_url: "https://api.together.xyz/v1",
         models_endpoint: "/models",
@@ -378,6 +442,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "perplexity",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Perplexity",
         base_url: "https://api.perplexity.ai",
         models_endpoint: "/models",
@@ -400,6 +468,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "openrouter",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
         models_endpoint: "/models",
@@ -429,6 +501,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "fireworks",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Fireworks AI",
         base_url: "https://api.fireworks.ai/inference/v1",
         models_endpoint: "/models",
@@ -455,6 +531,10 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
     },
     Provider {
         name: "replicate",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
         display_name: "Replicate",
         base_url: "https://api.replicate.com/v1",
         models_endpoint: "/models",
@@ -476,6 +556,118 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
         pricing_url: "https://replicate.com/pricing",
         requires_api_key: true,
         api_key_env_var: "REPLICATE_API_KEY",
+        context_window: 128_000,
+    },
+    Provider {
+        name: "ollama",
+        display_name: "Ollama (local)",
+        base_url: "http://localhost:11434/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::Vision, Capability::ToolCalling, Capability::Streaming, Capability::OpenAICompatible],
+        default_models: &["llama3.1", "qwen2.5", "mistral"],
+        pricing_url: "https://ollama.com",
+        requires_api_key: false,
+        api_key_env_var: "",
+        context_window: 131_072,
+    },
+    Provider {
+        name: "lmstudio",
+        display_name: "LM Studio (local)",
+        base_url: "http://localhost:1234/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::ToolCalling, Capability::Streaming, Capability::OpenAICompatible],
+        default_models: &["local-model"],
+        pricing_url: "https://lmstudio.ai",
+        requires_api_key: false,
+        api_key_env_var: "",
+        context_window: 131_072,
+    },
+    Provider {
+        name: "vllm",
+        display_name: "vLLM (local router)",
+        base_url: "http://localhost:8000/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::ToolCalling, Capability::Streaming, Capability::OpenAICompatible],
+        default_models: &["meta-llama/Llama-3.1-8B-Instruct"],
+        pricing_url: "https://docs.vllm.ai",
+        requires_api_key: false,
+        api_key_env_var: "",
+        context_window: 131_072,
+    },
+    Provider {
+        name: "localai",
+        display_name: "LocalAI (local)",
+        base_url: "http://localhost:8080/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::Embeddings, Capability::ToolCalling, Capability::Streaming, Capability::OpenAICompatible],
+        default_models: &["llama3.1"],
+        pricing_url: "https://localai.io",
+        requires_api_key: false,
+        api_key_env_var: "",
+        context_window: 131_072,
+    },
+    Provider {
+        name: "litellm",
+        display_name: "LiteLLM (local router)",
+        base_url: "http://localhost:4000/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::Embeddings, Capability::Vision, Capability::ToolCalling, Capability::Streaming, Capability::Gateway, Capability::OpenAICompatible],
+        default_models: &["gpt-4o"],
+        pricing_url: "https://docs.litellm.ai",
+        requires_api_key: false,
+        api_key_env_var: "LITELLM_API_KEY",
+        context_window: 128_000,
+    },
+    Provider {
+        name: "llamacpp",
+        display_name: "llama.cpp (local)",
+        base_url: "http://localhost:8080/v1",
+        models_endpoint: "/models",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: true,
+        auth_header_format: AuthHeaderFormat::None,
+        capabilities: &[Capability::Chat, Capability::ToolCalling, Capability::Streaming, Capability::OpenAICompatible],
+        default_models: &["local-model"],
+        pricing_url: "https://github.com/ggml-org/llama.cpp",
+        requires_api_key: false,
+        api_key_env_var: "",
+        context_window: 131_072,
+    },
+    Provider {
+        name: "azure",
+        display_name: "Azure OpenAI",
+        base_url: "https://{resource}.openai.azure.com",
+        models_endpoint: "/openai/models?api-version=2024-02-01",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+        auth_header_format: AuthHeaderFormat::ApiKey,
+        capabilities: &[Capability::Chat, Capability::Embeddings, Capability::Vision, Capability::ToolCalling, Capability::Streaming],
+        default_models: &["gpt-4o"],
+        pricing_url: "https://azure.microsoft.com/pricing/details/cognitive-services/openai-service/",
+        requires_api_key: true,
+        api_key_env_var: "AZURE_OPENAI_API_KEY",
         context_window: 128_000,
     },
 ];
@@ -557,8 +749,9 @@ mod tests {
                 p.name
             );
             assert!(
-                p.base_url.starts_with("https://"),
-                "provider {} base_url must be https",
+                p.base_url.starts_with("https://")
+                    || (p.is_local && p.base_url.starts_with("http://localhost")),
+                "provider {} base_url must be https, or loopback http for a local provider",
                 p.name
             );
         }
@@ -664,8 +857,9 @@ mod tests {
 
     #[test]
     fn test_expected_provider_count() {
-        // We expect exactly 13 providers as specified
-        assert_eq!(KNOWN_PROVIDERS.len(), 13);
+        // The standard catalogue: hosted providers plus the local routers people
+        // actually run. Adding a preset is a deliberate change to this number.
+        assert_eq!(KNOWN_PROVIDERS.len(), 20);
     }
 
     #[test]
