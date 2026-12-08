@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Added
+
+- **Turn modes and autonomy are separate axes.** `Shift+Tab` cycles Ask / Plan / Build / Debug / Review and `Ctrl+.` cycles ask / accept-edits / auto. Each mode is defined by what it refuses: Plan writes only `plans/*.md`, Debug needs a reproduction before a fix, Review cannot edit what it reviews. The mode and autonomy are stamped onto every approval record so an audit can tell what a turn was for.
+- **A standard provider catalogue with native local endpoints.** Twenty presets live in one registry, now shared by `connect`, `/connect`, `/models` and the first-run tour. Ollama, LM Studio, vLLM, LocalAI, LiteLLM and llama.cpp work without an API key; a custom router can set its auth style, extra headers, model-discovery path and a private-network endpoint behind an explicit opt-in. Headers never enter reports, receipts or errors.
+- **A first-run tour, a question card and a Vault surface.** The five-stage tour persists which stages were completed or skipped; `ask_user` offers multiple-choice questions with a recommended answer and a typed own answer; the Vault screen shows current beliefs with their windows and origin, never struck-through history.
+- **New agent tools.** `search_text` finds a literal string where `kg search` matches names only, `run_command` runs a policy-gated check with a timeout and process-tree kill, `create_dir` makes a folder, and `ask_user` asks the person instead of guessing.
+
+### Changed
+
+- **`vault asof` keeps its beliefs when a fact is remembered.** A summary is now attached only to a newly created entity; superseding an existing one left its accepted facts on the closed version and made `asof --name` answer with none.
+- **Theme palettes are contrast-checked.** Every ink is lifted to a measured WCAG ratio on both surfaces without changing a theme's hue, and transcript glyphs no longer share one mark for the user and the answer.
+- **Workspace edits tolerate real files.** Reads take a bounded prefix instead of failing on a large file, `old` snippets match across CRLF/LF, empty files are allowed, and missing parent directories are created after approval.
+
+### Fixed
+
+- **`vault remember` returns the belief on recall.** A first fact now becomes the entity's summary, so recall no longer shows a name and a score with a blank column.
+- **Unknown subagents are refused before a model call** instead of spawning a generic child under a role nobody described.
+- **Stale generated docs are held to the registry.** The command reference is regenerated rather than hand-edited, and the contract checks remain in CI.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
