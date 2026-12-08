@@ -1310,6 +1310,16 @@ pub struct Toolbox<'a> {
     /// — and the child process killed — when the turn's toolbox is dropped, or
     /// when the server's config entry changes underneath it.
     mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
+    /// What this turn is for. The mode gates the tool itself, so a refusal
+    /// reads as the mode's rule rather than as a person's mood.
+    mode: crate::mode::Mode,
+    /// How much runs unasked. The approver is built from this.
+    autonomy: crate::mode::Autonomy,
+    /// Whether this turn has already seen a command fail. Debug mode refuses a
+    /// fix before a reproduction, and this is the only evidence of one.
+    debug_reproduced: bool,
+    /// How the turn asks the person a structured question, when it can.
+    questioner: Option<Box<dyn Questioner + 'a>>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
@@ -1325,7 +1335,24 @@ impl<'a> Toolbox<'a> {
             hooks_error,
             subagent_observer: None,
             mcp_clients: std::collections::BTreeMap::new(),
+            mode: crate::mode::Mode::default(),
+            autonomy: crate::mode::Autonomy::default(),
+            debug_reproduced: false,
+            questioner: None,
         }
+    }
+
+    /// Give the toolbox a way to ask structured questions.
+    pub fn with_questioner(mut self, questioner: Box<dyn Questioner + 'a>) -> Self {
+        self.questioner = Some(questioner);
+        self
+    }
+
+    /// Bind the turn's mode and autonomy.
+    pub fn with_mode(mut self, mode: crate::mode::Mode, autonomy: crate::mode::Autonomy) -> Self {
+        self.mode = mode;
+        self.autonomy = autonomy;
+        self
     }
 
     /// Report delegated child lifecycle to the host that owns the Deck.
