@@ -30,6 +30,11 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 const ROWS: u16 = 24;
 const COLS: u16 = 80;
+
+/// A line from the first page of the tour. It is what a test checks to know
+/// the tour is still open: the overlay is full-screen and has no title bar to
+/// look for.
+const FIRST_RUN_NEEDLE: &str = "This folder, and nothing else.";
 /// The narrow acceptance width from the design doc. At exactly 40 the global
 /// "terminal too small" guard in `tui::ui::draw` lets the real screen through.
 const NARROW_COLS: u16 = 40;
@@ -174,17 +179,17 @@ impl Session {
         needles.iter().any(|n| self.text().contains(n))
     }
 
-    /// First run: the capability card is on top and swallows keys, so a test
-    /// that presses a key before dismissing it is testing the card, not the
-    /// screen. Esc is the card's own skip.
+    /// First run: the tour is on top and swallows keys, so a test that presses
+    /// a key before leaving it is testing the tour, not the screen. Esc is the
+    /// tour's own way out, from every stage.
     fn dismiss_onboarding(&mut self) {
-        if !self.text().contains("What Mennoth can do") {
+        if !self.text().contains(FIRST_RUN_NEEDLE) {
             return;
         }
         let esc = char::from(27).to_string();
         self.send(&esc);
         std::thread::sleep(Duration::from_millis(300));
-        if self.text().contains("What Mennoth can do") {
+        if self.text().contains(FIRST_RUN_NEEDLE) {
             self.send(&esc);
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -266,13 +271,15 @@ fn the_screen_opens_at_eighty_columns_and_can_be_left() {
         (ROWS, COLS),
         "the app must adopt the terminal's size"
     );
-    // The capability card is the widest thing drawn on a first run: if its
-    // bottom border is on screen, the card fits 80 columns instead of being cut
-    // off at the right edge.
+    // The tour is the widest thing drawn on a first run, and it has no border:
+    // the proof that it fits 80 columns is that both ends of the footer row are
+    // on screen — the file note on the left and `esc` pinned to the right.
     let screen = session.text();
     assert!(
-        screen.contains("What Mennoth can do") && screen.contains('└'),
-        "the first-run card is cut off at 80 columns:\n{screen}"
+        screen.contains("T R U S T")
+            && screen.contains("e  the exact rules")
+            && screen.contains("esc  skip"),
+        "the first-run tour is cut off at 80 columns:\n{screen}"
     );
     session.dump("brief at 80x24");
     session.dismiss_onboarding();
