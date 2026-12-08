@@ -73,6 +73,7 @@ pub mod incremental_index;
 pub mod keys;
 pub mod kg;
 pub mod mcp;
+pub mod mode;
 pub mod motion;
 pub mod net_guard;
 pub mod open;
