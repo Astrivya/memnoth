@@ -219,8 +219,10 @@ jobs:
     needs: prepare-test-archives
     runs-on: ${{ matrix.os }}
     # Execute-only: download, extract, run. A hang should fail in minutes, not
-    # keep a runner for over an hour.
-    timeout-minutes: 15
+    # keep a runner for over an hour. The macOS runners are capacity-constrained
+    # and both test slices need longer than the Linux/Windows execute budget;
+    # only those get the extra room.
+    timeout-minutes: ${{ matrix.group == 'macos' && 35 || 15 }}
     env:
       # Test binaries do not need full DWARF; this cuts link time and disk.
       CARGO_PROFILE_TEST_DEBUG: "0"
