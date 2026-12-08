@@ -153,11 +153,54 @@ struct AskOnScreen {
 /// Plan mode is enforced at the write approval boundary, not just described in
 /// the prompt. A model cannot modify files or memory while this approver is in
 /// use.
-struct DeclineWrites;
+/// The approver the autonomy level builds.
+///
+/// Mode refusals happen in the tools, where they can say why; this only decides
+/// how much comes to the screen. `accept-edits` covers the tools that write
+/// inside the workspace, which `edit::resolve` has already confined, so
+/// "inside the root" is a property of the request rather than a new check.
+struct PolicyApprover {
+    screen: AskOnScreen,
+    autonomy: crate::mode::Autonomy,
+}
 
-impl provider::Approver for DeclineWrites {
-    fn approve(&mut self, _request: &provider::ApprovalRequest) -> bool {
-        false
+/// The screen as a question card.
+///
+/// A dropped channel answers `None`, which the tool reports as "nobody to ask"
+/// — the same refusal shape as a missing approver, so a headless session cannot
+/// invent an answer.
+struct ScreenQuestions {
+    tx: mpsc::Sender<TurnEvent>,
+}
+
+impl provider::Questioner for ScreenQuestions {
+    fn ask(&mut self, request: &provider::QuestionRequest) -> Option<provider::Answers> {
+        let (reply, answer) = mpsc::channel();
+        self.tx
+            .send(TurnEvent::Question {
+                request: request.clone(),
+                reply,
+            })
+            .ok()?;
+        answer.recv().ok()
+    }
+}
+
+impl provider::Approver for PolicyApprover {
+    fn approve(&mut self, request: &provider::ApprovalRequest) -> bool {
+        let receipts = match self.autonomy {
+            crate::mode::Autonomy::Ask => false,
+            crate::mode::Autonomy::AcceptEdits => {
+                matches!(request.tool, "edit_file" | "create_dir")
+            }
+            crate::mode::Autonomy::Auto => {
+                matches!(request.tool, "edit_file" | "create_dir" | "vault_remember")
+            }
+        };
+        if receipts {
+            return true;
+        }
+        self.screen.approve(request)
     }
 }
 
@@ -1450,10 +1493,27 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    // The composer advertises Shift+Tab even when empty, so this chord owns
-    // mode switching whenever no overlay or running turn has focus.
+    // One key, one list. `Shift+Tab` walks every mode — ask, plan, build,
+    // debug, review — on the chord Claude Code and Cursor already put in
+    // everyone's fingers, so there is nothing new to learn to reach all five.
+    // It owns the key whenever no overlay or running turn has focus, because
+    // the composer advertises it even when empty.
     if key.code == KeyCode::BackTab && !ctrl && !app.busy && !app.overlay_stack.has_overlay() {
-        app.plan_mode = !app.plan_mode;
+        app.set_mode(app.mode.cycle());
+        return;
+    }
+    // Ctrl+4 is the Memory surface. The browser is what that key was always
+    // promising: a place to look at beliefs, not a title with a slash-command
+    // hint under it.
+    if ctrl && key.code == KeyCode::Char('4') && !app.busy && !app.overlay_stack.has_overlay() {
+        open_overlay(app, crate::tui::overlays::OverlayKind::Vault);
+        return;
+    }
+    // Autonomy is a trust setting, not a per-message decision, so it does not
+    // get to share the famous key. It keeps a quiet chord, and is otherwise
+    // learned where it matters: the approval dialog's "always allow".
+    if ctrl && key.code == KeyCode::Char('.') && !app.busy && !app.overlay_stack.has_overlay() {
+        app.set_autonomy(app.autonomy.cycle());
         return;
     }
 
@@ -2687,6 +2747,61 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::ThemePicker);
             None
         }
+        Parsed::Mode(mode) => {
+            let mode = mode.unwrap_or_else(|| app.mode.cycle());
+            let saved = app.set_mode(mode);
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "{} mode · refuses {}{}",
+                    mode.heading(),
+                    mode.refusal(),
+                    if saved {
+                        " · saved"
+                    } else {
+                        " · this session only"
+                    }
+                ),
+            );
+            None
+        }
+        Parsed::Autonomy(level) => {
+            let level = level.unwrap_or_else(|| app.autonomy.cycle());
+            let saved = app.set_autonomy(level);
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Autonomy {} · {}{}",
+                    level.as_str(),
+                    level.label(),
+                    if saved {
+                        " · saved"
+                    } else {
+                        " · this session only"
+                    }
+                ),
+            );
+            None
+        }
+        Parsed::Thinking(view) => {
+            // A bare `/thinking` cycles; the row names what it landed on, so the
+            // cycle explains itself without a second command.
+            let view = view.unwrap_or_else(|| app.thinking_view.cycle());
+            let saved = app.set_thinking(view);
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Thinking display: {}{}",
+                    view.label(),
+                    if saved {
+                        " · saved"
+                    } else {
+                        " · this session only"
+                    }
+                ),
+            );
+            None
+        }
         Parsed::ThemePalette(palette) => {
             crate::tui::theme::init_palette(palette);
             app.theme = match palette {
@@ -3351,14 +3466,15 @@ fn start_turn(
         .unwrap_or_else(|| settings.kind.name().to_string());
     let pricing = settings.pricing;
     let asked = prompt.to_string();
-    let plan_mode = app.plan_mode;
-    let asked_on_worker = if plan_mode {
-        format!(
-            "Plan mode is active. Inspect and reason as needed, but do not make changes. Return a concise plan with ordered steps, risks, and questions.\n\nUser request: {asked}"
-        )
-    } else {
-        asked.clone()
-    };
+    let mode = app.mode;
+    let autonomy = app.autonomy;
+    // The mode reaches the model as a contract, not as a hint: the same words
+    // the confirmation row uses, so what the person sees on screen and what the
+    // model was told cannot drift.
+    let asked_on_worker = format!(
+        "{}\n\nUser request: {asked}",
+        crate::mode::directive(mode, autonomy)
+    );
     let root = ctx.root.clone();
     let worker_ctx = ctx.clone();
     let (tx, rx) = mpsc::channel();
@@ -3377,14 +3493,15 @@ fn start_turn(
     std::thread::spawn(move || {
         // Every write this turn attempts comes back through `asker` and stops
         // here until the screen answers.
-        let approver: Box<dyn provider::Approver> = if plan_mode {
-            Box::new(DeclineWrites)
-        } else {
-            Box::new(AskOnScreen { tx: asker })
-        };
+        let approver: Box<dyn provider::Approver> = Box::new(PolicyApprover {
+            screen: AskOnScreen { tx: asker },
+            autonomy,
+        });
         let sub_tx = tx.clone();
         let mut tools = provider::Toolbox::new(&worker_ctx)
             .with_approver(approver)
+            .with_questioner(Box::new(ScreenQuestions { tx: tx.clone() }))
+            .with_mode(mode, autonomy)
             .with_turn_id(turn_id)
             .with_subagent_observer(Box::new(move |event| {
                 let _ = sub_tx.send(TurnEvent::Subagent(event));
@@ -3524,9 +3641,10 @@ fn settle(
             }
             app.finish_stream();
             // Offer concrete next steps only for a successful, substantive
-            // answer. Plan mode is a read-only turn, so no "run"/"commit" offer
-            // belongs on it; a failed or empty answer gets none either.
-            if !app.plan_mode
+            // answer. Ask, Plan and Review are read-only turns, so no
+            // "run"/"commit" offer belongs on them; a failed or empty answer
+            // gets none either.
+            if app.mode.allows_writes()
                 && !answer.text.trim().is_empty()
                 && answer.text.trim().chars().count() >= 80
             {
@@ -4858,40 +4976,87 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_toggles_plan_mode_while_editing_and_keeps_the_draft() {
+    fn shift_tab_walks_every_mode_and_ctrl_dot_walks_autonomy() {
         let mut app = App::new("s", false);
         let root = tempfile::tempdir().unwrap();
         app.input = "continue with the draft".into();
         app.cursor = app.input.chars().count();
-        let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
-        handle_key(&mut app, key, root.path());
-        assert!(app.plan_mode);
-        assert_eq!(app.input, "continue with the draft");
-        handle_key(&mut app, key, root.path());
-        assert!(!app.plan_mode);
-    }
+        let tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode, crate::mode::Mode::Build);
+        assert_eq!(app.autonomy, crate::mode::Autonomy::Ask);
+        handle_key(&mut app, tab, root.path());
+        assert_eq!(app.mode, crate::mode::Mode::Debug, "build cycles to debug");
+        assert_eq!(
+            app.autonomy,
+            crate::mode::Autonomy::Ask,
+            "shift+tab walks modes, not trust"
+        );
+        assert_eq!(
+            app.input, "continue with the draft",
+            "reaching every mode must not eat the draft"
+        );
+        // It keeps walking: debug → review → ask, never into autonomy.
+        handle_key(&mut app, tab, root.path());
+        assert_eq!(
+            app.mode,
+            crate::mode::Mode::Review,
+            "debug cycles to review"
+        );
+        handle_key(&mut app, tab, root.path());
+        assert_eq!(app.mode, crate::mode::Mode::Ask, "review wraps to ask");
+        assert_eq!(app.input, "continue with the draft", "the draft survives");
 
-    #[test]
-    fn shift_tab_with_an_empty_prompt_switches_mode() {
-        let mut app = App::new("s", false);
-        let root = tempfile::tempdir().unwrap();
+        // The trust axis keeps its quiet chord, so the famous key stays one thing.
         handle_key(
             &mut app,
-            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::CONTROL),
             root.path(),
         );
-        assert!(app.plan_mode);
-        assert!(app.input.is_empty());
+        assert_eq!(app.autonomy, crate::mode::Autonomy::AcceptEdits);
+        assert_eq!(app.mode, crate::mode::Mode::Ask, "ctrl+. is not mode");
+
+        // Alt+A belongs to the Agent Deck and must stay there: a mode shortcut
+        // that ate it made the roster unreachable and silently changed mode.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
+            root.path(),
+        );
+        assert_eq!(
+            app.mode,
+            crate::mode::Mode::Ask,
+            "alt+a must not change the mode"
+        );
+        assert!(
+            app.overlay_stack
+                .top_is(crate::tui::overlays::OverlayKind::Deck),
+            "alt+a opens the Agent Deck"
+        );
     }
 
     #[test]
-    fn plan_mode_approver_declines_write_requests() {
-        let request = provider::ApprovalRequest {
+    fn accept_edits_approves_receipted_writes_and_still_asks_for_a_command() {
+        let (tx, rx) = mpsc::channel();
+        // Nothing reads the screen channel, so an ask would time out to a no.
+        drop(rx);
+        let mut approver = PolicyApprover {
+            screen: AskOnScreen { tx },
+            autonomy: crate::mode::Autonomy::AcceptEdits,
+        };
+        use provider::Approver as _;
+        assert!(approver.approve(&provider::ApprovalRequest {
             tool: "edit_file",
             title: "edit src/main.rs".into(),
-            body: "change a line".into(),
-        };
-        assert!(!provider::Approver::approve(&mut DeclineWrites, &request));
+            body: String::new(),
+        }));
+        assert!(
+            !approver.approve(&provider::ApprovalRequest {
+                tool: "run_command",
+                title: "run cargo test".into(),
+                body: String::new(),
+            }),
+            "a command still comes to the person"
+        );
     }
 
     #[test]

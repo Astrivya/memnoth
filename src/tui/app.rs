@@ -417,6 +417,11 @@ pub enum Parsed {
     Empty,
     /// `/new [name]`: a fresh conversation, in this process.
     NewChat(Option<String>),
+    /// `/mode [ask|plan|build|debug|review]`: what the next turn is for.
+    /// `None` cycles, so one command walks the whole surface.
+    Mode(Option<crate::mode::Mode>),
+    /// `/autonomy [ask|accept-edits|auto]`: how much runs unasked.
+    Autonomy(Option<crate::mode::Autonomy>),
     /// Leave the session.
     Quit,
     /// Open the help overlay (the command list and the keybindings).
@@ -436,6 +441,9 @@ pub enum Parsed {
     ThemePicker,
     /// `/theme <id>`: apply one palette directly and save it.
     ThemePalette(crate::tui::theme::Palette),
+    /// `/thinking [auto|always|never]`: how much reasoning the transcript
+    /// shows. `None` cycles, so the bare command is one keystroke.
+    Thinking(Option<ThinkingView>),
     /// `/tasks`: the background-task rail and the jobs behind it.
     Tasks(TasksCommand),
     /// `/connect`: open provider connections overlay.
@@ -474,8 +482,8 @@ pub enum Parsed {
     CheckpointsOverlay,
     /// `/palette`: the same command list as ctrl-k, opened by name.
     PaletteOverlay,
-    /// `/onboarding`: the four-move capability card, replayed with the current
-    /// state and without changing the first-run flag.
+    /// `/onboarding`: the five-stage tour, replayed with the current state and
+    /// without changing the first-run flag.
     Onboarding,
     /// `/commands`: the whole registry, grouped, with no row limit.
     CommandsOverlay,
@@ -1069,7 +1077,10 @@ pub struct App {
     /// Reasoning budget currently configured for the selected model.
     pub reasoning_effort: Option<String>,
     /// Plan mode asks for a read-only plan and refuses every proposed write.
-    pub plan_mode: bool,
+    /// What the next turn is for. Five modes, each refusing something.
+    pub mode: crate::mode::Mode,
+    /// How much of it runs unasked.
+    pub autonomy: crate::mode::Autonomy,
     /// The graph's state when it needs a person, with the verb that fixes it.
     ///
     /// `None` when the graph is indexed and current — the header shows nothing
@@ -1725,7 +1736,8 @@ impl App {
             context_discovery_key: None,
             context_window_cache: std::collections::HashMap::new(),
             reasoning_effort: None,
-            plan_mode: false,
+            mode: crate::mode::Mode::default(),
+            autonomy: crate::mode::Autonomy::default(),
             graph_attention: None,
             graph_index: crate::tui::graph_index::GraphIndex::idle(),
             verb_row: None,
@@ -4065,6 +4077,39 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                     other => Parsed::Unknown(format!(
                         "unknown screen reader mode: {other} — use off or plain"
                     )),
+                }
+            }
+        }
+        "mode" => {
+            if args.is_empty() {
+                Parsed::Mode(None)
+            } else {
+                match crate::mode::Mode::parse(&args[0]) {
+                    Ok(mode) => Parsed::Mode(Some(mode)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "autonomy" | "approvals" => {
+            if args.is_empty() {
+                Parsed::Autonomy(None)
+            } else {
+                match crate::mode::Autonomy::parse(&args[0]) {
+                    Ok(level) => Parsed::Autonomy(Some(level)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "thinking" | "reasoning" => {
+            if args.is_empty() {
+                // Bare `/thinking` cycles; the confirmation row names the mode
+                // it landed on, so the cycle never needs a second command to
+                // explain itself.
+                Parsed::Thinking(None)
+            } else {
+                match ThinkingView::parse(&args[0]) {
+                    Ok(view) => Parsed::Thinking(Some(view)),
+                    Err(message) => Parsed::Unknown(message),
                 }
             }
         }

@@ -1852,12 +1852,24 @@ fn draw_footer(
     let chips_h = u16::from(!app.attachments.is_empty());
     // The last row is the key hint, which carries the runtime on its right.
     let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-    // The border names the mode and nothing else. PLAN is a caution about what
-    // a turn will do, so it borrows the warning role; every other state uses
-    // the one accent. Model and effort sit below the composer; context lives
-    // in the rail.
-    let accent = if app.plan_mode { t.warning } else { t.accent };
-    let mode = if app.plan_mode { "PLAN" } else { "BUILD" };
+    // The border names the two axes and nothing else: what this turn is for,
+    // and how much it may do unasked. Build is the ordinary state and keeps the
+    // one accent; every other mode is a caution about what the turn will not do,
+    // so it borrows the warning role. Model and effort sit below the composer;
+    // context lives in the rail.
+    let accent = if app.mode == crate::mode::Mode::Build {
+        t.accent
+    } else {
+        t.warning
+    };
+    // One word on the border. `ask` is the default trust level, so naming it
+    // every turn was chrome that never said anything new; a raised trust level
+    // still has to be visible, because that is the state worth noticing.
+    let mode = if app.autonomy == crate::mode::Autonomy::Ask {
+        app.mode.heading().to_string()
+    } else {
+        format!("{} · {}", app.mode.heading(), app.autonomy.as_str())
+    };
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)

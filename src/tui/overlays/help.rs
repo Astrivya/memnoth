@@ -372,10 +372,19 @@ impl HelpOverlay {
         help.add_group(global);
 
         let mut chat = KeyBindingGroup::new("Chat Controls");
+        // Two axes, two keys: what the turn is for, and how much it may do
+        // unasked. Naming them separately is the whole point of the split.
+        // One famous key for every mode. Nothing else has to be learned to
+        // reach all five, and trust is learned where it matters.
         chat.add_binding(KeyBinding::new(
             "Shift+Tab",
-            "Plan / Build",
-            "Cycle Plan / Build while a draft is active",
+            "Mode",
+            "Cycle Ask / Plan / Build / Debug / Review",
+        ));
+        chat.add_binding(KeyBinding::new(
+            "Ctrl+.",
+            "Autonomy",
+            "Cycle ask / accept-edits / auto",
         ));
         chat.add_binding(KeyBinding::new(
             "Ctrl+M",
@@ -1183,6 +1192,7 @@ mod tests {
         );
         let text = screen(&mut help);
         assert!(text.contains("Ctrl+L"), "{text}");
+        assert!(text.contains("Shift+Tab"), "{text}");
         assert!(text.contains("Shift+Tab"), "{text}");
         assert!(text.contains("Model / effort"), "{text}");
         assert!(text.contains("Shift+Enter"), "{text}");
