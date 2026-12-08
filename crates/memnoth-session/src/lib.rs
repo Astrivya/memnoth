@@ -212,6 +212,15 @@ pub struct ApprovalRecord {
     pub approved_by: String,
     /// The policy or prompt that decided it; `"user"` for a screen approval.
     pub rule: String,
+    /// The mode the turn was in when it asked (`ask`, `plan`, `build`, `debug`,
+    /// `review`). An approval that does not say what the turn was for cannot
+    /// answer the first audit question: was this a change somebody meant to
+    /// authorise, or one they waved through in the wrong mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The autonomy level in force when it was decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<usize>,
 }
@@ -292,6 +301,8 @@ impl ApprovalRecord {
             approved,
             approved_by: approved_by.to_string(),
             rule: "user".to_string(),
+            mode: None,
+            autonomy: None,
             turn_id: None,
         }
     }

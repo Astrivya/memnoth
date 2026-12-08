@@ -389,6 +389,8 @@ pub fn restore_approvals(session: &mut Session, manifest: &HandoffManifest) {
             approved: approval.approved,
             approved_by: approval.approved_by.clone(),
             rule: "handoff".to_string(),
+            mode: None,
+            autonomy: None,
             turn_id: None,
         });
     }

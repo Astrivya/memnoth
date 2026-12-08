@@ -1292,6 +1292,10 @@ impl<'a> Toolbox<'a> {
             )
         };
         record.rule = rule.to_string();
+        // What the turn was for, and how much it could do unasked. Recorded at
+        // the decision, because that is the only moment both are true.
+        record.mode = Some(self.mode.as_str().to_string());
+        record.autonomy = Some(self.autonomy.as_str().to_string());
         if let Some(turn_id) = self.turn_id {
             record = record.at_turn(turn_id);
         }
