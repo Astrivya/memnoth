@@ -4844,7 +4844,28 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
     use std::process::Command;
     let launch = launch_shell(ctx, cmd);
     say_if_unconfined(app, &launch.confinement);
+    // A `!` command is work, so it is recorded like work: a tool row that the
+    // Activity panel's Commands list already reads. It used to push only the
+    // output, which made a build vanish from the one surface built to show it.
+    app.push_tool(format!("shell  {cmd}"));
     let output = Command::new(&launch.program).args(&launch.args).output();
+    let code = output
+        .as_ref()
+        .ok()
+        .and_then(|result| result.status.code())
+        .unwrap_or(-1);
+    let ok = output.as_ref().is_ok_and(|result| result.status.success());
+    if let Some(entry) = app.entries.last_mut()
+        && entry.role == EntryRole::Tool
+    {
+        entry.role = if ok {
+            EntryRole::ToolDone
+        } else {
+            EntryRole::ToolFailed
+        };
+        entry.text = format!("shell · exit {code}");
+        entry.live = false;
+    }
     match output {
         Ok(result) => {
             let stdout = String::from_utf8_lossy(&result.stdout);
