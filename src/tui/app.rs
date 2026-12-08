@@ -1309,10 +1309,139 @@ pub struct VerbDone {
     pub(crate) directory: Option<crate::tui::overlays::DirectoryTab>,
 }
 
+/// What a call was for, read from the provider's tool name.
+///
+/// The fold counts by this instead of by the words at the front of a row: the
+/// label producer once changed vocabulary and silently zeroed a counter, and a
+/// grammar that can drift from its own count is not a grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallKind {
+    Read,
+    Edit,
+    Search,
+    Graph,
+    Memory,
+    Shell,
+    Delegate,
+    Other,
+}
+
+impl CallKind {
+    pub(crate) fn of(entry: &Entry) -> Self {
+        if let Some(name) = entry.tool_name.as_deref().filter(|name| !name.is_empty()) {
+            return Self::from_name(name);
+        }
+        // A row recorded before the provider name was kept still starts with
+        // the verb the reader was given.
+        let text = entry.text.as_str();
+        if text.starts_with("Read ") || text.starts_with("read file ") {
+            Self::Read
+        } else if text.starts_with("Edit ") {
+            Self::Edit
+        } else if text.starts_with("Search ") || text.contains(" search") {
+            // `kg search`, `vault search`, `mem search`: a search is a search
+            // whichever store it reads.
+            Self::Search
+        } else if text.starts_with("Run ") || text.starts_with("bash ") {
+            Self::Shell
+        } else if text.starts_with("kg ") {
+            Self::Graph
+        } else if text.starts_with("vault ") || text.starts_with("mem ") {
+            Self::Memory
+        } else {
+            Self::Other
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        match name {
+            "read_file" | "read" => Self::Read,
+            "edit_file" | "write_file" | "apply_patch" | "edit" | "write" | "create_dir"
+            | "mkdir" => Self::Edit,
+            "delegate" => Self::Delegate,
+            "bash" | "shell" | "run_command" | "exec" => Self::Shell,
+            other if other.contains("search") || other.contains("grep") => Self::Search,
+            other if other.starts_with("kg_") => Self::Graph,
+            other if other.starts_with("vault_") || other.starts_with("mem_") => Self::Memory,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The counts a finished run earned, in one order for every fold path.
+fn fold_parts(run: &[Entry]) -> Vec<String> {
+    let count = |kind: CallKind| {
+        run.iter()
+            .filter(|entry| CallKind::of(entry) == kind)
+            .count()
+    };
+    let mut parts = Vec::new();
+    for (kind, one, many) in [
+        (CallKind::Read, "read", "reads"),
+        (CallKind::Edit, "edit", "edits"),
+        (CallKind::Search, "search", "searches"),
+        (CallKind::Graph, "graph query", "graph queries"),
+        (CallKind::Memory, "memory lookup", "memory lookups"),
+        (CallKind::Shell, "command", "commands"),
+        (CallKind::Delegate, "child", "children"),
+    ] {
+        let count = count(kind);
+        if count > 0 {
+            parts.push(format!("{count} {}", if count == 1 { one } else { many }));
+        }
+    }
+    parts
+}
+
+/// The text after a verb, when the row carries one.
+fn after_verb<'a>(text: &'a str, verb: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(verb)?;
+    let rest = rest.strip_prefix(' ').unwrap_or(rest).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The row for a call that is still running, in the present tense: `Reading
+/// src/tui/app.rs`. Present tense for live work and counts for finished work,
+/// so the tense itself says whether the row is still moving.
+fn live_call_label(entry: &Entry) -> String {
+    let text = entry.text.as_str();
+    let verb = match CallKind::of(entry) {
+        CallKind::Read => Some(("Read", "Reading")),
+        CallKind::Edit => Some(("Edit", "Editing")),
+        CallKind::Search => Some(("Search", "Searching")),
+        CallKind::Shell => Some(("Run", "Running")),
+        _ => None,
+    };
+    if let Some((done, doing)) = verb
+        && let Some(target) = after_verb(text, done)
+    {
+        return format!("{doing} {}", clip_plain(target, 60));
+    }
+    // A row that still holds raw provider arguments names the file it is on.
+    if let Some((_, rest)) = text.split_once("{\"path\":\"")
+        && let Some(path) = rest.split('"').next()
+        && !path.is_empty()
+    {
+        return format!("Reading {path}");
+    }
+    match CallKind::of(entry) {
+        CallKind::Graph => "Querying the code graph".to_string(),
+        CallKind::Memory => "Searching memory".to_string(),
+        CallKind::Delegate => "Delegating".to_string(),
+        _ => text.to_string(),
+    }
+}
+
 /// Render a burst of tool activity as one calm transcript row. Individual
 /// calls remain available in the trace overlay; the conversation keeps its
 /// attention on the answer.
+///
+/// One function for both providers: a call with a correlation id and a call
+/// without one describe the same event, so they must not read differently.
 fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
+    if run.is_empty() {
+        return String::new();
+    }
     let calls = run.len();
     if running {
         let current = run
@@ -1326,15 +1455,7 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
         } else {
             format!("{}m {:02}s", elapsed / 60, elapsed % 60)
         };
-        let label = if let Some((_, rest)) = current.text.split_once("{\"path\":\"") {
-            format!("reading {}", rest.split('"').next().unwrap_or("file"))
-        } else if current.text.starts_with("kg ") {
-            "searching code graph".to_string()
-        } else if current.text.starts_with("vault ") {
-            "searching memory".to_string()
-        } else {
-            current.text.clone()
-        };
+        let label = live_call_label(current);
         let more = calls.saturating_sub(1);
         let activity = if more == 0 {
             format!("{label} · {age}")
@@ -1344,22 +1465,8 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
         return crate::output::ellipsize(&activity, width);
     }
 
-    let files = run
-        .iter()
-        .filter(|entry| entry.text.starts_with("read file "))
-        .count();
-    let graph = run.iter().any(|entry| entry.text.starts_with("kg "));
-    let memory = run.iter().any(|entry| entry.text.starts_with("vault "));
     let mut parts = vec![format!("{calls} {}", plural(calls, "step"))];
-    if files > 0 {
-        parts.push(format!("{files} {}", plural(files, "file")));
-    }
-    if graph {
-        parts.push("code graph".to_string());
-    }
-    if memory {
-        parts.push("memory".to_string());
-    }
+    parts.extend(fold_parts(run));
     crate::output::ellipsize(&parts.join(" · "), width)
 }
 
@@ -1392,6 +1499,9 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
         "edit_file" if !text("path").is_empty() => {
             format!("Edit {}", clip_plain(text("path"), 72))
         }
+        "create_dir" if !text("path").is_empty() => {
+            format!("Create {}/", clip_plain(text("path"), 72))
+        }
         "delegate" if !text("task").is_empty() => {
             let name = text("name");
             if name.is_empty() {
@@ -1408,7 +1518,33 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
         "vault_remember" if !text("name").is_empty() => {
             format!("Remember {}", clip_plain(text("name"), 64))
         }
-        _ => crate::provider::describe_call(name, input),
+        "kg_search" if !text("query").is_empty() => {
+            format!("Search code graph for {}", clip_plain(text("query"), 56))
+        }
+        "kg_refs" | "kg_references" if !text("symbol").is_empty() => {
+            format!("Find references to {}", clip_plain(text("symbol"), 56))
+        }
+        "kg_impact" if !text("symbol").is_empty() => {
+            format!("Impact of {}", clip_plain(text("symbol"), 56))
+        }
+        "mem_search" | "vault_search" if !text("query").is_empty() => {
+            format!("Search memory for {}", clip_plain(text("query"), 56))
+        }
+        "bash" | "shell" | "run_command" if !text("command").is_empty() => {
+            format!("Run {}", clip_plain(text("command"), 64))
+        }
+        _ => capitalise(crate::provider::describe_call(name, input)),
+    }
+}
+
+/// A fallback label still has to read as a row rather than as a function
+/// name: the first letter is the only thing a provider's own vocabulary
+/// cannot supply.
+fn capitalise(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => text,
     }
 }
 
@@ -3140,11 +3276,13 @@ impl App {
     }
 
     /// The one-row reasoning header: live duration while it streams, then a
-    /// settled `Thought for 4.2s`. No transcript of the thought is copied onto
-    /// the header: the full block is one click away, and a preview of the
-    /// model's prompt-reading made a wall of near-identical lines.
-    fn thinking_header(entry: &Entry, _width: usize) -> String {
-        let marker = if entry.expanded { "▾" } else { "▸" };
+    /// settled `Thought for 4.2s`, plus the opening clause of the block when
+    /// the block itself is not on screen.
+    ///
+    /// `body_shown` is what keeps the row honest: when the reasoning is already
+    /// visible under it, a preview would print the same block twice and the
+    /// header would be spending a line to say nothing.
+    fn thinking_header(entry: &Entry, width: usize, body_shown: bool) -> String {
         let elapsed = entry.duration_ms.unwrap_or_else(|| {
             if entry.live {
                 crate::session::now_ms().saturating_sub(entry.at_ms)
@@ -3161,13 +3299,40 @@ impl App {
         } else {
             format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
         };
+        // The marker is the drawer's glyph, not part of the words: one state,
+        // one glyph. Sentence case in both tenses, because the header is a
+        // sentence about the turn rather than a field label.
         if entry.live {
-            return format!("{marker} thinking · {duration}");
+            return format!("Thinking · {duration}");
         }
-        if entry.duration_ms.is_some() {
-            format!("{marker} Thought for {duration}")
+        let head = if entry.duration_ms.is_some() {
+            format!("Thought for {duration}")
         } else {
-            format!("{marker} thinking")
+            "Thinking".to_string()
+        };
+        // One row has to earn itself. A duration says what the reasoning cost;
+        // the opening clause says whether opening it is worth anything at all.
+        // It is quoted from the block, never summarised, because the block
+        // itself is not persisted: this line is the only surviving trace of it
+        // after a resume, and a generated summary here would be an invention
+        // wearing the clothes of evidence.
+        if entry.expanded || body_shown {
+            return head;
+        }
+        // A preview only when there is more to see. When the reasoning is a
+        // single clause, quoting it here would print the whole block twice —
+        // which is how a helpful header becomes a wall.
+        let body_chars = entry.text.trim().chars().count();
+        match reasoning_gist(&entry.text) {
+            Some(gist) if body_chars >= gist.chars().count().saturating_mul(2) => {
+                let budget = width.saturating_sub(head.chars().count() + 3);
+                if budget < 16 {
+                    head
+                } else {
+                    format!("{head} · {}", clip_plain(&gist, budget))
+                }
+            }
+            _ => head,
         }
     }
 
@@ -3223,7 +3388,7 @@ impl App {
                     if !run[0].group_expanded {
                         out.push((
                             EntryRole::ToolDone,
-                            ratatui::text::Line::from(finished_tool_summary(run)),
+                            ratatui::text::Line::from(tool_run_summary(run, width, false)),
                             true,
                             None,
                             Some(index),
@@ -3249,17 +3414,9 @@ impl App {
                     }
                     continue;
                 }
-                let mut text = entry.text.clone();
-                if entry.live {
-                    let elapsed = std::time::Duration::from_millis(
-                        crate::session::now_ms().saturating_sub(entry.at_ms) as u64,
-                    );
-                    if self.motion.should_show_spinner(elapsed) {
-                        text = format!("{} {text}", self.motion.spinner_frame(elapsed));
-                    } else {
-                        text = format!("· {text}");
-                    }
-                }
+                // The row's glyph is the live marker and the drawer animates
+                // it, so the text never carries a second one.
+                let text = entry.text.clone();
                 out.push((
                     entry.role,
                     ratatui::text::Line::from(text),
@@ -3309,31 +3466,48 @@ impl App {
                 // tail (three lines) shows the last of it. The fixed height
                 // is the point — a preview that grows and shrinks with the
                 // token count makes the whole screen jump on every chunk.
-                // The header says how long it took and what the first line
-                // was about. A character count is noise the eye re-reads every
-                // frame; the expand hint lives under the pointer (see
-                // `ui::draw_transcript`), not in the text.
-                let header = ratatui::text::Line::from(Self::thinking_header(entry, width));
-                out.push((EntryRole::Thinking, header, true, None, Some(index)));
-                if !entry.text.trim().is_empty() {
-                    // The body indents two columns deeper than the rail, so
-                    // the wrap budget comes off the same two: nested reasoning
-                    // under an accent rail cannot be mistaken for answer text
-                    // at a glance, which is the entire point of the indent.
-                    // The body is markdown, like the answer: reasoning that
-                    // sketches a table or a chart renders as structure, not
-                    // as pipes and bars the reader must decode by hand.
-                    let wrapped = crate::tui::markdown::lines(&entry.text, width.saturating_sub(2));
-                    let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
-                        &wrapped
-                    } else if entry.live {
-                        &wrapped[wrapped.len().saturating_sub(3)..]
-                    } else {
-                        &[][..]
-                    };
-                    for line in shown {
-                        out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
+                // The header says how long it took, and quotes the opening
+                // clause only when the block is hidden. A character count is
+                // noise the eye re-reads every frame; the expand hint lives
+                // under the pointer (see `ui::draw_transcript`), not in the
+                // text.
+                // The body indents two columns deeper than the rail, so the
+                // wrap budget comes off the same two: nested reasoning under
+                // an accent rail cannot be mistaken for answer text at a
+                // glance, which is the entire point of the indent. The body is
+                // markdown, like the answer: reasoning that sketches a table
+                // renders as structure, not as pipes the reader must decode.
+                let wrapped: Vec<ratatui::text::Line<'static>> = if entry.text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    crate::tui::markdown::lines(&entry.text, width.saturating_sub(2))
+                };
+                // Four states, one fixed height each: opened is the whole
+                // block, `always` keeps the tail after the turn, `auto` keeps
+                // it only while the reasoning is arriving, and `never` waits to
+                // be asked. A live block always shows its tail for `auto`, so
+                // `never` is the only mode that can hide reasoning that is
+                // currently being produced.
+                let tail = &wrapped[wrapped.len().saturating_sub(3)..];
+                let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
+                    &wrapped
+                } else {
+                    match self.thinking_view {
+                        ThinkingView::Always => tail,
+                        ThinkingView::Auto if entry.live => tail,
+                        _ => &[][..],
                     }
+                };
+                // The header is built after the body, because whether the body
+                // is visible decides whether a preview would be a duplicate.
+                let header = ratatui::text::Line::from(Self::thinking_header(
+                    entry,
+                    width,
+                    !shown.is_empty(),
+                ));
+                out.push((EntryRole::Thinking, header, true, None, Some(index)));
+                for line in shown {
+                    out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
                 }
                 continue;
             }

@@ -473,7 +473,14 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                         // consumers and not transcript content.
                         match event {
                             memnoth_harness_api::ApiEvent::TextDelta { text, .. } => {
-                                app.collapse_thinking();
+                                // Tuck the reasoning away when the answer
+                                // *begins*, not on every token: collapsing here
+                                // each time meant a person who opened the block
+                                // during the answer had it slammed shut again by
+                                // the next character.
+                                if app.stream_answer.is_none() {
+                                    app.collapse_thinking();
+                                }
                                 app.append_stream_delta(&text);
                             }
                             memnoth_harness_api::ApiEvent::ReasoningDelta { delta, .. } => {
@@ -1058,6 +1065,9 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
             finished = false;
             if let Some(current) = busy.take() {
                 app.interrupt_tool_calls();
+                // No answer will follow, so the reasoning is the only record of
+                // what the turn was doing: leave it open.
+                app.reveal_reasoning();
                 drop(current);
                 app.busy = false;
                 app.approval = None;

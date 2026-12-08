@@ -491,74 +491,158 @@ fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
 ///
 /// What is left is the three facts a person asks of a terminal: which
 /// conversation is this, what is wrong, and where am I.
+/// The top row: the frame you are in, then the one state worth noticing.
+///
+/// Anatomy borrowed from the tools that got this right (see
+/// `docs/cli/theme-palettes.md` and the tui-patterns survey): identity on the
+/// left, never moving; a hairline that makes the gap look placed; the live or
+/// waiting state on the right, and *nothing* there when everything is fine.
+/// The absolute path, the turn count and the word "session" are gone: the rail
+/// owns the path, `/sessions` owns the count, and an auto-generated name is not
+/// an identity. Below [`HEADER_MIN_WIDTH`] the row is not drawn at all rather
+/// than truncated.
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = tokens();
     let width = area.width as usize;
-    let turns = app.home.as_ref().map_or(0, |home| home.hidden_turns);
-    let mut spans = vec![Span::styled(
-        format!(" session \"{}\"", app.name),
-        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-    )];
-    if turns > 0 {
+    let mut spans = vec![
+        Span::styled("▌ ", Style::default().fg(t.accent)),
+        Span::styled(
+            header_workspace(app),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(branch) = header_branch(std::path::Path::new(&app.root)) {
         spans.push(Span::styled(
-            format!(" · {turns} turn{}", if turns == 1 { "" } else { "s" }),
+            format!(" ⎇ {branch}"),
             Style::default().fg(t.muted),
         ));
     }
 
-    // A state with no action is a riddle, so the only graph fact that earns this
-    // line names the verb that resolves it (`mod.rs::graph_state` decides both
-    // the wording and whether there is anything to say).
-    if let Some(attention) = &app.graph_attention {
-        spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
-        spans.push(Span::styled(
-            format!("{} · {}", attention.label, attention.fix),
-            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+    // One bold element in this region: the workspace. Everything else is
+    // subordinate until it needs you.
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some((text, needs_you)) = header_state(app) {
+        right.push(Span::styled(
+            text,
+            if needs_you {
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.accent)
+            },
         ));
+    } else if let Some(name) = named_session(app) {
+        right.push(Span::styled(name, Style::default().fg(t.muted)));
     }
 
-    // The path is right-aligned and loses its leading characters first: it is
-    // read once per session, so it is the fact that can afford to be trimmed.
-    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-    let room = width.saturating_sub(used + 1);
-    if room > 4 {
-        let right = ellipsize(&short_path(&app.root), room);
-        let pad = room.saturating_sub(right.chars().count());
-        spans.push(Span::raw(" ".repeat(pad + 1)));
-        spans.push(Span::styled(right, Style::default().fg(t.muted)));
+    let left_used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    let right_used: usize = right.iter().map(|span| span.content.chars().count()).sum();
+    // The hairline is the whole composition: two anchors tied by a rule reads
+    // as designed, two anchors with a gap reads as scattered. It is dropped
+    // before either anchor is.
+    let room = width.saturating_sub(left_used + right_used + 2);
+    if room >= 4 {
+        spans.push(Span::styled(
+            format!(" {}", "╌".repeat(room - 1)),
+            Style::default().fg(t.border),
+        ));
+    } else if room > 0 {
+        spans.push(Span::raw(" ".repeat(room)));
+    }
+    if !right.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.extend(right);
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The workspace, cut down to the part that distinguishes it.
+/// The workspace this session is in, as the one word that distinguishes two
+/// open windows.
+fn header_workspace(app: &App) -> String {
+    std::path::Path::new(&app.root)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// The checked-out branch, read from `.git/HEAD` once per process.
 ///
-/// Home becomes `~`, so two sessions in different projects do not spend their
-/// first twenty columns agreeing; anything else keeps its last two components,
-/// because the leading ones are identical for every session of a project.
-fn short_path(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
+/// No `git` process: this row is drawn on every frame, and a subprocess per
+/// frame would cost more than the fact is worth. A worktree (where `.git` is a
+/// file) or a plain directory simply shows no branch.
+fn header_branch(root: &std::path::Path) -> Option<String> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+            head.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string)
+        })
+        .clone()
+}
+
+/// The state cell: `(text, needs_you)`, or `None` when there is nothing to say.
+///
+/// Priority is the order a person cares: something is asking them a question,
+/// then work is running, then a standing warning. Idle prints nothing — a row
+/// that says `IDLE` is a row that never changes.
+fn header_state(app: &App) -> Option<(String, bool)> {
+    let asking =
+        app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some();
+    if asking {
+        return Some(("⚠ needs you · y / n".to_string(), true));
     }
-    for key in ["USERPROFILE", "HOME"] {
-        let Some(home) = std::env::var_os(key) else {
-            continue;
+    if app.busy {
+        let elapsed = std::time::Duration::from_millis(
+            (crate::session::now_ms() - app.turn_started_ms).max(0) as u64,
+        );
+        // A stalled stream must not keep a moving frame here either: the row
+        // would say "working" over a model that has gone quiet, which is the
+        // one lie this header exists to prevent.
+        let stalled = app.stream_last_ms > 0
+            && crate::session::now_ms() - app.stream_last_ms >= crate::tui::app::STALL_AFTER_MS;
+        let glyph = if stalled {
+            crate::motion::STATIC_GLYPH
+        } else {
+            app.motion.live_glyph(elapsed)
         };
-        let Some(home) = home.to_str() else {
-            continue;
+        let doing = if stalled {
+            "waiting on the model".to_string()
+        } else {
+            app.running_verb
+                .clone()
+                .unwrap_or_else(|| "working".to_string())
         };
-        let home = home.trim_end_matches(['/', '\\']);
-        if let Some(rest) = root.strip_prefix(home) {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return if rest.is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{}", rest.replace('\\', "/"))
-            };
-        }
+        let clock = crate::auth::human_duration(elapsed);
+        return Some((format!("{glyph} {doing} · {clock} · esc"), false));
     }
-    let parts: Vec<&str> = root.rsplit(['/', '\\']).take(2).collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    app.graph_attention
+        .as_ref()
+        .map(|attention| (format!("⚠ {} · {}", attention.label, attention.fix), true))
+}
+
+/// A session name, only when a person chose it.
+///
+/// Generated ids — epoch stamps, uuid fragments, date slugs — are exactly the
+/// noise this row used to be made of, so they are not printed. A name you typed
+/// is an identity; a name we made up is the date.
+fn named_session(app: &App) -> Option<String> {
+    let name = app.name.trim();
+    if name.is_empty() || name.len() > 24 {
+        return None;
+    }
+    let shaped_like_an_id = name
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, '-' | '_' | ':'))
+        && name.chars().any(|ch| ch.is_ascii_digit());
+    if shaped_like_an_id {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -664,6 +748,29 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
         lines.push(Line::from(vec![
             Span::styled("project ", Style::default().fg(t.muted)),
             Span::styled("unassigned", Style::default().fg(t.warning)),
+        ]));
+    }
+    // The session's root, named. A refusal that says "outside the workspace" is
+    // only understood if the screen says where that workspace is: a session
+    // started in `CLI/` refuses its own parent, and the person meant the
+    // monorepo. The tail of the path is what distinguishes one checkout from
+    // another, so a path too long for the rail keeps its end.
+    if !app.root.is_empty() {
+        let room = (inner.width as usize).saturating_sub(5);
+        let count = app.root.chars().count();
+        let shown = if count <= room {
+            app.root.clone()
+        } else {
+            let tail: String = app
+                .root
+                .chars()
+                .skip(count - room.saturating_sub(1))
+                .collect();
+            format!("…{tail}")
+        };
+        lines.push(Line::from(vec![
+            Span::styled("root ", Style::default().fg(t.muted)),
+            Span::styled(shown, Style::default().fg(t.text)),
         ]));
     }
     // How much of the window is spent. The model and effort are a footnote on
@@ -1555,6 +1662,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     return followup_line(line, active, t);
                 }
                 let (style, glyph) = style_for(*role);
+                // The entry behind this row, when it has one. Live glyphs and
+                // the reasoning pulse are row states, not role states.
+                let entry = entry_index.and_then(|index| app.entries.get(index));
+                let live_since = entry.map(|entry| {
+                    std::time::Duration::from_millis(
+                        crate::session::now_ms().saturating_sub(entry.at_ms).max(0) as u64,
+                    )
+                });
                 let selected = app
                     .selection
                     .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
@@ -1592,36 +1707,72 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     _ => style,
                 };
                 let (glyph, mut glyph_style) = match (*role, *header) {
-                    (EntryRole::Thinking, true) => (
-                        "◇ ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
+                    // The marker lives in the glyph column only: the header text
+                    // used to carry its own `▸`, so the row said "collapsed"
+                    // twice.
+                    (EntryRole::Thinking, true) => {
+                        let expanded = entry.is_some_and(|entry| entry.expanded);
+                        let live = entry.is_some_and(|entry| entry.live);
+                        let marker = if expanded {
+                            "▾"
+                        } else if live {
+                            app.motion.thinking_glyph(live_since.unwrap_or_default())
+                        } else {
+                            crate::motion::REASONING_GLYPH
+                        };
+                        (
+                            format!("{marker} "),
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        )
+                    }
                     (EntryRole::User, _) => (
-                        glyph,
+                        glyph.to_string(),
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.muted)),
+                    (EntryRole::Thinking, false) => {
+                        ("┃   ".to_string(), Style::default().fg(t.muted))
+                    }
+                    // The answer is a new fact, so it gets a glyph; its wrapped
+                    // continuation lines keep the gutter blank.
+                    (EntryRole::Answer, true) => (
+                        "◆ ".to_string(),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Answer, false) => ("  ".to_string(), Style::default()),
+                    // A folded run is the same success a single call is: the
+                    // glyph must not change because the row aggregates.
                     (EntryRole::ToolDone, true) if tool_summary => (
-                        "▸ ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        "✓ ".to_string(),
+                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::Agent, _) => (
-                        "↳ ",
+                        "↳ ".to_string(),
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Tool, true) => (
-                        glyph,
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
+                    // Live work animates in the glyph column itself. The row
+                    // already says what it is doing; a braille frame prepended
+                    // to the text drew that same fact a second time.
+                    (EntryRole::Tool, true) => {
+                        let live = entry.is_some_and(|entry| entry.live);
+                        let marker = if live {
+                            format!("{} ", app.motion.live_glyph(live_since.unwrap_or_default()))
+                        } else {
+                            glyph.to_string()
+                        };
+                        (
+                            marker,
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        )
+                    }
                     (EntryRole::ToolDone, _) => (
-                        glyph,
+                        glyph.to_string(),
                         Style::default().fg(t.success).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::ToolFailed, _) => (
-                        glyph,
+                        glyph.to_string(),
                         Style::default().fg(t.error).add_modifier(Modifier::BOLD),
                     ),
-                    _ => (glyph, style.add_modifier(Modifier::BOLD)),
+                    _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
                 };
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
@@ -2001,17 +2152,27 @@ fn mouse_selection_style(style: Style, t: crate::tui::theme::Tokens) -> Style {
     }
 }
 
+/// The closed glyph vocabulary of the transcript.
+///
+/// One state, one glyph — and every glyph has to survive `NO_COLOR`, so the
+/// shape carries the meaning and the ink only confirms it:
+///
+/// * `❯` you asked, `◆` the answer (the filled diamond); `◇`/`◈` the reasoning
+///   that produced it, pulsing while thought arrives.
+/// * `▌` a call is running (animated by the drawer), `✓` it finished, `✗` it
+///   failed, `⊘` it was cut off with no result observed.
+/// * `↳` a delegated child, `·` information, `┃` the reasoning body rail.
 fn style_for(role: EntryRole) -> (Style, &'static str) {
     let t = tokens();
     match role {
-        EntryRole::User => (Style::default().fg(t.accent), "› "),
+        EntryRole::User => (Style::default().fg(t.accent), "❯ "),
         EntryRole::Answer => (Style::default().fg(t.text), "  "),
-        EntryRole::Error => (Style::default().fg(t.error), "! "),
+        EntryRole::Error => (Style::default().fg(t.error), "✗ "),
         EntryRole::Info => (Style::default().fg(t.muted), "· "),
-        EntryRole::Tool => (Style::default().fg(t.accent), "◌ "),
+        EntryRole::Tool => (Style::default().fg(t.accent), "▌ "),
         EntryRole::ToolDone => (Style::default().fg(t.success), "✓ "),
         EntryRole::ToolFailed => (Style::default().fg(t.error), "✗ "),
-        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "· "),
+        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "⊘ "),
         // Thinking is the one role that is italic: dim italic is how every
         // coding agent separates reasoning from the answer it produced, and
         // a reader's eye learns the distinction without a legend.
@@ -2318,6 +2479,26 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn the_border_names_the_mode_and_only_names_trust_when_it_is_raised() {
+        let mut app = App::new("s", false);
+        app.mode = crate::mode::Mode::Debug;
+        app.autonomy = crate::mode::Autonomy::Ask;
+        let frame = screen(&mut app, 100, 24);
+        assert!(frame.contains("DEBUG"), "the mode is named: {frame}");
+        assert!(
+            !frame.contains("· ask"),
+            "the default trust level is not printed: {frame}"
+        );
+
+        app.autonomy = crate::mode::Autonomy::AcceptEdits;
+        let frame = screen(&mut app, 100, 24);
+        assert!(
+            frame.contains("DEBUG · accept-edits"),
+            "a raised trust level is always visible: {frame}"
+        );
     }
 
     #[test]
@@ -2960,13 +3141,16 @@ mod tests {
         );
 
         app.start_tool_call("call-1", "read_file");
+        app.append_tool_input("call-1", "{\"path\":\"src/lib.rs\"}");
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Running tools"), "{text}");
-        assert!(text.contains("read_file"), "{text}");
+        // The row names the work in the present tense instead of naming the
+        // category it belongs to: one producer, same tense as the transcript.
+        assert!(text.contains("Reading src/lib.rs"), "{text}");
+        assert!(!text.contains("Running tools"), "{text}");
 
         app.approval = Some("write src/lib.rs".to_string());
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Waiting for approval"), "{text}");
+        assert!(text.contains("Waiting on you"), "{text}");
         assert!(text.contains("y approve"), "{text}");
     }
 
