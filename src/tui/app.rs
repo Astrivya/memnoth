@@ -2971,7 +2971,13 @@ impl App {
         self.model_latest.insert(provider.clone(), request_id);
         let tx = self.models_tx.clone();
         std::thread::spawn(move || {
-            let result = crate::provider::fetch_provider_models(kind, &base_url, key.as_deref());
+            let result = crate::provider::fetch_provider_models(
+                kind,
+                &base_url,
+                key.as_deref(),
+                None,
+                false,
+            );
             let (models, error) = match result {
                 Ok(models) => (crate::provider::deduplicate_provider_models(models), None),
                 Err(error) => (Vec::new(), Some(format!("{error:#}"))),

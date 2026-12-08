@@ -978,6 +978,8 @@ pub fn fetch_provider_models(
     kind: Kind,
     base_url: &str,
     api_key: Option<&str>,
+    models_endpoint: Option<&str>,
+    allow_local_network: bool,
 ) -> Result<Vec<ProviderModel>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -988,13 +990,15 @@ pub fn fetch_provider_models(
         .context("cannot build the HTTP client")?;
 
     // Anthropic serves `/v1/models`, the OpenAI shape serves `/models` on the
-    // base URL that already ends in `/v1` for most gateways.
-    let url = match kind {
-        Kind::Anthropic => format!("{}/v1/models", base_url.trim_end_matches('/')),
-        _ => format!("{}/models", base_url.trim_end_matches('/')),
-    };
+    // base URL that already ends in `/v1` for most gateways. A gateway with a
+    // different discovery path can say so in config.
+    let path = models_endpoint.unwrap_or(match kind {
+        Kind::Anthropic => "/v1/models",
+        _ => "/models",
+    });
+    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
 
-    crate::net_guard::validate_configured_url(&url)
+    crate::net_guard::validate_provider_url(&url, allow_local_network)
         .map_err(|error| anyhow::anyhow!("refusing the model request: {error}"))?;
     let mut request = client.get(&url);
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {

@@ -740,9 +740,10 @@ pub(crate) fn probe_provider(
 
     // The count is a nice-to-have: a provider that serves completions but not a
     // model list is connected, not broken.
-    let model_count = crate::provider::fetch_provider_models(kind, base_url, Some(api_key))
-        .map(|models| models.len())
-        .unwrap_or(0);
+    let model_count =
+        crate::provider::fetch_provider_models(kind, base_url, Some(api_key), None, false)
+            .map(|models| models.len())
+            .unwrap_or(0);
 
     Ok(Probe {
         latency_ms,
