@@ -32,6 +32,15 @@ use crate::provider::{ProviderConfig, Settings};
 mod web;
 mod wizard;
 
+/// One lock for every test guard that rewrites HOME/USERPROFILE.
+///
+/// It lives in the parent module because a guard per test module means two
+/// locks: one guard can then restore the real home while the other is still
+/// writing into what it believes is an isolated one. One lock makes that
+/// interleaving impossible.
+#[cfg(test)]
+pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Step identifier for the setup wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
@@ -441,7 +450,7 @@ fn run_mcp_wizard_step(
         return Ok(wizard::dry_run_report(&selected));
     }
 
-    let report = wizard::apply_selected(ctx, &selected, false)?;
+    let report = wizard::apply_selected(ctx, None, &selected, false)?;
     eprintln!("{}", report.summary());
     state.print_progress(Step::Mcp, &format!("wizard: {}", report.verdict));
     if report
