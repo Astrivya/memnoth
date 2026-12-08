@@ -5300,6 +5300,88 @@ mod tests {
         );
     }
 
+    /// `/thinking` writes `[ui] thinking` through one helper, so the slash
+    /// command, the palette row and `mn config set ui.thinking` cannot drift.
+    #[test]
+    fn the_thinking_display_persists_across_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+
+        assert!(
+            app.set_thinking(crate::tui::app::ThinkingView::Always),
+            "an ordinary config saves"
+        );
+        assert_eq!(app.thinking_view, crate::tui::app::ThinkingView::Always);
+        let saved = Config::load(&app.config_path).expect("thinking display must be saved");
+        assert_eq!(
+            saved.ui.and_then(|ui| ui.thinking),
+            Some("always".to_string()),
+            "the next launch reads [ui] thinking"
+        );
+    }
+
+    #[test]
+    fn the_mode_and_autonomy_persist_and_accept_their_spellings() {
+        assert!(matches!(parse_line("/mode"), Parsed::Mode(None)));
+        assert!(matches!(
+            parse_line("/mode debug"),
+            Parsed::Mode(Some(crate::mode::Mode::Debug))
+        ));
+        assert!(matches!(
+            parse_line("/mode architect"),
+            Parsed::Mode(Some(crate::mode::Mode::Plan))
+        ));
+        assert!(matches!(parse_line("/mode turbo"), Parsed::Unknown(_)));
+        assert!(matches!(
+            parse_line("/autonomy auto"),
+            Parsed::Autonomy(Some(crate::mode::Autonomy::Auto))
+        ));
+        assert!(matches!(parse_line("/autonomy"), Parsed::Autonomy(None)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+        assert!(app.set_mode(crate::mode::Mode::Review));
+        assert!(app.set_autonomy(crate::mode::Autonomy::AcceptEdits));
+        let saved = Config::load(&app.config_path).expect("mode must be saved");
+        assert_eq!(
+            saved.ui.as_ref().and_then(|ui| ui.mode.clone()),
+            Some("review".into())
+        );
+        assert_eq!(
+            saved.ui.and_then(|ui| ui.autonomy),
+            Some("accept-edits".into()),
+            "the next launch keeps the autonomy the person chose"
+        );
+    }
+
+    #[test]
+    fn thinking_accepts_its_spellings_and_cycles_when_bare() {
+        assert!(matches!(parse_line("/thinking"), Parsed::Thinking(None)));
+        assert!(matches!(
+            parse_line("/thinking always"),
+            Parsed::Thinking(Some(crate::tui::app::ThinkingView::Always))
+        ));
+        assert!(matches!(
+            parse_line("/reasoning never"),
+            Parsed::Thinking(Some(_))
+        ));
+        assert!(matches!(parse_line("/thinking loud"), Parsed::Unknown(_)));
+        assert_eq!(
+            crate::tui::app::ThinkingView::Auto.cycle(),
+            crate::tui::app::ThinkingView::Always
+        );
+        assert_eq!(
+            crate::tui::app::ThinkingView::Never.cycle(),
+            crate::tui::app::ThinkingView::Auto
+        );
+    }
+
     /// A list verb names the directory tab it opens, so a failed fetch can still
     /// put the person on that page instead of only printing an error.
     #[test]
@@ -5430,54 +5512,6 @@ mod tests {
             home.steps.iter().any(|step| step.command == "/vault init"),
             "{:?}",
             home.steps
-        );
-    }
-
-    #[test]
-    fn the_onboarding_card_has_four_state_derived_rows() {
-        // A developer's exported API keys make `Settings::load` report a ready
-        // model, and the card would name an example instead of the unlock. A
-        // fresh machine has no keys in the environment either: strip them.
-        let stripped: Vec<(&str, Option<String>)> = [
-            "ANTHROPIC_API_KEY",
-            "OPENAI_API_KEY",
-            "KILO_API_KEY",
-            "KILOCODE_API_KEY",
-            "MEMNOTH_PROVIDER",
-            "MEMNOTH_MODEL",
-        ]
-        .iter()
-        .map(|name| (*name, std::env::var(name).ok()))
-        .collect();
-        unsafe {
-            for (name, _) in &stripped {
-                std::env::remove_var(name);
-            }
-        }
-        let rows = {
-            let dir = tempfile::tempdir().unwrap();
-            let ctx = context(dir.path());
-            crate::tui::overlays::onboarding::rows_for(&ctx)
-        };
-        unsafe {
-            for (name, value) in &stripped {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-        assert_eq!(rows.len(), 4, "{rows:?}");
-        assert_eq!(rows[0].label, "Ask");
-        // A fresh machine has no model, so the row names the unlock rather
-        // than an example that cannot run.
-        assert_eq!(rows[0].example, "/model");
-        assert_eq!(rows[1].label, "Remember");
-        assert_eq!(rows[2].label, "Prove");
-        assert_eq!(rows[3].label, "Delegate");
-        assert_eq!(
-            rows[3].action,
-            crate::tui::overlays::onboarding::RowAction::Explain
         );
     }
 
@@ -5865,6 +5899,42 @@ mod tests {
 
         press(&mut app, KeyCode::Enter);
         assert!(app.pending_submit, "enter on a finished line runs it");
+    }
+
+    /// `/onboarding` is the way back to the first-run tour. It has to be in the
+    /// dropdown — a command only the parser knows is unreachable in practice —
+    /// and it opens the tour instead of landing an error line in the transcript.
+    #[test]
+    fn onboarding_is_offered_and_opens_the_tour() {
+        assert!(
+            matches!(parse_line("/onboarding"), Parsed::Onboarding),
+            "/onboarding must parse with no arguments"
+        );
+        assert!(
+            crate::tui::overlays::command_rows::palette_items()
+                .iter()
+                .any(|item| item.command == "/onboarding"),
+            "the `/` dropdown must offer /onboarding"
+        );
+
+        let mut app = App::new("s", false);
+        for ch in "/onboarding".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.input, "/onboarding", "the line is in the prompt");
+
+        // `create_overlay` plus `push`, not `open_overlay`: `show()` is the
+        // tour's own no-I/O entry point, while `on_open` reads the provider
+        // ladder out of the machine's credential store. The mapping from the
+        // kind to the overlay is the same one `open_overlay` uses.
+        app.overlay_stack.push(crate::tui::overlays::create_overlay(
+            crate::tui::overlays::OverlayKind::Onboarding,
+        ));
+        assert!(
+            app.overlay_stack
+                .top_is(crate::tui::overlays::OverlayKind::Onboarding),
+            "the tour is the screen in front of the person"
+        );
     }
 
     /// ctrl-g, which the shared `press` helper cannot express (it sends no

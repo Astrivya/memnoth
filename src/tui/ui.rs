@@ -2314,7 +2314,7 @@ mod tests {
 
         // Narrow: no rail, so the header keeps a short alias and the composer
         // still names the mode.
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let narrow = screen(&mut app, 80, 24);
         assert!(narrow.contains("beam-free"), "{narrow}");
         assert!(narrow.contains("PLAN"), "{narrow}");
@@ -2422,7 +2422,7 @@ mod tests {
 
         app.input = "Explain this image".into();
         app.cursor = app.input.chars().count();
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let draft = screen(&mut app, 80, 24);
         assert!(draft.contains("Explain this image"), "{draft}");
         assert!(draft.contains("PLAN"), "{draft}");

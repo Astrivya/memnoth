@@ -7521,8 +7521,9 @@ mod tests {
             .collect();
         assert_eq!(body.len(), 5);
 
-        // Settled and collapsed: the header is the whole block again.
-        app.toggle_thinking();
+        // Settled after a person opened it: it stays open. Collapsing is the
+        // default for a block nobody touched, not something that overwrites a
+        // choice made while it streamed.
         app.finish_stream();
         let visual = app.visual_lines(96);
         let body: Vec<String> = visual
@@ -7535,7 +7536,7 @@ mod tests {
                     .collect::<String>()
             })
             .collect();
-        assert!(body.is_empty(), "the settled block is one row: {body:?}");
+        assert_eq!(body.len(), 5, "an opened block survives settling: {body:?}");
     }
 
     #[test]
@@ -7859,6 +7860,130 @@ mod tests {
     }
 
     #[test]
+    fn a_person_who_opens_the_reasoning_keeps_it_open() {
+        // `finish_reasoning` used to clear `expanded`, so every answer token
+        // slammed a block the person had just opened. Collapsing is a default,
+        // not a recurring enforcement.
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("The cap moved because upstream raised the timeout");
+        app.toggle_thinking();
+        assert!(app.entries[0].expanded, "ctrl-r opens the newest block");
+        app.collapse_thinking();
+        assert!(app.entries[0].expanded, "a default must not undo a choice");
+        app.collapse_thinking();
+        assert!(app.entries[0].expanded, "and it stays opened");
+        assert!(!app.entries[0].live, "it still stops being live");
+        assert!(
+            app.entries[0].duration_ms.is_some(),
+            "the duration is frozen once, not re-read every frame"
+        );
+    }
+
+    #[test]
+    fn a_turn_without_an_answer_leaves_its_reasoning_open() {
+        // A failed or stopped turn has no artifact to explain it; the reasoning
+        // is the only record of what the model was doing.
+        let mut app = App::new("s", false);
+        app.turn_started_ms = crate::session::now_ms();
+        app.append_reasoning_delta("I should check the graph before editing");
+        app.finish_stream();
+        assert!(app.entries[0].expanded, "no answer means no hiding");
+
+        // With an answer, the default holds and the block tucks away.
+        let mut answered = App::new("s", false);
+        answered.turn_started_ms = crate::session::now_ms();
+        answered.append_reasoning_delta("I should check the graph before editing");
+        answered.append_stream_delta("The graph says two callers.");
+        answered.finish_stream();
+        assert!(!answered.entries[0].expanded, "the answer is the artifact");
+    }
+
+    #[test]
+    fn the_collapsed_header_quotes_what_the_reasoning_was_about() {
+        // A duration says what reasoning cost; the opening clause says whether
+        // opening it is worth anything. It is quoted, never summarised.
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta(
+            "# Plan\n\nThe retry cap moved because upstream raised the gateway timeout. Because \
+             of that, the open version answers 5 for every window, while the closed one keeps \
+             the reason and still answers 3, so asof is unaffected.",
+        );
+        app.finish_reasoning();
+        let header = app.visual_lines(96)[0].1.to_string();
+        assert!(header.starts_with("Thought for"), "{header}");
+        assert!(
+            header.contains("The retry cap moved because upstream raised the gateway timeout."),
+            "{header}"
+        );
+        assert!(!header.contains('#'), "markdown is stripped: {header}");
+        assert!(
+            !header.contains("asof is unaffected"),
+            "one clause is the budget: {header}"
+        );
+    }
+
+    #[test]
+    fn a_visible_body_is_not_previewed_in_its_own_header() {
+        // `always` puts the tail under the header; a gist on top of it would be
+        // the same block printed twice on one screen.
+        let mut app = App::new("s", false);
+        app.thinking_view = ThinkingView::Always;
+        app.append_reasoning_delta(
+            "The retry cap moved because upstream raised the gateway timeout. The open version \
+             answers 5 for every window while the closed one keeps the reason.",
+        );
+        app.finish_reasoning();
+        let visual = app.visual_lines(96);
+        let header = visual[0].1.to_string();
+        assert!(header.contains("Thought for"), "{header}");
+        assert!(
+            !header.contains("retry cap"),
+            "a visible body needs no preview: {header}"
+        );
+        assert!(visual.len() > 1, "the tail is under the header");
+    }
+
+    #[test]
+    fn the_thinking_view_decides_when_a_body_is_shown() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("A live thought that is long enough to wrap");
+        assert_eq!(app.visual_lines(60).len(), 2, "auto keeps the live tail");
+
+        app.thinking_view = ThinkingView::Never;
+        assert_eq!(app.visual_lines(60).len(), 1, "never hides live reasoning");
+
+        app.thinking_view = ThinkingView::Always;
+        app.finish_reasoning();
+        assert_eq!(
+            app.visual_lines(60).len(),
+            2,
+            "always keeps the tail after the turn"
+        );
+
+        app.thinking_view = ThinkingView::Auto;
+        assert_eq!(app.visual_lines(60).len(), 1, "auto tucks it once settled");
+    }
+
+    #[test]
+    fn a_search_is_counted_in_the_fold_instead_of_vanishing() {
+        // The fold matched the literal text "Search ", which the label producer
+        // never writes, so a burst of searches counted as plain steps. The
+        // count now comes from the provider's tool name.
+        let mut app = App::new("s", false);
+        for (id, name) in [("c1", "kg_search"), ("c2", "kg_search")] {
+            app.start_tool_call(id, name);
+            app.finish_tool_call(id, "ok", None);
+        }
+        let text: String = app
+            .visual_lines(96)
+            .iter()
+            .map(|(_, line, _, _)| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("2 steps · 2 searches"), "{text}");
+    }
+
+    #[test]
     fn a_running_tool_row_reports_its_age() {
         let mut app = App::new("s", false);
         app.push_tool("kg search x");
@@ -7902,7 +8027,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            active_text.contains("reading README.md · +2 steps"),
+            active_text.contains("Reading README.md · +2 steps"),
             "{active_text}"
         );
         assert_eq!(active.len(), 1, "a running burst occupies one row");
