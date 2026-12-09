@@ -2050,17 +2050,13 @@ impl Overlay for McpsOverlay {
             KeyCode::Char('X') if !ctrl && !self.searching => {
                 if !matches!(self.tab, Tab::Wired | Tab::Hosts) {
                     self.note = Some("Select a Wired in or Connect host row first.".into());
-                } else if let (Some(name), Some(ctx)) = (
-                    self.rows().get(self.selected).cloned(),
-                    self.ctx.clone(),
-                ) {
-                    match crate::mcp::remove(&ctx, &[name.clone()], false, false) {
+                } else if let (Some(name), Some(ctx)) =
+                    (self.rows().get(self.selected).cloned(), self.ctx.clone())
+                {
+                    match crate::mcp::remove(&ctx, std::slice::from_ref(&name), false, false) {
                         Ok(report) => {
-                            let removed = report
-                                .results
-                                .iter()
-                                .filter(|row| !row.registered)
-                                .count();
+                            let removed =
+                                report.results.iter().filter(|row| !row.registered).count();
                             self.note = Some(format!(
                                 "Unregistered {name} from {removed} config(s); restart the host to unload it."
                             ));

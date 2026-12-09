@@ -25,11 +25,7 @@ fn prompts_list_get_and_errors() {
     let resp = handle_message(&e, &c, rpc(1, "prompts/list", json!({}))).unwrap();
     let prompts = resp["result"]["prompts"].as_array().unwrap();
     assert_eq!(prompts.len(), 7, "{prompts:?}");
-    assert!(
-        prompts
-            .iter()
-            .any(|p| p["name"] == "context_package")
-    );
+    assert!(prompts.iter().any(|p| p["name"] == "context_package"));
     let memory_prompts = handle_message_for_profile(
         &e,
         &c,
@@ -87,7 +83,11 @@ fn prompts_list_get_and_errors() {
     let package = handle_message(
         &e,
         &c,
-        rpc(7, "prompts/get", json!({"name": "context_package", "arguments": {"task": "fix auth"}})),
+        rpc(
+            7,
+            "prompts/get",
+            json!({"name": "context_package", "arguments": {"task": "fix auth"}}),
+        ),
     )
     .unwrap();
     let text = package["result"]["messages"][0]["content"]["text"]

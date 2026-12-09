@@ -590,9 +590,7 @@ async fn dispatch(
     scopes: Option<&[String]>,
 ) -> Result<()> {
     let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
-    if request.method == "POST"
-        && !csrf_ok(require_csrf, request.csrf.as_deref())
-    {
+    if request.method == "POST" && !csrf_ok(require_csrf, request.csrf.as_deref()) {
         return respond(
             reader,
             403,

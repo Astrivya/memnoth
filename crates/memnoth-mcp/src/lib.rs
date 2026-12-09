@@ -7361,7 +7361,11 @@ fn prompts_get(params: &Value, profile: Profile) -> std::result::Result<Value, V
              claimed, and which tasks are open or claimed.\n\
              2. Check coord_inbox for unread direct and broadcast messages.\n\
              3. Write a concise handoff: current claims (with owners), in-flight tasks, unread \
-             messages that need action, and recommended next steps. Flag any stale sessions."
+             messages that need action, and recommended next steps. Flag any stale sessions.\n\
+             4. Record only observed verification results with their receipts. A planned or \
+             intended change is not an accomplished one; say `unverified` when no receipt exists.\n\
+             5. State the constraints and pending approvals the next agent must respect, and \
+             never transfer hidden reasoning as if it were evidence."
             .to_string(),
         "skill" => {
             let name = prompt_arg(&args, "name")?;
