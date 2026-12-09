@@ -53,12 +53,12 @@ type CatalogueRow = (
 
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings, builtin_price};
-use memnoth_ui::palette::fuzzy_match;
 use crate::tui::app::{App, ModelsLoaded};
 use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use memnoth_ui::palette::fuzzy_match;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -126,9 +126,7 @@ fn search_score(row: &ModelRow, query: &str) -> Option<u32> {
             let hits = fuzzy_match(key, word)?;
             let first = hits.first().copied().unwrap_or(0);
             let span = hits.last().copied().unwrap_or(first).saturating_sub(first);
-            total += 512
-                + first.min(256) as u32
-                + (span as u32).saturating_mul(8).min(512);
+            total += 512 + first.min(256) as u32 + (span as u32).saturating_mul(8).min(512);
         }
     }
     Some(total)

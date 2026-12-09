@@ -33,6 +33,15 @@ fn is_tool_role(role: EntryRole) -> bool {
     )
 }
 
+/// Roles that start a new thought in the transcript. A gap before one of these
+/// is structure, not decoration: it says "a different thing happened here".
+fn major_role(role: EntryRole) -> bool {
+    matches!(
+        role,
+        EntryRole::User | EntryRole::Answer | EntryRole::Error | EntryRole::Agent
+    )
+}
+
 /// The state word a tool row carries in plain text.
 ///
 /// It is part of the grammar, not decoration: under `NO_COLOR` every token
@@ -71,10 +80,15 @@ fn split_call(call: &str) -> (&str, &str) {
 }
 
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.chars().count() <= max || max == 0 {
         return text.to_string();
     }
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    // Prefer a word boundary so a truncated command stays readable. A JSON
+    // blob has no spaces; there the character cut is the only honest option.
+    if let Some(at) = out.rfind(char::is_whitespace) {
+        out.truncate(at);
+    }
     out.push('…');
     out
 }
@@ -148,8 +162,8 @@ impl ToolRow {
 /// The aggregate role keeps the most live state: a still-running call wins over
 /// a settled one, and a failure wins over a plain success. Elapsed time is
 /// computed only for a running row, so it is frozen the moment the call lands.
-fn tool_row(run: &[&Entry], now_ms: i64) -> ToolRow {
-    let role = if run.iter().any(|entry| entry.role == EntryRole::Tool) {
+fn aggregate_role(run: &[&Entry]) -> EntryRole {
+    if run.iter().any(|entry| entry.role == EntryRole::Tool) {
         EntryRole::Tool
     } else if run.iter().any(|entry| entry.role == EntryRole::ToolFailed) {
         EntryRole::ToolFailed
@@ -160,7 +174,69 @@ fn tool_row(run: &[&Entry], now_ms: i64) -> ToolRow {
         EntryRole::ToolInterrupted
     } else {
         EntryRole::ToolDone
-    };
+    }
+}
+
+/// Many different calls in one run become one activity row: counts by kind,
+/// never a wall of one-line-per-event output. The raw calls stay in the entry
+/// list for transcript search and the detail view; this is only the projection.
+fn tool_group_row(run: &[&Entry], now_ms: i64) -> ToolRow {
+    let role = aggregate_role(run);
+    let mut reads = 0usize;
+    let mut graph = 0usize;
+    let mut memory = 0usize;
+    let mut commands = 0usize;
+    let mut other = 0usize;
+    for entry in run {
+        let identity = tool_call_identity(&entry.text);
+        let (name, _) = split_call(&identity);
+        if matches!(name, "fs_read" | "read_file" | "fs_list" | "glob_search") {
+            reads += 1;
+        } else if name.starts_with("kg") || name.starts_with("codegraph") {
+            graph += 1;
+        } else if name.starts_with("mem") || name.starts_with("vault") {
+            memory += 1;
+        } else if matches!(name, "bash" | "run_command" | "node" | "cmd") {
+            commands += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let mut parts = vec![format!("tools ×{}", run.len())];
+    for (label, count) in [
+        ("reads", reads),
+        ("graph", graph),
+        ("memory", memory),
+        ("commands", commands),
+        ("other", other),
+    ] {
+        if count > 0 {
+            parts.push(format!("{label} {count}"));
+        }
+    }
+    let age = (role == EntryRole::Tool).then(|| {
+        let started = run
+            .iter()
+            .find(|entry| entry.role == EntryRole::Tool)
+            .map_or(run[0].at_ms, |entry| entry.at_ms);
+        tool_age(now_ms.saturating_sub(started))
+    });
+    let mut text = parts.join(" · ");
+    if let Some(age) = &age {
+        text.push_str(" · ");
+        text.push_str(age);
+    }
+    ToolRow {
+        role,
+        call: "activity".to_string(),
+        summary: parts.join(" · "),
+        state: state_word(role),
+        age,
+    }
+}
+
+fn tool_row(run: &[&Entry], now_ms: i64) -> ToolRow {
+    let role = aggregate_role(run);
     let call_text = tool_call_identity(&run[0].text);
     let (name, args) = split_call(&call_text);
     let call = if run.len() > 1 {
@@ -196,15 +272,38 @@ fn transcript_rows(entries: &[Entry], now_ms: i64) -> Vec<(usize, EntryRole, Str
         if is_tool_role(entries[index].role) {
             let identity = tool_call_identity(&entries[index].text);
             let mut end = index + 1;
-            while end < entries.len()
-                && is_tool_role(entries[end].role)
-                && tool_call_identity(&entries[end].text) == identity
-            {
+            while end < entries.len() && is_tool_role(entries[end].role) {
                 end += 1;
             }
             let run: Vec<&Entry> = entries[index..end].iter().collect();
-            let row = tool_row(&run, now_ms);
+            let same_call = run
+                .iter()
+                .all(|entry| tool_call_identity(&entry.text) == identity);
+            let row = if same_call {
+                tool_row(&run, now_ms)
+            } else {
+                tool_group_row(&run, now_ms)
+            };
             rows.push((index, row.role, row.text()));
+            index = end;
+        } else if entries[index].role == EntryRole::Error {
+            // A failing delegated agent repeats the same reason on every line.
+            // Keeping all of them buries the one answer the person needs.
+            let text = &entries[index].text;
+            let mut end = index + 1;
+            while end < entries.len()
+                && entries[end].role == EntryRole::Error
+                && &entries[end].text == text
+            {
+                end += 1;
+            }
+            let count = end - index;
+            let label = if count > 1 {
+                format!("{text} ×{count}")
+            } else {
+                text.clone()
+            };
+            rows.push((index, EntryRole::Error, label));
             index = end;
         } else {
             rows.push((index, entries[index].role, entries[index].text.clone()));
@@ -212,6 +311,20 @@ fn transcript_rows(entries: &[Entry], now_ms: i64) -> Vec<(usize, EntryRole, Str
         }
     }
     rows
+}
+
+/// The slice of rows to build widgets for. A long session must not cost one
+/// `ListItem` per row every frame: only the viewport plus a small overscan is
+/// drawn, and the list's offset keeps the scrollbar and selection honest.
+fn visible_range(scroll: usize, total: usize, height: usize, overscan: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let start = scroll.min(total - 1).saturating_sub(overscan);
+    let end = start
+        .saturating_add(height.saturating_add(overscan.saturating_mul(2)).max(1))
+        .min(total);
+    (start, end)
 }
 
 /// Transcript pane showing the conversation history
@@ -327,13 +440,22 @@ impl TranscriptPane {
         // The deduped row list can be shorter than the entry list. Clamp here
         // so the highlight always lands on a row that was actually drawn.
         let selected = self.scroll.min(rows.len().saturating_sub(1));
+        let list_height = area.height.saturating_sub(2) as usize;
+        let (start, end) = visible_range(self.scroll, rows.len(), list_height, 4);
+        let visible = &rows[start..end];
+        self.list_state = self.list_state.clone().with_offset(start);
         self.list_state
-            .select((!rows.is_empty()).then_some(selected));
+            .select((!visible.is_empty()).then_some(selected.saturating_sub(start)));
 
-        let items: Vec<ListItem> = rows
+        // Spoken turns, errors and agent summaries get one empty line before
+        // them. Without it a long run of tool rows and failures reads as one
+        // wall of text; the gap is the only boundary that survives NO_COLOR.
+        let mut previous_role: Option<EntryRole> = None;
+        let items: Vec<ListItem> = visible
             .iter()
             .enumerate()
-            .map(|(i, (entry_index, role, text))| {
+            .map(|(offset, (entry_index, role, text))| {
+                let i = start + offset;
                 let entry = &app.entries[*entry_index];
                 let style = if i == selected {
                     selected_style()
@@ -343,33 +465,89 @@ impl TranscriptPane {
 
                 let (role_style, role_glyph) = style_for(*role);
                 let mut lines = Vec::new();
+                if previous_role.is_some_and(|previous| previous != *role)
+                    && (major_role(*role) || major_role(previous_role.unwrap()))
+                {
+                    lines.push(Line::raw(""));
+                }
+                previous_role = Some(*role);
 
-                // The row's own recorded time, in local time to the minute.
-                // A stamp reading differently from the same turn in the session
-                // file would be a second truth, so this formats the entry's
-                // `at_ms` and nothing else.
+                // Your messages sit on an ash-toned band, the way terminal
+                // coding agents put user turns on a raised surface. It is one
+                // token, never a raw colour, and only the user role gets it.
+                let band = *role == EntryRole::User;
+                let band_style = if band {
+                    Style::default().bg(t.surface)
+                } else {
+                    Style::default()
+                };
+                let banded = |base: Style| {
+                    if band { base.bg(t.surface) } else { base }
+                };
+                let width = self
+                    .max_width
+                    .min(area.width.saturating_sub(2) as usize)
+                    .max(8);
+                let pad = |used: usize| {
+                    if band {
+                        Span::styled(" ".repeat(width.saturating_sub(used)), band_style)
+                    } else {
+                        Span::raw("")
+                    }
+                };
+
                 if self.show_timestamps {
-                    lines.push(Line::from(Span::styled(
-                        clock(entry.at_ms),
-                        Style::default().fg(t.muted),
-                    )));
+                    let stamp = clock(entry.at_ms);
+                    lines.push(Line::from(vec![
+                        Span::styled(stamp.clone(), banded(Style::default().fg(t.muted))),
+                        pad(stamp.chars().count()),
+                    ]));
                 }
 
-                // Role and content
-                let content_lines = wrap_text(text, self.max_width);
+                // A soft frame around answers, and a titled card around edits,
+                // give the eye somewhere to land between tight tool rows.
+                if *role == EntryRole::Answer {
+                    lines.push(rule("◆ MEMNOTH", width, t, false));
+                }
+                let is_edit = entry
+                    .tool_name
+                    .as_deref()
+                    .is_some_and(|name| name == "edit_file")
+                    || text.trim_start().starts_with("edit_file ");
+                if is_edit {
+                    lines.push(rule("✎ EDIT", width, t, false));
+                    if let Some(detail) = &entry.tool_detail {
+                        for detail_line in detail.lines().take(5) {
+                            lines.push(Line::from(Span::styled(
+                                format!("│ {}", clip(detail_line, width.saturating_sub(3))),
+                                Style::default().fg(t.text),
+                            )));
+                        }
+                    }
+                }
+
+                let content_lines = wrap_text(text, width);
                 for (line_idx, line) in content_lines.iter().enumerate() {
                     if line_idx == 0 {
+                        let label = format!("{} ", role_label(*role));
+                        let used = 2 + label.chars().count() + line.chars().count();
                         lines.push(Line::from(vec![
-                            Span::styled(role_glyph, role_style),
-                            Span::styled(" ", Style::default()),
-                            Span::styled(line.to_string(), style),
+                            Span::styled(role_glyph, banded(role_style)),
+                            Span::styled(" ", band_style),
+                            Span::styled(label, banded(Style::default().fg(t.muted))),
+                            Span::styled(line.to_string(), banded(style)),
+                            pad(used),
                         ]));
                     } else {
                         lines.push(Line::from(vec![
-                            Span::styled("  ", Style::default()),
-                            Span::styled(line.to_string(), style),
+                            Span::styled("  ", band_style),
+                            Span::styled(line.to_string(), banded(style)),
+                            pad(2 + line.chars().count()),
                         ]));
                     }
+                }
+                if *role == EntryRole::Answer || is_edit {
+                    lines.push(rule("", width, t, true));
                 }
 
                 // Selection is carried by each span's ink above. No item-level
@@ -386,7 +564,6 @@ impl TranscriptPane {
             .highlight_style(selected_style());
 
         // Calculate scrollbar state
-        let list_height = area.height.saturating_sub(2) as usize; // Account for borders
         let mut scrollbar_state = ScrollbarState::default()
             .content_length(rows.len())
             .viewport_content_length(list_height)
@@ -416,6 +593,34 @@ impl TranscriptPane {
 fn selected_style() -> Style {
     let t = tokens();
     Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+}
+
+/// A thin rule with a label, or a closing rule when `label` is empty.
+fn rule(label: &str, width: usize, t: crate::tui::theme::Tokens, closing: bool) -> Line<'static> {
+    let text = if closing {
+        format!("└{}┘", "─".repeat(width.saturating_sub(2)))
+    } else {
+        let used = label.chars().count() + 5;
+        format!("┌─ {label} {}┐", "─".repeat(width.saturating_sub(used)))
+    };
+    Line::from(Span::styled(text, Style::default().fg(t.muted)))
+}
+
+/// A one-word author label. The glyph carries meaning, but a word survives
+/// NO_COLOR, screen-reader mode and a terminal that cannot draw the glyph.
+fn role_label(role: EntryRole) -> &'static str {
+    match role {
+        EntryRole::User => "you",
+        EntryRole::Answer => "memnoth",
+        EntryRole::Info => "info",
+        EntryRole::Error => "error",
+        EntryRole::Thinking => "thinking",
+        EntryRole::Agent => "agent",
+        EntryRole::Tool
+        | EntryRole::ToolDone
+        | EntryRole::ToolFailed
+        | EntryRole::ToolInterrupted => "tool",
+    }
 }
 
 /// Style for entry role. The tokens mirror the canonical mapping in `ui.rs`;
@@ -684,6 +889,83 @@ mod tests {
     }
 
     #[test]
+    fn only_the_viewport_is_built_for_long_transcripts() {
+        assert_eq!(visible_range(0, 1_000, 20, 4), (0, 28));
+        assert_eq!(visible_range(500, 1_000, 20, 4), (496, 524));
+        assert_eq!(visible_range(999, 1_000, 20, 4), (995, 1_000));
+        assert_eq!(visible_range(0, 0, 20, 4), (0, 0));
+    }
+
+    #[test]
+    fn mixed_tool_runs_become_one_activity_row() {
+        let entries = [
+            entry(EntryRole::ToolDone, "fs_read {\"path\":\"a.rs\"}", NOW),
+            entry(EntryRole::ToolDone, "kg_search {\"query\":\"x\"}", NOW),
+            entry(EntryRole::ToolDone, "bash git status", NOW),
+            entry(EntryRole::ToolDone, "mem_search {\"query\":\"y\"}", NOW),
+        ];
+        let refs: Vec<&Entry> = entries.iter().collect();
+        let row = tool_group_row(&refs, NOW);
+        assert_eq!(row.call, "activity");
+        assert!(row.summary.contains("tools ×4"), "{row:?}");
+        assert!(row.summary.contains("reads 1"), "{row:?}");
+        assert!(row.summary.contains("graph 1"), "{row:?}");
+        assert!(row.summary.contains("commands 1"), "{row:?}");
+        assert!(row.summary.contains("memory 1"), "{row:?}");
+    }
+
+    #[test]
+    fn author_labels_survive_without_colour() {
+        assert_eq!(role_label(EntryRole::User), "you");
+        assert_eq!(role_label(EntryRole::Answer), "memnoth");
+        assert_eq!(role_label(EntryRole::Agent), "agent");
+        assert_eq!(role_label(EntryRole::Error), "error");
+    }
+
+    #[test]
+    fn repeated_failures_collapse_to_one_counted_row() {
+        let entries = vec![
+            entry(EntryRole::Error, "agent failed: 24 rounds", NOW),
+            entry(EntryRole::Error, "agent failed: 24 rounds", NOW + 1),
+            entry(EntryRole::Error, "agent failed: 24 rounds", NOW + 2),
+            entry(EntryRole::Error, "a different failure", NOW + 3),
+        ];
+        let rows = transcript_rows(&entries, NOW);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].2, "agent failed: 24 rounds ×3");
+        assert_eq!(rows[1].2, "a different failure");
+    }
+
+    #[test]
+    fn truncation_prefers_a_word_boundary() {
+        assert_eq!(
+            clip("run dir /b && echo ===PLANS===", 20),
+            "run dir /b && echo…"
+        );
+        assert_eq!(clip("kg_search", 4), "kg_…");
+    }
+
+    #[test]
+    fn spoken_turns_and_errors_get_a_visual_break() {
+        for role in [
+            EntryRole::User,
+            EntryRole::Answer,
+            EntryRole::Error,
+            EntryRole::Agent,
+        ] {
+            assert!(major_role(role), "{role:?} begins a new thought");
+        }
+        for role in [
+            EntryRole::Tool,
+            EntryRole::ToolDone,
+            EntryRole::Info,
+            EntryRole::Thinking,
+        ] {
+            assert!(!major_role(role), "{role:?} is part of the same thought");
+        }
+    }
+
+    #[test]
     fn elapsed_comes_from_at_ms_and_is_frozen_on_completion() {
         let running = entry(
             EntryRole::Tool,
@@ -717,7 +999,7 @@ mod tests {
             EntryRole::Tool,
             "kg_search {\"query\":\"auth\"}".to_string(),
         );
-        app.push(EntryRole::User, "next question".to_string());
+        // No user row here: user turns deliberately sit on an ash band.
         let mut pane = TranscriptPane::new();
         pane.scroll = 0;
         let backend = TestBackend::new(70, 12);
@@ -736,6 +1018,28 @@ mod tests {
         // assert the invariant (ink, never a fill) rather than a sampled colour.
         assert!(selected_style().fg.is_some());
         assert_eq!(selected_style().bg, None);
+    }
+
+    #[test]
+    fn user_turn_has_an_ash_band_and_the_answer_has_a_frame() {
+        let t = tokens();
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "a question".to_string());
+        app.push(EntryRole::Answer, "an answer".to_string());
+        let mut pane = TranscriptPane::new();
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| pane.render(frame, Rect::new(0, 0, 80, 20), &app))
+            .expect("draw");
+        let cells = terminal.backend().buffer().content();
+        assert!(
+            cells.iter().any(|cell| cell.bg == t.surface),
+            "the user turn needs an ash-toned band"
+        );
+        let text: String = cells.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("┌─ ◆ MEMNOTH"), "{text}");
+        assert!(text.contains("└"), "the answer frame closes: {text}");
     }
 
     #[test]
