@@ -358,14 +358,16 @@ pub enum Profile {
     /// quartet**, vault hygiene (`mem_duplicates` / `mem_merge`), the
     /// index-health verbs that let a host check its own index, and the clock.
     Memory,
-    /// Coordination profile with 11 tools
+    /// Coordination profile with 14 tools
     Coord,
     /// Code-intelligence profile: the KG navigation verbs, the same index
     /// health set, and the filesystem/git toolbox.
     Code,
-    /// Full profile: every non-agent tool (49). There is deliberately NO
-    /// allowlist for Full — `allows` is unconditional for it, so a new tool
-    /// is reachable the moment it is defined; never a second list.
+    /// Full profile: 49 advertised non-agent tools. Eight more `kg_*` tools
+    /// are defined behind `kg_more` (`visible.rs`), so "defined" and
+    /// "advertised" are different counts. There is deliberately NO allowlist
+    /// for Full — `allows` is unconditional, so a new tool is reachable the
+    /// moment it is defined; never a second list.
     Full,
     /// Agent profile with 6 tools for session management. The agent family is
     /// gated on the HTTP transport and is not part of Full.

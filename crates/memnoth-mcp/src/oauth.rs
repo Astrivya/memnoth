@@ -18,10 +18,11 @@
 //!   says the field "is intended to represent the minimal set of scopes
 //!   necessary for basic functionality", and it explicitly permits omitting the
 //!   `scope` parameter when `scopes_supported` is undefined.
-//! * **A `scope` in the 401 challenge.** Servers SHOULD include the scopes
-//!   needed *for the operation being attempted*; no tool here declares a
-//!   required scope yet, so any set we named would be a guess. Add real scopes
-//!   first, then the challenge (tracked as `L-MCP-22`).
+//! * **A `scope` in the 401 challenge.** A 401 is an authentication failure,
+//!   so it points at the resource metadata instead of guessing a scope. Tools
+//!   that need `mcp:write` are enforced before dispatch and answer a 403 with
+//!   a real `insufficient_scope` challenge (`http.rs`), which is the distinct
+//!   authorization outcome the spec asks for.
 
 use memnoth_mcp_auth::config::AuthConfig;
 use serde_json::{Value, json};
@@ -191,15 +192,9 @@ pub fn www_authenticate(metadata_url: &str, presented_a_token: bool) -> String {
 
 /// The 403 challenge for an operation needing scopes the token lacks.
 ///
-/// Present, tested, and **not yet reachable**: no tool declares a required
-/// scope. It exists in `L-MCP-22` form rather than as a half-wired caller,
-/// because a challenge naming scopes nothing enforces teaches hosts to ignore
-/// challenges.
-///
-/// Allowed rather than gated: this one is *deliberate* shipped surface, not a test
-/// fixture. `#[cfg(test)]` would delete the deliverable from the release build, and
-/// the point of writing it in final form is that wiring it later is calling it.
-#[allow(dead_code)]
+/// Emitted when a bearer token lacks a scope a write tool requires. The
+/// required scope comes from the tool's registry row, not a guessed set, so a
+/// host can act on the challenge instead of learning to ignore it.
 pub fn insufficient_scope(metadata_url: &str, required: &[String], description: &str) -> String {
     let scopes = required.join(" ");
     format!(
