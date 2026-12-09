@@ -53,6 +53,7 @@ type CatalogueRow = (
 
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings, builtin_price};
+use memnoth_ui::palette::fuzzy_match;
 use crate::tui::app::{App, ModelsLoaded};
 use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
@@ -101,6 +102,36 @@ impl ModelRow {
             self.provider.to_ascii_lowercase()
         );
     }
+}
+
+/// How well one row answers a query. Lower is better; `None` means it does not
+/// answer at all.
+///
+/// Every word in the query must land somewhere. A literal substring wins over
+/// a spread-out fuzzy match, and an early match wins over a late one, so
+/// `claude sonnet` puts the model people meant at the top instead of the first
+/// row that happened to contain the letter `c`. The precomputed lowercase key
+/// means a keystroke scans strings already in memory: no per-row allocation.
+fn search_score(row: &ModelRow, query: &str) -> Option<u32> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let key = row.search_key.as_str();
+    let mut total = 0u32;
+    for word in query.split_whitespace() {
+        if let Some(at) = key.find(word) {
+            total += at.min(256) as u32 + 1;
+        } else {
+            let hits = fuzzy_match(key, word)?;
+            let first = hits.first().copied().unwrap_or(0);
+            let span = hits.last().copied().unwrap_or(first).saturating_sub(first);
+            total += 512
+                + first.min(256) as u32
+                + (span as u32).saturating_mul(8).min(512);
+        }
+    }
+    Some(total)
 }
 
 /// The catalogue this build ships.
@@ -716,17 +747,23 @@ impl ModelsOverlay {
 
     fn apply_filters(&mut self) {
         let needle = self.search.trim().to_ascii_lowercase();
-        let mut matched: Vec<usize> = Vec::new();
+        let mut matched: Vec<(usize, u32)> = Vec::new();
 
         for (index, row) in self.rows.iter().enumerate() {
-            if self.keeps(row, self.tab, &needle) {
-                matched.push(index);
+            if let Some(score) = self.filter_score(row, self.tab, &needle) {
+                matched.push((index, score));
             }
         }
 
         let rows = &self.rows;
-        matched.sort_by(|left, right| {
+        matched.sort_by(|(left, left_score), (right, right_score)| {
             let (a, b) = (&rows[*left], &rows[*right]);
+            // Relevance outranks the column sort while a query is active; a
+            // person looking for "sonnet" does not want it sorted by price.
+            let relevance = left_score.cmp(right_score);
+            if relevance != std::cmp::Ordering::Equal {
+                return relevance;
+            }
             let order = match self.sort {
                 SortField::Provider => a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)),
                 SortField::Model => a.id.cmp(&b.id),
@@ -741,7 +778,7 @@ impl ModelsOverlay {
             }
         });
 
-        self.filtered = matched;
+        self.filtered = matched.into_iter().map(|(index, _)| index).collect();
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
         self.table.select(if self.filtered.is_empty() {
             None
@@ -756,22 +793,27 @@ impl ModelsOverlay {
             .map(|index| &self.rows[*index])
     }
 
-    /// Whether a row survives the provider, the search and one tab.
-    fn keeps(&self, row: &ModelRow, tab: Tab, needle: &str) -> bool {
+    /// Score a row against every active filter. One pass so the ranking and
+    /// the tabs cannot disagree about what survived.
+    fn filter_score(&self, row: &ModelRow, tab: Tab, needle: &str) -> Option<u32> {
         if let Some(provider) = &self.provider_filter
             && &row.provider != provider
         {
-            return false;
+            return None;
         }
-        if !needle.is_empty() && !row.search_key.contains(needle) {
-            return false;
-        }
-        match tab {
+        let score = search_score(row, needle)?;
+        let in_tab = match tab {
             Tab::All => true,
             Tab::Connected => row.connected,
             Tab::Favorites => self.favorites.iter().any(|id| id == &row.id),
             Tab::Reasoning => !row.variants.is_empty(),
-        }
+        };
+        in_tab.then_some(score)
+    }
+
+    /// Whether a row survives the provider, the search and one tab.
+    fn keeps(&self, row: &ModelRow, tab: Tab, needle: &str) -> bool {
+        self.filter_score(row, tab, needle).is_some()
     }
 
     /// How many rows a tab holds under the current provider and search. The
@@ -2404,6 +2446,31 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn search_is_multiword_fuzzy_and_ranked() {
+        let rows = catalogue();
+        let sonnet = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        let exact = search_score(sonnet, "claude sonnet").expect("both words match");
+        let fuzzy = search_score(sonnet, "cs45").expect("letters in order match");
+        assert!(fuzzy >= exact, "a literal hit must outrank a scattered one");
+        assert!(
+            search_score(sonnet, "sonnet gpt").is_none(),
+            "every word must land on the row"
+        );
+
+        let mut overlay = opened_overlay();
+        overlay.search = "sonnet".into();
+        overlay.apply_filters();
+        assert_eq!(
+            overlay.row().map(|row| row.id.as_str()),
+            Some("claude-sonnet-4-5"),
+            "the model people named comes first"
+        );
     }
 
     /// Enter on a model whose provider has no key asks for the key here and
