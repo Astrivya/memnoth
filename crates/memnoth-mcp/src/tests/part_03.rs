@@ -24,7 +24,12 @@ fn prompts_list_get_and_errors() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(1, "prompts/list", json!({}))).unwrap();
     let prompts = resp["result"]["prompts"].as_array().unwrap();
-    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert_eq!(prompts.len(), 7, "{prompts:?}");
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p["name"] == "context_package")
+    );
     let memory_prompts = handle_message_for_profile(
         &e,
         &c,
@@ -78,6 +83,19 @@ fn prompts_list_get_and_errors() {
     )
     .unwrap();
     assert_eq!(denied["error"]["code"], -32602);
+
+    let package = handle_message(
+        &e,
+        &c,
+        rpc(7, "prompts/get", json!({"name": "context_package", "arguments": {"task": "fix auth"}})),
+    )
+    .unwrap();
+    let text = package["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("fix auth"), "{text}");
+    assert!(text.contains("provenance"), "{text}");
+    assert!(text.contains("omitted"), "{text}");
 
     let resp = handle_message(&e, &c, rpc(5, "prompts/get", json!({"name": "bogus"}))).unwrap();
     assert_eq!(resp["error"]["code"], -32602);

@@ -7248,7 +7248,10 @@ fn agent_tool_definitions() -> Vec<Value> {
 /// `ingest` needs a server that was started with writes enabled.
 fn prompt_available(name: &str, profile: Profile, read_only: bool) -> bool {
     match name {
-        "handoff" => matches!(profile, Profile::Coord | Profile::Full),
+        "handoff" | "maintenance" | "decision_review" => {
+            matches!(profile, Profile::Coord | Profile::Full)
+        }
+        "context_package" => matches!(profile, Profile::Code | Profile::Full),
         "ingest" => !read_only,
         _ => true,
     }
@@ -7285,6 +7288,27 @@ fn prompt_definitions(profile: Profile) -> Vec<Value> {
             "description": "Load a registry skill by name (skills-as-commands over MCP: the /<skill> equivalent for hosts without slash commands)",
             "arguments": [
                 {"name": "name", "description": "Skill name as shown in the skills registry", "required": true}
+            ],
+        }),
+        json!({
+            "name": "context_package",
+            "description": "Assemble a bounded, provenance-stamped context package for a task",
+            "arguments": [
+                {"name": "task", "description": "The task the package must support", "required": true}
+            ],
+        }),
+        json!({
+            "name": "decision_review",
+            "description": "Review living decisions and contradictions before accepting or superseding one",
+            "arguments": [
+                {"name": "subject", "description": "Subject or entity to review", "required": true}
+            ],
+        }),
+        json!({
+            "name": "maintenance",
+            "description": "Propose low-risk context maintenance as tasks, never apply it silently",
+            "arguments": [
+                {"name": "scope", "description": "Area to inspect for stale or contradictory context", "required": true}
             ],
         }),
     ]
@@ -7352,6 +7376,37 @@ fn prompts_get(params: &Value, profile: Profile) -> std::result::Result<Value, V
                  of invoking /{name} in the TUI."
             )
         }
+        "context_package" => {
+            let task = prompt_arg(&args, "task")?;
+            format!(
+                "Build a bounded context package for this task: {task}\n\n\
+                 1. Use mem_search, mem_find_facts and kg_explore/kg_search to gather candidates.\n\
+                 2. For every kept item record provenance: source, scope, revision/freshness and why it was kept.\n\
+                 3. State omitted candidates and the budget you stayed inside; never silently drop evidence.\n\
+                 4. Return facts, symbols, open questions and omissions as separate sections.\n\
+                 An empty section must say it is empty; do not fill it with guesses."
+            )
+        }
+        "decision_review" => {
+            let subject = prompt_arg(&args, "subject")?;
+            format!(
+                "Review living decisions about: {subject}\n\n\
+                 1. Read vault_proposals and vault_contradictions for the subject.\n\
+                 2. Use vault_asof to compare accepted facts with their superseding versions.\n\
+                 3. Report proposed -> accepted -> needs-review -> superseded/retracted, with owners and timestamps.\n\
+                 4. Propose the next review action; do not promote a proposal into policy without a human decision."
+            )
+        }
+        "maintenance" => {
+            let scope = prompt_arg(&args, "scope")?;
+            format!(
+                "Inspect {scope} for stale or contradictory context and PROPOSE maintenance.\n\n\
+                 1. Read vault_contradictions, kg_status and coord_status.\n\
+                 2. Write each low-risk suggestion as a coord_task_create with a dry-run description.\n\
+                 3. Name the exact evidence that would justify the change and who should approve it.\n\
+                 4. Never write a belief, delete evidence or claim the change was applied: proposals only."
+            )
+        }
         other => {
             return Err(json!({"code": -32602, "message": format!("unknown prompt: {other}")}));
         }
@@ -7391,6 +7446,12 @@ mod prompt_profile_tests {
         assert!(prompt_available("ingest", Profile::Memory, false));
         assert!(prompt_available("recall", Profile::Memory, true));
         assert!(prompt_available("skill", Profile::Micro, true));
+        assert!(!prompt_available("context_package", Profile::Memory, false));
+        assert!(prompt_available("context_package", Profile::Code, true));
+        assert!(!prompt_available("decision_review", Profile::Memory, false));
+        assert!(prompt_available("decision_review", Profile::Coord, true));
+        assert!(!prompt_available("maintenance", Profile::Code, false));
+        assert!(prompt_available("maintenance", Profile::Full, true));
     }
 }
 
