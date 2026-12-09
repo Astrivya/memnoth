@@ -2047,6 +2047,34 @@ impl Overlay for McpsOverlay {
                 }
                 OverlayAction::None
             }
+            KeyCode::Char('X') if !ctrl && !self.searching => {
+                if !matches!(self.tab, Tab::Wired | Tab::Hosts) {
+                    self.note = Some("Select a Wired in or Connect host row first.".into());
+                } else if let (Some(name), Some(ctx)) = (
+                    self.rows().get(self.selected).cloned(),
+                    self.ctx.clone(),
+                ) {
+                    match crate::mcp::remove(&ctx, &[name.clone()], false, false) {
+                        Ok(report) => {
+                            let removed = report
+                                .results
+                                .iter()
+                                .filter(|row| !row.registered)
+                                .count();
+                            self.note = Some(format!(
+                                "Unregistered {name} from {removed} config(s); restart the host to unload it."
+                            ));
+                            self.reload();
+                        }
+                        Err(error) => {
+                            self.note = Some(format!("Could not unregister {name}: {error:#}"));
+                        }
+                    }
+                } else {
+                    self.note = Some("No session context: cannot unregister a host.".into());
+                }
+                OverlayAction::None
+            }
             KeyCode::Char('r') if !ctrl && !self.searching => {
                 if self.reload() {
                     self.note = Some("Re-read host configs on this machine.".into());
@@ -2632,6 +2660,7 @@ impl Overlay for McpsOverlay {
             ("u", "copy the vendor documentation URL"),
             ("p", "copy the host config path"),
             ("d", "probe registered hosts: initialize + tools/list"),
+            ("X", "unregister Memnoth from the selected host"),
             ("r", "re-read host configs"),
             ("?", "toggle this help"),
             ("esc", "back"),

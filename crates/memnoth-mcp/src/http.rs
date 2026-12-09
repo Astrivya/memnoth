@@ -341,6 +341,10 @@ struct HttpRequest {
     /// revision (SEP-2243), validated against the body in `handle_post`.
     mcp_method: Option<String>,
     mcp_name: Option<String>,
+    /// `X-Memnoth-Csrf`, required only when the operator opts in with
+    /// `MEMNOTH_MCP_REQUIRE_CSRF=1`. Bearer-only MCP clients are unaffected by
+    /// the default; browser-driven callers can be forced to prove same-origin.
+    csrf: Option<String>,
     body: Vec<u8>,
 }
 
@@ -585,6 +589,19 @@ async fn dispatch(
     principal: Option<&str>,
     scopes: Option<&[String]>,
 ) -> Result<()> {
+    let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
+    if request.method == "POST"
+        && !csrf_ok(require_csrf, request.csrf.as_deref())
+    {
+        return respond(
+            reader,
+            403,
+            "Forbidden",
+            &[],
+            b"missing X-Memnoth-Csrf: 1 (MEMNOTH_MCP_REQUIRE_CSRF=1)",
+        )
+        .await;
+    }
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/mcp") => {
             handle_post(
@@ -916,6 +933,13 @@ fn cloud_ingest_headers(
     Ok(headers)
 }
 
+/// Optional same-origin proof for browser-driven callers. Opt-in only: an
+/// ordinary MCP client authenticates with a bearer and never has a cookie to
+/// confuse, so requiring this by default would break every host for no gain.
+fn csrf_ok(required: bool, header: Option<&str>) -> bool {
+    !required || header == Some("1")
+}
+
 /// The scope that would allow this call, when the presented token lacks it.
 ///
 /// `None` covers two cases that both mean "nothing to enforce": a read-only
@@ -972,6 +996,7 @@ where
     let mut protocol_version = None;
     let mut mcp_method = None;
     let mut mcp_name = None;
+    let mut csrf = None;
     let mut content_length = 0usize;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -985,6 +1010,7 @@ where
             "mcp-protocol-version" => protocol_version = Some(value.to_string()),
             "mcp-method" => mcp_method = Some(value.to_string()),
             "mcp-name" => mcp_name = Some(value.to_string()),
+            "x-memnoth-csrf" => csrf = Some(value.to_string()),
             "content-length" => {
                 content_length = value.parse().unwrap_or(usize::MAX);
                 if content_length > 8 * 1024 * 1024 {
@@ -1013,6 +1039,7 @@ where
         protocol_version,
         mcp_method,
         mcp_name,
+        csrf,
         body,
     }))
 }
@@ -1153,6 +1180,14 @@ mod tests {
         for profile in [Profile::Micro, Profile::Coord] {
             assert!(remote_mode_error(profile, false, false).is_none());
         }
+    }
+
+    #[test]
+    fn csrf_is_opt_in_and_exact_when_required() {
+        assert!(csrf_ok(false, None));
+        assert!(!csrf_ok(true, None));
+        assert!(!csrf_ok(true, Some("0")));
+        assert!(csrf_ok(true, Some("1")));
     }
 
     #[test]
