@@ -364,8 +364,12 @@ fn vscode_project_config_path(workspace: &Path) -> PathBuf {
 pub struct Entry {
     /// The MCP endpoint. Empty for a stdio registration.
     pub url: String,
-    /// Bearer token. Written into the client's config only.
+    /// Bearer token. Written into the client's config only, unless the host
+    /// supports an environment indirection and `token_env` is set.
     pub token: Option<String>,
+    /// Env var a supporting host should read the bearer from instead of
+    /// storing the token in its config. `None` keeps the legacy inline form.
+    pub token_env: Option<String>,
     /// Local command to launch. `Some` means stdio, and `url` is ignored.
     pub command: Option<String>,
     /// Arguments passed to `command`.
@@ -380,6 +384,7 @@ impl Entry {
         Self {
             url: url.into(),
             token,
+            token_env: None,
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -397,6 +402,7 @@ impl Entry {
         Self {
             url: String::new(),
             token: None,
+            token_env: None,
             command: Some(command.into()),
             args,
             env,
@@ -1597,7 +1603,14 @@ fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<
         server.remove("command");
         server.remove("args");
         server.remove("env");
-        if let Some(authorization) = entry.authorization() {
+        server.remove("bearer_token_env_var");
+        if let Some(name) = entry.token_env.as_deref() {
+            server.insert(
+                "bearer_token_env_var".to_string(),
+                toml::Value::String(name.to_string()),
+            );
+            server.remove("http_headers");
+        } else if let Some(authorization) = entry.authorization() {
             let headers = server
                 .entry("http_headers".to_string())
                 .or_insert_with(|| toml::Value::Table(Default::default()))
@@ -2295,6 +2308,21 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn codex_can_reference_a_token_by_env_instead_of_storing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[mcp_servers.other]\nurl = \"https://example.test/mcp\"\n")
+            .unwrap();
+        let mut entry = Entry::http("https://memnoth.astrivya.ai/mcp", Some("secret".into()));
+        entry.token_env = Some("MEMNOTH_MCP_TOKEN".into());
+        write_codex(&path, "memnoth", &entry, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""), "{text}");
+        assert!(!text.contains("secret"), "the bearer must not be written: {text}");
+        assert!(!text.contains("http_headers"), "{text}");
+    }
+
     fn a_local_entry_in_codex_is_a_command_not_a_url() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".codex").join("config.toml");

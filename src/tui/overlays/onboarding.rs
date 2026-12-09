@@ -625,6 +625,7 @@ impl OnboardingOverlay {
             profile: Some(profile),
             url: None,
             token: None,
+            token_env: None,
             db: Some(ctx.vault_path.clone()),
             team: None,
             local: true,

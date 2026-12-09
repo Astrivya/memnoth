@@ -1231,6 +1231,7 @@ fn connect_pass(
                         profile: None,
                         url: None,
                         token: None,
+                        token_env: None,
                         db: None,
                         team: None,
                         local: true,

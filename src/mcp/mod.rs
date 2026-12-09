@@ -680,6 +680,8 @@ pub struct AddOptions<'a> {
     pub profile: Option<Profile>,
     pub url: Option<&'a str>,
     pub token: Option<&'a str>,
+    /// Env-var indirection for hosts that support it (Codex today).
+    pub token_env: Option<String>,
     pub db: Option<PathBuf>,
     pub team: Option<&'a str>,
     pub local: bool,
@@ -699,6 +701,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         profile,
         url,
         token,
+        token_env,
         local,
         db,
         team,
@@ -768,7 +771,8 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         crate::net_guard::validate_configured_url(&url)
             .map_err(|error| anyhow::anyhow!("refusing to register an unsafe MCP URL: {error}"))?;
         let token = token.map(str::to_string).or_else(|| ctx.mcp_token());
-        let entry = Entry::http(url.clone(), token.clone());
+        let mut entry = Entry::http(url.clone(), token.clone());
+        entry.token_env = token_env;
         (url, token, entry, None, None)
     };
     let home = match home {
@@ -794,6 +798,28 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
     let mut failures: Vec<String> = Vec::new();
     let mut zed_written = false;
     for kind in &kinds {
+        if entry.token_env.is_some() && *kind != ClientKind::Codex {
+            let detail = format!(
+                "{} has no documented bearer-token env indirection; --token-env is supported for codex only",
+                kind.name()
+            );
+            if explicit {
+                failures.push(detail.clone());
+            }
+            results.push(ClientStatus {
+                client: kind.name().to_string(),
+                path: kind
+                    .config_path_for(&home, Some(&ctx.root))
+                    .display()
+                    .to_string(),
+                present: false,
+                registered: false,
+                found: false,
+                ok: false,
+                detail,
+            });
+            continue;
+        }
         if *kind == ClientKind::Claude
             && let Some(binary) = clients::find_binary(kind.binary())
         {
@@ -2416,6 +2442,7 @@ pub fn add_client(ctx: &AppContext, args: &crate::cli::McpCommand) -> Result<Add
         profile,
         url,
         token,
+        token_env,
         local,
         db,
         team,
@@ -2431,6 +2458,7 @@ pub fn add_client(ctx: &AppContext, args: &crate::cli::McpCommand) -> Result<Add
                 profile: profile_opt,
                 url: url.as_deref(),
                 token: token.as_deref(),
+                token_env: token_env.clone(),
                 local: *local,
                 db: db.clone(),
                 team: team.as_deref(),
@@ -2747,6 +2775,7 @@ mod tests {
                 profile: None,
                 url: None,
                 token: None,
+                token_env: None,
                 local: true,
                 db: None,
                 team: Some("acme"),

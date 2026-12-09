@@ -3091,6 +3091,11 @@ pub enum McpCommand {
         /// Never written to memnoth's own config.
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+        /// Name of an env var the host should read the token from, for hosts
+        /// with a documented indirection (Codex). Avoids writing the token into
+        /// the client's config file.
+        #[arg(long, value_name = "ENV", requires = "url")]
+        token_env: Option<String>,
         /// Register a local stdio server against this vault instead of the
         /// cloud endpoint. No account or token is needed.
         #[arg(long)]
