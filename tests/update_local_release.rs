@@ -62,6 +62,16 @@ fn stage_release(root: &Path, version: &str) -> (String, PathBuf) {
     };
     zip.start_file(entry, options).unwrap();
     zip.write_all(&fs::read(BUILT).unwrap()).unwrap();
+    // The published archive ships the server too. A stand-in built from the
+    // same binary is enough: it answers `--version`, which is all extraction
+    // and the pre-swap verification ask of it.
+    let server_entry = if cfg!(windows) {
+        "memnoth-mcp.exe"
+    } else {
+        "memnoth-mcp"
+    };
+    zip.start_file(server_entry, options).unwrap();
+    zip.write_all(&fs::read(BUILT).unwrap()).unwrap();
     zip.finish().unwrap();
 
     let manifest = format!(
@@ -110,6 +120,15 @@ fn installed_copy(dir: &Path) -> PathBuf {
     path
 }
 
+/// The server beside that copy, with bytes that cannot be mistaken for the
+/// artifact's. Without this, a test that only watches the CLI cannot see an
+/// updater that leaves the previous server in place.
+fn installed_server(installed: &Path) -> PathBuf {
+    let path = memnoth_update::mcp_binary_path(installed);
+    fs::write(&path, b"the server that was installed before\n").unwrap();
+    path
+}
+
 #[test]
 fn a_staged_release_installs_onto_an_installed_copy_and_keeps_the_old_bytes() {
     let _guard = APPLY_LOCK.lock().unwrap_or_else(|error| error.into_inner());
@@ -120,6 +139,7 @@ fn a_staged_release_installs_onto_an_installed_copy_and_keeps_the_old_bytes() {
     let install_dir = dir.path().join("install");
     fs::create_dir_all(&install_dir).unwrap();
     let installed = installed_copy(&install_dir);
+    let server = installed_server(&installed);
 
     let config = config_for(dir.path());
     // Read through the source, not a literal path: this is the same manifest
@@ -127,8 +147,12 @@ fn a_staged_release_installs_onto_an_installed_copy_and_keeps_the_old_bytes() {
     let manifest = fetch_manifest(&config, Channel::Stable).unwrap();
     assert_eq!(manifest.version, version);
 
-    apply_update_to(&installed, &config, &manifest, false, "latest", true)
+    let applied = apply_update_to(&installed, &config, &manifest, false, "latest", true)
         .expect("a staged release installs onto a copy");
+    assert!(
+        applied.mcp_updated,
+        "the bundled server must move with the CLI"
+    );
 
     // The file that is now installed is the artifact, proven by asking it.
     let output = Command::new(&installed).arg("--version").output().unwrap();
@@ -147,6 +171,21 @@ fn a_staged_release_installs_onto_an_installed_copy_and_keeps_the_old_bytes() {
         "the previous binary must survive the swap at {}",
         kept.display()
     );
+
+    // The server moved too, and its own `.old` slot holds the old server.
+    let server_output = Command::new(&server).arg("--version").output().unwrap();
+    assert!(
+        server_output.status.success(),
+        "the installed server does not run"
+    );
+    assert!(
+        String::from_utf8_lossy(&server_output.stdout).contains(&version),
+        "the server must answer the same version as the CLI"
+    );
+    assert_eq!(
+        fs::read(backup_path(&server)).unwrap(),
+        b"the server that was installed before\n"
+    );
 }
 
 #[test]
@@ -158,6 +197,7 @@ fn a_manifest_that_walks_the_machine_backwards_is_refused_before_the_swap() {
     let install_dir = dir.path().join("install");
     fs::create_dir_all(&install_dir).unwrap();
     let installed = installed_copy(&install_dir);
+    let server = installed_server(&installed);
 
     let mut config = config_for(dir.path());
     config.current_version = "99.0.0".to_string();
@@ -178,6 +218,12 @@ fn a_manifest_that_walks_the_machine_backwards_is_refused_before_the_swap() {
         !backup_path(&installed).exists(),
         "a refused update must not leave a backup behind"
     );
+    assert_eq!(
+        fs::read(&server).unwrap(),
+        b"the server that was installed before\n",
+        "a refused update must not touch the bundled server either"
+    );
+    assert!(!backup_path(&server).exists());
 }
 
 #[test]
