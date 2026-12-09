@@ -937,6 +937,7 @@ pub fn install_verified_components(
     }
 
     atomic_swap(current_exe, cli)?;
+    let mut installed = vec![current_exe.to_path_buf()];
     let mcp_updated = if let Some(mcp) = mcp {
         let destination = mcp_binary_path(current_exe);
         if destination.exists() {
@@ -948,10 +949,26 @@ pub fn install_verified_components(
             fs::copy(mcp, &destination)
                 .with_context(|| format!("placing {}", destination.display()))?;
         }
+        installed.push(destination);
         true
     } else {
         false
     };
+
+    // Set the bit on what is installed, not on the staged paths: a swap moves
+    // those paths, so a later `metadata(staged)` is an ENOENT on Unix. A copy
+    // across volumes can also drop the mode the unpack step set.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in installed {
+            let mut perms = fs::metadata(&path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = installed;
 
     Ok(AppliedUpdate {
         version: expected_version.trim_start_matches('v').to_string(),
@@ -1278,21 +1295,6 @@ pub fn apply_update_to(
     };
     let _ = fs::remove_file(&archive);
     let _ = fs::remove_dir_all(&unpack_dir);
-
-    // Make executable on Unix. The unpacked files carry the bit already, but a
-    // staged copy can lose it on the way to the install directory.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [Some(current_exe), artifacts.mcp.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            let mut perms = fs::metadata(path)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(path, perms)?;
-        }
-    }
 
     Ok(applied)
 }
