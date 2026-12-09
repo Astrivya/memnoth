@@ -27,12 +27,15 @@
 //!
 //! Two tools change state: `vault_remember` records a belief and `edit_file`
 //! changes a file. Neither can run silently. [`Toolbox`] carries an
-//! [`Approver`] — the screen — and a tool that writes stops there until a person
-//! says yes; with no approver the write is refused. That is deliberately not
-//! something the model can talk its way around: the gate lives in the tool, not
-//! in the instructions.
+//! [`Approver`] — the screen, or a mode's standing rule — and the turn's mode
+//! decides how much reaches the screen. A build-capable mode lets local
+//! workspace operations through without a prompt; a read-only mode refuses them
+//! with the mode's reason, before any question is shown. External systems (MCP,
+//! cloud, team) keep their prompt in every mode. With no approver at all the
+//! write is refused. That is deliberately not something the model can talk its
+//! way around: the gate lives in the tool, not in the instructions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1348,6 +1351,22 @@ pub fn parse_questions(input: &Value) -> Result<QuestionRequest> {
 pub trait Approver {
     /// `true` to perform the change, `false` to refuse it.
     fn approve(&mut self, request: &ApprovalRequest) -> bool;
+
+    /// The standing rule behind this decision, when no person answered.
+    ///
+    /// A mode that auto-approves local writes is a rule, not a person's yes;
+    /// recording it keeps the audit row honest. `None` means a screen answer.
+    fn decision_rule(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Why a refusal came from a rule rather than from the person.
+    ///
+    /// The model is told this instead of a generic "the user declined", so it
+    /// can switch modes rather than retry the same write.
+    fn refusal_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Tools that change something, and therefore always ask first.
@@ -1509,18 +1528,34 @@ impl<'a> Toolbox<'a> {
     fn confirm(&mut self, request: &ApprovalRequest) -> Result<()> {
         let Some(approver) = self.approver.as_mut() else {
             // No approver is a refusal by policy, not by absence of evidence.
-            self.approvals
-                .push(self.approval_record(request, false, "no-approver"));
+            self.approvals.push(self.approval_record(
+                request,
+                false,
+                "no-approver",
+                &approver_identity(),
+            ));
             bail!(
                 "this change needs the user's confirmation, and this session has no one to ask, \
                  so nothing was written"
             );
         };
         let approved = approver.approve(request);
-        self.approvals
-            .push(self.approval_record(request, approved, "user"));
+        let rule = approver.decision_rule();
+        let reason = approver.refusal_reason();
+        let actor = rule
+            .map(|name| name.to_string())
+            .unwrap_or_else(approver_identity);
+        self.approvals.push(self.approval_record(
+            request,
+            approved,
+            rule.unwrap_or("user"),
+            &actor,
+        ));
         if approved {
             return Ok(());
+        }
+        if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+            bail!("{reason}");
         }
         bail!(
             "the user declined this change. Do not retry it; say what you would have changed and \
@@ -1534,15 +1569,11 @@ impl<'a> Toolbox<'a> {
         request: &ApprovalRequest,
         approved: bool,
         rule: &str,
+        actor: &str,
     ) -> memnoth_session::ApprovalRecord {
         let mut record = memnoth_session::ApprovalRecord {
-            approved_by: approver_identity(),
-            ..memnoth_session::ApprovalRecord::user(
-                request.tool,
-                &request.title,
-                approved,
-                &approver_identity(),
-            )
+            approved_by: actor.to_string(),
+            ..memnoth_session::ApprovalRecord::user(request.tool, &request.title, approved, actor)
         };
         record.rule = rule.to_string();
         // What the turn was for, and how much it could do unasked. Recorded at
