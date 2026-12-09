@@ -1068,6 +1068,30 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_notice_stays_off_pipes_and_version_verbs() {
+        use clap::Parser;
+
+        let doctor = crate::cli::Cli::try_parse_from(["memnoth", "doctor"])
+            .unwrap()
+            .verb
+            .unwrap();
+        let version = crate::cli::Cli::try_parse_from(["memnoth", "version"])
+            .unwrap()
+            .verb
+            .unwrap();
+        let update = crate::cli::Cli::try_parse_from(["memnoth", "update"])
+            .unwrap()
+            .verb
+            .unwrap();
+
+        assert!(wants_shell_notice(&doctor, true, false));
+        assert!(!wants_shell_notice(&doctor, false, false));
+        assert!(!wants_shell_notice(&doctor, true, true));
+        assert!(!wants_shell_notice(&version, true, false));
+        assert!(!wants_shell_notice(&update, true, false));
+    }
+
+    #[test]
     fn a_stale_mirror_is_not_reported_as_up_to_date() {
         let text = status_text("0.1.3", "0.1.1", "stable", true);
         assert!(text.contains("newer than"), "{text}");

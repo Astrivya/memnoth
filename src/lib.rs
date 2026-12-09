@@ -251,6 +251,16 @@ pub fn run() -> ExitCode {
         match commands::execute(&ctx, &verb) {
             Ok(outcome) => {
                 output::emit(json, &outcome);
+                // A person who only uses the shell would never hear about a
+                // release otherwise: the TUI notice lives on its home screen.
+                // The day-long cache means this asks at most once a day, and
+                // never on a pipe, a JSON envelope, or a version verb.
+                if update_cmd::wants_shell_notice(&verb, interactive, json)
+                    && let Some(notice) =
+                        update_cmd::passive_notice(memnoth_update::Channel::Stable)
+                {
+                    eprintln!("memnoth: {}", notice.text());
+                }
                 if matches!(
                     verb,
                     Verb::Kg(cli::KgArgs {
