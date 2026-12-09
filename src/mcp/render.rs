@@ -370,10 +370,10 @@ pub fn render_logs(report: &LogsReport) -> String {
             } else {
                 for event in &session.events {
                     text.push_str(&format!(
-                        "    [{}] {}: {}\n",
-                        event.at,
-                        event.source,
-                        event.transcript.as_deref().unwrap_or("")
+                        "    [{}ms ago] {}: {}\n",
+                        event.age_ms,
+                        event.kind,
+                        event.detail.as_deref().unwrap_or("")
                     ));
                 }
             }

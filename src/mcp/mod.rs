@@ -276,9 +276,13 @@ pub struct SessionLogEntry {
 /// One event in the session log.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEvent {
-    pub at: String,
-    pub source: String,
-    pub transcript: Option<String>,
+    /// Age at probe time, in milliseconds. The server does not send a wall
+    /// clock timestamp; printing one would be invented precision.
+    pub age_ms: u64,
+    /// Event kind (`prompt`, `tool`, `notice`, …) from the server.
+    pub kind: String,
+    /// Bounded diagnostic detail, when the event carried one.
+    pub detail: Option<String>,
 }
 
 /// What `mcp profile show` returned.
@@ -2521,9 +2525,9 @@ pub fn logs_impl(
                     events: events
                         .iter()
                         .map(|event| LogEvent {
-                            at: event["at"].as_str().unwrap_or("").to_string(),
-                            source: event["source"].as_str().unwrap_or("").to_string(),
-                            transcript: event["transcript"].as_str().map(String::from),
+                            age_ms: event["age_ms"].as_u64().unwrap_or(0),
+                            kind: event["kind"].as_str().unwrap_or("unknown").to_string(),
+                            detail: event["detail"].as_str().map(String::from),
                         })
                         .collect(),
                 };
