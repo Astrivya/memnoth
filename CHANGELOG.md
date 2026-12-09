@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-09
+
+### Added
+
+- **MCP usage is attributable to the calling agent.** The local activity ledger records the client name from `initialize`, a workspace hash, a call id and the outcome. TUI `/stats` shows a **BY CALLING AGENT** panel; `mn mcp activity --json` exposes the same numbers to scripts. No arguments, results or paths are recorded.
+- **`/mcps` now shows connection truth.** `d` runs `initialize` and `tools/list` against each registered host, showing protocol, server version, tool count and read-only state; `X` unregisters a host; duplicate `memnoth-*` entries are surfaced. `linked` no longer means "healthy" without a probe.
+- **`context_package`, `decision_review`, `maintenance` and a receipt-based `handoff` are MCP prompts.** Each is gated by the profile and read-only state it needs, so a host is never handed a recipe for tools the server refuses.
+- **`mn mcp add --token-env <VAR>` keeps a hosted bearer out of Codex's config.** The host reads the variable instead; other hosts refuse the flag rather than silently writing a token.
+
+### Changed
+
+- **Local MCP counts travel in every privacy mode.** They are content-free tool counts for the calling workspace, and session reports now filter calls by a workspace hash so a concurrent agent cannot be attributed to the wrong conversation. Activity retention is seven days (5,000 calls), not 500 lines.
+- **`MEMNOTH_MCP_STRICT_VERSION=1` refuses a mismatched server.** The updater swaps the CLI and `memnoth-mcp` together; an old server beside a new CLI is a fault, not a tolerated difference.
+- **`MEMNOTH_MCP_REQUIRE_CSRF=1` adds an opt-in same-origin header check to hosted HTTP POSTs.** Ordinary bearer-only MCP clients are unaffected.
+
+### Fixed
+
+- **Team-vault MCP tools now require `mcp:team-vault` and a per-user principal.** The scope helper existed but was never enforced; static bearers can no longer query shared memory.
+- **MCP prompts no longer recommend unavailable tools**; `mn mcp logs` reads the event fields the server actually emits, and support bundles carry content-free MCP counts.
+
 ## [0.2.2] - 2026-12-09
 
 ### Added

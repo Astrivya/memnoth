@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-agent"
-version = "0.2.2"
+version = "0.2.3"
 license.workspace = true
 edition = "2024"
 description = "Agent runtime: run registry, separate from the session message list"
