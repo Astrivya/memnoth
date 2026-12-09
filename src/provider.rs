@@ -2398,6 +2398,20 @@ impl<'a> Toolbox<'a> {
                 return crate::edit::read(&self.ctx.root, &path, start, end);
             }
             "search_text" => return self.search_text(input),
+            "web_search" => {
+                self.confirm(&approval_for(name, input))?;
+                let query = text_arg(name, input, "query")?;
+                let limit = input["limit"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(5);
+                return crate::web_research::search(&query, limit);
+            }
+            "web_fetch" => {
+                self.confirm(&approval_for(name, input))?;
+                let url = text_arg(name, input, "url")?;
+                return crate::web_research::fetch(&url);
+            }
             "run_command" => return self.run_command(input),
             "ask_user" => return self.ask_user(input),
             "edit_file" => return self.edit_file(input),
@@ -2709,6 +2723,24 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                 "Record this in the vault?\n\n{}",
                 clip(input["text"].as_str().unwrap_or(""), 600)
             ),
+        },
+        "web_search" => ApprovalRequest {
+            tool: "web_search",
+            title: format!(
+                "search the web · {}",
+                clip(input["query"].as_str().unwrap_or("?"), 80)
+            ),
+            body: "Send this query to the configured search provider? Nothing from the workspace leaves the machine."
+                .to_string(),
+        },
+        "web_fetch" => ApprovalRequest {
+            tool: "web_fetch",
+            title: format!(
+                "read web page · {}",
+                clip(input["url"].as_str().unwrap_or("?"), 80)
+            ),
+            body: "Fetch this public URL through memnoth's reader? Private and loopback targets are refused."
+                .to_string(),
         },
         "create_dir" => ApprovalRequest {
             tool: "create_dir",
@@ -3137,6 +3169,29 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
+            "web_search",
+            "Search the web for current facts. Opt-in: MEMNOTH_WEB_RESEARCH=1 must be set for this run, and the call still needs approval unless autonomy is auto. Uses Exa when MEMNOTH_EXA_API_KEY is set, otherwise DuckDuckGo HTML. Returns labelled sources (title, url, snippet); cite the URLs, do not invent results.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "What to look up." },
+                    "limit": { "type": "integer", "description": "Results to return (default 5, max 10)." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        (
+            "web_fetch",
+            "Read one public web page and return bounded text with its final URL. Opt-in: MEMNOTH_WEB_RESEARCH=1 must be set for this run; MEMNOTH_JINA_READER=1 routes through Jina reader. Private and loopback URLs are refused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Absolute http(s) URL to read." }
+                },
+                "required": ["url"]
+            }),
+        ),
+        (
             "delegate",
             "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; writes still need your approval. Its result returns here. Use it for independent work, not for a question one search answers.",
             json!({
@@ -3263,11 +3318,23 @@ fn wire_tools(kind: Kind) -> Value {
     wire_tools_filtered(kind, None)
 }
 
+#[cfg(test)]
 fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
+    wire_tools_with(kind, allowed, None)
+}
+
+/// The same wire list, minus tools a turn has stopped offering after repeated
+/// identical failures.
+fn wire_tools_with(
+    kind: Kind,
+    allowed: Option<&[String]>,
+    blocked: Option<&BTreeSet<String>>,
+) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
         .filter(|(name, _, _)| {
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+                && blocked.is_none_or(|blocked| !blocked.contains(*name))
         })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
@@ -5536,6 +5603,8 @@ mod tests {
                     | "mcp_list"
                     | "mcp_call"
                     | "mcp_add"
+                    | "web_search"
+                    | "web_fetch"
             ) || verb_for(name, &input).is_ok();
             assert!(
                 implemented,
@@ -6149,6 +6218,27 @@ mod tests {
                 .collect();
             assert_eq!(names, tool_names());
         }
+    }
+
+    #[test]
+    fn web_research_tools_are_advertised_as_opt_in_reads() {
+        let names = tool_names();
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"web_fetch"));
+        for (name, description, _) in spec() {
+            if matches!(name, "web_search" | "web_fetch") {
+                assert!(
+                    description.contains("MEMNOTH_WEB_RESEARCH=1"),
+                    "{name} must say how to opt in"
+                );
+            }
+        }
+        let request = approval_for(
+            "web_search",
+            &json!({ "query": "latest rust release", "limit": 3 }),
+        );
+        assert_eq!(request.tool, "web_search");
+        assert!(request.title.contains("latest rust release"));
     }
 
     #[test]

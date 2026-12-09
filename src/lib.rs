@@ -110,6 +110,7 @@ pub mod tui;
 pub mod update_cmd;
 pub mod vault;
 pub mod watch;
+pub mod web_research;
 pub mod worktree;
 use anyhow::Context;
 use clap::{CommandFactory, Parser};
