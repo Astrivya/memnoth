@@ -4512,6 +4512,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             let (flags, _) = split_flags(&args);
             Parsed::Run(Verb::Version(VersionArgs {
                 json: flags.contains_key("json"),
+                components: flags.contains_key("components"),
             }))
         }
         "schema" => {

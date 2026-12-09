@@ -52,6 +52,7 @@ pub mod checkpoint;
 pub mod cloud;
 pub mod commands;
 pub mod completion;
+pub mod components;
 pub mod confidence_calibration;
 pub mod config_cmd;
 pub mod connect;

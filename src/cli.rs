@@ -3713,6 +3713,10 @@ pub struct VersionArgs {
     /// Output as JSON.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Include every installed component: cli, kg, vault and the MCP server.
+    #[arg(long)]
+    pub components: bool,
 }
 
 /// Arguments for `mn help`.

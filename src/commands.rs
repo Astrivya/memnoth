@@ -1139,12 +1139,29 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Parallel(args) => worktree::run_parallel(ctx, args),
         Verb::Docs(args) => docs::run(ctx, args),
         Verb::Version(args) => {
-            let data = serde_json::json!({
+            let mut data = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
                 "commit": option_env!("MEMNOTH_BUILD_COMMIT").unwrap_or("unknown"),
             });
-            let text = if args.json {
+            // The default stays one line: `--version` and `mn version` are
+            // pinned by tests and by scripts. The component view is opt-in so
+            // a release receipt can name what actually moved.
+            let text = if args.components {
+                let rows = crate::components::installed(ctx);
+                data["components"] = serde_json::to_value(&rows)
+                    .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+                if args.json {
+                    serde_json::to_string_pretty(&data)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
+                } else {
+                    format!(
+                        "memnoth {}\n\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::components::text(&rows)
+                    )
+                }
+            } else if args.json {
                 serde_json::to_string_pretty(&data)
                     .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
             } else {
