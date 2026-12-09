@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-09
+
 ### Added
 
 - **Updates replace every shipped component.** `mn update` now unpacks and swaps the bundled `memnoth-mcp` server alongside the CLI; `kg` and `vault` travel inside the CLI binary. `--rollback` restores the server's `.old` slot with the CLI's, so a rollback cannot leave a new CLI talking to an old server.
