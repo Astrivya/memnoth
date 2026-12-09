@@ -145,6 +145,15 @@ pub trait Overlay: Debug + Send {
         OverlayAction::None
     }
 
+    /// A line this overlay wants written in the composer as an editable draft.
+    ///
+    /// The surface does not write for the person: it hands over the command its
+    /// action would run, and the host puts it where it can be read and edited.
+    /// Drained after the key is handled, before the overlay is popped.
+    fn take_prompt(&mut self) -> Option<String> {
+        None
+    }
+
     /// Text that arrived in one piece (bracketed paste).
     ///
     /// Returns true when the overlay took it. An API key is always pasted, so
@@ -197,6 +206,16 @@ impl OverlayStack {
         self.overlays
             .last_mut()
             .is_some_and(|overlay| overlay.handle_paste(text))
+    }
+
+    /// Drain the draft the top overlay just asked for, if any.
+    ///
+    /// Top only: the overlay that owns the keyboard is the one whose action
+    /// produced the line.
+    pub fn take_prompt(&mut self) -> Option<String> {
+        self.overlays
+            .last_mut()
+            .and_then(|overlay| overlay.take_prompt())
     }
 
     /// Offer a finished provider test to every open overlay.

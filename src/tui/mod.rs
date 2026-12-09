@@ -1032,7 +1032,14 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                         // is acting on; modals are single-threaded by design.
                         let mut stack = std::mem::take(&mut app.overlay_stack);
                         let action = stack.handle_key(key, &mut app);
+                        // A surface that acts hands over the line instead of
+                        // running it: it lands in the composer, editable, and
+                        // the key that asked is done.
+                        let draft = stack.take_prompt();
                         app.overlay_stack = stack;
+                        if let Some(draft) = draft {
+                            app.draft(draft);
+                        }
                         // No overlay was open: the session gets the key. When
                         // one is open it owns every key, so nothing it ignores
                         // can leak into the prompt behind it.

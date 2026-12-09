@@ -3057,6 +3057,18 @@ impl App {
         line
     }
 
+    /// Put a line in the composer as an editable draft. Never sends it.
+    ///
+    /// The Vault surface acts by handing over the command its action would run;
+    /// this is where that line lands. The offers under the last answer no
+    /// longer describe a draft being written, so they leave the screen.
+    pub fn draft(&mut self, line: impl Into<String>) {
+        self.input = line.into();
+        self.cursor = self.input.chars().count();
+        self.sync_slash();
+        self.clear_follow_ups();
+    }
+
     /// Record a submitted line. Consecutive duplicates are collapsed: pressing
     /// enter twice should not mean "history up" twice.
     pub fn remember_history(&mut self, line: &str) {
