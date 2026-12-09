@@ -385,15 +385,16 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             smoke: true
-          # Both Apple targets build on the same fast arm64 runner. The Intel
-          # runner took twenty minutes for this build; cross-compiling x86_64
-          # here is the same compiler with one more target installed.
+          # The arm64 GitHub runner has repeatedly hit the 15-minute queue
+          # cancellation on tag pushes. Both Apple targets build on the stable
+          # Intel runner: x86_64 runs natively, aarch64 is cross-compiled and
+          # checked structurally by the smoke job instead of executed here.
           - target: x86_64-apple-darwin
-            os: macos-latest
-            smoke: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
+            smoke: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             smoke: true
