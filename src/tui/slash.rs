@@ -634,9 +634,24 @@ impl SlashMenu {
                     roots.push((index, hits, root, recent));
                 }
             }
+            // On an empty filter, the surfaces people go looking for lead the
+            // list. Registry order put the session-only rows at the very end,
+            // which is how a working `/mcps` became a command nobody found.
+            let surface = |root: &str| {
+                if query.is_empty()
+                    && matches!(
+                        root.to_ascii_lowercase().as_str(),
+                        "mcps" | "models" | "stats" | "vault" | "sessions" | "home"
+                    )
+                {
+                    0
+                } else {
+                    1
+                }
+            };
             roots.sort_by_key(|(_, _, root, recent)| {
                 let prefix_match = !root.to_lowercase().starts_with(&query);
-                (prefix_match, *recent)
+                (prefix_match, surface(root), *recent)
             });
             return roots
                 .into_iter()
@@ -994,6 +1009,21 @@ mod tests {
         let mut menu = SlashMenu::new();
         menu.sync(line, line.chars().count());
         menu
+    }
+
+    #[test]
+    fn the_slash_dropdown_offers_mcps() {
+        let menu = opened("/");
+        let names: Vec<_> = menu
+            .matches()
+            .iter()
+            .take(12)
+            .map(|item| item.command.trim_start_matches('/').to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "mcps"),
+            "the MCP surface must be near the top of the slash dropdown: {names:?}"
+        );
     }
 
     #[test]
