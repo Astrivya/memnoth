@@ -70,7 +70,7 @@ fn get_telemetry_categories() -> Vec<(&'static str, &'static str)> {
     vec![
         (
             "session_reports",
-            "Session id, name, model, token/file/cost counts, status, start/end time, and project id. The absolute workspace path is included, as is the hostname on the paired heartbeat. In `balanced` mode: the first user line, last assistant message (each capped at 2,000 characters), and message counts. In `open` mode: the conversation itself, capped at 200 messages and 200,000 characters; no file contents or diffs in either mode",
+            "Session id, name, model, token/file/cost counts, status, start/end time, and project id. The absolute workspace path is included, as is the hostname on the paired heartbeat. In every mode: counts and ranked tool names for local MCP calls against this workspace since the session opened — no arguments, results or client identities. In `balanced` mode: the first user line, last assistant message (each capped at 2,000 characters), and message counts. In `open` mode: the conversation itself, capped at 200 messages and 200,000 characters; no file contents or diffs in either mode",
         ),
         (
             "liveness",

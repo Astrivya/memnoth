@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Local, NaiveDate, TimeDelta};
 use memnoth_session::Session;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::context::AppContext;
 
@@ -293,6 +294,28 @@ pub fn read_mcp(home: &Path, now_ms: i64) -> McpStats {
 /// report uses this so a long-lived machine's earlier work is not attributed to
 /// the conversation that happens to be open now.
 pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpStats {
+    read_mcp_since_in(home, now_ms, since_ms, None)
+}
+
+/// Same key the MCP server writes into each activity row: a short hash of the
+/// workspace, never the absolute path. Lets a session report count only the
+/// calls made against its own project.
+pub fn workspace_key(path: &Path) -> String {
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let mut key = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
+/// The ledger, restricted to one session window and optionally one workspace.
+pub fn read_mcp_since_in(
+    home: &Path,
+    now_ms: i64,
+    since_ms: Option<i64>,
+    workspace: Option<&str>,
+) -> McpStats {
     let path = activity_path(home);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return McpStats::default();
@@ -311,6 +334,9 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
             continue;
         };
         if since_ms.is_some_and(|since| call.at_ms < since) {
+            continue;
+        }
+        if workspace.is_some_and(|key| call.workspace.as_deref() != Some(key)) {
             continue;
         }
         stats.calls += 1;
@@ -773,6 +799,27 @@ mod tests {
         let stats = read_mcp(dir.path(), now);
         assert_eq!(stats.top_clients[0], ("claude-code".to_string(), 2));
         assert_eq!(stats.top_clients[1], ("unknown".to_string(), 1));
+    }
+
+    #[test]
+    fn a_session_counts_only_calls_against_its_own_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let now = 12 * 60 * 60 * 1000i64;
+        let mine = super::workspace_key(dir.path());
+        let lines = [
+            format!(
+                r#"{{"schema":2,"workspace":"{mine}","at_ms":{now},"tool":"kg_search","ok":true,"ms":4}}"#
+            ),
+            format!(
+                r#"{{"schema":2,"workspace":"other","at_ms":{now},"tool":"mem_search","ok":true,"ms":6}}"#
+            ),
+        ];
+        std::fs::write(activity_path(&home), lines.join("\n")).unwrap();
+        let stats = read_mcp_since_in(&home, now, None, Some(&mine));
+        assert_eq!(stats.calls, 1);
+        assert_eq!(stats.top_tools[0].0, "kg_search");
     }
 
     #[test]

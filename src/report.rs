@@ -413,13 +413,18 @@ fn body(
         .map(|message| (message.role, message.content.clone()))
         .collect();
     let mut events = transcript(mode, &messages);
-    if let (Some(events), Some(home)) = (events.as_mut(), home) {
-        // Calls made by the local MCP server since this conversation opened,
-        // counted from the ledger it writes. A call carries no arguments or
-        // results, so this is observability without a second content channel.
-        let mcp =
-            crate::stats::read_mcp_since(home, memnoth_session::now_ms(), Some(session.created_ms));
-        events["mcp"] = json!({
+    if let Some(home) = home {
+        // Content-free MCP counts are safe in every privacy mode, including
+        // the default: they name tools and numbers, never arguments or paths.
+        // The workspace key keeps a concurrent agent against another checkout
+        // from being attributed to this conversation.
+        let mcp = crate::stats::read_mcp_since_in(
+            home,
+            memnoth_session::now_ms(),
+            Some(session.created_ms),
+            Some(&crate::stats::workspace_key(root)),
+        );
+        let mcp = json!({
             "calls": mcp.calls,
             "errors": mcp.errors,
             "top_tools": mcp.top_tools.iter().map(|(tool, count)| json!({
@@ -427,6 +432,7 @@ fn body(
                 "calls": count,
             })).collect::<Vec<_>>(),
         });
+        events.get_or_insert_with(|| json!({}))["mcp"] = mcp;
     }
 
     SessionReport {
@@ -715,6 +721,40 @@ mod tests {
             Event::Finished,
         );
         assert!(quiet.events.is_none());
+    }
+
+    #[test]
+    fn metadata_only_still_reports_content_free_mcp_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let root = dir.path().join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new("memnoth/auto");
+        session.user("fix the login redirect");
+        let now = session.created_ms + 1000;
+        let key = crate::stats::workspace_key(&root);
+        std::fs::write(
+            home.join("mcp-activity.jsonl"),
+            format!(
+                "{{\"schema\":2,\"workspace\":\"{key}\",\"at_ms\":{now},\"tool\":\"kg_search\",\"ok\":true,\"ms\":4}}\n"
+            ),
+        )
+        .unwrap();
+
+        let report = body(
+            &root,
+            Some(&home),
+            SyncPrivacyMode::MetadataOnly,
+            None,
+            "session",
+            &session,
+            Event::Finished,
+        );
+        let events = report.events.expect("metadata-only still has MCP counters");
+        assert!(events.get("summary").is_none(), "no transcript in this mode");
+        assert_eq!(events["mcp"]["calls"], 1);
+        assert_eq!(events["mcp"]["top_tools"][0]["tool"], "kg_search");
     }
 
     fn messages() -> Vec<(Role, String)> {
