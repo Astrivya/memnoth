@@ -131,7 +131,7 @@ pub fn bundle(ctx: &AppContext, out: &str, as_json: bool) -> Result<Outcome> {
     } else {
         format!(
             "Wrote redacted support bundle to {out} ({} bytes)\n\
-             Included: versions, platform, workspace label, store sizes, audit counts, profile.\n\
+             Included: versions, platform, workspace label, store sizes, audit counts, profile, MCP call counts.\n\
              Excluded: absolute paths, credentials, prompts, session rows and vault content.",
             body.len()
         )
@@ -152,6 +152,11 @@ fn bundle_document(ctx: &AppContext) -> Result<Value> {
             reason: None,
         }
     };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mcp = crate::stats::read_mcp(&ctx.home, now_ms);
     let generated_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -197,6 +202,14 @@ fn bundle_document(ctx: &AppContext) -> Result<Value> {
             "exists": audit_path.is_file(),
             "events": audit.events,
             "ok": audit.ok,
+        },
+        // Counts and distinct names, never tool arguments, callers or paths.
+        "mcp": {
+            "recorded": crate::stats::activity_path(&ctx.home).is_file(),
+            "calls": mcp.calls,
+            "errors": mcp.errors,
+            "distinct_tools": mcp.top_tools.len(),
+            "distinct_callers": mcp.top_clients.len(),
         },
         "profile": ctx.profile(),
     }))
@@ -1461,6 +1474,7 @@ mod bundle_tests {
         assert!(text.contains("<workspace>"), "{text}");
         assert!(text.contains("<state>"), "{text}");
         assert!(text.contains("\"exists\":true"), "{text}");
+        assert!(text.contains("\"mcp\""), "MCP counts belong in the bundle: {text}");
     }
 
     #[test]
