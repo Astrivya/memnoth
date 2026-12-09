@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{Profile, handle_message_for_profile};
 use memnoth_coord::Coord;
 use memnoth_engine::MemoryEngine;
-use memnoth_mcp_auth::SharedAuthenticator;
+use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE};
 use memnoth_mcp_auth::config::AuthConfig;
 use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwks_cache_entries};
 use serde_json::{Value, json};
@@ -660,7 +660,7 @@ where
             .and_then(|params| params.get("name"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Some(required) = denied_scope(tool, scopes) {
+        if let Some(required) = denied_scope(tool, scopes, principal) {
             let resource = crate::oauth::canonical_resource(
                 std::env::var(crate::oauth::PUBLIC_URL_ENV).ok().as_deref(),
                 request.host.as_deref().unwrap_or("localhost"),
@@ -922,7 +922,20 @@ fn cloud_ingest_headers(
 /// tool, and a transport with no OAuth boundary (`scopes == None`, which is
 /// stdio and open loopback). `Some(scope)` is a refusal that names the smallest
 /// grant that fixes it.
-fn denied_scope(tool: &str, scopes: Option<&[String]>) -> Option<&'static str> {
+fn denied_scope(
+    tool: &str,
+    scopes: Option<&[String]>,
+    principal: Option<&str>,
+) -> Option<&'static str> {
+    // Team tools read a shared vault. A static bearer has no per-user identity,
+    // so "which teammate did this?" would be unanswerable; refuse fail-closed
+    // even when a long-lived token carries the scope.
+    if matches!(tool, "mem_search_team" | "vault_asof_team") {
+        let granted = scopes?;
+        return (principal.is_none()
+            || !granted.iter().any(|scope| scope == TEAM_VAULT_SCOPE))
+        .then_some(TEAM_VAULT_SCOPE);
+    }
     let required = crate::required_scope(tool)?;
     let granted = scopes?;
     (!granted.iter().any(|scope| scope == required)).then_some(required)
@@ -1148,25 +1161,48 @@ mod tests {
         let none: &[String] = &[];
         let write = vec!["mcp:write".to_string()];
         assert_eq!(
-            denied_scope("mem_search", Some(none)),
+            denied_scope("mem_search", Some(none), Some("user-1")),
             None,
             "a read needs nothing beyond the profile"
         );
         assert_eq!(
-            denied_scope("mem_add_fact", None),
+            denied_scope("mem_add_fact", None, None),
             None,
             "stdio has no OAuth boundary to enforce"
         );
         assert_eq!(
-            denied_scope("mem_add_fact", Some(none)),
+            denied_scope("mem_add_fact", Some(none), Some("user-1")),
             Some("mcp:write"),
             "a write without scope fails closed and names the scope"
         );
-        assert_eq!(denied_scope("mem_add_fact", Some(&write)), None);
         assert_eq!(
-            denied_scope("not_a_tool", Some(none)),
+            denied_scope("mem_add_fact", Some(&write), Some("user-1")),
+            None
+        );
+        assert_eq!(
+            denied_scope("not_a_tool", Some(none), Some("user-1")),
             None,
             "unknown tools are the dispatcher's error, not a scope refusal"
+        );
+    }
+
+    #[test]
+    fn team_vault_tools_need_a_per_user_token_with_the_team_scope() {
+        let none: &[String] = &[];
+        let team = vec![TEAM_VAULT_SCOPE.to_string()];
+        assert_eq!(
+            denied_scope("mem_search_team", Some(&team), None),
+            Some(TEAM_VAULT_SCOPE),
+            "a static bearer has no attributable teammate"
+        );
+        assert_eq!(
+            denied_scope("mem_search_team", Some(none), Some("user-1")),
+            Some(TEAM_VAULT_SCOPE),
+            "a user token without the team scope is refused"
+        );
+        assert_eq!(
+            denied_scope("vault_asof_team", Some(&team), Some("user-1")),
+            None
         );
     }
 
