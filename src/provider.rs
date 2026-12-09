@@ -67,6 +67,22 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// that burns tokens until the user notices.
 pub const MAX_ROUNDS: usize = 24;
 
+/// The round at which the model gets one explicit wrap-up instruction.
+///
+/// Six rounds before the hard stop is late enough that real evidence exists and
+/// early enough that the model still has room to answer. The instruction is
+/// appended to the conversation once; it is not a tool round.
+const WRAP_UP_ROUND: usize = MAX_ROUNDS - 6;
+
+/// Bounds for the deterministic answer used when the model never speaks.
+///
+/// A turn that spent 24 rounds scraping a workspace can have thousands of
+/// clipped results; the transcript must stay readable, so only a few
+/// informative lines are kept and the rest are counted, not printed.
+const FALLBACK_MAX_ITEMS: usize = 12;
+const FALLBACK_ITEM_CHARS: usize = 200;
+const FALLBACK_MAX_CHARS: usize = 6000;
+
 /// Characters of one tool result the model is allowed to see.
 ///
 /// `kg impact` on a real symbol returns thousands of references; pasting all of
@@ -1195,6 +1211,34 @@ fn add_reported(total: &mut Option<u64>, value: Option<u64>) {
     if let Some(value) = value {
         *total = Some(total.unwrap_or(0).saturating_add(value));
     }
+}
+
+/// A stable signature for one tool call: name plus arguments with object keys
+/// sorted, so the same request spelled in a different key order is one call.
+///
+/// This is what the repeated-failure guard compares. A path is never expanded
+/// or guessed here; two different paths are two different calls.
+fn call_signature(name: &str, input: &Value) -> String {
+    fn canonical(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|left, right| left.0.cmp(right.0));
+                let body = entries
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}:{}", canonical(value)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{body}}}")
+            }
+            Value::Array(items) => format!(
+                "[{}]",
+                items.iter().map(canonical).collect::<Vec<_>>().join(",")
+            ),
+            other => other.to_string(),
+        }
+    }
+    format!("{name}:{}", canonical(input))
 }
 
 /// Give event consumers a stable identity even when a compatible provider
@@ -3289,6 +3333,25 @@ fn identity_prompt(root: &Path, mcp_tools: bool) -> String {
     )
 }
 
+/// The tool families a delegated agent can reach for, injected once in its
+/// prompt. Availability is the spec's allowlist, not this text: every bullet is
+/// phrased as "when allowed by your spec" so no child is promised a tool it
+/// cannot call.
+const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
+- Code graph: kg_search finds symbols; kg_explore reads source and call paths; \
+  kg_impact is blast radius; kg_trace lists callers and callees; kg_status checks index freshness.\n\
+- Memory: mem_search and mem_find_facts find beliefs; vault_asof, vault_contradictions \
+  and vault_history give their history. mem_add_fact and mem_supersede are writes, \
+  for curator roles only.\n\
+- Files: fs_list and fs_read are bounded reads; prefer the graph before whole files.\n\
+- `read_file` needs a file path, not a directory; use fs_list/glob_search to discover files, and kg_* to ask about a workspace root.\n\
+- Shell: run_command verifies a check with a timeout; never for open-ended browsing.\n\
+- Coordination: coord_status, coord_task_list, coord_inbox and coord_claim are only \
+  for work with other agents.\n\
+- Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and approval; never use them for private or loopback URLs.\n\
+- Answer within roughly 18 rounds. If a query turns into a broad sweep, stop and \
+  report what you found instead of calling more tools.";
+
 /// The task prompt for a scoped child. The spec's own instructions come first;
 /// the assignment and the runtime rules follow, so a specialist knows both its
 /// role and that it cannot delegate again.
@@ -3323,6 +3386,7 @@ fn child_prompt(
     format!(
         "{description}{role}\n\n\
          Assignment from the main agent:\n{task}\n\n\
+         {CHILD_TOOL_GUIDE}\n\n\
          {mcp_line}\n\n\
          Work autonomously. Use tools before guessing; cite file paths and line numbers. You cannot \
          delegate to another agent, and tools outside your allowlist are refused. Return the result \
@@ -3727,7 +3791,20 @@ pub fn run_turn_attached(
     // still owes the person anything the model already wrote, so this is kept
     // beside the loop rather than dropped when the loop runs out.
     let mut spoken = String::new();
+    // Every tool call and its clipped result, in order, across all rounds.
+    // This is the raw material for the deterministic answer at the hard stop:
+    // it is evidence the tools really returned, never a model conclusion.
+    let mut evidence: Vec<(String, String)> = Vec::new();
+    // Repeated-failure guard. A signature is the tool name plus normalised
+    // arguments; three identical failures in a row remove the tool from the
+    // wire for the rest of this turn.
+    let mut last_failure: Option<(String, String)> = None;
+    let mut failure_streak = 0usize;
+    let mut guard_notes: Vec<String> = Vec::new();
     for round in 0..MAX_ROUNDS {
+        if round == WRAP_UP_ROUND {
+            conversation.nudge_wrap_up();
+        }
         let (body, url, headers) = conversation.request();
         // The URL can carry a model-supplied endpoint; resolve it now, with the
         // network about to be used, and refuse a private answer.
@@ -3860,14 +3937,57 @@ pub fn run_turn_attached(
             });
             let label = describe_call(&call.name, &call.input);
             on_note(&label);
-            let outcome = tools.call(&call.name, &call.input);
-            let (output, error) = match outcome {
-                Ok(text) => (text, None),
-                // A failing tool is information, not a dead turn: the model can
-                // report it or try a narrower query.
-                Err(error) => (format!("tool error: {error:#}"), Some(format!("{error:#}"))),
+            let blocked = conversation.blocked_tools.contains(&call.name);
+            let (output, error) = if blocked {
+                (
+                    format!(
+                        "{} is no longer offered this turn after repeated identical failures; \
+                         answer from the evidence already gathered.",
+                        call.name
+                    ),
+                    Some("tool blocked after repeated identical failures".to_string()),
+                )
+            } else {
+                match tools.call(&call.name, &call.input) {
+                    Ok(text) => {
+                        last_failure = None;
+                        failure_streak = 0;
+                        (text, None)
+                    }
+                    // A failing tool is information, not a dead turn: the model
+                    // can report it or try a narrower query. The same failure
+                    // twice running is different — that is a loop.
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        let signature = call_signature(&call.name, &call.input);
+                        let repeats = last_failure
+                            .as_ref()
+                            .is_some_and(|(seen, old)| seen == &signature && old == &text);
+                        failure_streak = if repeats { failure_streak + 1 } else { 1 };
+                        last_failure = Some((signature, text.clone()));
+                        if failure_streak == 2
+                            && !guard_notes.iter().any(|note| note.contains("failed twice"))
+                        {
+                            guard_notes.push(
+                                "That call failed twice with the same error. Do not repeat it. \
+                                 Use a different tool or answer with the evidence you have."
+                                    .to_string(),
+                            );
+                        }
+                        if failure_streak >= 3 && conversation.block_tool(&call.name) {
+                            guard_notes.push(format!(
+                                "`{}` has failed three times in a row and is no longer offered \
+                                 this turn. Do not ask for it again; answer from the evidence you \
+                                 have.",
+                                call.name
+                            ));
+                        }
+                        (format!("tool error: {text}"), Some(text))
+                    }
+                }
             };
             let clipped = clip(&output, TOOL_RESULT_CHARS);
+            evidence.push((format!("{} — {label}", call.name), clipped.clone()));
             emit(ApiEvent::ToolDone {
                 session_id: session_id.to_string(),
                 call_id: event_call_id,
@@ -3878,94 +3998,156 @@ pub fn run_turn_attached(
             results.push((call.id.clone(), call.name.clone(), clipped));
         }
         conversation.record_round(step.raw_content, results);
+        // The notes belong after this round's tool results, not before them:
+        // Anthropic needs its `tool_result` block to follow the assistant call.
+        for note in guard_notes.drain(..) {
+            conversation.add_instruction(&note);
+        }
     }
 
-    // Out of rounds with tools still being called. If the model wrote anything
-    // along the way, that text is the turn's answer plus an honest note; only a
-    // model that never said a word is a failed turn. Ending in an error threw
-    // away work the person had already paid for and made a long question look
-    // like a crash.
-    if !spoken.trim().is_empty() {
-        emit(ApiEvent::TurnDone {
-            session_id: session_id.to_string(),
-        });
-        return Ok(Answer {
-            text: format!(
-                "{}\n\n(stopped after {MAX_ROUNDS} tool rounds; the answer above is what the \
-                 model had so far — ask a narrower question to keep going)",
-                spoken.trim_end()
-            ),
-            input_tokens: conversation.input_tokens,
-            context_window_used: conversation.context_window_used,
-            output_tokens: conversation.output_tokens,
-            input_usage_reported: conversation.input_usage_reported,
-            output_usage_reported: conversation.output_usage_reported,
-            provider_requests: conversation.provider_requests,
-            reasoning_tokens: conversation.reasoning_tokens,
-            cache_read_tokens: conversation.cache_read_tokens,
-            cache_write_tokens: conversation.cache_write_tokens,
-            rounds: MAX_ROUNDS,
-            prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
-            prefix_hash: conversation.receipt.prefix_hash,
-            context_tokens: conversation.receipt.total_tokens,
-            layer_tokens: conversation.receipt.layer_tokens,
-            pieces: conversation.receipt.pieces.len(),
-            dropped: conversation.receipt.dropped.clone(),
-            truncated: false,
-        });
-    }
-
-    // The model never said a word: only tool calls, for the whole budget. Ask
-    // once more with the tools removed. The results are already paid for, and a
-    // turn that dies here throws them away; if the model will not speak even
-    // with no tools on offer, the honest error below still stands.
+    // Out of rounds: one last request with the tools removed. A delegated turn
+    // must end in an answer, so if the model still returns no text the evidence
+    // the tools actually gathered becomes the answer — plainly labelled
+    // incomplete, with no conclusion invented on its behalf.
+    let mut final_text: Option<String> = None;
     let (body, url, headers) = conversation.request_final();
-    crate::net_guard::validate_before_request(&url)
-        .map_err(|error| anyhow::anyhow!("refusing the provider request: {error}"))?;
-    conversation.provider_requests = conversation.provider_requests.saturating_add(1);
-    if let Ok(reply) = post_json(
-        &client,
-        &url,
-        headers,
-        &body,
-        settings.kind,
-        settings.api_key.as_deref(),
-    ) && let Ok(step) = conversation.absorb(&reply)
-        && !step.text.trim().is_empty()
-    {
-        emit(ApiEvent::TurnDone {
-            session_id: session_id.to_string(),
-        });
-        return Ok(Answer {
-            text: format!(
-                "{}\n\n(stopped after {MAX_ROUNDS} tool rounds; the answer above is what the \
-                 model had so far — ask a narrower question to keep going)",
-                step.text.trim_end()
-            ),
-            input_tokens: conversation.input_tokens,
-            context_window_used: conversation.context_window_used,
-            output_tokens: conversation.output_tokens,
-            input_usage_reported: conversation.input_usage_reported,
-            output_usage_reported: conversation.output_usage_reported,
-            provider_requests: conversation.provider_requests,
-            reasoning_tokens: conversation.reasoning_tokens,
-            cache_read_tokens: conversation.cache_read_tokens,
-            cache_write_tokens: conversation.cache_write_tokens,
-            rounds: MAX_ROUNDS,
-            prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
-            prefix_hash: conversation.receipt.prefix_hash,
-            context_tokens: conversation.receipt.total_tokens,
-            layer_tokens: conversation.receipt.layer_tokens,
-            pieces: conversation.receipt.pieces.len(),
-            dropped: conversation.receipt.dropped.clone(),
-            truncated: false,
-        });
+    if crate::net_guard::validate_before_request(&url).is_ok() {
+        conversation.provider_requests = conversation.provider_requests.saturating_add(1);
+        if let Ok(reply) = post_json(
+            &client,
+            &url,
+            headers,
+            &body,
+            settings.kind,
+            settings.api_key.as_deref(),
+        ) && let Ok(step) = conversation.absorb(&reply)
+            && !step.text.trim().is_empty()
+        {
+            final_text = Some(step.text);
+        }
     }
+    Ok(finish_out_of_rounds(
+        &conversation,
+        session_id,
+        emit,
+        final_text,
+        &spoken,
+        &evidence,
+    ))
+}
 
-    bail!(
-        "the model called tools for {MAX_ROUNDS} rounds without answering — stopping the turn \
-         (ask a narrower question, or start the session again)"
-    )
+/// A turn that spent its whole tool budget always produces an `Answer`.
+///
+/// `final_text` is the model's own last answer when `request_final` got one;
+/// otherwise the deterministic evidence summary stands in. Both paths carry
+/// the same accounting as a normal out-of-rounds answer, so a fallback is a
+/// real turn receipt, not an error the session has to explain.
+fn finish_out_of_rounds(
+    conversation: &Conversation<'_>,
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    final_text: Option<String>,
+    spoken: &str,
+    evidence: &[(String, String)],
+) -> Answer {
+    let note = format!(
+        "(stopped after {MAX_ROUNDS} tool rounds; the work is incomplete — ask a narrower \
+         follow-up to keep going)"
+    );
+    let text = match final_text {
+        Some(text) => format!("{}\n\n{note}", text.trim_end()),
+        None => out_of_rounds_summary(spoken, evidence),
+    };
+    emit(ApiEvent::TurnDone {
+        session_id: session_id.to_string(),
+    });
+    Answer {
+        text,
+        input_tokens: conversation.input_tokens,
+        context_window_used: conversation.context_window_used,
+        output_tokens: conversation.output_tokens,
+        input_usage_reported: conversation.input_usage_reported,
+        output_usage_reported: conversation.output_usage_reported,
+        provider_requests: conversation.provider_requests,
+        reasoning_tokens: conversation.reasoning_tokens,
+        cache_read_tokens: conversation.cache_read_tokens,
+        cache_write_tokens: conversation.cache_write_tokens,
+        rounds: MAX_ROUNDS,
+        prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
+        prefix_hash: conversation.receipt.prefix_hash,
+        context_tokens: conversation.receipt.total_tokens,
+        layer_tokens: conversation.receipt.layer_tokens,
+        pieces: conversation.receipt.pieces.len(),
+        dropped: conversation.receipt.dropped.clone(),
+        truncated: false,
+    }
+}
+
+/// The most informative line of one tool result, clipped to one row.
+///
+/// Shell output starts with the command and its exit code, and graph tools
+/// start with headings; neither says what was found. The longest real line in
+/// the clipped result usually does.
+fn evidence_line(output: &str) -> String {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !matches!(*line, "--stdout--" | "--stderr--"))
+        .filter(|line| !line.starts_with("$ ") && !line.starts_with("exit "))
+        .max_by_key(|line| line.chars().count().min(FALLBACK_ITEM_CHARS))
+        .unwrap_or("(no output)")
+        .chars()
+        .take(FALLBACK_ITEM_CHARS)
+        .collect()
+}
+
+/// The deterministic answer when the model never finished a turn.
+///
+/// It lists tool calls and short, real outputs, includes anything the model
+/// did say along the way, and says in so many words that no conclusion is
+/// claimed. Nothing here infers a result the tools did not return.
+fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String {
+    let mut out = String::new();
+    if !spoken.trim().is_empty() {
+        out.push_str(spoken.trim_end());
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "Stopped after {MAX_ROUNDS} tool rounds. Here is what the tools returned so far:\n"
+    ));
+    out.push_str(
+        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
+    );
+    let mut used = out.chars().count();
+    let mut shown = 0usize;
+    for (index, (label, output)) in evidence.iter().enumerate() {
+        if shown >= FALLBACK_MAX_ITEMS {
+            break;
+        }
+        let short_label: String = label.chars().take(90).collect();
+        let item = format!(
+            "{}. {} — {}\n",
+            index + 1,
+            short_label,
+            evidence_line(output)
+        );
+        if used + item.chars().count() > FALLBACK_MAX_CHARS {
+            break;
+        }
+        out.push_str(&item);
+        used += item.chars().count();
+        shown += 1;
+    }
+    if evidence.is_empty() {
+        out.push_str("(no tool results were recorded)\n");
+    } else if shown < evidence.len() {
+        out.push_str(&format!(
+            "… {} more tool calls omitted to keep this readable.\n",
+            evidence.len() - shown
+        ));
+    }
+    out
 }
 
 /// One tool call the model asked for.
@@ -4181,6 +4363,32 @@ fn request_headers(settings: &Settings) -> Vec<(String, String)> {
     headers
 }
 
+/// Put one instruction into the conversation without starting a tool round.
+///
+/// Anthropic rejects two consecutive user turns, so when the last message is
+/// already a user turn (the tool results) the instruction is appended to it.
+/// OpenAI's `tool` messages cannot carry it, so there it is one short user
+/// message. Either way it is one instruction, never a new round of calls.
+fn append_instruction(messages: &mut Vec<Value>, note: &str) {
+    let append_here = messages.last().is_some_and(|message| {
+        message["role"] == "user"
+            && matches!(message["content"], Value::String(_) | Value::Array(_))
+    });
+    if append_here {
+        let index = messages.len() - 1;
+        match &mut messages[index]["content"] {
+            Value::String(text) => {
+                text.push_str("\n\n");
+                text.push_str(note);
+            }
+            Value::Array(parts) => parts.push(json!({ "type": "text", "text": note })),
+            _ => unreachable!("the role check admitted only string or array content"),
+        }
+    } else {
+        messages.push(json!({ "role": "user", "content": note }));
+    }
+}
+
 struct Conversation<'a> {
     settings: &'a Settings,
     history: &'a [Exchange],
@@ -4215,6 +4423,12 @@ struct Conversation<'a> {
     attachments: &'a [Attachment],
     /// A child's allowlist. `None` is the parent's complete tool surface.
     allowed_tools: Option<Vec<String>>,
+    /// Whether the late wrap-up instruction has already been given. It is one
+    /// message in one turn: a model that ignores it must not be nagged again.
+    wrap_up_nudged: bool,
+    /// Tools removed from the wire after three consecutive identical failures.
+    /// A child that keeps asking for one is told to answer from evidence.
+    blocked_tools: BTreeSet<String>,
 }
 
 impl<'a> Conversation<'a> {
@@ -4259,6 +4473,8 @@ impl<'a> Conversation<'a> {
             receipt,
             attachments,
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
+            wrap_up_nudged: false,
+            blocked_tools: BTreeSet::new(),
         };
         conversation.seed();
         conversation
@@ -4358,7 +4574,11 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
+                    "tools": wire_tools_with(
+                        Kind::Anthropic,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
+                    ),
                 }));
                 let url = format!("{}/v1/messages", self.settings.base_url);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
@@ -4384,7 +4604,11 @@ impl<'a> Conversation<'a> {
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
+                    "tools": wire_tools_with(
+                        Kind::OpenAi,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
+                    ),
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
@@ -4395,13 +4619,46 @@ impl<'a> Conversation<'a> {
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
+                    "tools": wire_tools_with(
+                        Kind::OpenAi,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
+                    ),
                     "tool_choice": "auto",
                 }));
                 let url = format!("{}/chat/completions", self.settings.base_url);
                 (body, url, request_headers(self.settings))
             }
         }
+    }
+
+    /// One instruction late in the turn, before the hard stop.
+    ///
+    /// A breadth-first agent can spend its whole budget listing files. This is
+    /// a single message in the existing conversation — not another tool round —
+    /// so the model has a last chance to answer from what it already has. It is
+    /// sent once; a model that keeps calling tools still gets the deterministic
+    /// fallback at the stop.
+    fn nudge_wrap_up(&mut self) {
+        if self.wrap_up_nudged {
+            return;
+        }
+        self.wrap_up_nudged = true;
+        const NOTE: &str = "Only six tool rounds remain in this turn. Stop calling tools now \
+             and answer with the evidence you have already gathered. Do not start a new line of \
+             exploration; a partial answer from real results is better than another tool call.";
+        self.add_instruction(NOTE);
+    }
+
+    /// One instruction in the existing conversation, never a new tool round.
+    fn add_instruction(&mut self, note: &str) {
+        append_instruction(&mut self.messages, note);
+    }
+
+    /// Stop offering a tool that has failed identically three times running.
+    /// Returns `true` only the first time, so the note is injected once.
+    fn block_tool(&mut self, name: &str) -> bool {
+        self.blocked_tools.insert(name.to_string())
     }
 
     /// The request that ends a turn with no tool rounds left.
@@ -4420,19 +4677,7 @@ impl<'a> Conversation<'a> {
             object.remove("tools");
             object.remove("tool_choice");
             if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
-                match messages.last_mut() {
-                    Some(last) if last["role"] == "user" => match &mut last["content"] {
-                        Value::String(text) => {
-                            text.push_str("\n\n");
-                            text.push_str(NOTE);
-                        }
-                        Value::Array(parts) => {
-                            parts.push(json!({ "type": "text", "text": NOTE }));
-                        }
-                        _ => {}
-                    },
-                    _ => messages.push(json!({ "role": "user", "content": NOTE })),
-                }
+                append_instruction(messages, NOTE);
             }
         }
         (body, url, headers)
@@ -5007,6 +5252,41 @@ mod tests {
         assert_eq!(lifecycle_call_id("", 0, 0), "missing-0-0");
         assert_eq!(lifecycle_call_id("", 0, 1), "missing-0-1");
         assert_ne!(lifecycle_call_id("", 0, 0), lifecycle_call_id("", 1, 0));
+    }
+
+    #[test]
+    fn a_failure_signature_ignores_argument_order_but_not_the_path() {
+        let left = json!({"path": "E:\\GLS_Marketing", "start": 1});
+        let right = json!({"start": 1, "path": "E:\\GLS_Marketing"});
+        assert_eq!(
+            call_signature("read_file", &left),
+            call_signature("read_file", &right)
+        );
+        assert_ne!(
+            call_signature("read_file", &left),
+            call_signature("read_file", &json!({"path": "", "start": 1}))
+        );
+        assert_ne!(
+            call_signature("read_file", &left),
+            call_signature("fs_list", &left)
+        );
+    }
+
+    #[test]
+    fn a_blocked_tool_disappears_from_the_wire_list() {
+        let before = wire_tools(Kind::OpenAi);
+        let mut blocked = BTreeSet::new();
+        blocked.insert("read_file".to_string());
+        let after = wire_tools_with(Kind::OpenAi, None, Some(&blocked));
+        let names = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&before).contains(&"read_file".to_string()));
+        assert!(!names(&after).contains(&"read_file".to_string()));
     }
 
     fn settings(kind: Kind) -> Settings {
@@ -6047,6 +6327,49 @@ mod tests {
     }
 
     #[test]
+    fn a_delegated_child_gets_one_short_guide_to_the_tool_families() {
+        let prompt = child_prompt("explore", None, "list the assets folder", &[]);
+        for tool in [
+            "kg_search",
+            "kg_explore",
+            "kg_impact",
+            "kg_trace",
+            "kg_status",
+            "mem_search",
+            "mem_find_facts",
+            "vault_asof",
+            "vault_contradictions",
+            "vault_history",
+            "mem_add_fact",
+            "mem_supersede",
+            "fs_list",
+            "fs_read",
+            "run_command",
+            "coord_status",
+            "coord_task_list",
+            "coord_inbox",
+            "coord_claim",
+        ] {
+            assert!(
+                prompt.contains(tool),
+                "{tool} missing from the guide: {prompt}"
+            );
+        }
+        assert!(prompt.contains("when allowed by your spec"), "{prompt}");
+        assert!(prompt.contains("roughly 18 rounds"), "{prompt}");
+        assert!(
+            prompt.contains("needs a file path, not a directory"),
+            "{prompt}"
+        );
+        assert_eq!(
+            prompt.matches("Tool guide").count(),
+            1,
+            "injected once, not repeated per round"
+        );
+        assert!(CHILD_TOOL_GUIDE.lines().count() <= 18);
+    }
+
+    #[test]
     fn a_truncated_tool_result_says_so_instead_of_cutting_mid_word_silently() {
         let long = "α".repeat(TOOL_RESULT_CHARS + 100);
         let clipped = clip(&long, TOOL_RESULT_CHARS);
@@ -6239,12 +6562,249 @@ mod tests {
         assert!(error.contains("MEMNOTH_API_KEY") || error.contains("ANTHROPIC_API_KEY"));
     }
 
+    /// A loopback provider that answers a fixed list of requests in order.
+    struct RepeatMock {
+        base_url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RepeatMock {
+        fn start(responses: Vec<Value>) -> Self {
+            use std::io::{BufRead, BufReader, Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&seen);
+            let handle = std::thread::spawn(move || {
+                for body in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let done = line == "\r\n" || line == "\n";
+                        head.push_str(&line);
+                        if done {
+                            break;
+                        }
+                    }
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    let mut bytes = vec![0u8; length];
+                    let _ = reader.read_exact(&mut bytes);
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("{head}{}", String::from_utf8_lossy(&bytes)));
+                    let payload = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}"),
+                seen,
+                handle: Some(handle),
+            }
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|raw| {
+                    let start = raw.find('{')?;
+                    serde_json::from_str(&raw[start..]).ok()
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for RepeatMock {
+        fn drop(&mut self) {
+            // Detached on purpose: if the turn ended before every canned reply
+            // was used, joining would wait on an `accept` nobody will make.
+            drop(self.handle.take());
+        }
+    }
+
+    struct FailTools {
+        calls: Vec<String>,
+    }
+    impl Tools for FailTools {
+        fn call(&mut self, name: &str, _input: &Value) -> Result<String> {
+            self.calls.push(name.to_string());
+            bail!("path is not a file")
+        }
+    }
+
+    #[test]
+    fn a_repeated_failing_call_is_guarded_and_the_turn_still_answers() {
+        let args = json!({"path": "E:\\GLS_Marketing"}).to_string();
+        let failing = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let closing = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Here is what I found." },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let mock = RepeatMock::start(vec![failing.clone(), failing.clone(), failing, closing]);
+        let mut settings = settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = FailTools { calls: Vec::new() };
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "list the assets folder",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("a repeated failure must not fail the turn");
+        assert!(answer.text.contains("Here is what I found."), "{answer:?}");
+        assert_eq!(
+            tools.calls.len(),
+            3,
+            "the blocked fourth call was not replayed"
+        );
+        let bodies = mock.bodies();
+        assert!(bodies.len() >= 4, "{} requests", bodies.len());
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("That call failed twice")),
+            "the guard instruction reached the model"
+        );
+        let offered: Vec<&str> = bodies[3]["tools"]
+            .as_array()
+            .expect("the fourth request offers tools")
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
+            .collect();
+        assert!(!offered.contains(&"read_file"), "{offered:?}");
+    }
+
     #[derive(Default)]
     struct FakeTools;
     impl Tools for FakeTools {
         fn call(&mut self, _name: &str, _input: &Value) -> Result<String> {
             Ok("nothing".into())
         }
+    }
+
+    #[test]
+    fn the_wrap_up_nudge_is_one_instruction_and_never_repeats() {
+        let settings = settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "list assets");
+        conversation.nudge_wrap_up();
+        conversation.nudge_wrap_up();
+        let notes: Vec<&str> = conversation
+            .messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.contains("Stop calling tools now"))
+            .collect();
+        assert_eq!(notes.len(), 1, "one nudge, not two");
+        assert!(notes[0].contains("six tool rounds remain"), "{:?}", notes);
+
+        let before = conversation.messages.len();
+        conversation.record_round(
+            json!({ "content": null, "tool_calls": [] }),
+            vec![("c1".into(), "search_text".into(), "hit".into())],
+        );
+        conversation.nudge_wrap_up();
+        assert_eq!(
+            conversation.messages.len(),
+            before + 2,
+            "one assistant row and one tool result; the nudge is not repeated"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_turn_reports_real_tool_evidence_without_a_conclusion() {
+        let evidence = vec![
+            (
+                "read_file — assets/logo.svg".into(),
+                "$ cat assets/logo.svg\nexit 0\n--stdout--\n<svg width=\"64\" height=\"64\">\n"
+                    .into(),
+            ),
+            (
+                "search_text — icon".into(),
+                "src/ui.rs:12: use_icon()\nsrc/ui.rs:40: render()\n".into(),
+            ),
+        ];
+        let text = out_of_rounds_summary("", &evidence);
+        assert!(
+            text.contains(&format!("Stopped after {MAX_ROUNDS} tool rounds")),
+            "{text}"
+        );
+        assert!(text.contains("1. read_file — assets/logo.svg"), "{text}");
+        assert!(text.contains("<svg width=\"64\""), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
+        assert!(text.contains("narrower follow-up"), "{text}");
+        assert!(!text.contains("$ cat"), "shell preamble is not evidence");
+    }
+
+    #[test]
+    fn the_evidence_summary_is_bounded_and_keeps_what_the_model_said() {
+        let evidence: Vec<(String, String)> = (0..100)
+            .map(|at| (format!("search_text — q{at}"), "x".repeat(400)))
+            .collect();
+        let text = out_of_rounds_summary("I found a clue.", &evidence);
+        assert!(text.starts_with("I found a clue."), "{text}");
+        assert!(
+            text.chars().count() <= FALLBACK_MAX_CHARS + 200,
+            "{} chars",
+            text.chars().count()
+        );
+        assert!(text.contains("more tool calls omitted"), "{text}");
+        assert!(out_of_rounds_summary("", &[]).contains("no tool results were recorded"));
+    }
+
+    #[test]
+    fn a_silent_model_still_produces_an_answer_with_full_turn_accounting() {
+        let settings = settings(Kind::OpenAi);
+        let conversation = Conversation::new(&settings, Path::new("/ws"), &[], "list assets");
+        let evidence = vec![(
+            "search_text — icon".into(),
+            "src/ui.rs:12: use_icon()".into(),
+        )];
+        let answer = finish_out_of_rounds(&conversation, "s", &mut |_| {}, None, "", &evidence);
+        assert_eq!(answer.rounds, MAX_ROUNDS);
+        assert!(answer.text.contains("1. search_text — icon"), "{answer:?}");
+        assert_eq!(answer.provider_requests, conversation.provider_requests);
     }
 }
 

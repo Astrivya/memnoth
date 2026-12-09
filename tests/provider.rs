@@ -458,7 +458,7 @@ fn a_turn_that_never_stops_calling_tools_is_stopped_and_says_so() {
         calls: Vec::new(),
     };
 
-    let error = run_turn(
+    let answer = run_turn(
         &settings,
         Path::new("/ws"),
         &[],
@@ -466,8 +466,17 @@ fn a_turn_that_never_stops_calling_tools_is_stopped_and_says_so() {
         &mut tools,
         &mut |_| {},
     )
-    .expect_err("the loop must be bounded");
-    assert!(format!("{error:#}").contains("without answering"));
+    .expect("a bounded turn returns evidence instead of failing");
+    assert!(
+        answer.text.contains("Stopped after 24 tool rounds"),
+        "{}",
+        answer.text
+    );
+    assert!(
+        answer.text.contains("kg_status"),
+        "the evidence summary names real calls: {}",
+        answer.text
+    );
     assert_eq!(tools.calls.len(), memnoth::provider::MAX_ROUNDS);
     mock.finish().join().expect("mock server");
 }
