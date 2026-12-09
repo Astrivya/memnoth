@@ -768,7 +768,7 @@ pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
         use std::os::windows::process::CommandExt;
 
         // `ping` is the portable sleep on a stock Windows install.
-        std::process::Command::new("cmd")
+        let mut child = std::process::Command::new("cmd")
             .arg("/C")
             .raw_arg(format!(
                 "ping -n 3 127.0.0.1 >NUL & move /Y \"{}\" \"{}.pre-rollback\" & move /Y \"{}\" \"{}\"",
@@ -779,6 +779,15 @@ pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
             ))
             .spawn()
             .with_context(|| "Failed to schedule the rollback".to_string())?;
+        // Wait for the swap instead of reporting success while the old bytes
+        // are still in place. The shell renames the running image aside first,
+        // so waiting costs a couple of seconds but makes the receipt honest.
+        let status = child
+            .wait()
+            .with_context(|| "Failed to wait for the rollback".to_string())?;
+        if !status.success() {
+            bail!("the rollback swap failed with {status}");
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -786,6 +795,25 @@ pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
     }
 
     Ok(backup)
+}
+
+/// Restore every component the last update replaced.
+///
+/// The CLI carries `kg` and `vault`, and the server carries MCP. Rolling back
+/// only the CLI leaves a new CLI talking to an old server — the exact mismatch
+/// a rollback is supposed to undo. The server's `.old` slot is optional: an
+/// update whose archive carried no server created one rather than replacing
+/// one, and there is nothing to restore in that case.
+pub fn rollback_install(current_exe: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    let cli_backup = rollback_binary(current_exe)?;
+    let mut restored = vec![("cli", cli_backup)];
+
+    let server = mcp_binary_path(current_exe);
+    let server_backup = backup_path(&server);
+    if server.exists() && server_backup.exists() {
+        restored.push(("mcp", rollback_binary(&server)?));
+    }
+    Ok(restored)
 }
 
 #[cfg(test)]
@@ -813,6 +841,26 @@ mod rollback_tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_restores_the_server_with_the_cli() {
+        let exe = temp_exe("restore-both");
+        let server = mcp_binary_path(&exe);
+        fs::write(&exe, b"new cli").expect("write cli");
+        fs::write(&server, b"new server").expect("write server");
+        fs::write(backup_path(&exe), b"old cli").expect("cli backup");
+        fs::write(backup_path(&server), b"old server").expect("server backup");
+
+        let restored = rollback_install(&exe).expect("rollback both components");
+        assert_eq!(
+            restored.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["cli", "mcp"]
+        );
+        assert_eq!(fs::read(&exe).expect("restored cli"), b"old cli");
+        assert_eq!(fs::read(&server).expect("restored server"), b"old server");
+        let _ = fs::remove_dir_all(exe.parent().expect("parent"));
+    }
+
     #[test]
     fn a_rollback_restores_the_previous_binary() {
         let exe = temp_exe("restore");

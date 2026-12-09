@@ -110,11 +110,19 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
         // exact bytes the last update replaced and needs no network at all.
         let backup = memnoth_update::backup_path(&running);
         if backup.exists() {
-            let restored = memnoth_update::rollback_binary(&running).map_err(failure)?;
+            let restored = memnoth_update::rollback_install(&running).map_err(failure)?;
+            let components = restored
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let from = restored
+                .iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Ok(Outcome::text(format!(
-                "Restored {} from {}.\nStart it again to run the previous build.",
-                running.display(),
-                restored.display()
+                "Restored {components} from {from}.\nStart it again to run the previous build."
             )));
         }
 
