@@ -24,16 +24,17 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth exposes 49 tools on the full profile (plus 6 agent-mode tools)
-//! across 6 profiles:
+//! memnoth exposes 51 tools on the full profile (49 advertised by default;
+//! the two `MEMNOTH_WEB_RESEARCH=1` egress tools and seven secondary KG tools
+//! are hidden from `tools/list`), plus 6 agent-mode tools, across 6 profiles:
 //!
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
 //! | `micro` | 4 | Minimal context (coding agents) |
 //! | `memory` | 22 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 20 | Code intelligence: KG navigation + fs/git toolbox + receipt verification |
+//! | `code` | 22 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
 //! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 49 | Complete feature set (no allowlist: Full means all) |
+//! | `full` | 51 | Complete feature set; 49 advertised by default |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -71,6 +72,10 @@ mod cli_graph;
 // dispatcher.
 mod kg_more;
 mod visible;
+// Opt-in web research (egress): `web_search` / `web_fetch`. Defined and
+// registration-gated here; never advertised or callable without
+// MEMNOTH_WEB_RESEARCH=1, even in code/full.
+mod web;
 
 use catalog::tool_definitions;
 pub use visible::{compose_toolset, declared_names, visible_tools};
@@ -361,9 +366,11 @@ pub enum Profile {
     /// Coordination profile with 14 tools
     Coord,
     /// Code-intelligence profile: the KG navigation verbs, the same index
-    /// health set, and the filesystem/git toolbox.
+    /// health set, the filesystem/git toolbox, and (with
+    /// `MEMNOTH_WEB_RESEARCH=1`) the two web-research egress tools.
     Code,
-    /// Full profile: 49 advertised non-agent tools. Eight more `kg_*` tools
+    /// Full profile: 49 advertised non-agent tools by default, 51 when
+    /// `MEMNOTH_WEB_RESEARCH=1` opts in the two egress tools. Eight more `kg_*` tools
     /// are defined behind `kg_more` (`visible.rs`), so "defined" and
     /// "advertised" are different counts. There is deliberately NO allowlist
     /// for Full — `allows` is unconditional, so a new tool is reachable the
@@ -642,7 +649,9 @@ pub async fn doctor(db: &Path) -> Result<DoctorReport> {
     use std::io::{BufRead, BufReader, Write};
 
     let profile = Profile::from_env()?;
-    let promise = visible_tools(profile).len();
+    // The probe must count what tools/list actually serves: the web tools are
+    // definition-visible in code/full but exposure-gated on the env switch.
+    let promise = crate::web::advertised_tools(profile).len();
 
     let mut command = std::process::Command::new("memnoth-mcp");
     command.arg("--db").arg(db);
@@ -1135,7 +1144,7 @@ pub(crate) fn handle_message_for_profile(
             "instructions": SERVER_INSTRUCTIONS,
         })),
         "tools/list" => Ok(cacheable(
-            json!({ "tools": visible_tools(profile) }),
+            json!({ "tools": crate::web::advertised_tools(profile) }),
             cache_ttl(CacheKind::Definitions),
         )),
         "tools/call" => {
@@ -2348,6 +2357,24 @@ tool_def!(
     CacheClass::Session,
 );
 
+// ── opt-in web research (egress, MEMNOTH_WEB_RESEARCH=1) ─────────────────
+tool_def!(
+    TOOL_WEB_SEARCH,
+    "web_search",
+    "Discover current facts outside the local vault/code graph",
+    Approval::ReadOnly,
+    CostClass::Expensive,
+    CacheClass::NoStore,
+);
+tool_def!(
+    TOOL_WEB_FETCH,
+    "web_fetch",
+    "Read one remote page as bounded text",
+    Approval::ReadOnly,
+    CostClass::Expensive,
+    CacheClass::NoStore,
+);
+
 // ── coordination surface ─────────────────────────────────────────────────
 tool_def!(
     TOOL_COORD_JOIN,
@@ -3101,6 +3128,19 @@ fn mcp_registry() -> Registry {
         call: |args, _surface| tools_agent::git_log(args),
     });
 
+    // ── opt-in web research (egress) ─────────────────────────────────────
+    // The bodies are synchronous shims over a short-lived runtime; the
+    // opt-in and profile gates live in `tools_call` so no alias can reach
+    // them without passing the same check as tools/list.
+    registry.add(McpTool {
+        def: &TOOL_WEB_SEARCH,
+        call: |args, _surface| crate::web::web_search(args),
+    });
+    registry.add(McpTool {
+        def: &TOOL_WEB_FETCH,
+        call: |args, _surface| crate::web::web_fetch(args),
+    });
+
     // ── coordination surface ─────────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_COORD_JOIN,
@@ -3405,7 +3445,7 @@ fn tools_call(
             .into_iter()
             .map(|row| {
                 let profile = crate::Profile::parse(Some(row.profile));
-                let definitions = visible_tools(profile);
+                let definitions = crate::web::advertised_tools(profile);
                 json!({
                     "profile": row.profile,
                     "tools": row.tool_count,
@@ -3429,6 +3469,15 @@ fn tools_call(
     } else {
         name
     };
+    // Web research is network egress, not a local read. Opt-in is checked
+    // before the profile gate so a direct call cannot browse just because it
+    // guessed a name that `tools/list` is hiding. The memory profile is also
+    // refused below by `profile.allows`.
+    if crate::web::is_web_tool(name) && !crate::web::enabled() {
+        anyhow::bail!(
+            "web tools are disabled: set MEMNOTH_WEB_RESEARCH=1 to allow web research egress"
+        );
+    }
     let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     // `kg_more` carries the KG tools that are not advertised; it hands the
     // call back to this function so the inner tool passes the same gate.

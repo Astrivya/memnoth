@@ -190,6 +190,12 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("git_diff", &[Profile::Code, Profile::Full]),
     ("git_log", &[Profile::Code, Profile::Full]),
     ("think", &[Profile::Code, Profile::Full]),
+    // Network egress, not a local read: code/full only and never `memory`.
+    // The server additionally requires MEMNOTH_WEB_RESEARCH=1 before it
+    // advertises or runs either name; this table is the profile ceiling, not
+    // the opt-in switch.
+    ("web_search", &[Profile::Code, Profile::Full]),
+    ("web_fetch", &[Profile::Code, Profile::Full]),
     // Evidence: local receipt verification. Code+full only, so the default
     // `memory` profile keeps its 22-tool ceiling — provenance and both-sided
     // contradiction are already answered there by vault_history /
@@ -390,9 +396,9 @@ mod tests {
             vec![
                 ("micro", 4),
                 ("memory", 22),
-                ("code", 27),
+                ("code", 29),
                 ("coord", 14),
-                ("full", 56)
+                ("full", 58)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -409,9 +415,9 @@ mod tests {
             vec![
                 ("micro", 4),
                 ("memory", 22),
-                ("code", 27),
+                ("code", 29),
                 ("coord", 14),
-                ("full", 56),
+                ("full", 58),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );

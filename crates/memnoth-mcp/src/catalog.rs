@@ -725,5 +725,46 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             )],
             READ_ONLY,
         ),
+        // Network egress. Read-only in capability terms, but a local read-only
+        // coding agent must not silently browse: the server hides both names
+        // from tools/list and refuses calls unless MEMNOTH_WEB_RESEARCH=1.
+        // Code/Full only — never memory. Prefer the local layers first.
+        tool(
+            "web_search",
+            "Discover CURRENT facts that are not in the local vault or code graph: recent releases, docs, incidents, prices, anything that could have changed since this repo was written. Prefer mem_search and kg_explore for anything local — they are cached, free and need no egress. The result names its `source`: `exa` when MEMNOTH_EXA_API_KEY is set (POST to Exa), otherwise keyless DuckDuckGo HTML. Use web_fetch to read one of the returned URLs in full. Opt-in only: requires MEMNOTH_WEB_RESEARCH=1 and the code or full profile.",
+            &[
+                req(
+                    "query",
+                    "string",
+                    "Search query; prose works, but specific names and versions retrieve better",
+                ),
+                opt(
+                    "limit",
+                    "integer",
+                    "Maximum number of results, clamped to 1..10 (default 5)",
+                ),
+            ],
+            Annotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: true,
+            },
+        ),
+        tool(
+            "web_fetch",
+            "Read ONE web page as bounded plain text — a URL found by web_search, a doc page, or a changelog. Prefer fs_read / kg_explore for local files; use this only for a remote page. Jina reader (https://r.jina.ai/<url>) is the default; MEMNOTH_WEB_DIRECT=1 switches to a direct GET. Private, loopback, link-local and metadata URLs are refused before any request, with a 12s timeout and capped output. Opt-in only: requires MEMNOTH_WEB_RESEARCH=1 and the code or full profile.",
+            &[req(
+                "url",
+                "string",
+                "Absolute https URL of the page to read; no embedded credentials, no private hosts",
+            )],
+            Annotations {
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: true,
+            },
+        ),
     ]
 }
