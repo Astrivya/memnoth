@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Web research tools.** `web_search` and `web_fetch` are available to memnoth's own agent and to MCP clients when `MEMNOTH_WEB_RESEARCH=1`: Exa when `MEMNOTH_EXA_API_KEY` is set, otherwise keyless DuckDuckGo HTML; Jina reader or a guarded direct GET for pages. Results are bounded, labelled by source, and private/loopback targets are refused.
+- **Mode switching during a turn.** `Shift+Tab` changes the mode while the model is generating; the running turn keeps its original contract and the new mode applies from the next prompt or follow-up.
+- **A calmer transcript.** User turns sit on an ash-toned band, answers get a soft frame, edits get a titled diff card, tool activity collapses into counted rows, authors get word labels, and long transcripts only build widgets for the visible viewport.
+- **A structured approval card** with an eyebrow, its own command band, the reason, the question and labelled `y` / `n` / `esc` chips. The Agent Deck now has section eyebrows, aligned counters and collapsed repeated tool/error rows.
+- **Delegation reliability.** Out-of-round turns return a bounded evidence summary instead of failing; one wrap-up nudge arrives late in the budget; a repeated failing tool call is named and then blocked; delegated agents receive a compact tool guide.
+
+### Changed
+
+- **First interactive launch in a workspace records trust** instead of asking for it. Headless runs still refuse without `--trust-folder`. Build / Debug / Review auto-approve local workspace operations; Ask / Plan stay read-only and refuse writes without a prompt. External MCP, cloud and team operations keep their consent gate.
+- **No command queue.** A line submitted while a turn is running steers it immediately: the previous answer is discarded and the new line starts now. The footer says `enter steer`.
+- Explorer, historian and librarian specs now answer by roughly 18 rounds and use file-discovery tools before `read_file`.
+
+### Fixed
+
+- A delegated agent that repeated the same invalid `read_file` call no longer burns 24 rounds on it; the failure is surfaced once and the agent is told to change approach.
+- Cancelling or steering a turn settles the thinking row: it stops ticking, keeps a final duration and stays visible as the record of the turn.
+
 ## [0.2.3] - 2026-12-09
 
 ### Added
