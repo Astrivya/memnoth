@@ -756,6 +756,55 @@ impl ModelsOverlay {
             .map(|index| &self.rows[*index])
     }
 
+    /// Whether a row survives the provider, the search and one tab.
+    fn keeps(&self, row: &ModelRow, tab: Tab, needle: &str) -> bool {
+        if let Some(provider) = &self.provider_filter
+            && &row.provider != provider
+        {
+            return false;
+        }
+        if !needle.is_empty() && !row.search_key.contains(needle) {
+            return false;
+        }
+        match tab {
+            Tab::All => true,
+            Tab::Connected => row.connected,
+            Tab::Favorites => self.favorites.iter().any(|id| id == &row.id),
+            Tab::Reasoning => !row.variants.is_empty(),
+        }
+    }
+
+    /// How many rows a tab holds under the current provider and search. The
+    /// tab's own predicate is part of the count, so the number is a promise
+    /// about what pressing the tab will show.
+    fn tab_count(&self, tab: Tab) -> usize {
+        let needle = self.search.trim().to_ascii_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| self.keeps(row, tab, &needle))
+            .count()
+    }
+
+    /// Effort values that actually apply to a row. The endpoint may not declare
+    /// any, but a person can still state them in config with
+    /// `provider.reasoning_efforts` for this exact model (or provider-wide, the
+    /// legacy shape). The turn path reads that same override, so the browser
+    /// and the request must agree.
+    fn variants_for_row(&self, row: &ModelRow, app: &App) -> Vec<String> {
+        app.config
+            .provider
+            .as_ref()
+            .filter(|section| {
+                section
+                    .reasoning_efforts_model
+                    .as_deref()
+                    .is_none_or(|model| model == row.id)
+            })
+            .and_then(|section| section.reasoning_efforts.clone())
+            .filter(|values| !values.is_empty())
+            .unwrap_or_else(|| row.variants.clone())
+    }
+
     fn effort(&self, id: &str, variants: &[String]) -> Option<String> {
         if variants.is_empty() {
             return None;
@@ -767,25 +816,32 @@ impl ModelsOverlay {
     }
 
     /// Move the selected row's reasoning effort one level.
-    fn cycle_effort(&mut self, forward: bool) {
+    fn cycle_effort(&mut self, app: &App, forward: bool) {
         let Some(row) = self.row().cloned() else {
             return;
         };
-        if row.variants.is_empty() {
-            self.note = Some((false, format!("{} takes no reasoning effort", row.id)));
+        let variants = self.variants_for_row(&row, app);
+        if variants.is_empty() {
+            self.note = Some((
+                false,
+                format!(
+                    "{} declares no effort levels · set provider.reasoning_efforts with mn config set",
+                    row.id
+                ),
+            ));
             return;
         }
         let current = self
-            .effort(&row.id, &row.variants)
-            .and_then(|effort| row.variants.iter().position(|value| value == &effort));
+            .effort(&row.id, &variants)
+            .and_then(|effort| variants.iter().position(|value| value == &effort));
         let next = match (current, forward) {
-            (Some(index), true) => (index + 1) % row.variants.len(),
-            (Some(index), false) => (index + row.variants.len() - 1) % row.variants.len(),
+            (Some(index), true) => (index + 1) % variants.len(),
+            (Some(index), false) => (index + variants.len() - 1) % variants.len(),
             (None, true) => 0,
-            (None, false) => row.variants.len() - 1,
+            (None, false) => variants.len() - 1,
         };
         self.efforts
-            .insert(row.id.clone(), row.variants[next].to_string());
+            .insert(row.id.clone(), variants[next].to_string());
     }
 
     fn toggle_favorite(&mut self, app: &mut App) {
@@ -823,7 +879,11 @@ impl ModelsOverlay {
     /// read: `max_tokens`, explicit rates, `base_url`. Switching families also
     /// switches the wire shape and the preset, because a Claude id on an OpenAI
     /// endpoint is a 404, not a preference.
-    fn apply_selection(&mut self, app: &mut App) {
+    ///
+    /// `persist` separates the two workflows that used to be one: Enter saves
+    /// the choice as the default, Shift+Enter tries a model for this session
+    /// without rewriting what the next launch will use.
+    fn commit_selection(&mut self, app: &mut App, persist: bool) {
         let Some(row) = self.row().cloned() else {
             return;
         };
@@ -866,12 +926,13 @@ impl ModelsOverlay {
         section.kind = Some(target.name().to_string());
         section.name = Some(row.provider.clone());
         section.model = Some(row.id.clone());
-        section.reasoning_effort = self.effort(&row.id, &row.variants);
-        if row.variants.is_empty() {
+        let variants = self.variants_for_row(&row, app);
+        section.reasoning_effort = self.effort(&row.id, &variants);
+        if variants.is_empty() {
             section.reasoning_efforts = None;
             section.reasoning_efforts_model = None;
         } else {
-            section.reasoning_efforts = Some(row.variants.clone());
+            section.reasoning_efforts = Some(variants);
             section.reasoning_efforts_model = Some(row.id.clone());
         }
         let context_override_active = section.context_window.is_some()
@@ -2698,6 +2759,36 @@ mod tests {
         );
         assert!(variants_for("claude-sonnet-4-5", "anthropic").is_empty());
         assert!(variants_for("gpt-4o", "openai").is_empty());
+    }
+
+    /// A model the endpoint does not describe can still have effort levels the
+    /// person knows it accepts. The browser and the turn path read the same
+    /// config override, so neither reports "no effort" while the other sends it.
+    #[test]
+    fn a_configured_effort_override_is_honoured_in_the_browser() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        app.config.provider = Some(crate::provider::ProviderConfig {
+            reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+            reasoning_efforts_model: Some("claude-sonnet-4-5".into()),
+            ..Default::default()
+        });
+        let row = overlay
+            .rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .cloned()
+            .expect("sonnet is in the catalogue");
+        assert!(row.variants.is_empty(), "the catalogue has no levels here");
+        assert_eq!(
+            overlay.variants_for_row(&row, &app),
+            vec!["low".to_string(), "high".to_string()]
+        );
+
+        overlay.focus("claude-sonnet-4-5");
+        overlay.cycle_effort(&app, true);
+        let variants = overlay.variants_for_row(&row, &app);
+        assert_eq!(overlay.effort(&row.id, &variants), Some("low".to_string()));
     }
 
     #[test]
