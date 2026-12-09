@@ -104,6 +104,12 @@ pub struct HostLaunch {
     pub initialized: bool,
     /// Tools the server advertised after the handshake.
     pub tool_count: usize,
+    /// Protocol the initialize reply named, when it answered.
+    pub protocol: Option<String>,
+    /// Version the server reported in `serverInfo`, when it answered.
+    pub server_version: Option<String>,
+    /// Whether the stored argv starts the server read-only.
+    pub read_only: Option<bool>,
     /// The verdict, or the first failure line.
     pub detail: String,
 }
@@ -450,7 +456,7 @@ const HOST_LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 ///
 /// Remote registrations have no argv to launch and are left to the clients
 /// section. One dead config must not hide the others, so each result is a row.
-fn probe_host_launches(ctx: &AppContext) -> Vec<HostLaunch> {
+fn probe_host_launches_impl(ctx: &AppContext) -> Vec<HostLaunch> {
     let Some(home) = clients::home_dir() else {
         return Vec::new();
     };
@@ -465,6 +471,15 @@ fn probe_host_launches(ctx: &AppContext) -> Vec<HostLaunch> {
             Some(run_host_launch(kind.name(), path, launch, ctx))
         })
         .collect()
+}
+
+/// The host's own read-only switch, read from the stored env rather than
+/// assumed from the CLI's defaults. `None` means the host did not set it.
+fn read_only_flag(launch: &clients::RegisteredLaunch) -> Option<bool> {
+    launch
+        .env
+        .get("MEMNOTH_MCP_READ_ONLY")
+        .map(|value| value == "1")
 }
 
 /// Run one stored argv, send the initialization handshake, and read the answer.
@@ -495,6 +510,9 @@ fn run_host_launch(
                 started: false,
                 initialized: false,
                 tool_count: 0,
+                protocol: None,
+                server_version: None,
+                read_only: read_only_flag(&launch),
                 detail: format!("cannot start: {error}"),
             };
         }
@@ -583,6 +601,22 @@ fn run_host_launch(
         reply.get("id").and_then(Value::as_i64) == Some(1)
             && reply.pointer("/result/protocolVersion").is_some()
     });
+    let init = replies
+        .iter()
+        .find(|reply| {
+            reply.get("id").and_then(Value::as_i64) == Some(1)
+                && reply.pointer("/result/protocolVersion").is_some()
+        })
+        .and_then(|reply| reply.get("result"));
+    let protocol = init
+        .and_then(|result| result.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let server_version = init
+        .and_then(|result| result.get("serverInfo"))
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let tool_count = replies
         .iter()
         .find_map(|reply| reply.pointer("/result/tools").and_then(Value::as_array))
@@ -607,8 +641,17 @@ fn run_host_launch(
         started: true,
         initialized,
         tool_count,
+        protocol,
+        server_version,
+        read_only: read_only_flag(&launch),
         detail,
     }
+}
+
+/// Launch every registered host server exactly as its config says. Exposed so
+/// the `/mcps` surface can show connection truth, not just config presence.
+pub fn probe_host_launches(ctx: &AppContext) -> Vec<HostLaunch> {
+    probe_host_launches_impl(ctx)
 }
 
 /// The argv a host runs for a local registration.

@@ -16,6 +16,7 @@
 //!   installation target that is not known is not offered.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -27,6 +28,7 @@ use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, Scroll
 use memnoth_mcp_client::ServerConfig;
 
 use crate::context::AppContext;
+use crate::mcp::HostLaunch;
 use crate::mcp::clients::{
     ClientKind, DiscoveredServer, Registration, Transport as ClientTransport,
 };
@@ -510,6 +512,11 @@ pub struct McpsOverlay {
     token_present: bool,
     /// Typed wiring per client, straight from `mcp::list`.
     registrations: BTreeMap<String, Registration>,
+    /// Last live probe of each registered stdio entry, keyed by host name.
+    /// Config presence alone never earns a `verified` label.
+    probes: BTreeMap<String, HostLaunch>,
+    /// A probe runs off the UI thread because it launches real processes.
+    probe_rx: Option<Receiver<Vec<HostLaunch>>>,
     /// The help page's own scroll offset.
     help_scroll: u16,
     help_max_scroll: u16,
@@ -982,6 +989,28 @@ impl McpsOverlay {
         }
     }
 
+    /// A probe result for this host, as one detail row. Never derived from a
+    /// config entry: the whole point is that config presence is not health.
+    fn probe_field(&self, client: &str) -> Option<(&'static str, String)> {
+        let row = self.probes.get(client)?;
+        let value = if row.initialized {
+            let protocol = row.protocol.as_deref().unwrap_or("—");
+            let version = row.server_version.as_deref().unwrap_or("—");
+            let access = match row.read_only {
+                Some(true) => "read-only",
+                Some(false) => "writes allowed",
+                None => "switch unknown",
+            };
+            format!(
+                "ok · {protocol} · v{version} · {} tools · {access}",
+                row.tool_count
+            )
+        } else {
+            format!("failed · {}", row.detail)
+        };
+        Some(("Probe", value))
+    }
+
     fn host_path(&self, client: &str) -> Option<&str> {
         self.host_row(client).map(|row| row.path.as_str())
     }
@@ -1073,6 +1102,23 @@ impl McpsOverlay {
             }
             Tab::Wired => {
                 let row = self.host_row(&name)?;
+                let mut fields = vec![
+                    ("Transport", row.transport.unwrap_or("—").to_string()),
+                    ("Scope", self.host_scope_text(&name).to_string()),
+                    ("State", self.host_state(&name).to_string()),
+                    (
+                        "Config",
+                        if row.path.is_empty() {
+                            "—".to_string()
+                        } else {
+                            row.path.clone()
+                        },
+                    ),
+                    ("Endpoint", self.endpoint_line()),
+                ];
+                if let Some(field) = self.probe_field(&name) {
+                    fields.push(field);
+                }
                 Some(DetailView {
                     title: name.clone(),
                     subtitle: match (row.transport, row.scope) {
@@ -1083,20 +1129,7 @@ impl McpsOverlay {
                         (None, None) => "not registered · no config".to_string(),
                     },
                     summary: row.detail.clone(),
-                    fields: vec![
-                        ("Transport", row.transport.unwrap_or("—").to_string()),
-                        ("Scope", self.host_scope_text(&name).to_string()),
-                        ("State", self.host_state(&name).to_string()),
-                        (
-                            "Config",
-                            if row.path.is_empty() {
-                                "—".to_string()
-                            } else {
-                                row.path.clone()
-                            },
-                        ),
-                        ("Endpoint", self.endpoint_line()),
-                    ],
+                    fields,
                     note: "Memnoth's server in the host's config; this screen cannot start or stop it."
                         .to_string(),
                 })
@@ -1117,6 +1150,9 @@ impl McpsOverlay {
                 }
                 fields.push(("Switch", self.switch_hint(&name)));
                 fields.push(("Command", format!("mn mcp add --local --clients {name}")));
+                if let Some(field) = self.probe_field(&name) {
+                    fields.push(field);
+                }
                 Some(DetailView {
                     title: name,
                     subtitle: match scope {
@@ -1972,6 +2008,19 @@ impl Overlay for McpsOverlay {
                 }
                 OverlayAction::None
             }
+            KeyCode::Char('d') if !ctrl && !self.searching => {
+                if let Some(ctx) = self.ctx.clone() {
+                    let (tx, rx) = mpsc::channel();
+                    self.probe_rx = Some(rx);
+                    self.note = Some("Probing registered hosts on this machine…".into());
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::mcp::probe_host_launches(&ctx));
+                    });
+                } else {
+                    self.note = Some("No session context: cannot probe hosts.".into());
+                }
+                OverlayAction::None
+            }
             KeyCode::Char('r') if !ctrl && !self.searching => {
                 if self.reload() {
                     self.note = Some("Re-read host configs on this machine.".into());
@@ -2049,6 +2098,22 @@ impl Overlay for McpsOverlay {
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible {
             return;
+        }
+        if let Some(rx) = self.probe_rx.take() {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    let count = rows.len();
+                    self.probes = rows
+                        .into_iter()
+                        .map(|row| (row.client.clone(), row))
+                        .collect();
+                    self.note = Some(format!("Probed {count} host registration(s) · d refreshes."));
+                }
+                Err(TryRecvError::Empty) => self.probe_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.note = Some("Host probe ended without a result.".into());
+                }
+            }
         }
         if area.width < 60 || area.height < 20 {
             let message = vec![
@@ -2538,6 +2603,7 @@ impl Overlay for McpsOverlay {
             ),
             ("u", "copy the vendor documentation URL"),
             ("p", "copy the host config path"),
+            ("d", "probe registered hosts: initialize + tools/list"),
             ("r", "re-read host configs"),
             ("?", "toggle this help"),
             ("esc", "back"),
@@ -2688,6 +2754,33 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_probe_is_shown_only_after_it_ran() {
+        let mut overlay = McpsOverlay::default();
+        assert!(overlay.probe_field("cursor").is_none());
+        overlay.probes.insert(
+            "cursor".to_string(),
+            HostLaunch {
+                client: "cursor".to_string(),
+                path: "/home/u/.cursor/mcp.json".to_string(),
+                command: "memnoth mcp serve".to_string(),
+                started: true,
+                initialized: true,
+                tool_count: 22,
+                protocol: Some("2026-07-28".to_string()),
+                server_version: Some("0.2.2".to_string()),
+                read_only: Some(true),
+                detail: "initialize answered".to_string(),
+            },
+        );
+        let (_, value) = overlay.probe_field("cursor").expect("probe row");
+        assert!(value.contains("ok"), "{value}");
+        assert!(value.contains("2026-07-28"), "{value}");
+        assert!(value.contains("v0.2.2"), "{value}");
+        assert!(value.contains("22 tools"), "{value}");
+        assert!(value.contains("read-only"), "{value}");
     }
 
     #[test]
