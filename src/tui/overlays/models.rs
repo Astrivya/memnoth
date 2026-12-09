@@ -62,9 +62,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
 /// One model, as the browser shows it.
 ///
@@ -86,6 +84,7 @@ pub(crate) struct ModelRow {
     pub json: bool,
     pub deprecated: bool,
     /// Came from the provider's own `GET /models`, not from this build.
+    /// Kept for the source line in the header; the row no longer repeats it.
     pub live: bool,
     pub connected: bool,
     /// Lowercase id + label + provider, built once so typing does not allocate
@@ -257,10 +256,10 @@ enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::All => "All",
-            Tab::Connected => "Connected",
-            Tab::Favorites => "Favorites",
-            Tab::Reasoning => "Reasoning",
+            Tab::All => "all",
+            Tab::Connected => "ready",
+            Tab::Favorites => "saved",
+            Tab::Reasoning => "effort",
         }
     }
 }
@@ -353,13 +352,15 @@ pub struct ModelsOverlay {
     table_area: Rect,
     /// The reasoning column's x range, for click-to-cycle.
     effort_col: (u16, u16),
+    /// Each tab's x range on the tab line, so a click lands on the tab its
+    /// label covers rather than on an equal quarter of the row.
+    tab_zones: Vec<(u16, u16, Tab)>,
     favorites: Vec<String>,
     /// Effort chosen per model id, seeded from the config for the current one.
     efforts: std::collections::BTreeMap<String, String>,
     sort: SortField,
     descending: bool,
     provider_filter: Option<String>,
-    details: Option<usize>,
     compare: Option<usize>,
     note: Option<(bool, String)>,
     /// Providers whose own list has replaced their catalogue rows.
@@ -391,12 +392,12 @@ impl ModelsOverlay {
             tabs_area: Rect::default(),
             table_area: Rect::default(),
             effort_col: (0, 0),
+            tab_zones: Vec::new(),
             favorites: Vec::new(),
             efforts: std::collections::BTreeMap::new(),
             sort: SortField::Provider,
             descending: false,
             provider_filter: None,
-            details: None,
             compare: None,
             note: None,
             live_for: std::collections::BTreeSet::new(),
@@ -642,9 +643,12 @@ impl ModelsOverlay {
                 id: model.id.clone(),
                 // The catalogue's label is prettier; the id is still what the
                 // endpoint accepts.
+                // A gateway id is not a name: `anthropic/claude-sonnet-5`
+                // reads as "Claude Sonnet 5" in the list while the id stays
+                // searchable and is printed in full in the detail strip.
                 label: previous
                     .map(|row| row.label.clone())
-                    .unwrap_or_else(|| model.id.clone()),
+                    .unwrap_or_else(|| pretty_label(&model.id)),
                 provider: provider.to_string(),
                 context: model
                     .context_window
@@ -715,21 +719,7 @@ impl ModelsOverlay {
         let mut matched: Vec<usize> = Vec::new();
 
         for (index, row) in self.rows.iter().enumerate() {
-            if let Some(provider) = &self.provider_filter
-                && &row.provider != provider
-            {
-                continue;
-            }
-            if !needle.is_empty() && !row.search_key.contains(&needle) {
-                continue;
-            }
-            let keep = match self.tab {
-                Tab::All => true,
-                Tab::Connected => row.connected,
-                Tab::Favorites => self.favorites.iter().any(|id| id == &row.id),
-                Tab::Reasoning => !row.variants.is_empty(),
-            };
-            if keep {
+            if self.keeps(row, self.tab, &needle) {
                 matched.push(index);
             }
         }
@@ -906,33 +896,54 @@ impl ModelsOverlay {
         let effort = section.reasoning_effort.clone();
         let mut config = app.config.clone();
         config.provider = Some(section);
-        match config.save(&app.config_path) {
-            Ok(()) => {
-                app.config = config;
-                app.model = row.id.clone();
-                app.reasoning_effort = effort.clone();
-                if app.context_model != row.id
-                    || !app.context_provider.eq_ignore_ascii_case(&row.provider)
-                {
-                    app.context_window_used = None;
+        if persist {
+            match config.save(&app.config_path) {
+                Ok(()) => app.config = config,
+                Err(error) => {
+                    self.note = Some((false, format!("cannot save the model: {error:#}")));
+                    return;
                 }
-                app.context_model = row.id.clone();
-                app.context_provider = row.provider.clone();
-                app.context_window_override_active = context_override_active;
-                app.context_window_size = selected_context_window;
-                self.current = Some(row.id.clone());
-                let effort = effort
-                    .map(|effort| format!(" · reasoning {effort}"))
-                    .unwrap_or_default();
-                self.note = Some((
-                    true,
-                    format!("{} · {}{} — active now", row.id, row.provider, effort),
-                ));
             }
-            Err(error) => {
-                self.note = Some((false, format!("cannot save the model: {error:#}")));
-            }
+        } else {
+            // The turn path reads `app.config`, so the choice is in force now;
+            // the file is untouched, so a restart goes back to the default.
+            app.config = config;
         }
+        app.model = row.id.clone();
+        app.reasoning_effort = effort.clone();
+        if app.context_model != row.id || !app.context_provider.eq_ignore_ascii_case(&row.provider)
+        {
+            app.context_window_used = None;
+        }
+        app.context_model = row.id.clone();
+        app.context_provider = row.provider.clone();
+        app.context_window_override_active = context_override_active;
+        app.context_window_size = selected_context_window;
+        self.current = Some(row.id.clone());
+        let effort = effort
+            .map(|effort| format!(" · reasoning {effort}"))
+            .unwrap_or_default();
+        self.note = Some((
+            true,
+            if persist {
+                format!("{} · {}{} — active now", row.id, row.provider, effort)
+            } else {
+                format!(
+                    "{} · {}{} — this session only; enter makes it the default",
+                    row.id, row.provider, effort
+                )
+            },
+        ));
+    }
+
+    /// Enter: use it, and make it the default for new sessions.
+    fn apply_selection(&mut self, app: &mut App) {
+        self.commit_selection(app, true);
+    }
+
+    /// Shift+Enter: use it now, leave the stored default alone.
+    fn apply_selection_session(&mut self, app: &mut App) {
+        self.commit_selection(app, false);
     }
 
     /// Ask the provider the person is looking at for its list again.
@@ -990,13 +1001,28 @@ impl ModelsOverlay {
         self.note = Some((true, format!("asking {provider} for its models…")));
     }
 
-    /// Move the rail selection, clamped to the ends.
+    /// The rail's drawn order: providers that can answer first, then the ones
+    /// that need a key. Everything that walks the rail uses this, so arrows and
+    /// clicks cannot disagree with the rows on screen.
+    fn rail_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.rail.len()).collect();
+        order.sort_by_key(|index| !self.rail[*index].ready);
+        order
+    }
+
+    /// Move the rail selection, clamped to the ends, in drawn order.
     fn rail_by(&mut self, delta: isize) {
         if self.rail.is_empty() {
             return;
         }
-        let last = self.rail.len().saturating_sub(1) as isize;
-        self.rail_selected = (self.rail_selected as isize + delta).clamp(0, last) as usize;
+        let order = self.rail_order();
+        let position = order
+            .iter()
+            .position(|index| *index == self.rail_selected)
+            .unwrap_or(0) as isize;
+        let last = order.len().saturating_sub(1) as isize;
+        let next = (position + delta).clamp(0, last) as usize;
+        self.rail_selected = order[next];
     }
 
     /// Enter on the rail: narrow the list to that provider, and ask for its key
@@ -1037,7 +1063,12 @@ impl ModelsOverlay {
         ));
     }
 
-    /// The rail: one line per provider, its key state, and its model count.
+    /// The rail: one line per provider, connected first, then the ones that
+    /// still need a key.
+    ///
+    /// Counts appear only once a provider's own list has landed. The old `?`
+    /// for an unknown count read as a help icon beside every name, which is
+    /// the opposite of what it meant.
     fn render_rail(&self, frame: &mut Frame, area: Rect) {
         if area.width < 12 || area.height < 3 {
             return;
@@ -1045,25 +1076,39 @@ impl ModelsOverlay {
         let t = tokens();
         let focused = self.focus == FocusZone::Rail;
         let mut lines: Vec<Line> = Vec::new();
-        for (index, entry) in self.rail.iter().enumerate() {
+        let mut divided = false;
+        for index in self.rail_order() {
+            let entry = &self.rail[index];
+            if !entry.ready && !divided {
+                divided = true;
+                if !lines.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  not connected",
+                        Style::default().fg(t.border).add_modifier(Modifier::ITALIC),
+                    )));
+                }
+            }
             let selected = index == self.rail_selected;
-            let dot = if entry.ready { "●" } else { "○" };
-            let dot_color = if entry.ready { t.success } else { t.warning };
             let style = if selected && focused {
                 selected_ink()
             } else if selected {
                 Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-            } else {
+            } else if entry.ready {
                 Style::default().fg(t.text)
+            } else {
+                Style::default().fg(t.muted)
             };
-            let name_room = area.width.saturating_sub(11) as usize;
             let count = if self.loading.contains(&entry.name) {
                 "…".to_string()
             } else if entry.loaded {
                 entry.count.to_string()
             } else {
-                "?".to_string()
+                String::new()
             };
+            // Reserve the count's own cells: the old room left it out, so the
+            // one number the rail exists to show was the one clipped away.
+            let room =
+                (area.width.saturating_sub(7) as usize).saturating_sub(count.chars().count());
             lines.push(Line::from(vec![
                 // The active provider is marked even when it is not the
                 // highlighted row: those are two different facts.
@@ -1071,12 +1116,25 @@ impl ModelsOverlay {
                     if entry.active { "★ " } else { "  " },
                     Style::default().fg(t.accent),
                 ),
-                Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
-                Span::styled(ellipsize(&entry.display, name_room), style),
-                Span::styled(format!(" {count}"), Style::default().fg(t.muted)),
+                Span::styled(
+                    if entry.ready { "● " } else { "○ " },
+                    Style::default().fg(if entry.ready { t.success } else { t.warning }),
+                ),
+                Span::styled(
+                    format!("{:<room$}", ellipsize(short_display(&entry.display), room)),
+                    style,
+                ),
+                Span::styled(
+                    if count.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {count}")
+                    },
+                    Style::default().fg(t.muted),
+                ),
             ]));
         }
-        // Untested counts are not worth a blank rail: say why it is empty.
+        // A blank rail still says why it is blank.
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no providers in this build",
@@ -1088,15 +1146,6 @@ impl ModelsOverlay {
             .title(" providers ")
             .border_style(Style::default().fg(if focused { t.accent } else { t.border }));
         frame.render_widget(Paragraph::new(lines).block(block), area);
-    }
-
-    fn set_provider_filter(&mut self, provider: &str) {
-        self.provider_filter = if self.provider_filter.as_deref() == Some(provider) {
-            None
-        } else {
-            Some(provider.to_string())
-        };
-        self.apply_filters();
     }
 
     /// One tab either way, wrapping. The tab change resets the row cursor,
@@ -1140,47 +1189,7 @@ impl ModelsOverlay {
     }
 
     fn close_popups(&mut self) -> bool {
-        if self.details.take().is_some() || self.compare.take().is_some() {
-            return true;
-        }
-        false
-    }
-
-    /// What the box is showing: the provider's own list, a request in flight,
-    /// or the compiled-in fallback. Said in the border rather than in a row of
-    /// its own, because it is a caption for the table under it.
-    fn title(&self) -> String {
-        if let Some(provider) = self
-            .provider_filter
-            .as_ref()
-            .filter(|provider| self.loading.contains(*provider))
-        {
-            return format!(" Models — asking {provider} for its list… ");
-        }
-        if let Some(provider) = self
-            .provider_filter
-            .as_ref()
-            .filter(|provider| self.live_for.contains(*provider))
-        {
-            let count = self
-                .rows
-                .iter()
-                .filter(|row| self.provider_filter.as_deref() == Some(row.provider.as_str()))
-                .count();
-            return format!(" Models — {provider} · {count} from the provider ");
-        }
-        match self.loading.len() {
-            0 if self.live_for.is_empty() => " Models — built-in list ".to_string(),
-            0 => format!(
-                " Models — live lists for {} provider(s) ",
-                self.live_for.len()
-            ),
-            1 => format!(
-                " Models — asking {} for its list… ",
-                self.loading.iter().next().expect("one provider")
-            ),
-            count => format!(" Models — asking {count} providers for their lists… "),
-        }
+        self.compare.take().is_some()
     }
 
     /// The status row. Drawn every frame so the table above it never moves.
@@ -1196,7 +1205,7 @@ impl ModelsOverlay {
             None if self.filtered.is_empty() => (
                 "›",
                 t.warning,
-                "no model matches — backspace edits the search, esc clears it, alt-0 clears the provider".to_string(),
+                "nothing matches — esc clears the search, then the provider".to_string(),
             ),
             None => (" ", t.muted, String::new()),
         };
@@ -1212,10 +1221,10 @@ impl ModelsOverlay {
             return "enter stores the key · esc cancels · the key is masked";
         }
         match self.focus {
-            FocusZone::Tabs => "←→ tabs · ↑↓ models/tabs · tab focus · enter use · esc close",
-            FocusZone::Rail => "↑↓ providers · enter filter or connect · alt+p models · esc models",
+            FocusZone::Tabs => "←→ tab · ↓ models · tab providers · esc close",
+            FocusZone::Rail => "↑↓ provider · enter filter · shift+enter connect · tab models",
             FocusZone::Table => {
-                "type to filter · ↑↓ models · ←→ reasoning · enter use · alt+r refresh · alt+p providers"
+                "enter use · shift+enter session · ←→ effort · tab providers · ctrl+f save"
             }
         }
     }
@@ -1333,35 +1342,116 @@ fn format_context(tokens: u32) -> String {
 
 fn format_price(price: Option<f64>) -> String {
     match price {
-        Some(price) if price < 1.0 => format!("{price:.2}"),
-        Some(price) => format!("{price:.1}"),
+        // `3` and `15` read as money per Mtok; `3.0 / 15.0` reads as a float
+        // that escaped a debugger.
+        Some(price) if price.fract().abs() < f64::EPSILON => format!("{price:.0}"),
+        Some(price) => format!("{price:.2}"),
         None => "—".to_string(),
     }
 }
 
-/// Selected-row ink: accent foreground and weight, never a background fill.
-///
-/// The `▸` highlight symbol and the BOLD/UNDERLINED modifiers carry the
-/// selection when NO_COLOR resets every token, so no orange band is needed.
+/// Selected-row ink: accent foreground and weight, never a background fill or
+/// an underline. The `▸` symbol and the bold word carry the selection even when
+/// NO_COLOR resets every token; a rule under the row only made long ids harder
+/// to read.
 fn selected_ink() -> Style {
     Style::default()
         .fg(tokens().accent)
         .add_modifier(Modifier::BOLD)
-        .add_modifier(Modifier::UNDERLINED)
 }
 
-/// The `live` marker on a row that came from the provider's own `/models`.
+/// A gateway id as a name: the segment after the last `/`, hyphens as spaces,
+/// words capitalised, acronyms kept upper. The raw id stays searchable and is
+/// printed in the detail strip, so nothing is lost by prettifying.
+fn pretty_label(id: &str) -> String {
+    let tail = id.rsplit('/').next().unwrap_or(id);
+    let mut out = String::new();
+    for token in tail.split(['-', '_']).filter(|token| !token.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let word = if token.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            token.to_string()
+        } else if matches!(token, "gpt" | "ai" | "llm" | "vl" | "fa") {
+            token.to_ascii_uppercase()
+        } else if let Some(brand) = match token {
+            // A vendor's own spelling is part of its name; "Deepseek" in a
+            // picker looks like a typo of the product it is listing.
+            "deepseek" => Some("DeepSeek"),
+            "openai" => Some("OpenAI"),
+            "mistralai" => Some("Mistral AI"),
+            "llama" => Some("Llama"),
+            "qwen" => Some("Qwen"),
+            _ => None,
+        } {
+            brand.to_string()
+        } else {
+            let mut chars = token.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        };
+        out.push_str(&word);
+    }
+    if out.is_empty() { id.to_string() } else { out }
+}
+
+/// A provider name without its parenthetical, for a 24-column rail:
+/// `Google (Vertex AI)` is `Google` there, and the full name is still what the
+/// header and the detail strip print.
+fn short_display(display: &str) -> &str {
+    display.split(" (").next().unwrap_or(display)
+}
+
+/// The columns one table width can afford.
 ///
-/// The word stays in the text even when colour is stripped: a green dot alone
-/// would become an unexplained glyph under `NO_COLOR`. The success token is the
-/// meaning at a glance; the word is the meaning that survives. Selection is ink
-/// only now, so the word keeps its success green on every row.
-fn live_marker() -> Span<'static> {
-    let t = tokens();
-    Span::styled(
-        " live",
-        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-    )
+/// Rather than asking for every column and letting ratatui squeeze them — the
+/// cause of a real header reading `pr ct $in $o re st` — the plan drops
+/// optional columns in priority order (context, then price, then effort) and
+/// guarantees the name at least 18 cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    mark: u16,
+    name: u16,
+    context: Option<u16>,
+    price: Option<u16>,
+    effort: Option<u16>,
+    status: u16,
+}
+
+fn column_plan(width: u16) -> Columns {
+    // Two borders and the ▸ gutter are not available to cells.
+    let available = width.saturating_sub(4);
+    let mark = 1;
+    let status = 9;
+    let context = 6;
+    let price = 12;
+    let effort = 8;
+    let minimum_name = 18;
+    let mut fixed = mark + status;
+    let mut plan = Columns {
+        mark,
+        name: 0,
+        context: None,
+        price: None,
+        effort: None,
+        status,
+    };
+    if available >= fixed + minimum_name + context {
+        plan.context = Some(context);
+        fixed += context;
+    }
+    if available >= fixed + minimum_name + price {
+        plan.price = Some(price);
+        fixed += price;
+    }
+    if available >= fixed + minimum_name + effort {
+        plan.effort = Some(effort);
+        fixed += effort;
+    }
+    plan.name = available.saturating_sub(fixed).max(minimum_name);
+    plan
 }
 
 impl Overlay for ModelsOverlay {
@@ -1376,7 +1466,6 @@ impl Overlay for ModelsOverlay {
     fn show(&mut self) {
         self.visible = true;
         self.focus = FocusZone::Table;
-        self.details = None;
         self.compare = None;
         self.note = None;
     }
@@ -1493,11 +1582,14 @@ impl Overlay for ModelsOverlay {
         match key.code {
             KeyCode::Esc if self.focus == FocusZone::Rail => self.focus = FocusZone::Table,
             KeyCode::Esc => {
-                // One esc clears the filter; the next closes. A filter that
-                // cannot be cleared with the same key as every other cancel
-                // is a trap on a screen whose whole job is narrowing.
+                // Esc peels one layer at a time: search, then provider, then
+                // the screen. A narrowing surface whose filter cannot be
+                // undone by the cancel key is a trap.
                 if !self.search.is_empty() {
                     self.search.clear();
+                    self.apply_filters();
+                } else if self.provider_filter.is_some() {
+                    self.provider_filter = None;
                     self.apply_filters();
                 } else {
                     return OverlayAction::Close;
@@ -1507,13 +1599,21 @@ impl Overlay for ModelsOverlay {
                 self.search.pop();
                 self.apply_filters();
             }
+            // Tab walks the three zones the arrows belong to. The rail joins
+            // the loop when it is drawn, and is skipped when the terminal is
+            // too narrow to show it.
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    FocusZone::Tabs => FocusZone::Table,
-                    FocusZone::Table => FocusZone::Tabs,
-                    // The rail is a side road, not part of the tab/model loop:
-                    // `tab` from it returns to the models it filters.
-                    FocusZone::Rail => FocusZone::Table,
+                let forward = key.code == KeyCode::Tab;
+                let rail = self.rail_area.width > 0;
+                self.focus = match (self.focus, forward) {
+                    (FocusZone::Tabs, true) if rail => FocusZone::Rail,
+                    (FocusZone::Tabs, true) => FocusZone::Table,
+                    (FocusZone::Rail, true) => FocusZone::Table,
+                    (FocusZone::Table, true) => FocusZone::Tabs,
+                    (FocusZone::Tabs, false) => FocusZone::Table,
+                    (FocusZone::Table, false) if rail => FocusZone::Rail,
+                    (FocusZone::Table, false) => FocusZone::Tabs,
+                    (FocusZone::Rail, false) => FocusZone::Tabs,
                 };
             }
             KeyCode::Up => match self.focus {
@@ -1556,14 +1656,19 @@ impl Overlay for ModelsOverlay {
             // is in the render, not in a mode the person has to remember.
             KeyCode::Left => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(false),
-                FocusZone::Table => self.cycle_effort(false),
+                FocusZone::Table => self.cycle_effort(app, false),
                 FocusZone::Rail => self.rail_by(-1),
             },
             KeyCode::Right => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(true),
-                FocusZone::Table => self.cycle_effort(true),
+                FocusZone::Table => self.cycle_effort(app, true),
                 FocusZone::Rail => self.rail_by(1),
             },
+            // Enter makes it the default. Shift+Enter tries it for this session
+            // only, so an experiment never has to become a stored preference.
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.apply_selection_session(app)
+            }
             KeyCode::Enter => match self.focus {
                 FocusZone::Rail => self.enter_rail(app),
                 _ => self.apply_selection(app),
@@ -1573,7 +1678,6 @@ impl Overlay for ModelsOverlay {
             KeyCode::Char(ch) if alt => match ch.to_ascii_lowercase() {
                 'f' => self.toggle_favorite(app),
                 'c' => self.compare = Some(self.selected),
-                'i' => self.details = Some(self.selected),
                 's' => {
                     self.sort = self.sort.next();
                     self.apply_filters();
@@ -1582,23 +1686,19 @@ impl Overlay for ModelsOverlay {
                 // `p` cannot be bare — typing searches — so the rail is a
                 // modifier away, like every other action here.
                 'p' => {
-                    self.focus = if self.focus == FocusZone::Rail {
-                        FocusZone::Table
-                    } else {
-                        FocusZone::Rail
+                    // A hidden rail cannot take the arrows; on a narrow screen
+                    // the key does nothing rather than focusing a ghost.
+                    if self.rail_area.width > 0 {
+                        self.focus = if self.focus == FocusZone::Rail {
+                            FocusZone::Table
+                        } else {
+                            FocusZone::Rail
+                        };
                     }
                 }
                 '0' => {
                     self.provider_filter = None;
                     self.apply_filters();
-                }
-                digit @ '1'..='6' => {
-                    let index = digit as usize - '1' as usize;
-                    let providers = crate::connect::known_providers();
-                    if let Some(info) = providers.get(index) {
-                        let name = info.name.to_string();
-                        self.set_provider_filter(&name);
-                    }
                 }
                 _ => {}
             },
@@ -1606,6 +1706,9 @@ impl Overlay for ModelsOverlay {
                 self.descending = !self.descending;
                 self.apply_filters();
             }
+            // A saved model is one keystroke, not an alt chord: ctrl+f is the
+            // key the rest of the screen already taught for "keep this".
+            KeyCode::Char('f') if ctrl => self.toggle_favorite(app),
             KeyCode::Char('r') if ctrl => self.refresh_live(app),
             // Everything else types: the search is on from the moment the
             // screen opens, so finding a model never needs a prefix key.
@@ -1647,22 +1750,26 @@ impl Overlay for ModelsOverlay {
             MouseEventKind::ScrollDown => self.wheel(false),
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.rail_area.contains(Position::new(position, row)) {
-                    // One line per provider, under the block's top border.
+                    // One line per provider, under the block's top border, in
+                    // the order the rail draws — not the order it stores.
                     let first = self.rail_area.y.saturating_add(1);
                     if row >= first {
-                        let index = (row - first) as usize;
-                        if index < self.rail.len() {
+                        let drawn = (row - first) as usize;
+                        if let Some(&index) = self.rail_order().get(drawn) {
                             self.rail_selected = index;
                             self.focus = FocusZone::Rail;
                             self.enter_rail(app);
                         }
                     }
                 } else if self.tabs_area.contains(Position::new(position, row)) {
-                    let quarter = ((position.saturating_sub(self.tabs_area.x)) as usize) * 4
-                        / self.tabs_area.width.max(1) as usize;
-                    let tab =
-                        [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning][quarter.min(3)];
-                    if tab != self.tab {
+                    let picked = self
+                        .tab_zones
+                        .iter()
+                        .find(|(start, end, _)| position >= *start && position < *end)
+                        .map(|(_, _, tab)| *tab);
+                    if let Some(tab) = picked
+                        && tab != self.tab
+                    {
                         self.tab = tab;
                         self.selected = 0;
                         self.apply_filters();
@@ -1679,11 +1786,11 @@ impl Overlay for ModelsOverlay {
                             let in_effort =
                                 position >= self.effort_col.0 && position < self.effort_col.1;
                             if in_effort && target == self.selected {
-                                self.cycle_effort(true);
+                                self.cycle_effort(app, true);
                             } else if in_effort && target != self.selected {
                                 self.selected = target;
                                 self.table.select(Some(target));
-                                self.cycle_effort(true);
+                                self.cycle_effort(app, true);
                             } else if target == self.selected {
                                 self.apply_selection(app);
                             } else {
@@ -1700,93 +1807,168 @@ impl Overlay for ModelsOverlay {
         OverlayAction::None
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
+    fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible {
             return;
         }
         let t = tokens();
         frame.render_widget(Clear, area);
 
-        // Status and hints are two fixed rows at the bottom. They exist whether
-        // or not they have anything to say, so a note cannot move the table —
-        // and the hints no longer disappear behind the note that replaced them.
+        // Seven bands, with the two that must not move pinned to the foot:
+        // a provider reply or a note never shoves the list under the cursor.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
-                Constraint::Length(2),
-                Constraint::Min(4),
-                Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(1), // identity
+                Constraint::Length(1), // tabs
+                Constraint::Length(1), // search
+                Constraint::Min(7),    // rail + models
+                Constraint::Length(2), // detail strip
+                Constraint::Length(1), // note
+                Constraint::Length(1), // hints
             ])
             .split(area);
 
-        let titles: Vec<&str> = [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
-            .iter()
-            .map(|tab| tab.label())
-            .collect();
-        let active = [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
-            .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap_or(0);
-        // The focused zone carries the bold border: that is what the arrows
-        // answer to, and it is also what a click lands on.
-        // The focus ring is the "active" token; the unfocused rule is the
-        // border token. The hint row and the bold highlight say the same thing
-        // when both resolve to Reset under NO_COLOR.
-        let tabs_border = if self.focus == FocusZone::Tabs {
-            Style::default().fg(t.accent)
-        } else {
-            Style::default().fg(t.border)
-        };
-        let tabs = Tabs::new(titles)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(self.title())
-                    .border_style(tabs_border),
-            )
-            .select(active)
-            .style(Style::default().fg(t.muted))
-            .highlight_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
-        self.tabs_area = chunks[0];
-        frame.render_widget(tabs, chunks[0]);
-
-        // The search is on from the moment the screen opens: typing filters.
-        // The line still says what it is, with a caret parked after the query,
-        // and the active filters beside it so a filtered-out model is
-        // explainable rather than missing.
-        // The query is what the person typed — primary text. The label and the
-        // active filters are captions, so they take the muted role.
-        let filter = self
+        // ── Identity: scope and source, and what a turn would use ──────────
+        // One line. The provider name and the count used to appear four times
+        // (tab box title, search caption, table title, note); they are one fact
+        // and are now said once.
+        let scope = self
             .provider_filter
             .as_ref()
-            .map(|provider| format!(" · provider {provider}"))
-            .unwrap_or_default();
-        let sort = format!(
-            " · sort {}{}",
-            self.sort.label(),
-            if self.descending { " ▼" } else { " ▲" }
-        );
+            .map(|provider| display_name(provider))
+            .unwrap_or_else(|| "all providers".to_string());
+        let asking = self
+            .provider_filter
+            .as_ref()
+            .is_some_and(|provider| self.loading.contains(provider));
+        let source = if asking {
+            "asking…".to_string()
+        } else if self
+            .provider_filter
+            .as_ref()
+            .is_some_and(|provider| self.live_for.contains(provider))
+        {
+            format!("{} listed", self.filtered.len())
+        } else if self.live_for.is_empty() {
+            "built-in list".to_string()
+        } else {
+            format!("{} live", self.live_for.len())
+        };
+        let current = self
+            .current
+            .as_ref()
+            .and_then(|id| self.rows.iter().find(|row| &row.id == id))
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| "no model".to_string());
+        let right = format!("● {current} ");
+        let right_width = (right.chars().count() as u16).min(chunks[0].width / 2);
+        let head = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)])
+            .split(chunks[0]);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("search: ", Style::default().fg(t.muted)),
-                Span::styled(self.search.clone(), Style::default().fg(t.text)),
-                Span::styled(filter, Style::default().fg(t.muted)),
-                Span::styled(sort, Style::default().fg(t.muted)),
+                Span::styled(
+                    " models",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {scope}"), Style::default().fg(t.text)),
+                Span::styled(format!("  ·  {source}"), Style::default().fg(t.muted)),
             ])),
-            chunks[1],
+            head[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                ellipsize(&right, right_width as usize),
+                Style::default().fg(t.success),
+            )))
+            .alignment(ratatui::layout::Alignment::Right),
+            head[1],
+        );
+
+        // ── Tabs: every filter on one line, each with its count ───────────
+        // The count answers the question before the tab is visited: an empty
+        // saved list says so without being opened.
+        let mut tab_line: Vec<Span> = Vec::new();
+        self.tab_zones.clear();
+        let mut x = chunks[1].x;
+        for (at, tab) in [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
+            .into_iter()
+            .enumerate()
+        {
+            if at > 0 {
+                tab_line.push(Span::styled(" · ", Style::default().fg(t.border)));
+                x = x.saturating_add(3);
+            }
+            let label = format!("{} {}", tab.label(), self.tab_count(tab));
+            let width = label.chars().count() as u16;
+            self.tab_zones.push((x, x.saturating_add(width), tab));
+            x = x.saturating_add(width);
+            let active = tab == self.tab;
+            let style = if active {
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            tab_line.push(Span::styled(label, style));
+        }
+        self.tabs_area = chunks[1];
+        frame.render_widget(Paragraph::new(Line::from(tab_line)), chunks[1]);
+
+        // ── Search: typing filters from the first keystroke ────────────────
+        // The sort is the only caption the identity line does not already
+        // carry, so it is the only one here, right-aligned.
+        let sort = format!(
+            "sort {} {} ",
+            self.sort.label(),
+            if self.descending { "▼" } else { "▲" }
+        );
+        let sort_width = (sort.chars().count() as u16).min(chunks[2].width / 2);
+        let search_rows = Layout::horizontal([Constraint::Min(10), Constraint::Length(sort_width)])
+            .split(chunks[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("⌕ ", Style::default().fg(t.accent)),
+                Span::styled(self.search.clone(), Style::default().fg(t.text)),
+            ])),
+            search_rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                ellipsize(&sort, sort_width as usize),
+                Style::default().fg(t.muted),
+            )))
+            .alignment(ratatui::layout::Alignment::Right),
+            search_rows[1],
         );
         // A real caret in the field, not a block glyph that cannot be typed
         // over: ratatui places the terminal's own cursor.
         {
-            let prefix = "search: ".chars().count() as u16;
+            let prefix = "⌕ ".chars().count() as u16;
             let typed = self.search.chars().count() as u16;
             let x =
-                (chunks[1].x + prefix + typed).min(chunks[1].x + chunks[1].width.saturating_sub(1));
-            frame.set_cursor_position(Position::new(x, chunks[1].y));
+                (chunks[2].x + prefix + typed).min(chunks[2].x + chunks[2].width.saturating_sub(1));
+            frame.set_cursor_position(Position::new(x, chunks[2].y));
         }
 
+        // ── Panes: the rail when there is room, the models beside it ────────
+        // A 24-column rail on an 80-column terminal costs more than it is
+        // worth, so a narrow screen keeps the list and drops the side road.
+        let panes = if chunks[3].width >= 76 {
+            Layout::horizontal([Constraint::Length(24), Constraint::Min(44)]).split(chunks[3])
+        } else {
+            Layout::horizontal([Constraint::Length(0), Constraint::Min(20)]).split(chunks[3])
+        };
+        self.rail_area = panes[0];
+        self.table_area = panes[1];
+        self.render_rail(frame, panes[0]);
+
+        // One plan decides every width. The old table always asked for seven
+        // columns and let ratatui squeeze all of them, which is how a real
+        // header came to read `pr ct $in $o re st`.
+        let columns = column_plan(panes[1].width);
         let default_model = self.current.clone();
         let mut rows: Vec<Row> = Vec::new();
         for (position, index) in self.filtered.iter().enumerate() {
@@ -1795,34 +1977,28 @@ impl Overlay for ModelsOverlay {
             let is_default = default_model.as_deref() == Some(row.id.as_str());
             let favorite = self.favorites.iter().any(|id| id == &row.id);
             let effort = self.effort(&row.id, &row.variants);
-            let effort_text = match (&effort, row.variants.is_empty()) {
-                (Some(effort), _) => effort.clone(),
-                (None, true) => "—".to_string(),
-                _ => "—".to_string(),
-            };
-            let status = if row.deprecated {
-                "✗ deprecated"
+            let (status, status_color) = if row.deprecated {
+                ("deprecated", t.muted)
+            } else if is_default {
+                ("in use", t.success)
             } else if row.connected {
-                "● ready"
+                ("ready", t.muted)
             } else {
-                "○ no key"
+                ("no key", t.warning)
             };
 
-            let mut name = row.label.clone();
-            if is_default {
-                name.push_str(" ★");
-            }
-            if favorite {
-                name.push_str(" ⭐");
-            }
-            let mut name_spans = vec![Span::raw(name)];
-            if row.live {
-                name_spans.push(live_marker());
-            }
+            // One mark per row, and both facts stay visible when they differ:
+            // the star is what you saved, the dot is what a turn would use.
+            let mark = if favorite {
+                Span::styled("★ ", Style::default().fg(t.accent))
+            } else if is_default {
+                Span::styled("● ", Style::default().fg(t.success))
+            } else {
+                Span::raw("  ")
+            };
 
-            // Selection is ink, not a fill: accent + BOLD/UNDERLINED on the
-            // table zone. With the tab bar focused the row keeps only the bold
-            // marker, so the eye can tell which zone the arrows answer to.
+            // Selection is ink, not a fill: the ▸ gutter and BOLD carry it
+            // when colour is stripped.
             let style = if selected && self.focus == FocusZone::Table {
                 selected_ink()
             } else if selected {
@@ -1830,87 +2006,100 @@ impl Overlay for ModelsOverlay {
             } else {
                 Style::default().fg(t.text)
             };
-            rows.push(
-                Row::new(vec![
-                    Cell::from(Line::from(name_spans)),
-                    Cell::from(row.provider.clone()),
-                    Cell::from(format_context(row.context)),
-                    Cell::from(format_price(row.input_per_mtok)),
-                    Cell::from(format_price(row.output_per_mtok)),
-                    Cell::from(effort_text),
-                    Cell::from(status),
-                ])
-                .style(style),
-            );
+
+            let mut cells = vec![Cell::from(Line::from(mark)), Cell::from(row.label.clone())];
+            if columns.context.is_some() {
+                cells.push(Cell::from(format_context(row.context)));
+            }
+            if columns.price.is_some() {
+                cells.push(Cell::from(format!(
+                    "{} / {}",
+                    format_price(row.input_per_mtok),
+                    format_price(row.output_per_mtok)
+                )));
+            }
+            if columns.effort.is_some() {
+                let effort_cell = match effort {
+                    Some(effort) => Span::styled(effort, Style::default().fg(t.accent)),
+                    None => Span::styled("—", Style::default().fg(t.muted)),
+                };
+                cells.push(Cell::from(Line::from(effort_cell)));
+            }
+            cells.push(Cell::from(Line::from(Span::styled(
+                status,
+                Style::default().fg(status_color),
+            ))));
+            rows.push(Row::new(cells).style(style));
         }
 
-        let header = Row::new(vec![
-            Cell::from("model"),
-            Cell::from("provider"),
-            Cell::from("ctx"),
-            Cell::from("$in"),
-            Cell::from("$out"),
-            Cell::from("reasoning"),
-            Cell::from("status"),
-        ])
-        .style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
+        let mut header_cells = vec![Cell::from(""), Cell::from("model")];
+        if columns.context.is_some() {
+            header_cells.push(Cell::from("ctx"));
+        }
+        if columns.price.is_some() {
+            header_cells.push(Cell::from("$/Mtok"));
+        }
+        if columns.effort.is_some() {
+            header_cells.push(Cell::from("effort"));
+        }
+        header_cells.push(Cell::from("status"));
+        let header =
+            Row::new(header_cells).style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Min(28),
-                Constraint::Length(11),
-                Constraint::Length(6),
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Length(10),
-                Constraint::Length(12),
-            ],
-        )
-        .header(header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {} models ", self.filtered.len()))
-                .border_style(Style::default().fg(t.border)),
-        )
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
-        .highlight_symbol("▸");
+        let mut constraints = vec![
+            Constraint::Length(columns.mark),
+            Constraint::Length(columns.name),
+        ];
+        for width in [columns.context, columns.price, columns.effort]
+            .into_iter()
+            .flatten()
+        {
+            constraints.push(Constraint::Length(width));
+        }
+        constraints.push(Constraint::Length(columns.status));
 
-        // The rail takes the left column: which providers can answer at all is
-        // the question the model rows cannot answer for themselves.
-        let columns =
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).split(chunks[2]);
-        self.rail_area = columns[0];
-        self.table_area = columns[1];
-        self.render_rail(frame, columns[0]);
-        // The reasoning column's x range, for click-to-cycle: one border plus
-        // the five columns left of it.
-        let effort_x = columns[1].x.saturating_add(1 + 28 + 11 + 6 + 7 + 7 + 1);
-        self.effort_col = (effort_x, effort_x + 10);
+        let table = Table::new(rows, constraints)
+            .header(header)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} models ", self.filtered.len()))
+                    .border_style(Style::default().fg(t.border)),
+            )
+            .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
+            .highlight_symbol("▸ ");
+
+        // The effort column's x range, measured from the plan that was drawn
+        // rather than from a hard-coded sum that drifts with every change.
+        self.effort_col = match columns.effort {
+            Some(width) => {
+                let before = columns.mark
+                    + columns.name
+                    + columns.context.unwrap_or(0)
+                    + columns.price.unwrap_or(0);
+                let x = panes[1].x + 1 + 2 + before; // border + the ▸ gutter
+                (x, x + width)
+            }
+            None => (0, 0),
+        };
         let mut state = self.table.clone();
         state.select(if self.filtered.is_empty() {
             None
         } else {
             Some(self.selected)
         });
-        frame.render_stateful_widget(table, columns[1], &mut state);
+        frame.render_stateful_widget(table, panes[1], &mut state);
         self.table = state;
+        self.render_detail(frame, chunks[4], app);
 
-        frame.render_widget(Paragraph::new(self.status(chunks[3].width)), chunks[3]);
+        frame.render_widget(Paragraph::new(self.status(chunks[5].width)), chunks[5]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                ellipsize(self.hints(), chunks[4].width as usize),
+                ellipsize(self.hints(), chunks[6].width as usize),
                 Style::default().fg(t.muted),
             ))),
-            chunks[4],
+            chunks[6],
         );
-
-        if let Some(index) = self.details
-            && let Some(row) = self.filtered.get(index).and_then(|i| self.rows.get(*i))
-        {
-            self.render_details(frame, area, row);
-        }
         if let Some(index) = self.compare
             && let Some(row) = self.filtered.get(index).and_then(|i| self.rows.get(*i))
         {
@@ -1935,110 +2124,102 @@ impl Overlay for ModelsOverlay {
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("/models", "The models your provider lists (alias: /model)"),
-            ("type", "Filter by model id or provider — typing searches"),
+            ("type", "Filter by id, name or provider — typing searches"),
             ("↑/↓", "Move through models; ↑ at the top reaches the tabs"),
-            ("←/→", "Reasoning on a model row, tabs on the tab bar"),
+            ("←/→", "Effort on a model row, tabs on the tab bar"),
+            ("Enter", "Use this model, and make it the default"),
+            ("Shift+Enter", "Use it for this session only"),
+            ("Tab", "Cycle tabs → providers → models"),
             (
-                "Enter",
-                "Use this model — or, on a provider with no key, ask for the key here",
+                "Ctrl+F",
+                "Save to the saved tab — Enter on the rail still connects a key",
             ),
-            ("Tab", "Move between the tab bar and the models"),
-            (
-                "Alt+p",
-                "The provider rail: who has a key, and who is active",
-            ),
-            (
-                "Enter on the rail",
-                "Filter to that provider, or connect it",
-            ),
-            ("Alt+1..6, Alt+0", "Filter by provider, alt-0 clears"),
-            ("Alt+s, Ctrl+s", "Sort field, direction"),
-            ("Alt+f", "Favorite (persisted)"),
-            ("Alt+c", "Compare with the current model"),
-            ("Alt+i", "Details"),
-            (
-                "Alt+r, Ctrl+r",
-                "Refresh the provider you are viewing (rail, filter, or active)",
-            ),
+            ("Ctrl+R", "Ask the provider you are viewing for its list"),
+            ("Alt+C", "Compare with the current model"),
+            ("Alt+S, Ctrl+S", "Sort field, direction"),
+            ("Alt+P", "Jump to the provider rail"),
+            ("Alt+0", "Clear the provider filter"),
             ("wheel / click", "Scroll, pick a tab, pick a model, use it"),
-            ("esc", "Clear the filter, then close"),
+            ("esc", "Clear the search, then the provider, then close"),
         ]
     }
 }
 
 impl ModelsOverlay {
-    fn render_details(&self, frame: &mut Frame, area: Rect, row: &ModelRow) {
-        let width = ((area.width as u32 * 4 / 5) as u16).clamp(56, area.width);
-        let height = ((area.height as u32 * 3 / 4) as u16).clamp(16, area.height);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, popup);
-
-        let effort = self.effort(&row.id, &row.variants);
-        let lines = vec![
-            format!("id            {}", row.id),
-            format!("provider      {}", row.provider),
-            format!(
-                "context       {} in · {} out",
-                format_context(row.context),
-                format_context(row.max_output)
+    /// The strip under the list: the highlighted model's facts, always on
+    /// screen. The old alt+i popup hid them behind a key and rendered a
+    /// sentence chopped in half by the array it was built from.
+    fn render_detail(&self, frame: &mut Frame, area: Rect, app: &App) {
+        let t = tokens();
+        let Some(row) = self.row() else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if self.rows.is_empty() {
+                        "no models listed — ctrl+r asks the provider".to_string()
+                    } else {
+                        "nothing selected".to_string()
+                    },
+                    Style::default().fg(t.muted),
+                ))),
+                area,
+            );
+            return;
+        };
+        if area.height < 2 || area.width < 20 {
+            return;
+        }
+        let id_room = (area.width as usize / 2).saturating_sub(row.label.chars().count() + 4);
+        let head = Line::from(vec![
+            Span::styled(
+                row.label.clone(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
             ),
-            format!(
-                "price         ${} in · ${} out per Mtok",
-                format_price(row.input_per_mtok),
-                format_price(row.output_per_mtok)
+            Span::styled(
+                format!("  {}", ellipsize(&row.id, id_room.max(8))),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "reasoning     {}",
-                match (&effort, row.variants.is_empty()) {
-                    (Some(effort), _) => format!("{effort} ({})", row.variants.join(" / ")),
-                    _ => "not supported".to_string(),
-                }
+            Span::styled(
+                format!("  ·  {}", display_name(&row.provider)),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "capabilities  {}{}{}",
-                if row.tools { "tools " } else { "" },
-                if row.vision { "vision " } else { "" },
-                if row.json { "json" } else { "" }
+        ]);
+        let price = match (row.input_per_mtok, row.output_per_mtok) {
+            (Some(input), Some(output)) => format!("${input:.2} in / ${output:.2} out per Mtok"),
+            _ => "price unknown".to_string(),
+        };
+        let caps = [
+            row.tools.then_some("tools"),
+            row.vision.then_some("vision"),
+            row.json.then_some("json"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let caps = if caps.is_empty() {
+            "no tool calling".to_string()
+        } else {
+            caps
+        };
+        let variants = self.variants_for_row(row, app);
+        let effort = match (self.effort(&row.id, &variants), variants.is_empty()) {
+            (Some(effort), _) => format!("effort {effort} ({})", variants.join("/")),
+            (None, false) => format!("effort — ({})", variants.join("/")),
+            (None, true) => "no declared effort".to_string(),
+        };
+        let facts = Line::from(vec![
+            Span::styled(
+                format!("{} ctx", format_context(row.context)),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "status        {}{}",
-                if row.connected {
-                    "key present"
-                } else {
-                    "no key"
-                },
-                if row.deprecated { " · deprecated" } else { "" }
-            ),
-            String::new(),
-            if row.live {
-                "from the provider's own /models; unpriced entries are priced".to_string()
-            } else {
-                "from the catalogue in this build; Enter makes it active".to_string()
-            },
-            if row.live {
-                "by the built-in table only, so '—' means unknown.".to_string()
-            } else {
-                "immediately — no restart.".to_string()
-            },
-        ];
-
-        let text: Vec<Line> = lines
-            .into_iter()
-            .map(|line| Line::from(Span::raw(line)))
-            .collect();
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {} — details ", row.label))
-            .border_style(Style::default().fg(tokens().border));
-        frame.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
-            popup,
-        );
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(price, Style::default().fg(t.muted)),
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(caps, Style::default().fg(t.muted)),
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(effort, Style::default().fg(t.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(vec![head, facts]), area);
     }
 
     fn render_compare(&self, frame: &mut Frame, area: Rect, row: &ModelRow, default: Option<&str>) {
@@ -2536,27 +2717,18 @@ mod tests {
         assert_eq!(format_context(0), "—");
     }
 
-    /// The live marker carries its meaning twice: the success colour at a
-    /// glance, and the literal word when colour is stripped.
+    /// The provider's own list is named once, in the identity line. The old
+    /// page stamped `live` on all 476 rows, which is a property of the list,
+    /// not of each model.
     #[test]
-    fn the_live_marker_keeps_its_word_and_uses_success() {
-        let t = tokens();
-        let marker = live_marker();
-        assert_eq!(marker.content, " live");
-        assert_eq!(marker.style.fg, Some(t.success));
-        assert!(marker.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    /// A provider answer keeps the live row on screen and the note line below
-    /// it; the marker is a word in the buffer, not just a colour.
-    #[test]
-    fn a_live_row_renders_the_word_live() {
+    fn a_live_list_is_named_once_and_not_on_every_row() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let mut overlay = opened_overlay();
-        let index = *overlay.filtered.first().expect("a catalogue row is listed");
-        overlay.rows[index].live = true;
+        overlay.provider_filter = Some("kilo".into());
+        overlay.live_for.insert("kilo".into());
+        overlay.apply_filters();
 
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -2573,10 +2745,73 @@ mod tests {
             }
             text.push('\n');
         }
+        assert!(text.contains("Kilo Gateway"), "{text}");
+        assert!(text.contains("listed"), "the source is said once: {text}");
         assert!(
-            text.contains(" live"),
-            "the live marker must be a word under NO_COLOR: {text}"
+            !text.contains(" live"),
+            "a per-row marker is noise on all 476 rows: {text}"
         );
+    }
+
+    #[test]
+    fn the_rail_walks_the_order_it_draws() {
+        let mut overlay = opened_overlay();
+        overlay.rail = vec![
+            RailEntry {
+                name: "openai".into(),
+                display: "OpenAI".into(),
+                ready: false,
+                count: 0,
+                loaded: false,
+                active: false,
+            },
+            RailEntry {
+                name: "anthropic".into(),
+                display: "Anthropic".into(),
+                ready: true,
+                count: 3,
+                loaded: true,
+                active: false,
+            },
+        ];
+        assert_eq!(overlay.rail_order(), vec![1, 0], "connected first");
+        // The keyless provider is drawn second; walking up from it lands on
+        // the row that is above it on screen, not on a stored index.
+        overlay.rail_selected = 0;
+        overlay.rail_by(-1);
+        assert_eq!(overlay.rail_selected, 1);
+        overlay.rail_by(1);
+        assert_eq!(overlay.rail_selected, 0);
+    }
+
+    #[test]
+    fn a_gateway_id_reads_as_a_name() {
+        assert_eq!(pretty_label("anthropic/claude-sonnet-5"), "Claude Sonnet 5");
+        assert_eq!(pretty_label("claude-opus-4.8-fa"), "Claude Opus 4.8 FA");
+        assert_eq!(pretty_label("gpt-5.1"), "GPT 5.1");
+        assert_eq!(pretty_label("deepseek-v3"), "DeepSeek V3");
+        assert_eq!(short_display("Google (Vertex AI)"), "Google");
+    }
+
+    #[test]
+    fn narrow_tables_drop_columns_instead_of_squeezing_them() {
+        let total = |plan: Columns| {
+            plan.mark
+                + plan.name
+                + plan.status
+                + plan.context.unwrap_or(0)
+                + plan.price.unwrap_or(0)
+                + plan.effort.unwrap_or(0)
+        };
+        let wide = column_plan(90);
+        assert!(wide.context.is_some() && wide.price.is_some() && wide.effort.is_some());
+        let medium = column_plan(52);
+        assert!(medium.context.is_some());
+        let narrow = column_plan(40);
+        assert!(narrow.name >= 18, "the name is never squeezed below 18");
+        assert!(total(wide) <= 86, "a wide plan fits its width");
+        assert!(total(medium) <= 48, "a medium plan fits its width");
+        assert!(total(narrow) <= 36, "a narrow plan fits its width");
     }
 
     /// The selected row is ink, not an orange band: the ▸ symbol and its
