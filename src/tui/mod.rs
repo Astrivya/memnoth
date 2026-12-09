@@ -3275,6 +3275,16 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
             let text = answer_with_next(&outcome.text, &outcome.data);
             refresh_filing(app, &outcome);
 
+            // A successful update makes the notice on the home screen stale in
+            // this very session. The cache is written by the update itself;
+            // this clears the copy already painted in the masthead.
+            if outcome.command == "update"
+                && outcome.data["installed_version"].is_string()
+                && let Some(home) = &mut app.home
+            {
+                home.update_available = None;
+            }
+
             // A list-shaped answer opens a window rather than flattening a table
             // into prose. It renders the same `data` the pipe gets, so the two
             // doors cannot disagree about what the verb found; the full text is

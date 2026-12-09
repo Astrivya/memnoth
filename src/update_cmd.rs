@@ -87,12 +87,15 @@ pub fn execute_update(
             },
         )));
     }
-    let result = run_update(args);
+    let result = run_update(ctx, args);
     memnoth_update::set_progress_handler(None);
     result
 }
 
-fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
+fn run_update(
+    ctx: &crate::context::AppContext,
+    args: &UpdateArgs,
+) -> Result<Outcome, ErrorOutcome> {
     let channel = match args.channel.as_deref() {
         Some(name) => Channel::parse(name).map_err(|e| ErrorOutcome::usage(e.to_string()))?,
         None => Channel::Stable,
@@ -137,7 +140,7 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
     }
 
     if args.check {
-        return check_update(&config);
+        return check_update(ctx, &config);
     }
 
     if let Some(version) = args.version.as_deref() {
@@ -797,7 +800,10 @@ fn defer_removal(_running: &Path, _dirs: &[PathBuf]) -> Result<(), ErrorOutcome>
     Ok(())
 }
 
-fn check_update(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
+fn check_update(
+    ctx: &crate::context::AppContext,
+    config: &UpdateConfig,
+) -> Result<Outcome, ErrorOutcome> {
     match check_for_update(config) {
         Ok(result) if result.update_available => {
             let manifest = &result.manifest;
@@ -813,16 +819,38 @@ fn check_update(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
                         .join("\n")
                 );
             }
-            Ok(Outcome::text(format!(
-                "Update available: {} → {} (channel: {})\nPublished: {}\n\n{}{}\n\n\
-                 Run `memnoth update` to install it.",
-                config.current_version,
-                manifest.version,
-                manifest.channel.dist_subdir(),
-                manifest.published_at.format("%Y-%m-%d %H:%M UTC"),
-                manifest.notes.as_deref().unwrap_or("No release notes"),
-                previous
-            )))
+            let installed = crate::components::installed(ctx);
+            let mcp_now = installed
+                .iter()
+                .find(|row| row.name == "mcp")
+                .and_then(|row| row.version.clone())
+                .unwrap_or_else(|| "not installed".to_string());
+            let components = format!(
+                "Components this update replaces:\n  \
+                 cli, kg, vault  {} → {}  (one CLI binary)\n  \
+                 mcp             {} → {}  (bundled server)",
+                config.current_version, manifest.version, mcp_now, manifest.version
+            );
+            Ok(Outcome::new(
+                "update.check",
+                format!(
+                    "Update available: {} → {} (channel: {})\nPublished: {}\n\n{}{}\n\n\
+                     {}\n\nRun `memnoth update` to install it.",
+                    config.current_version,
+                    manifest.version,
+                    manifest.channel.dist_subdir(),
+                    manifest.published_at.format("%Y-%m-%d %H:%M UTC"),
+                    manifest.notes.as_deref().unwrap_or("No release notes"),
+                    previous,
+                    components
+                ),
+                serde_json::json!({
+                    "current_version": config.current_version,
+                    "latest_version": manifest.version,
+                    "channel": manifest.channel.dist_subdir(),
+                    "components": ["cli", "kg", "vault", "mcp"],
+                }),
+            ))
         }
         Ok(result) => Ok(Outcome::text(status_text(
             &config.current_version,
@@ -896,21 +924,55 @@ fn apply(
         )));
     }
 
-    memnoth_update::apply_update(config, manifest, explicit, artifact_dir, args.no_verify)
-        .map_err(failure)?;
+    let applied =
+        memnoth_update::apply_update(config, manifest, explicit, artifact_dir, args.no_verify)
+            .map_err(failure)?;
+    // A cache failure is not an update failure: the binaries are already in
+    // place. The only cost is that the next launch may repeat the notice.
+    let _ = memnoth_update::record_installed_version(&applied.version);
+    let components = applied.components();
+    let installed = components.join(", ");
 
-    Ok(Outcome::text(format!(
-        "Updated to memnoth {} (channel: {}){}\n\n\
-         This process is the old binary until it exits. Run `memnoth --version` \
-         to confirm the new one, then restart any open session.",
-        manifest.version,
-        manifest.channel.dist_subdir(),
-        if args.no_verify {
-            "\nThe release signature was not checked (--no-verify); the artifact checksum was."
-        } else {
-            ""
-        }
-    )))
+    Ok(Outcome::new(
+        "update",
+        format!(
+            "Updated {installed} to memnoth {} (channel: {}){}\n\n\
+             This process is the old binary until it exits. Run \
+             `memnoth version --components` to confirm what is now installed, \
+             then restart any open session.",
+            applied.version,
+            manifest.channel.dist_subdir(),
+            if args.no_verify {
+                "\nThe release signature was not checked (--no-verify); the artifact checksum was."
+            } else {
+                ""
+            }
+        ),
+        serde_json::json!({
+            "installed_version": applied.version,
+            "channel": manifest.channel.dist_subdir(),
+            "components": components,
+        }),
+    ))
+}
+
+/// Whether a plain shell should ask about releases after this verb.
+///
+/// The TUI has its own notice on the home screen. In a terminal a person who
+/// only runs `mn` verbs would otherwise never hear about a release until they
+/// thought to ask. The gate keeps that notice off pipes, JSON, and the two
+/// verbs that already talk about versions — a notice before `mn version` is
+/// noise, and one before `mn update` is an answer to a question not asked.
+pub fn wants_shell_notice(verb: &crate::cli::Verb, interactive: bool, json: bool) -> bool {
+    interactive
+        && !json
+        && !matches!(
+            verb,
+            crate::cli::Verb::Update(_)
+                | crate::cli::Verb::Version(_)
+                | crate::cli::Verb::Completion(_)
+                | crate::cli::Verb::Help(_)
+        )
 }
 
 /// One sentence about a newer release, for a screen that has already opened.

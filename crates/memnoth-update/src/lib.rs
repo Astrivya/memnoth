@@ -289,6 +289,10 @@ pub struct UpdateCache {
     pub latest_version: Option<String>,
     pub latest_channel: Option<Channel>,
     pub notification_shown: bool,
+    /// The last release this machine actually installed. Written after a
+    /// successful swap so a restart knows the notice it showed was acted on.
+    #[serde(default)]
+    pub installed_version: Option<String>,
 }
 
 /// Configuration for update behavior.
@@ -1025,6 +1029,7 @@ pub fn load_cache() -> Result<UpdateCache> {
             latest_version: None,
             latest_channel: None,
             notification_shown: false,
+            installed_version: None,
         });
     }
 
@@ -1042,6 +1047,27 @@ pub fn save_cache(cache: &UpdateCache) -> Result<()> {
     let content = serde_json::to_string_pretty(cache)?;
     fs::write(path, content)?;
     Ok(())
+}
+
+/// Record that a release was installed, so its notice stops being shown.
+///
+/// The cache is a date and a claim about a version, not a receipt: the binary
+/// on disk is the proof. What this prevents is the same "update available →
+/// 0.2.1" line appearing after someone already took 0.2.1, until the next
+/// release or the next day's check has something new to say.
+pub fn record_installed_version(version: &str) -> Result<()> {
+    let mut cache = load_cache()?;
+    mark_installed(&mut cache, version);
+    save_cache(&cache)
+}
+
+/// The cache change itself, separate from the filesystem for testing.
+fn mark_installed(cache: &mut UpdateCache, version: &str) {
+    cache.installed_version = Some(version.trim_start_matches('v').to_string());
+    cache.latest_version = None;
+    cache.latest_channel = None;
+    cache.notification_shown = false;
+    cache.last_check = Utc::now();
 }
 
 /// Whether a passive check may speak.
@@ -1550,12 +1576,20 @@ mod tests {
             latest_version: Some("1.0.0".to_string()),
             latest_channel: Some(Channel::Stable),
             notification_shown: true,
+            installed_version: Some("0.9.0".to_string()),
         };
 
         let json = serde_json::to_string(&cache).unwrap();
         let parsed: UpdateCache = serde_json::from_str(&json).unwrap();
         assert_eq!(cache.latest_version, parsed.latest_version);
         assert_eq!(cache.notification_shown, parsed.notification_shown);
+        assert_eq!(cache.installed_version, parsed.installed_version);
+
+        // A cache written before this field existed must still load: an old
+        // install has no record of what it last took, which is not an error.
+        let old = r#"{"last_check":"2026-01-01T00:00:00Z","latest_version":null,"latest_channel":null,"notification_shown":false}"#;
+        let parsed: UpdateCache = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.installed_version, None);
     }
 
     #[test]
@@ -1881,7 +1915,18 @@ mod tests {
             latest_version: Some("9.9.9".to_string()),
             latest_channel: Some(Channel::Stable),
             notification_shown: true,
+            installed_version: None,
         }
+    }
+
+    #[test]
+    fn taking_a_release_clears_the_notice_that_announced_it() {
+        let mut cache = cache_checked(2);
+        mark_installed(&mut cache, "v0.2.1");
+        assert_eq!(cache.installed_version.as_deref(), Some("0.2.1"));
+        assert_eq!(cache.latest_version, None);
+        assert!(!cache.notification_shown);
+        assert!(!wants_notification(&UpdateConfig::default(), &cache, false));
     }
 
     #[test]
