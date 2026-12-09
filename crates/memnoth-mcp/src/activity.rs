@@ -102,15 +102,13 @@ pub fn record(tool: &str, started: Instant, ok: bool) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let at_ms = now_ms();
     // Keep the file bounded without a timer. At 2 MiB the next call rewrites
-    // the newest 500 lines, which is several thousand calls of headroom.
+    // the log to the last seven days, capped at 5,000 calls — a busy week is
+    // no longer erased just because the bytes crossed an arbitrary threshold.
     if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
-        compact(&path);
+        compact(&path, at_ms);
     }
-    let at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
     let (client, client_version) = match CLIENT.get() {
         Some((name, version)) => (name.clone(), Some(version.clone())),
         None => ("unknown".to_string(), None),
@@ -136,17 +134,35 @@ pub fn record(tool: &str, started: Instant, ok: bool) {
     }
 }
 
-/// Rewrite the log with its newest 500 lines. Called only when the log is over
-/// the cap, so the read is paid once per several thousand calls.
-fn compact(path: &std::path::Path) {
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Keep a week of calls, capped at 5,000 lines. Called only when the log is
+/// over 2 MiB, so the read is paid once per several thousand calls. Old rows
+/// without `at_ms` are kept: dropping them would hide the very history a
+/// person upgraded to understand.
+fn compact(path: &std::path::Path, now: i64) {
+    const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    const MAX_LINES: usize = 5_000;
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let mut lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= 500 {
-        return;
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| value.get("at_ms").and_then(|v| v.as_i64()))
+                .is_none_or(|at| now.saturating_sub(at) <= WEEK_MS)
+        })
+        .collect();
+    if lines.len() > MAX_LINES {
+        lines.drain(..lines.len() - MAX_LINES);
     }
-    lines.drain(..lines.len() - 500);
     let tmp = path.with_extension("jsonl.tmp");
     if std::fs::write(&tmp, format!("{}\n", lines.join("\n"))).is_ok() {
         let _ = std::fs::rename(&tmp, path);
@@ -156,6 +172,33 @@ fn compact(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_keeps_a_week_not_an_arbitrary_line_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-activity-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ledger.jsonl");
+        let now = 2_000_000_000_000i64;
+        let week = 7 * 24 * 60 * 60 * 1000;
+        let lines = (0..10)
+            .map(|i| {
+                let age = if i < 5 { week * 2 } else { 1000 };
+                format!("{{\"at_ms\":{},\"tool\":\"t{i}\"}}", now - age)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{lines}\n")).unwrap();
+        compact(&path, now);
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(kept.lines().count(), 5, "{kept}");
+        assert!(kept.contains("t5"));
+        assert!(!kept.contains("t0"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_call_is_one_json_line() {
