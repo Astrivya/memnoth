@@ -1170,14 +1170,24 @@ fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf> {
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index)?;
             let path = PathBuf::from(entry.name()?.into_owned());
-            if !is_binary(&path) {
-                continue;
-            }
             let out = dir.join(path.file_name().unwrap_or_default());
-            let mut target = fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut target)?;
-            make_executable(&out)?;
-            return Ok(out);
+            // A zip entry must be read through the archive, not opened from
+            // disk: only `entry` knows how to decompress it.
+            match archive_component(&path) {
+                Some(Component::Cli) if found.cli.as_os_str().is_empty() => {
+                    let mut target = fs::File::create(&out)?;
+                    std::io::copy(&mut entry, &mut target)?;
+                    make_executable(&out)?;
+                    found.cli = out;
+                }
+                Some(Component::Mcp) if found.mcp.is_none() => {
+                    let mut target = fs::File::create(&out)?;
+                    std::io::copy(&mut entry, &mut target)?;
+                    make_executable(&out)?;
+                    found.mcp = Some(out);
+                }
+                _ => {}
+            }
         }
     } else {
         let file = fs::File::open(archive)?;
@@ -1185,20 +1195,30 @@ fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf> {
         for entry in tar.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.to_path_buf();
-            if !is_binary(&path) {
-                continue;
-            }
             let out = dir.join(path.file_name().unwrap_or_default());
-            entry.unpack(&out)?;
-            make_executable(&out)?;
-            return Ok(out);
+            match archive_component(&path) {
+                Some(Component::Cli) if found.cli.as_os_str().is_empty() => {
+                    entry.unpack(&out)?;
+                    make_executable(&out)?;
+                    found.cli = out;
+                }
+                Some(Component::Mcp) if found.mcp.is_none() => {
+                    entry.unpack(&out)?;
+                    make_executable(&out)?;
+                    found.mcp = Some(out);
+                }
+                _ => {}
+            }
         }
     }
 
-    bail!(UpdateError::InvalidManifest(format!(
-        "{} does not contain a memnoth binary",
-        archive.display()
-    )))
+    if found.cli.as_os_str().is_empty() {
+        bail!(UpdateError::InvalidManifest(format!(
+            "{} does not contain a memnoth binary",
+            archive.display()
+        )))
+    }
+    Ok(found)
 }
 
 /// Give an unpacked artifact the execute bit before anyone runs it.
@@ -1542,7 +1562,9 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        let binary = extract_binary(&archive, &dir.path().join("unpack")).unwrap();
+        let binary = extract_artifacts(&archive, &dir.path().join("unpack"))
+            .unwrap()
+            .cli;
         assert_eq!(binary.file_name().unwrap(), "memnoth.exe");
         assert_eq!(fs::read(&binary).unwrap(), b"not really a binary\n");
 
@@ -1559,6 +1581,37 @@ mod tests {
                 "the unpacked artifact must be executable, got mode {mode:o}"
             );
         }
+    }
+
+    #[test]
+    fn a_release_archive_unpacks_the_cli_and_its_mcp_server() {
+        use std::io::Write;
+
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("release.zip");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            for (name, bytes) in [
+                ("README.md", "# a release\n".as_bytes()),
+                ("memnoth.exe", b"cli bytes\n".as_slice()),
+                ("memnoth-mcp.exe", b"server bytes\n".as_slice()),
+            ] {
+                writer
+                    .start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let unpack = dir.path().join("unpack");
+        let artifacts = extract_artifacts(&archive, &unpack).unwrap();
+        assert_eq!(artifacts.cli.file_name().unwrap(), "memnoth.exe");
+        assert_eq!(fs::read(&artifacts.cli).unwrap(), b"cli bytes\n");
+        let mcp = artifacts.mcp.expect("the server travels with the CLI");
+        assert_eq!(mcp.file_name().unwrap(), "memnoth-mcp.exe");
+        assert_eq!(fs::read(&mcp).unwrap(), b"server bytes\n");
     }
 
     #[test]
