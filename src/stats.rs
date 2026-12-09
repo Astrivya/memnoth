@@ -790,10 +790,7 @@ mod tests {
                 r#"{{"schema":2,"call_id":"b","client":"claude-code","at_ms":{},"tool":"mem_search","ok":true,"ms":6}}"#,
                 now - 2
             ),
-            format!(
-                r#"{{"at_ms":{},"tool":"kg_status","ok":true,"ms":1}}"#,
-                now
-            ),
+            format!(r#"{{"at_ms":{},"tool":"kg_status","ok":true,"ms":1}}"#, now),
         ];
         std::fs::write(activity_path(dir.path()), lines.join("\n")).unwrap();
         let stats = read_mcp(dir.path(), now);

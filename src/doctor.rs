@@ -1474,7 +1474,10 @@ mod bundle_tests {
         assert!(text.contains("<workspace>"), "{text}");
         assert!(text.contains("<state>"), "{text}");
         assert!(text.contains("\"exists\":true"), "{text}");
-        assert!(text.contains("\"mcp\""), "MCP counts belong in the bundle: {text}");
+        assert!(
+            text.contains("\"mcp\""),
+            "MCP counts belong in the bundle: {text}"
+        );
     }
 
     #[test]

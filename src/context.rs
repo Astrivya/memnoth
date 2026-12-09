@@ -578,14 +578,16 @@ impl AppContext {
             std::env::var_os("MEMNOTH_MCP_BIN").as_deref(),
             std::env::var_os("PATH").as_deref(),
         );
-        if let Some(server) = &server && !server.matches_this_build() {
+        if let Some(server) = &server
+            && !server.matches_this_build()
+        {
             // Opt-in strict mode refuses a server from another build. The
             // updater now swaps the CLI and `memnoth-mcp` together, so a skew
             // after an update is a real fault, not a tolerated difference.
             // Default stays permissive: an older locally built server has
             // always warned and still worked.
-            let strict = std::env::var("MEMNOTH_MCP_STRICT_VERSION")
-                .is_ok_and(|value| value == "1");
+            let strict =
+                std::env::var("MEMNOTH_MCP_STRICT_VERSION").is_ok_and(|value| value == "1");
             if strict {
                 eprintln!(
                     "memnoth: refusing MCP server at {} (it reports {:?}, this CLI is {}); \

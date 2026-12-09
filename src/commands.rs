@@ -674,7 +674,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                             if agents.is_empty() { "none" } else { &agents }
                         )
                     } else {
-                        "mcp activity · no ledger yet\n  start `memnoth mcp serve` and call a tool".to_string()
+                        "mcp activity · no ledger yet\n  start `memnoth mcp serve` and call a tool"
+                            .to_string()
                     }
                 };
                 Ok(Outcome::new("mcp.activity", text, data))

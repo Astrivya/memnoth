@@ -10,9 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{Profile, handle_message_for_profile};
 use memnoth_coord::Coord;
 use memnoth_engine::MemoryEngine;
-use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE};
 use memnoth_mcp_auth::config::AuthConfig;
 use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwks_cache_entries};
+use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -932,9 +932,8 @@ fn denied_scope(
     // even when a long-lived token carries the scope.
     if matches!(tool, "mem_search_team" | "vault_asof_team") {
         let granted = scopes?;
-        return (principal.is_none()
-            || !granted.iter().any(|scope| scope == TEAM_VAULT_SCOPE))
-        .then_some(TEAM_VAULT_SCOPE);
+        return (principal.is_none() || !granted.iter().any(|scope| scope == TEAM_VAULT_SCOPE))
+            .then_some(TEAM_VAULT_SCOPE);
     }
     let required = crate::required_scope(tool)?;
     let granted = scopes?;

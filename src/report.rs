@@ -752,7 +752,10 @@ mod tests {
             Event::Finished,
         );
         let events = report.events.expect("metadata-only still has MCP counters");
-        assert!(events.get("summary").is_none(), "no transcript in this mode");
+        assert!(
+            events.get("summary").is_none(),
+            "no transcript in this mode"
+        );
         assert_eq!(events["mcp"]["calls"], 1);
         assert_eq!(events["mcp"]["top_tools"][0]["tool"], "kg_search");
     }

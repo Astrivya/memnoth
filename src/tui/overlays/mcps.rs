@@ -2133,7 +2133,9 @@ impl Overlay for McpsOverlay {
                         .into_iter()
                         .map(|row| (row.client.clone(), row))
                         .collect();
-                    self.note = Some(format!("Probed {count} host registration(s) · d refreshes."));
+                    self.note = Some(format!(
+                        "Probed {count} host registration(s) · d refreshes."
+                    ));
                 }
                 Err(TryRecvError::Empty) => self.probe_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
@@ -2784,24 +2786,26 @@ mod tests {
 
     #[test]
     fn a_second_memnoth_entry_is_surfaced_as_a_collision() {
-        let mut overlay = McpsOverlay::default();
-        overlay.servers = vec![
-            DiscoveredServer {
-                name: "memnoth".into(),
-                host: "cursor".into(),
-                enabled: Some(true),
-            },
-            DiscoveredServer {
-                name: "memnoth-dev".into(),
-                host: "cursor".into(),
-                enabled: None,
-            },
-            DiscoveredServer {
-                name: "github".into(),
-                host: "cursor".into(),
-                enabled: None,
-            },
-        ];
+        let overlay = McpsOverlay {
+            servers: vec![
+                DiscoveredServer {
+                    name: "memnoth".into(),
+                    host: "cursor".into(),
+                    enabled: Some(true),
+                },
+                DiscoveredServer {
+                    name: "memnoth-dev".into(),
+                    host: "cursor".into(),
+                    enabled: None,
+                },
+                DiscoveredServer {
+                    name: "github".into(),
+                    host: "cursor".into(),
+                    enabled: None,
+                },
+            ],
+            ..Default::default()
+        };
         assert_eq!(overlay.collisions("cursor"), ["memnoth-dev"]);
         assert!(overlay.collisions("claude").is_empty());
     }

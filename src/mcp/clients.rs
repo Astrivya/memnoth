@@ -2308,21 +2308,30 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn codex_can_reference_a_token_by_env_instead_of_storing_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[mcp_servers.other]\nurl = \"https://example.test/mcp\"\n")
-            .unwrap();
+        std::fs::write(
+            &path,
+            "[mcp_servers.other]\nurl = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
         let mut entry = Entry::http("https://memnoth.astrivya.ai/mcp", Some("secret".into()));
         entry.token_env = Some("MEMNOTH_MCP_TOKEN".into());
         write_codex(&path, "memnoth", &entry, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""), "{text}");
-        assert!(!text.contains("secret"), "the bearer must not be written: {text}");
+        assert!(
+            text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""),
+            "{text}"
+        );
+        assert!(
+            !text.contains("secret"),
+            "the bearer must not be written: {text}"
+        );
         assert!(!text.contains("http_headers"), "{text}");
     }
 
+    #[test]
     fn a_local_entry_in_codex_is_a_command_not_a_url() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".codex").join("config.toml");
