@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-10
+
 ### Added
 
 - **Web research tools.** `web_search` and `web_fetch` are available to memnoth's own agent and to MCP clients when `MEMNOTH_WEB_RESEARCH=1`: Exa when `MEMNOTH_EXA_API_KEY` is set, otherwise keyless DuckDuckGo HTML; Jina reader or a guarded direct GET for pages. Results are bounded, labelled by source, and private/loopback targets are refused.

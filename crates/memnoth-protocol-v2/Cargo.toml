@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-protocol-v2"
-version = "0.2.3"
+version = "0.2.4"
 license.workspace = true
 edition = "2024"
 description = "Compact binary framing protocol replacing NDJSON-over-Unix-socket IPC"
