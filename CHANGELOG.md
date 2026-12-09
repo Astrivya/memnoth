@@ -9,8 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Alt+M` opens the model browser** from the composer; `Ctrl+M` still works, and both are named in the footer and help.
 - **The first-run model page lists the whole provider catalogue.** The ladder is searchable with `/`, scrolls with a rail, and includes the local routers; keyless presets activate without asking for a key. Hosted presets outside the original three can now take a pasted key.
 - **The tour's progress hairline carries the `memnoth` brand and uses short dashed station marks**, so the bar stays one quiet row.
+
+### Changed
+
+- **The selected row in `/models` is no longer underlined**; the `▸` glyph and bold ink carry the selection.
+
+### Fixed
+
+- **Effort levels set in config are honoured by the model browser.** A model whose endpoint declares no levels can still be given `provider.reasoning_efforts`; the arrows and detail strip now read that override instead of reporting "no effort". A gateway-routed Claude model still reports no effort by design — sending `reasoning_effort` through an OpenAI-compatible gateway answers 400.
 
 ## [0.2.1] - 2026-12-08
 
