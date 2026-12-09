@@ -3745,6 +3745,18 @@ pub struct VaultEntry {
     pub kind: String,
     pub name: String,
     pub summary: String,
+    pub valid_from: i64,
+    /// `None` = this is the current version.
+    pub valid_to: Option<i64>,
+    /// The version this one replaced, when it is a correction.
+    pub supersedes: Option<i64>,
+    /// The version that replaced this one, once it is closed.
+    ///
+    /// The engine writes both ends (`metadata.supersedes` on the successor and
+    /// `metadata.superseded_by` on the closed row), so a chain reads the same
+    /// walked forwards or backwards. The surface prints them; it does not
+    /// reconstruct them from a receipt's prose.
+    pub superseded_by: Option<i64>,
     pub beliefs: Vec<VaultBelief>,
 }
 
@@ -3764,51 +3776,34 @@ pub fn listing(ctx: &AppContext, limit: usize) -> Result<VaultListing> {
     listing_with(&open_existing(ctx)?, limit)
 }
 
+/// Every version of one entity, oldest first — the chain a correction receipt
+/// points at.
+///
+pub fn chain(ctx: &AppContext, name: &str) -> Result<Vec<VaultEntry>> {
+    chain_with(&open_existing(ctx)?, name)
+}
+
 /// Read the vault from an open engine. `limit` caps entities, and every
 /// entity's beliefs come with it so the surface never issues a query per row
 /// while drawing.
 pub fn listing_with(engine: &memnoth_engine::MemoryEngine, limit: usize) -> Result<VaultListing> {
     let conn = engine.connection();
     let mut entities = conn.prepare(
-        "SELECT id, kind, name, COALESCE(summary, '')
+        "SELECT id, kind, name, COALESCE(summary, ''), valid_from, valid_to,
+                COALESCE(metadata, '{}')
          FROM entities
          WHERE valid_to IS NULL
          ORDER BY name COLLATE NOCASE
          LIMIT ?1",
     )?;
     let rows = entities
-        .query_map([limit as i64], |row| {
-            Ok(VaultEntry {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                name: row.get(2)?,
-                summary: row.get(3)?,
-                beliefs: Vec::new(),
-            })
-        })?
+        .query_map([limit as i64], read_entry)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let mut beliefs = conn.prepare(
-        "SELECT id, kind, content, confidence, valid_from, valid_to
-         FROM observations
-         WHERE entity_id = ?1
-         ORDER BY valid_from DESC",
-    )?;
     let mut entries = Vec::with_capacity(rows.len());
     let mut total_beliefs = 0;
     for mut entry in rows {
-        let found = beliefs
-            .query_map([entry.id], |row| {
-                Ok(VaultBelief {
-                    id: row.get(0)?,
-                    kind: row.get(1)?,
-                    content: row.get(2)?,
-                    confidence: row.get(3)?,
-                    valid_from: row.get(4)?,
-                    valid_to: row.get(5)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let found = beliefs_for(conn, entry.id)?;
         total_beliefs += found.len();
         entry.beliefs = found;
         entries.push(entry);
@@ -3828,6 +3823,75 @@ pub fn listing_with(engine: &memnoth_engine::MemoryEngine, limit: usize) -> Resu
     })
 }
 
+/// Every version of one entity, oldest first.
+///
+/// Matched case-insensitively on the name; the chain is what makes a correction
+/// legible after the fact, so closed rows are included here and nowhere in the
+/// current view.
+pub fn chain_with(engine: &memnoth_engine::MemoryEngine, name: &str) -> Result<Vec<VaultEntry>> {
+    let conn = engine.connection();
+    let mut versions = conn.prepare(
+        "SELECT id, kind, name, COALESCE(summary, ''), valid_from, valid_to,
+                COALESCE(metadata, '{}')
+         FROM entities
+         WHERE name = ?1 COLLATE NOCASE
+         ORDER BY valid_from ASC, id ASC",
+    )?;
+    let mut rows = versions
+        .query_map([name], read_entry)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for entry in &mut rows {
+        entry.beliefs = beliefs_for(conn, entry.id)?;
+    }
+    Ok(rows)
+}
+
+/// One entity row, without its beliefs.
+fn read_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<VaultEntry> {
+    let metadata: String = row.get(6)?;
+    let lineage = serde_json::from_str::<Value>(&metadata).ok();
+    let link = |key: &str| {
+        lineage
+            .as_ref()
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_i64)
+    };
+    Ok(VaultEntry {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        name: row.get(2)?,
+        summary: row.get(3)?,
+        valid_from: row.get(4)?,
+        valid_to: row.get(5)?,
+        supersedes: link("supersedes"),
+        superseded_by: link("superseded_by"),
+        beliefs: Vec::new(),
+    })
+}
+
+/// The beliefs under one entity, newest first.
+fn beliefs_for(conn: &rusqlite::Connection, entity_id: i64) -> Result<Vec<VaultBelief>> {
+    let mut beliefs = conn.prepare(
+        "SELECT id, kind, content, confidence, valid_from, valid_to
+         FROM observations
+         WHERE entity_id = ?1
+         ORDER BY valid_from DESC",
+    )?;
+    let found = beliefs
+        .query_map([entity_id], |row| {
+            Ok(VaultBelief {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                content: row.get(2)?,
+                confidence: row.get(3)?,
+                valid_from: row.get(4)?,
+                valid_to: row.get(5)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(found)
+}
+
 #[cfg(test)]
 mod listing_tests {
     use super::*;
@@ -3844,5 +3908,32 @@ mod listing_tests {
         assert_eq!(listing.entries[0].kind, "concept");
         assert_eq!(listing.total_beliefs, 0, "the belief list starts empty");
         assert_eq!(listing.superseded, 0);
+    }
+
+    #[test]
+    fn a_correction_links_the_replacement_to_what_it_superseded() {
+        let engine = memnoth_engine::MemoryEngine::open_in_memory().expect("in-memory vault");
+        let old = engine
+            .add_entity(memnoth_engine::EntityKind::Concept, "alpha", 0.9, 1)
+            .expect("entity");
+        let new = engine
+            .supersede_entity(old, None, None, Some("corrected"), Some(0.9), "wrong", 5)
+            .expect("successor");
+
+        // The current view has one version; the chain has both, and each names
+        // the other. A surface that only read entities would lose the link.
+        let listing = listing_with(&engine, 10).expect("listing");
+        assert_eq!(listing.entities, 1);
+        assert_eq!(listing.entries[0].id, new);
+        assert_eq!(listing.entries[0].supersedes, Some(old));
+        assert_eq!(listing.entries[0].summary, "corrected");
+
+        let chain = chain_with(&engine, "ALPHA").expect("chain");
+        assert_eq!(chain.len(), 2, "the closed version is part of the chain");
+        assert_eq!(chain[0].id, old);
+        assert_eq!(chain[0].superseded_by, Some(new));
+        assert!(chain[0].valid_to.is_some());
+        assert!(chain[1].valid_to.is_none());
+        assert_eq!(chain[1].supersedes, Some(old));
     }
 }
