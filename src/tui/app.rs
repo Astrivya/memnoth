@@ -1124,10 +1124,9 @@ pub struct App {
     pub completion: CompletionState,
     /// The unified `@` picker: skills, agents and file paths in one list.
     pub mentions: MentionState,
-    /// Commands typed while a turn is in flight (queued instead of rejected).
-    pub command_queue: VecDeque<String>,
     /// The next submitted line should interrupt the running turn and start
-    /// immediately instead of waiting behind the answer.
+    /// immediately instead of waiting behind the answer. Plain Enter steers too;
+    /// this only remembers an explicit request until the run loop sees it.
     pub steer_next: bool,
     /// Pending shell command (`!cmd`) awaiting sandbox policy confirmation.
     pub pending_shell: Option<PendingShell>,
@@ -1902,7 +1901,6 @@ impl App {
             cancel_turn: false,
             completion: CompletionState::default(),
             mentions: MentionState::default(),
-            command_queue: VecDeque::new(),
             steer_next: false,
             pending_shell: None,
             pending_consent: None,
@@ -3904,21 +3902,6 @@ impl App {
             self.completion.workspace_root.clone()
         };
         self.sync_mentions(&root);
-    }
-
-    /// Queue a command for later execution (when not busy).
-    pub fn queue_command(&mut self, cmd: String) {
-        self.command_queue.push_back(cmd);
-    }
-
-    /// Take the next queued command.
-    pub fn take_queued_command(&mut self) -> Option<String> {
-        self.command_queue.pop_front()
-    }
-
-    /// Check if there are queued commands.
-    pub fn has_queued_commands(&self) -> bool {
-        !self.command_queue.is_empty()
     }
 }
 
@@ -7573,7 +7556,10 @@ mod tests {
             .expect("a cancelled turn keeps its reasoning");
         assert!(!thought.live, "the thinking row must stop ticking");
         assert!(thought.duration_ms.is_some(), "a final duration is stamped");
-        assert!(thought.expanded, "the only record of the turn stays visible");
+        assert!(
+            thought.expanded,
+            "the only record of the turn stays visible"
+        );
     }
 
     #[test]

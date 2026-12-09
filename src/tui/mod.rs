@@ -137,6 +137,10 @@ struct Busy {
     reasoning_effort: Option<String>,
     /// The rates that turn is billed at, for the session's cost estimate.
     pricing: Option<provider::Pricing>,
+    /// The mode this turn started with. It is the contract the worker is
+    /// running under; switching modes while it runs only affects the next
+    /// prompt, so the follow-ups at settle must read this, not `app.mode`.
+    mode: crate::mode::Mode,
 }
 
 /// A confirmation the person has not answered yet.
@@ -150,18 +154,45 @@ struct AskOnScreen {
     tx: mpsc::Sender<TurnEvent>,
 }
 
-/// Plan mode is enforced at the write approval boundary, not just described in
-/// the prompt. A model cannot modify files or memory while this approver is in
-/// use.
-/// The approver the autonomy level builds.
+/// The approver the turn's mode builds.
 ///
-/// Mode refusals happen in the tools, where they can say why; this only decides
-/// how much comes to the screen. `accept-edits` covers the tools that write
-/// inside the workspace, which `edit::resolve` has already confined, so
-/// "inside the root" is a property of the request rather than a new check.
+/// Trust decides *which folder* memnoth may touch; the mode decides *what* this
+/// turn may change there. In a build-capable mode local workspace operations
+/// (commands, edits, directories, memory) run without a prompt — the person
+/// already said yes to the folder. In a read-only mode they are refused with
+/// the mode's reason and no screen. External systems (MCP, cloud, team) keep
+/// their prompt in every mode.
 struct PolicyApprover {
     screen: AskOnScreen,
     autonomy: crate::mode::Autonomy,
+    /// The mode captured when the turn started, not the live `app.mode`.
+    mode: crate::mode::Mode,
+    /// Whether the mode itself decided this request (auto-allow or refusal).
+    mode_decided: bool,
+    /// The rule-based refusal, carried back to the tool as a readable reason.
+    mode_refusal: Option<String>,
+}
+
+/// Whether local workspace operations may run unasked in this mode.
+///
+/// Build and Debug write freely; Review runs read-only commands such as
+/// `git diff` without a prompt while its ban on editing the code under review
+/// stays in the tool layer. Ask and Plan are read-only here — Plan's single
+/// plan-document write is handled explicitly by [`PolicyApprover`].
+fn mode_allows_local_ops(mode: crate::mode::Mode) -> bool {
+    !matches!(mode, crate::mode::Mode::Ask | crate::mode::Mode::Plan)
+}
+
+/// The autonomy rule for operations that still reach the screen.
+fn autonomy_approves(autonomy: crate::mode::Autonomy, request: &provider::ApprovalRequest) -> bool {
+    match autonomy {
+        crate::mode::Autonomy::Ask => false,
+        crate::mode::Autonomy::AcceptEdits => matches!(request.tool, "edit_file" | "create_dir"),
+        crate::mode::Autonomy::Auto => matches!(
+            request.tool,
+            "edit_file" | "create_dir" | "vault_remember" | "web_search" | "web_fetch"
+        ),
+    }
 }
 
 /// The screen as a question card.
@@ -188,19 +219,48 @@ impl provider::Questioner for ScreenQuestions {
 
 impl provider::Approver for PolicyApprover {
     fn approve(&mut self, request: &provider::ApprovalRequest) -> bool {
-        let receipts = match self.autonomy {
-            crate::mode::Autonomy::Ask => false,
-            crate::mode::Autonomy::AcceptEdits => {
-                matches!(request.tool, "edit_file" | "create_dir")
-            }
-            crate::mode::Autonomy::Auto => {
-                matches!(request.tool, "edit_file" | "create_dir" | "vault_remember")
-            }
-        };
-        if receipts {
-            return true;
+        self.mode_decided = false;
+        self.mode_refusal = None;
+        // External systems are a different consent: connecting an MCP server or
+        // calling one can reach beyond this workspace, whatever the mode says.
+        if matches!(request.tool, "mcp_add" | "mcp_call") {
+            return self.screen.approve(request);
         }
-        self.screen.approve(request)
+        let local_write = matches!(
+            request.tool,
+            "run_command" | "edit_file" | "create_dir" | "vault_remember"
+        );
+        if local_write {
+            if mode_allows_local_ops(self.mode) {
+                self.mode_decided = true;
+                return true;
+            }
+            // The tool has already checked that a Plan-mode edit is the plan
+            // document, so this is that one exception. Autonomy still decides
+            // whether the person sees it.
+            if self.mode == crate::mode::Mode::Plan && request.tool == "edit_file" {
+                return autonomy_approves(self.autonomy, request);
+            }
+            self.mode_decided = true;
+            self.mode_refusal = Some(format!(
+                "{} mode is read-only for this turn, so `{}` was refused without a prompt. \
+                 Nothing was written; reads are still allowed. Switch to Build for the next \
+                 prompt to make changes.",
+                self.mode, request.title
+            ));
+            return false;
+        }
+        // Verb-backed writes outside the local workspace (cloud, team, admin)
+        // keep their screen, whatever the mode or autonomy level.
+        autonomy_approves(self.autonomy, request) || self.screen.approve(request)
+    }
+
+    fn decision_rule(&self) -> Option<&'static str> {
+        self.mode_decided.then_some("mode")
+    }
+
+    fn refusal_reason(&self) -> Option<String> {
+        self.mode_refusal.clone()
     }
 }
 
@@ -221,6 +281,67 @@ impl provider::Approver for AskOnScreen {
         // a yes: silence is not consent.
         answer.recv().unwrap_or(false)
     }
+}
+
+/// Drop the running turn so the next line can start in this pass.
+///
+/// Dropping the receiver detaches the worker and discards its answer. Tool
+/// calls are interrupted, the live stream is closed, and an approval that was
+/// waiting for a key goes with the turn — none of it may land on the new one.
+/// Cancellation and steering share this one path so they cannot drift.
+fn discard_turn(
+    app: &mut App,
+    busy: &mut Option<Busy>,
+    approval: &mut Option<Pending>,
+    note: &str,
+) -> bool {
+    if busy.take().is_none() {
+        return false;
+    }
+    app.interrupt_tool_calls();
+    // No answer will follow, but the thinking row must stop being live: a
+    // finished stream keeps the work auditable without a ticking spinner.
+    app.finish_stream();
+    app.busy = false;
+    app.approval = None;
+    *approval = None;
+    app.push(EntryRole::Info, note.to_string());
+    true
+}
+
+/// Run the line the composer just submitted.
+///
+/// There is no command queue: a line typed while a turn is in flight steers —
+/// the old turn is discarded and the new one starts in this pass, exactly like
+/// an explicit alt+enter steer. One path for both, so nothing sits waiting for
+/// a turn that may never settle.
+fn handle_submit(
+    app: &mut App,
+    ctx: &AppContext,
+    store: &SessionStore,
+    session: &mut Session,
+    busy: &mut Option<Busy>,
+    approval: &mut Option<Pending>,
+) {
+    app.pending_submit = false;
+    // Remembered before the line is taken: `/` next time offers what was
+    // actually run, at the top, without a filter. The history is written now
+    // rather than on exit, so a session that is killed still keeps what it ran;
+    // a failed write costs a ranking, not a turn.
+    app.slash.record(&app.input);
+    let _ = crate::tui::slash::save_usage(&store.usage_path(), &app.slash.usage());
+    if busy.is_some() {
+        app.steer_next = false;
+        discard_turn(app, busy, approval, "steering — previous turn discarded");
+    }
+    let line = app.take_input();
+    if !line.is_empty() {
+        app.input = line;
+        *busy = submit(app, ctx, store, session);
+        refresh(ctx, app, session);
+    }
+    // The line is gone, so the dropdown that described it goes too.
+    app.sync_slash();
 }
 
 /// Open the session screen and run it until the user leaves.
@@ -449,7 +570,6 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     let mut focused = true;
     let mut attention = false;
     let mut last_title = String::new();
-    let mut finished = false;
     // The first tool row of the turn in flight. Every running tool row from
     // here on belongs to it, so the answer can resolve them without guessing
     // from text.
@@ -459,7 +579,7 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
         // exactly one writer.
         if let Some(current) = busy.take() {
             let mut running = true;
-            finished = false;
+            let mut finished = false;
             loop {
                 match current.rx.try_recv() {
                     // A tool call is a row, not a sentence: the glyph is the
@@ -1073,72 +1193,25 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
         // letting a turn the person abandoned land in the transcript later.
         if app.cancel_turn {
             app.cancel_turn = false;
-            finished = false;
-            if let Some(current) = busy.take() {
-                app.interrupt_tool_calls();
-                // No answer will follow, but the thinking row must stop being
-                // live: `finish_stream` stamps its duration and leaves the
-                // reasoning open, so the work is still auditable without a
-                // spinner that keeps ticking after the turn is gone.
-                app.finish_stream();
-                drop(current);
-                app.busy = false;
-                app.approval = None;
-                approval = None;
-                app.push(
-                    EntryRole::Info,
-                    "turn cancelled — its answer will be discarded".to_string(),
-                );
+            if discard_turn(
+                &mut app,
+                &mut busy,
+                &mut approval,
+                "turn cancelled — its answer will be discarded",
+            ) {
                 refresh(ctx, &mut app, &session);
             }
         }
 
         if app.pending_submit {
-            app.pending_submit = false;
-            // Remembered before the line is taken: `/` next time offers what was
-            // actually run, at the top, without a filter. The history is written
-            // now rather than on exit, so a session that is killed still keeps
-            // what it ran; a failed write costs a ranking, not a turn.
-            app.slash.record(&app.input);
-            let _ = crate::tui::slash::save_usage(&store.usage_path(), &app.slash.usage());
-            if busy.is_some() {
-                if app.steer_next {
-                    app.steer_next = false;
-                    // The in-flight worker is detached by dropping its
-                    // receiver: its answer is discarded, exactly like a
-                    // cancellation, and the new line starts this pass.
-                    if let Some(current) = busy.take() {
-                        app.interrupt_tool_calls();
-                        app.finish_stream();
-                        drop(current);
-                        app.busy = false;
-                        app.approval = None;
-                        approval = None;
-                        app.push(
-                            EntryRole::Info,
-                            "steering — previous turn discarded".to_string(),
-                        );
-                    }
-                    let line = app.take_input();
-                    if !line.is_empty() {
-                        app.input = line;
-                        busy = submit(&mut app, ctx, &store, &mut session);
-                        refresh(ctx, &mut app, &session);
-                    }
-                } else {
-                    // Queue the command instead of rejecting it
-                    let line = app.take_input();
-                    if !line.is_empty() {
-                        app.push(EntryRole::Info, format!("queued: {line}"));
-                        app.command_queue.push_back(line);
-                    }
-                }
-            } else {
-                busy = submit(&mut app, ctx, &store, &mut session);
-                refresh(ctx, &mut app, &session);
-            }
-            // The line is gone, so the dropdown that described it goes too.
-            app.sync_slash();
+            handle_submit(
+                &mut app,
+                ctx,
+                &store,
+                &mut session,
+                &mut busy,
+                &mut approval,
+            );
         }
 
         // A screen may ask for a different conversation — `/new`, or a row in
@@ -1173,15 +1246,6 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                     }
                 }
             }
-        }
-
-        // Process command queue when turn completes
-        if finished
-            && !app.command_queue.is_empty()
-            && let Some(queued_line) = app.command_queue.pop_front()
-        {
-            app.input = queued_line;
-            app.pending_submit = true;
         }
     }
 
@@ -1520,10 +1584,19 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     // One key, one list. `Shift+Tab` walks every mode — ask, plan, build,
     // debug, review — on the chord Claude Code and Cursor already put in
     // everyone's fingers, so there is nothing new to learn to reach all five.
-    // It owns the key whenever no overlay or running turn has focus, because
-    // the composer advertises it even when empty.
-    if key.code == KeyCode::BackTab && !ctrl && !app.busy && !app.overlay_stack.has_overlay() {
+    // It works while a turn is running too: the change is for the next prompt,
+    // never for the turn already in flight, and the transcript says so.
+    if key.code == KeyCode::BackTab && !ctrl && !app.overlay_stack.has_overlay() {
         app.set_mode(app.mode.cycle());
+        if app.busy {
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "mode set to {} · applies from the next prompt",
+                    app.mode.heading()
+                ),
+            );
+        }
         return;
     }
     // Ctrl+4 is the Memory surface. The browser is what that key was always
@@ -3554,6 +3627,9 @@ fn start_turn(
         let approver: Box<dyn provider::Approver> = Box::new(PolicyApprover {
             screen: AskOnScreen { tx: asker },
             autonomy,
+            mode,
+            mode_decided: false,
+            mode_refusal: None,
         });
         let sub_tx = tx.clone();
         let mut tools = provider::Toolbox::new(&worker_ctx)
@@ -3601,6 +3677,7 @@ fn start_turn(
         provider_id,
         reasoning_effort,
         pricing,
+        mode,
     })
 }
 
@@ -3702,7 +3779,7 @@ fn settle(
             // answer. Ask, Plan and Review are read-only turns, so no
             // "run"/"commit" offer belongs on them; a failed or empty answer
             // gets none either.
-            if app.mode.allows_writes()
+            if busy.mode.allows_writes()
                 && !answer.text.trim().is_empty()
                 && answer.text.trim().chars().count() >= 80
             {
@@ -5114,28 +5191,253 @@ mod tests {
     }
 
     #[test]
-    fn accept_edits_approves_receipted_writes_and_still_asks_for_a_command() {
+    fn shift_tab_while_busy_changes_the_next_prompt_not_the_running_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new("s", false);
+        app.config_path = dir.path().join("config.toml");
+        app.mode = crate::mode::Mode::Plan;
+        app.busy = true;
+        let (_tx, rx) = mpsc::channel();
+        let busy = Busy {
+            rx,
+            turn_id: 1,
+            prompt: "the old prompt".into(),
+            model: "m".into(),
+            context_provider: "m".into(),
+            provider_id: "m".into(),
+            reasoning_effort: None,
+            pricing: None,
+            mode: app.mode,
+        };
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            dir.path(),
+        );
+        assert_eq!(app.mode, crate::mode::Mode::Build, "the next prompt builds");
+        assert_eq!(
+            busy.mode,
+            crate::mode::Mode::Plan,
+            "the turn in flight keeps its own contract"
+        );
+        assert!(
+            app.entries.iter().any(|entry| {
+                entry.role == EntryRole::Info
+                    && entry.text.contains("mode set to BUILD")
+                    && entry.text.contains("applies from the next prompt")
+            }),
+            "the deferral is visible, not a silent mode switch"
+        );
+    }
+
+    #[test]
+    fn a_switched_mode_does_not_give_the_running_turn_new_follow_ups() {
+        fn answer() -> provider::Answer {
+            provider::Answer {
+                text: "A substantive answer with enough content to earn a follow-up offer."
+                    .repeat(3),
+                input_tokens: 10,
+                context_window_used: Some(10),
+                output_tokens: 10,
+                input_usage_reported: true,
+                output_usage_reported: true,
+                provider_requests: 1,
+                reasoning_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                rounds: 1,
+                prompt: String::new(),
+                prefix_hash: 0,
+                context_tokens: 20,
+                layer_tokens: [0; 4],
+                pieces: 0,
+                dropped: Vec::new(),
+                truncated: false,
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut session = Session::new("s");
+        let mut app = App::new("s", false);
+        let (_tx, rx) = mpsc::channel();
+        let busy = Busy {
+            rx,
+            turn_id: 1,
+            prompt: "the old prompt".into(),
+            model: "m".into(),
+            context_provider: "m".into(),
+            provider_id: "m".into(),
+            reasoning_effort: None,
+            pricing: None,
+            mode: crate::mode::Mode::Plan,
+        };
+        // The person switched to Build while it was running, but the turn was
+        // planned and read-only: it must not offer "run"/"commit" afterwards.
+        app.set_mode(crate::mode::Mode::Build);
+        settle(
+            &mut app,
+            &store,
+            &mut session,
+            &busy,
+            0,
+            Ok((
+                answer(),
+                vec![WriteReceipt {
+                    at_ms: 1,
+                    path: "src/a.rs".into(),
+                    before: "one".into(),
+                    after: "two".into(),
+                    turn_id: Some(1),
+                }],
+                Vec::new(),
+            )),
+        );
+        assert!(
+            !app.follow_ups_visible(),
+            "follow-ups obey the turn's mode, not the live app.mode"
+        );
+    }
+
+    #[test]
+    fn a_second_prompt_while_busy_steers_now_instead_of_queuing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let store = SessionStore::new(ctx.sessions_dir.clone());
+        let mut session = Session::new("s");
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+        app.busy = true;
+        app.input = "/models".into();
+        app.cursor = app.input.chars().count();
+        app.pending_submit = true;
+        app.approval = Some("a waiting approval".into());
+        let (_tx, rx) = mpsc::channel();
+        let (reply, _answer) = mpsc::channel();
+        let mut busy = Some(Busy {
+            rx,
+            turn_id: 1,
+            prompt: "the old prompt".into(),
+            model: "m".into(),
+            context_provider: "m".into(),
+            provider_id: "m".into(),
+            reasoning_effort: None,
+            pricing: None,
+            mode: crate::mode::Mode::Build,
+        });
+        let mut approval = Some(Pending {
+            reply,
+            title: "old approval".into(),
+        });
+        handle_submit(
+            &mut app,
+            &ctx,
+            &store,
+            &mut session,
+            &mut busy,
+            &mut approval,
+        );
+        assert!(approval.is_none(), "the old turn's approval goes with it");
+        assert!(
+            app.entries.iter().any(|entry| {
+                entry.role == EntryRole::Info
+                    && entry.text.contains("steering — previous turn discarded")
+            }),
+            "the steer is visible"
+        );
+        assert!(
+            !app.entries
+                .iter()
+                .any(|entry| entry.text.contains("queued:")),
+            "there is no command queue to sit in"
+        );
+        assert!(
+            app.overlay_stack.has_overlay() || busy.is_some(),
+            "the new line starts now, either as a surface or a turn"
+        );
+    }
+
+    #[test]
+    fn build_mode_auto_approves_local_writes_and_still_prompts_for_external_systems() {
         let (tx, rx) = mpsc::channel();
-        // Nothing reads the screen channel, so an ask would time out to a no.
+        // Nothing reads the screen channel, so a prompt would read as a no.
+        drop(rx);
+        let mut approver = PolicyApprover {
+            screen: AskOnScreen { tx },
+            autonomy: crate::mode::Autonomy::Ask,
+            mode: crate::mode::Mode::Build,
+            mode_decided: false,
+            mode_refusal: None,
+        };
+        use provider::Approver as _;
+        for tool in ["run_command", "edit_file", "create_dir", "vault_remember"] {
+            assert!(
+                approver.approve(&provider::ApprovalRequest {
+                    tool,
+                    title: format!("{tool} in the workspace"),
+                    body: String::new(),
+                }),
+                "{tool} runs on the folder trust in Build mode"
+            );
+            assert_eq!(approver.decision_rule(), Some("mode"));
+        }
+        assert!(
+            !approver.approve(&provider::ApprovalRequest {
+                tool: "mcp_call",
+                title: "run MCP github.create_issue".into(),
+                body: String::new(),
+            }),
+            "an external system still needs the screen, whatever the mode"
+        );
+        assert_eq!(approver.decision_rule(), None);
+    }
+
+    #[test]
+    fn read_only_modes_refuse_local_writes_with_a_reason_and_no_prompt() {
+        use provider::Approver as _;
+        for mode in [crate::mode::Mode::Ask, crate::mode::Mode::Plan] {
+            let (tx, rx) = mpsc::channel();
+            drop(rx);
+            let mut approver = PolicyApprover {
+                screen: AskOnScreen { tx },
+                autonomy: crate::mode::Autonomy::Auto,
+                mode,
+                mode_decided: false,
+                mode_refusal: None,
+            };
+            assert!(
+                !approver.approve(&provider::ApprovalRequest {
+                    tool: "run_command",
+                    title: "run cargo test".into(),
+                    body: String::new(),
+                }),
+                "{mode} must not ask the screen or run the command"
+            );
+            let reason = approver.refusal_reason().expect("a rule-based refusal");
+            assert!(reason.contains(mode.as_str()), "{reason}");
+            assert!(reason.contains("read-only"), "{reason}");
+            assert_eq!(approver.decision_rule(), Some("mode"));
+        }
+    }
+
+    #[test]
+    fn plan_mode_still_allows_its_one_plan_document_write() {
+        let (tx, rx) = mpsc::channel();
         drop(rx);
         let mut approver = PolicyApprover {
             screen: AskOnScreen { tx },
             autonomy: crate::mode::Autonomy::AcceptEdits,
+            mode: crate::mode::Mode::Plan,
+            mode_decided: false,
+            mode_refusal: None,
         };
         use provider::Approver as _;
         assert!(approver.approve(&provider::ApprovalRequest {
             tool: "edit_file",
-            title: "edit src/main.rs".into(),
+            title: "create plans/01-work.md".into(),
             body: String::new(),
         }));
-        assert!(
-            !approver.approve(&provider::ApprovalRequest {
-                tool: "run_command",
-                title: "run cargo test".into(),
-                body: String::new(),
-            }),
-            "a command still comes to the person"
-        );
+        assert_eq!(approver.decision_rule(), None, "autonomy decided this one");
     }
 
     #[test]

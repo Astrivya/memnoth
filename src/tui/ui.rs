@@ -10,7 +10,8 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
 };
 
 use crate::output::ellipsize;
@@ -409,10 +410,14 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
         None
     };
 
-    // The card is anchored to the bottom of the transcript: it is the latest
-    // thing in the conversation, not a dialog floating in the middle of it.
-    let wanted = body.len() as u16 + u16::from(hint.is_some()) + 2; // + borders
-    let height = wanted.min(area.height).clamp(6, area.height);
+    // Two borders, an eyebrow, the command band and the key row are fixed.
+    // Every reason line adds one. The card is anchored to the bottom of the
+    // transcript: it is the latest thing in the conversation, not a dialog
+    // floating in the middle of it.
+    let wanted = 5 + body.len();
+    let height = wanted
+        .min(area.height as usize)
+        .clamp(6, area.height as usize) as u16;
     let card = Rect::new(
         area.x,
         area.y + area.height.saturating_sub(height),
@@ -423,63 +428,177 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(t.border))
-        .style(Style::default().bg(t.surface))
-        .title(Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(t.warning)),
-            Span::styled(
-                title.to_string(),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" · awaiting approval ", Style::default().fg(t.muted)),
-        ]));
+        .style(Style::default().bg(t.surface));
     let inner = block.inner(card);
     frame.render_widget(block, card);
 
-    let room = inner.height as usize;
-    let body_room = room.saturating_sub(usize::from(hint.is_some()));
+    // One column of breathing room on either side. Text never sits against
+    // the rule, at every width the card is drawn.
+    let inset = if inner.width > 2 {
+        Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height)
+    } else {
+        inner
+    };
+    if inset.width == 0 || inset.height < 3 {
+        return;
+    }
+    let room = inset.width as usize;
+
+    // The eyebrow says the state in words. Nothing here is carried by a colour
+    // or a glyph alone, so it reads the same under NO_COLOR and a screen
+    // reader.
+    let eyebrow = ellipsize("APPROVAL · awaiting approval", room);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            eyebrow,
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.surface)),
+        Rect::new(inset.x, inset.y, inset.width, 1),
+    );
+
+    // The command gets its own band: a different surface and the only bold
+    // text above the question. A clipped command says that it was clipped and
+    // how to read the rest; narrowing the window is not how you see more.
+    let command = approval_command(title, room);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            command,
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.canvas)),
+        Rect::new(inset.x, inset.y + 1, inset.width, 1),
+    );
+
+    // The reason on its own lines, wrapping inside the card instead of being
+    // cut at the border. Wrapping is left to the widget: no per-frame
+    // `Vec<String>` is built just to measure where a line would break.
+    let body_rows = inset.height.saturating_sub(3) as usize;
     let mut shown: Vec<Line> = body
         .iter()
-        .take(body_room)
+        .take(body_rows)
         .map(|line| approval_line(line, t))
         .collect();
-    if body.len() > body_room && body_room > 0 {
+    if body.len() > body_rows && body_rows > 0 {
         shown.pop();
         shown.push(Line::from(Span::styled(
-            format!("  … {} more lines", body.len() - body_room + 1),
+            format!("  … {} more lines", body.len() - body_rows + 1),
             Style::default().fg(t.muted),
         )));
     }
-    if let Some(hint) = hint {
-        shown.push(Line::from(Span::styled(
-            hint.to_string(),
-            Style::default().fg(t.muted),
-        )));
+    if body_rows > 0 {
+        frame.render_widget(
+            Paragraph::new(shown)
+                .style(Style::default().bg(t.surface))
+                .wrap(Wrap { trim: false }),
+            Rect::new(inset.x, inset.y + 2, inset.width, body_rows as u16),
+        );
     }
+
+    // Keys last: three labeled chips. The approve key carries the one accent
+    // on the card; every chip writes its key and its word next to each other,
+    // so a plain terminal reads the same instruction as a themed one.
+    let keys = approval_keys(hint, t, room);
     frame.render_widget(
-        Paragraph::new(shown)
-            .style(Style::default().bg(t.surface))
-            .wrap(Wrap { trim: false }),
-        inner,
+        Paragraph::new(keys).style(Style::default().bg(t.surface)),
+        Rect::new(inset.x, inset.y + inset.height - 1, inset.width, 1),
     );
 }
 
+/// The command line inside its band. When it cannot fit, name the ellipsis and
+/// the way to read the rest instead of silently losing the tail.
+fn approval_command(title: &str, room: usize) -> String {
+    const NOTE: &str = "… widen for more";
+    let title = title.trim();
+    if title.chars().count() <= room {
+        return title.to_string();
+    }
+    if room < 24 {
+        return ellipsize(title, room);
+    }
+    let head: String = title
+        .chars()
+        .take(room.saturating_sub(NOTE.chars().count()).max(1))
+        .collect();
+    format!("{head}{NOTE}")
+}
+
+/// The next whole word after `key` in a hint such as `y approve · n or esc
+/// reject`. Keys inside another word (`run`) do not count.
+fn approval_word_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    for (index, _) in text.match_indices(key) {
+        let before = text[..index].chars().last();
+        if before.is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let tail = &text[index + key.len()..];
+        if !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let word = tail
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric())
+            .next()?;
+        if !word.is_empty() {
+            return Some(word);
+        }
+    }
+    None
+}
+
+/// Three key chips built from the hint's own verbs. The key and its label are
+/// adjacent in the text buffer, which keeps `y approve` readable in a plain
+/// terminal and in tests that read the screen rather than the styles.
+fn approval_keys(hint: Option<&str>, t: crate::tui::theme::Tokens, room: usize) -> Line<'static> {
+    let hint = hint.unwrap_or("y approve · n or esc reject");
+    let verb = approval_word_after(hint, "y").unwrap_or("approve");
+    let reject = approval_word_after(hint, "n")
+        .filter(|word| *word != "or" && *word != "esc")
+        .or_else(|| approval_word_after(hint, "esc"))
+        .unwrap_or("reject");
+    let cancel = approval_word_after(hint, "esc").unwrap_or("cancel");
+
+    let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let chip = Style::default().fg(t.muted);
+    let label = Style::default().fg(t.text);
+    // Compact below the width the three bracketed chips need. The words stay;
+    // only the decoration goes, so no meaning is lost on a narrow screen.
+    let compact = format!("y {verb} · n {reject} · esc {cancel}");
+    if room < compact.chars().count() + 4 {
+        return Line::from(Span::styled(ellipsize(&compact, room), chip));
+    }
+    Line::from(vec![
+        Span::styled("[", chip),
+        Span::styled("y", key),
+        Span::styled(format!(" {verb}]  "), chip),
+        Span::styled("[n", label),
+        Span::styled(format!(" {reject}]  "), chip),
+        Span::styled("[esc", label),
+        Span::styled(format!(" {cancel}]"), chip),
+    ])
+}
+
 /// One line of a pending edit: additions and removals carry their sign *and* a
-/// colour, so the diff reads the same under `NO_COLOR`.
+/// colour, so the diff reads the same under `NO_COLOR`. A question is bold, so
+/// the answer to give is never signalled by colour alone.
 fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
     let trimmed = line.trim_start();
-    let (style, text) = if trimmed.starts_with('+') {
-        (Style::default().fg(t.success), line.to_string())
+    let style = if trimmed.ends_with('?') {
+        Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+    } else if trimmed.starts_with('+') {
+        Style::default().fg(t.success)
     } else if trimmed.starts_with('-') {
-        (Style::default().fg(t.error), line.to_string())
+        Style::default().fg(t.error)
     } else if trimmed.starts_with("@@") {
-        (Style::default().fg(t.accent), line.to_string())
+        Style::default().fg(t.accent)
     } else if trimmed.contains("line(s) →") || line.trim().is_empty() {
-        (Style::default().fg(t.muted), line.to_string())
+        Style::default().fg(t.muted)
     } else {
-        (Style::default().fg(t.text), line.to_string())
+        Style::default().fg(t.text)
     };
-    Line::from(Span::styled(text, style))
+    Line::from(Span::styled(line.to_string(), style))
 }
 
 /// One line: the session, anything that needs a person, and where it opened.
@@ -1938,19 +2057,13 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
     }
-    if !app.command_queue.is_empty() {
-        spans.push(Span::styled(
-            format!(" · {} queued", app.command_queue.len()),
-            Style::default().fg(t.muted),
-        ));
-    }
     spans.push(Span::styled(
         if phase == crate::tui::app::TurnPhase::WaitingForApproval {
             " · y approve · n reject".to_string()
         } else if app.input.trim().is_empty() {
             " · esc cancel".to_string()
         } else {
-            " · enter queue · alt+enter steer · esc cancel".to_string()
+            " · enter steer · esc cancel".to_string()
         },
         Style::default().fg(t.muted),
     ));
@@ -2898,9 +3011,87 @@ mod tests {
             "edit src/a.rs\n\nedit src/a.rs (1 line(s) → 1)\n\ny approve · n reject".to_string(),
         );
         let text = screen(&mut app, 100, 30);
+        assert!(text.contains("APPROVAL"), "{text}");
         assert!(text.contains("awaiting approval"), "{text}");
         assert!(text.contains("edit src/a.rs"), "{text}");
         assert!(text.contains("y approve"), "{text}");
+        assert!(text.contains("[n reject]"), "{text}");
+        assert!(text.contains("[esc cancel]"), "{text}");
+    }
+
+    /// The card is a small document, not a paragraph in a box: the command owns
+    /// a band, the reason sits below it, the question is the bold line, and the
+    /// three keys are named after the verbs the hint actually offers.
+    #[test]
+    fn an_approval_card_structures_the_command_reason_question_and_keys() {
+        let mut app = App::new("s", false);
+        let command = format!("run {}", "npm ci && npm run build && ".repeat(6));
+        app.approval = Some(format!(
+            "{command}\n\npart of this compound command matches no allow rule; \
+             confirmation required\n\nRun this in E:\\GLS_Marketing?\n\n\
+             y approve · n or esc reject"
+        ));
+        let text = screen(&mut app, 100, 30);
+
+        assert!(text.contains("APPROVAL · awaiting approval"), "{text}");
+        assert!(
+            text.contains("widen for more"),
+            "the clipped command says so: {text}"
+        );
+        assert!(
+            text.contains("part of this compound command matches no allow rule"),
+            "the reason is on its own line: {text}"
+        );
+        assert!(text.contains("Run this in E:\\GLS_Marketing?"), "{text}");
+        assert!(text.contains("[y approve]"), "{text}");
+        assert!(text.contains("[n reject]"), "{text}");
+        assert!(text.contains("[esc reject]"), "{text}");
+    }
+
+    /// Key labels are words, not colour or glyphs: the same card reads the same
+    /// with a screen reader as it does on a themed terminal.
+    #[test]
+    fn an_approval_card_reads_the_same_in_screen_reader_mode() {
+        let mut app = App::new("s", false);
+        app.screen_reader = crate::tui::app::ScreenReaderMode::Plain;
+        app.approval = Some(
+            "run this command?\n\n  git push --force\n\nno allow rule names this command\n\n\
+             y run · n or esc cancel"
+                .to_string(),
+        );
+        let text = screen(&mut app, 100, 30);
+        for word in [
+            "APPROVAL",
+            "awaiting approval",
+            "git push --force",
+            "y run",
+            "[n cancel]",
+            "[esc cancel]",
+        ] {
+            assert!(text.contains(word), "{word:?} is not on screen: {text}");
+        }
+    }
+
+    /// At the narrowest width the compositor still draws, the card must fit
+    /// without panicking and must keep its words rather than turn into glyphs.
+    #[test]
+    fn an_approval_card_fits_a_narrow_terminal() {
+        let mut app = App::new("s", false);
+        app.approval = Some(format!(
+            "{}\n\n{}\n\n{}\n\n{}",
+            "run a very long command that cannot fit in a narrow card",
+            "part of this compound command matches no allow rule; confirmation required",
+            "Run this in E:\\GLS_Marketing?",
+            "y approve · n or esc reject"
+        ));
+        let text = screen(&mut app, 40, 14);
+        assert!(text.contains("APPROVAL"), "{text}");
+        assert!(text.contains("widen for more"), "{text}");
+        assert!(text.contains("y approve"), "the keys survive: {text}");
+        assert!(text.contains("n reject"), "the keys survive: {text}");
+        // 40 columns leaves no room for the bracketed chips; the compact row
+        // is used instead, with each key still followed by its label.
+        assert!(!text.contains("[esc reject]"), "{text}");
     }
 
     /// At the bottom of a long transcript the newest line is the one on screen.
