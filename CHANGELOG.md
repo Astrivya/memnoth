@@ -9,16 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Updates replace every shipped component.** `mn update` now unpacks and swaps the bundled `memnoth-mcp` server alongside the CLI; `kg` and `vault` travel inside the CLI binary. `--rollback` restores the server's `.old` slot with the CLI's, so a rollback cannot leave a new CLI talking to an old server.
+- **`mn version --components` names what is installed.** It reports `cli`, `kg`, `vault` and the MCP server with the version each one reports and where it was resolved. `--components --json` carries the same rows.
+- **Release notices reach shell users too.** An interactive `mn` command checks once a day and prints the notice on stderr; pipes, JSON and version/update verbs stay quiet. After an update the cache records the installed release so the notice does not repeat, and the TUI masthead clears it in the running session.
 - **`Alt+M` opens the model browser** from the composer; `Ctrl+M` still works, and both are named in the footer and help.
 - **The first-run model page lists the whole provider catalogue.** The ladder is searchable with `/`, scrolls with a rail, and includes the local routers; keyless presets activate without asking for a key. Hosted presets outside the original three can now take a pasted key.
 - **The tour's progress hairline carries the `memnoth` brand and uses short dashed station marks**, so the bar stays one quiet row.
 
 ### Changed
 
+- **`mn update --check` and the update receipt name their components.** The check shows the current and target versions for the CLI/graph/vault binary and for the bundled server; the receipt says exactly which components moved.
+- **Windows rollback waits for the swap to land** before it reports success, instead of handing a deferred shell command a couple of seconds to finish.
 - **The selected row in `/models` is no longer underlined**; the `▸` glyph and bold ink carry the selection.
 
 ### Fixed
 
+- **The update rehearsal and local-release test cover the server.** Both stage an archive with `memnoth-mcp` and assert its `.old` slot after the swap and its absence after a rollback; the old rehearsal only shipped the CLI and could not catch a stale server.
 - **Effort levels set in config are honoured by the model browser.** A model whose endpoint declares no levels can still be given `provider.reasoning_efforts`; the arrows and detail strip now read that override instead of reporting "no effort". A gateway-routed Claude model still reports no effort by design — sending `reasoning_effort` through an OpenAI-compatible gateway answers 400.
 
 ## [0.2.1] - 2026-12-08
