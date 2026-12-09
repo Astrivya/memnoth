@@ -989,6 +989,24 @@ impl McpsOverlay {
         }
     }
 
+    /// Similar entries the host configs already hold. A second `memnoth-dev`
+    /// entry can win over the one we wrote; hiding it makes "linked" misleading.
+    fn collisions(&self, client: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .servers
+            .iter()
+            .filter(|server| {
+                server.host.eq_ignore_ascii_case(client)
+                    && server.name.to_ascii_lowercase().contains("memnoth")
+                    && !server.name.eq_ignore_ascii_case("memnoth")
+            })
+            .map(|server| server.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// A probe result for this host, as one detail row. Never derived from a
     /// config entry: the whole point is that config presence is not health.
     fn probe_field(&self, client: &str) -> Option<(&'static str, String)> {
@@ -1119,6 +1137,10 @@ impl McpsOverlay {
                 if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
                 }
+                let collisions = self.collisions(&name);
+                if !collisions.is_empty() {
+                    fields.push(("Other entries", collisions.join(", ")));
+                }
                 Some(DetailView {
                     title: name.clone(),
                     subtitle: match (row.transport, row.scope) {
@@ -1152,6 +1174,10 @@ impl McpsOverlay {
                 fields.push(("Command", format!("mn mcp add --local --clients {name}")));
                 if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
+                }
+                let collisions = self.collisions(&name);
+                if !collisions.is_empty() {
+                    fields.push(("Other entries", collisions.join(", ")));
                 }
                 Some(DetailView {
                     title: name,
@@ -2757,6 +2783,30 @@ mod tests {
     }
 
     #[test]
+    fn a_second_memnoth_entry_is_surfaced_as_a_collision() {
+        let mut overlay = McpsOverlay::default();
+        overlay.servers = vec![
+            DiscoveredServer {
+                name: "memnoth".into(),
+                host: "cursor".into(),
+                enabled: Some(true),
+            },
+            DiscoveredServer {
+                name: "memnoth-dev".into(),
+                host: "cursor".into(),
+                enabled: None,
+            },
+            DiscoveredServer {
+                name: "github".into(),
+                host: "cursor".into(),
+                enabled: None,
+            },
+        ];
+        assert_eq!(overlay.collisions("cursor"), ["memnoth-dev"]);
+        assert!(overlay.collisions("claude").is_empty());
+    }
+
+    #[test]
     fn a_probe_is_shown_only_after_it_ran() {
         let mut overlay = McpsOverlay::default();
         assert!(overlay.probe_field("cursor").is_none());
@@ -2770,7 +2820,7 @@ mod tests {
                 initialized: true,
                 tool_count: 22,
                 protocol: Some("2026-07-28".to_string()),
-                server_version: Some("0.2.2".to_string()),
+                server_version: Some("9.9.9".to_string()),
                 read_only: Some(true),
                 detail: "initialize answered".to_string(),
             },
@@ -2778,7 +2828,7 @@ mod tests {
         let (_, value) = overlay.probe_field("cursor").expect("probe row");
         assert!(value.contains("ok"), "{value}");
         assert!(value.contains("2026-07-28"), "{value}");
-        assert!(value.contains("v0.2.2"), "{value}");
+        assert!(value.contains("v9.9.9"), "{value}");
         assert!(value.contains("22 tools"), "{value}");
         assert!(value.contains("read-only"), "{value}");
     }
