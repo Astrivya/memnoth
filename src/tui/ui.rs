@@ -101,17 +101,18 @@ fn footer_hint(app: &App) -> String {
         } else {
             "esc chat".to_string()
         });
+        parts.push("alt+m models".to_string());
         parts.join(" · ")
     } else if app.busy {
         // The live turn owns the row above; the footer only names the two
         // things still available to the person while it runs.
-        "↓ activity · / commands".to_string()
+        "↓ activity · / commands · alt+m models".to_string()
     } else if let Some(running) = &app.running_verb {
         // A verb on its own thread: the screen stays live, so this line is what
         // says the silence is work and not a hang.
         format!("running {running}")
     } else if app.active_pane != 0 {
-        "tab pane · ctrl-t tasks · esc transcript".to_string()
+        "tab pane · ctrl-t tasks · esc transcript · alt+m models".to_string()
     } else if !app.follow {
         // Scrolled back: the position is said here, in the line that is already
         // on screen, rather than in a status strip that costs a row.
@@ -125,16 +126,16 @@ fn footer_hint(app: &App) -> String {
         // Keep the graph repair action beside its warning while retaining the
         // correct send affordance for the current draft state.
         if app.input.is_empty() && app.attachments.is_empty() {
-            "type message · ctrl-g fix · / commands".to_string()
+            "type message · ctrl-g fix · alt+m models".to_string()
         } else {
-            "enter send · shift-enter newline · ctrl-g fix".to_string()
+            "enter send · shift-enter newline · ctrl-g fix · alt+m models".to_string()
         }
     } else if !app.attachments.is_empty() {
-        "enter send · ctrl-x remove attachment · shift-tab mode".to_string()
+        "enter send · ctrl-x remove attachment · alt+m models".to_string()
     } else if !app.input.is_empty() {
-        "enter send · shift-enter newline · shift-tab mode".to_string()
+        "enter send · shift-enter newline · alt+m models".to_string()
     } else {
-        "type message · ↓ activity · / commands".to_string()
+        "type message · ↓ activity · alt+m models".to_string()
     }
 }
 
@@ -2367,7 +2368,7 @@ mod tests {
             "{last}"
         );
         assert!(
-            last.contains("type message · ↓ activity · / commands"),
+            last.contains("type message · ↓ activity · alt+m models"),
             "{last}"
         );
         // Exactly one line carries the runtime: no second caption row anywhere.

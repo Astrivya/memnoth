@@ -387,9 +387,9 @@ impl HelpOverlay {
             "Cycle ask / accept-edits / auto",
         ));
         chat.add_binding(KeyBinding::new(
-            "Ctrl+M",
+            "Alt+M",
             "Model / effort",
-            "Use left/right for effort, then Enter to apply the selection",
+            "Ctrl+M also works; ←/→ cycles effort in the model browser",
         ));
         chat.add_binding(KeyBinding::new(
             "Shift+Enter",

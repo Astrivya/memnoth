@@ -1857,7 +1857,7 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         // Ctrl+M is Enter on terminals that fold the control bit into CR; where
         // it is reported separately, it opens the same model browser as
         // `/models`.
-        KeyCode::Char('m') if ctrl => {
+        KeyCode::Char('m') if ctrl || alt => {
             open_overlay(app, crate::tui::overlays::OverlayKind::Models);
         }
         KeyCode::Char('t') if ctrl => app.toggle_tasks(),
