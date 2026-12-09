@@ -809,8 +809,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends minisign
+          # Ubuntu's apt index no longer carries minisign on every runner image.
+          # The upstream 0.12 Linux tarball is a static x86_64 binary; install
+          # that instead so a release never fails before it can be signed.
+          curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+            -o "$RUNNER_TEMP/minisign.tar.gz"
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/minisign-linux/x86_64/minisign"
+          sudo install -m 755 "$RUNNER_TEMP/minisign-linux/x86_64/minisign" /usr/local/bin/minisign
+          minisign -v
 
       - name: write minisign signing key
         env:
