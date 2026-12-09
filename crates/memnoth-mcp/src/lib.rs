@@ -1229,10 +1229,10 @@ pub(crate) fn handle_message_for_profile(
             outcome
         }
         "prompts/list" => Ok(cacheable(
-            json!({ "prompts": prompt_definitions() }),
+            json!({ "prompts": prompt_definitions(profile) }),
             cache_ttl(CacheKind::Definitions),
         )),
-        "prompts/get" => prompts_get(&params),
+        "prompts/get" => prompts_get(&params, profile),
         // Autocompletion for prompt arguments and resource templates (spec
         // `server/utilities/completion`), declared in the capabilities above.
         "completion/complete" => completions_complete(engine, coord, profile, &params),
@@ -7241,7 +7241,23 @@ fn agent_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn prompt_definitions() -> Vec<Value> {
+/// A prompt is a recipe over tools. Advertising one whose tools the server
+/// refuses is a broken affordance: `handoff` needs the coord profile and
+/// `ingest` needs a server that was started with writes enabled.
+fn prompt_available(name: &str, profile: Profile, read_only: bool) -> bool {
+    match name {
+        "handoff" => matches!(profile, Profile::Coord | Profile::Full),
+        "ingest" => !read_only,
+        _ => true,
+    }
+}
+
+fn prompt_read_only() -> bool {
+    std::env::var("MEMNOTH_MCP_READ_ONLY").is_ok_and(|value| value == "1")
+}
+
+fn prompt_definitions(profile: Profile) -> Vec<Value> {
+    let read_only = prompt_read_only();
     vec![
         json!({
             "name": "recall",
@@ -7270,13 +7286,31 @@ fn prompt_definitions() -> Vec<Value> {
             ],
         }),
     ]
+    .into_iter()
+    .filter(|prompt| {
+        prompt
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| prompt_available(name, profile, read_only))
+    })
+    .collect()
 }
 
-fn prompts_get(params: &Value) -> std::result::Result<Value, Value> {
+fn prompts_get(params: &Value, profile: Profile) -> std::result::Result<Value, Value> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| json!({"code": -32602, "message": "missing prompt name"}))?;
+    let read_only = prompt_read_only();
+    if !prompt_available(name, profile, read_only) {
+        return Err(json!({
+            "code": -32602,
+            "message": format!(
+                "prompt {name} needs tools this server does not expose (profile {}, read_only {read_only})",
+                profile.name()
+            )
+        }));
+    }
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let text = match name {
         "recall" => {
@@ -7321,7 +7355,7 @@ fn prompts_get(params: &Value) -> std::result::Result<Value, Value> {
         }
     };
     Ok(json!({
-        "description": prompt_definitions()
+        "description": prompt_definitions(profile)
             .into_iter()
             .find(|p| p["name"] == name)
             .and_then(|p| p["description"].as_str().map(str::to_string))
@@ -7339,6 +7373,23 @@ fn prompt_arg(args: &Value, key: &str) -> std::result::Result<String, Value> {
         .ok_or_else(
             || json!({"code": -32602, "message": format!("missing required argument '{key}'")}),
         )
+}
+
+#[cfg(test)]
+mod prompt_profile_tests {
+    use super::*;
+
+    #[test]
+    fn prompts_only_offer_tools_the_server_can_run() {
+        assert!(!prompt_available("handoff", Profile::Memory, false));
+        assert!(!prompt_available("handoff", Profile::Code, false));
+        assert!(prompt_available("handoff", Profile::Coord, false));
+        assert!(prompt_available("handoff", Profile::Full, false));
+        assert!(!prompt_available("ingest", Profile::Memory, true));
+        assert!(prompt_available("ingest", Profile::Memory, false));
+        assert!(prompt_available("recall", Profile::Memory, true));
+        assert!(prompt_available("skill", Profile::Micro, true));
+    }
 }
 
 const ENTITY_LIST_CAP: usize = 100;

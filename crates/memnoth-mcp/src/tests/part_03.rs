@@ -24,7 +24,21 @@ fn prompts_list_get_and_errors() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(1, "prompts/list", json!({}))).unwrap();
     let prompts = resp["result"]["prompts"].as_array().unwrap();
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    let memory_prompts = handle_message_for_profile(
+        &e,
+        &c,
+        Profile::Memory,
+        rpc(6, "prompts/list", json!({})),
+        None,
+        None,
+    )
+    .unwrap();
+    let memory = memory_prompts["result"]["prompts"].as_array().unwrap();
+    assert!(
+        !memory.iter().any(|p| p["name"] == "handoff"),
+        "memory profile must not advertise a coord-only recipe: {memory:?}"
+    );
 
     let resp = handle_message(
         &e,
@@ -54,8 +68,18 @@ fn prompts_list_get_and_errors() {
             .unwrap()
             .contains("coord_status")
     );
+    let denied = handle_message_for_profile(
+        &e,
+        &c,
+        Profile::Memory,
+        rpc(4, "prompts/get", json!({"name": "handoff"})),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(denied["error"]["code"], -32602);
 
-    let resp = handle_message(&e, &c, rpc(4, "prompts/get", json!({"name": "bogus"}))).unwrap();
+    let resp = handle_message(&e, &c, rpc(5, "prompts/get", json!({"name": "bogus"}))).unwrap();
     assert_eq!(resp["error"]["code"], -32602);
 
     let resp = handle_message(&e, &c, rpc(5, "prompts/get", json!({"name": "ingest"}))).unwrap();

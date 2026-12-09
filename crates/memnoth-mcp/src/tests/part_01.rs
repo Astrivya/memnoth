@@ -633,11 +633,14 @@ async fn serve_loop_end_to_end_over_in_memory_pipes() {
     )
     .await;
     interleaved.extend(extra);
+    // A micro-profile server cannot run coord_status, so it must not hand out
+    // a prompt recipe that tells a host to call it.
+    assert_eq!(prompt["error"]["code"], -32602);
     assert!(
-        prompt["result"]["messages"][0]["content"]["text"]
+        prompt["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("coord_status")
+            .contains("handoff")
     );
 
     let (stats, extra) = rpc(
