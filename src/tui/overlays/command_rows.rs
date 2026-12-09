@@ -509,9 +509,9 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/mcps",
-            "Browse the MCP catalog and host registrations",
+            "Browse the MCP catalog and host registrations; Enter/Space/t write config",
             "opens a surface",
-            "read-only",
+            "writes",
         ),
         ("/palette", "This palette", "opens a surface", "read-only"),
         (
