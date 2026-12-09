@@ -1076,9 +1076,11 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
             finished = false;
             if let Some(current) = busy.take() {
                 app.interrupt_tool_calls();
-                // No answer will follow, so the reasoning is the only record of
-                // what the turn was doing: leave it open.
-                app.reveal_reasoning();
+                // No answer will follow, but the thinking row must stop being
+                // live: `finish_stream` stamps its duration and leaves the
+                // reasoning open, so the work is still auditable without a
+                // spinner that keeps ticking after the turn is gone.
+                app.finish_stream();
                 drop(current);
                 app.busy = false;
                 app.approval = None;
@@ -1107,6 +1109,7 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                     // cancellation, and the new line starts this pass.
                     if let Some(current) = busy.take() {
                         app.interrupt_tool_calls();
+                        app.finish_stream();
                         drop(current);
                         app.busy = false;
                         app.approval = None;

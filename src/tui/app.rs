@@ -7555,6 +7555,28 @@ mod tests {
     }
 
     #[test]
+    fn finish_stream_settles_thinking_without_hiding_it() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("thinking before the cancel");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.role == EntryRole::Thinking && entry.live)
+        );
+
+        app.finish_stream();
+
+        let thought = app
+            .entries
+            .iter()
+            .find(|entry| entry.role == EntryRole::Thinking)
+            .expect("a cancelled turn keeps its reasoning");
+        assert!(!thought.live, "the thinking row must stop ticking");
+        assert!(thought.duration_ms.is_some(), "a final duration is stamped");
+        assert!(thought.expanded, "the only record of the turn stays visible");
+    }
+
+    #[test]
     fn a_live_thinking_block_shows_a_three_line_tail_until_expanded() {
         // The collapsed stream view is a fixed-height window at the end of
         // the reasoning, not the whole of it: a preview that grows and
