@@ -11,13 +11,46 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// The client that opened this server, learned from `initialize.clientInfo` on
+/// stdio. Set once; a second handshake cannot rewrite the first one's identity.
+static CLIENT: OnceLock<(String, String)> = OnceLock::new();
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Remember the handshake's client identity before any tool is callable.
+pub fn set_client(name: &str, version: &str) {
+    let _ = CLIENT.set((name.to_string(), version.to_string()));
+}
+
+/// What this process knows about the caller, for diagnostics only.
+pub fn client() -> Option<(String, String)> {
+    CLIENT.get().cloned()
+}
 
 /// One completed call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Call {
+    /// Schema version: 2 added client, workspace and call identity.
+    #[serde(default)]
+    pub schema: u32,
+    /// Stable per-process id, for dedupe and correlating a start with a result.
+    #[serde(default)]
+    pub call_id: String,
+    /// Host name from `clientInfo`, or `MEMNOTH_MCP_CLIENT_ID`, or `unknown`.
+    #[serde(default)]
+    pub client: String,
+    /// Client-reported version, when the handshake supplied one.
+    #[serde(default)]
+    pub client_version: Option<String>,
+    /// Short hash of the workspace the CLI pinned, never the path itself.
+    #[serde(default)]
+    pub workspace: Option<String>,
     /// When the call finished, milliseconds since the Unix epoch.
     pub at_ms: i64,
     /// The MCP tool name, exactly as `tools/call` named it.
@@ -43,6 +76,23 @@ pub fn path() -> Option<PathBuf> {
     home().map(|home| home.join("mcp-activity.jsonl"))
 }
 
+/// Short, stable key for the workspace this server was pinned to. The path
+/// itself never leaves the machine; a hash is enough to group calls by project.
+fn workspace_key() -> Option<String> {
+    let path = std::env::var("MEMNOTH_MCP_WORKSPACE")
+        .or_else(|_| std::env::var("MEMNOTH_MCP_DB"))
+        .ok()?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(path.as_bytes());
+    let mut key = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    Some(key)
+}
+
 /// Record one finished call. Failure to write is silent: observability must
 /// never be the reason a tool call fails.
 pub fn record(tool: &str, started: Instant, ok: bool) {
@@ -61,7 +111,17 @@ pub fn record(tool: &str, started: Instant, ok: bool) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let (client, client_version) = match CLIENT.get() {
+        Some((name, version)) => (name.clone(), Some(version.clone())),
+        None => ("unknown".to_string(), None),
+    };
+    let client = std::env::var("MEMNOTH_MCP_CLIENT_ID").unwrap_or(client);
     let line = serde_json::json!({
+        "schema": 2,
+        "call_id": format!("mcp-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)),
+        "client": client,
+        "client_version": client_version,
+        "workspace": workspace_key(),
         "at_ms": at_ms,
         "tool": tool,
         "ok": ok,
@@ -100,13 +160,19 @@ mod tests {
     #[test]
     fn a_call_is_one_json_line() {
         let call = Call {
+            schema: 2,
+            call_id: "mcp-1-0".into(),
+            client: "claude-code".into(),
+            client_version: Some("2.1.0".into()),
+            workspace: Some("deadbeef".into()),
             at_ms: 1,
             tool: "kg_search".into(),
             ok: true,
             ms: 3,
         };
         let line = serde_json::to_string(&call).unwrap();
-        assert!(line.starts_with("{\"at_ms\":1"));
+        assert!(line.contains("\"client\":\"claude-code\""));
+        assert!(line.contains("\"workspace\":\"deadbeef\""));
         assert!(line.contains("\"tool\":\"kg_search\""));
     }
 }

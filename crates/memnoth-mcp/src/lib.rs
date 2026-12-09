@@ -950,6 +950,19 @@ fn legacy_initialize(msg: &Value) -> Option<Value> {
     {
         return Some(invalid("clientInfo requires string name and version"));
     }
+    // Remember who opened the connection. The ledger needs an agent name to
+    // answer "which coding agent used memnoth?", and clientInfo is the only
+    // identity a stdio host supplies. Validation above guarantees both strings.
+    activity::set_client(
+        client_info
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        client_info
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
     let result = json!({
         "protocolVersion": LEGACY_PROTOCOL_VERSION,
         "capabilities": base_capabilities(),
