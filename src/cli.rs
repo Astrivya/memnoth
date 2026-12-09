@@ -3139,6 +3139,12 @@ pub enum McpCommand {
     /// List all registered MCP clients.
     #[command(alias = "clients")]
     List,
+    /// Show local MCP tool calls recorded by this machine's servers.
+    Activity {
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Run tools/list and a real call to verify the server works.
     Test {
         /// Tool to call for the real test (default: vault_status).

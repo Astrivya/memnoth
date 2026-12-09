@@ -6051,6 +6051,11 @@ fn parse_mcp(args: &[String]) -> Parsed {
         Some("list") => Parsed::Run(Verb::Mcp(McpArgs {
             action: McpCommand::List,
         })),
+        Some("activity") => Parsed::Run(Verb::Mcp(McpArgs {
+            action: McpCommand::Activity {
+                json: args[1..].iter().any(|arg| arg == "--json"),
+            },
+        })),
         Some("test") => {
             let (flags, _) = split_flags(&args[1..]);
             Parsed::Run(Verb::Mcp(McpArgs {
@@ -6066,7 +6071,7 @@ fn parse_mcp(args: &[String]) -> Parsed {
              stdio pipe; run them from a shell:\n  memnoth mcp serve"
                 .to_string(),
         ),
-        _ => Parsed::Usage("usage: /mcp <doctor|token|list|test>".to_string()),
+        _ => Parsed::Usage("usage: /mcp <doctor|token|list|activity|test>".to_string()),
     }
 }
 
@@ -7246,6 +7251,12 @@ mod tests {
         assert!(matches!(
             parse_line("/mcp doctor"),
             Parsed::Run(Verb::Mcp(_))
+        ));
+        assert!(matches!(
+            parse_line("/mcp activity"),
+            Parsed::Run(Verb::Mcp(McpArgs {
+                action: McpCommand::Activity { json: false }
+            }))
         ));
         assert!(matches!(parse_line(":q"), Parsed::Quit));
         assert!(matches!(parse_line("/help"), Parsed::Help));

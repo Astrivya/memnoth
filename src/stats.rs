@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, NaiveDate, TimeDelta};
 use memnoth_session::Session;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context::AppContext;
 
@@ -35,7 +35,7 @@ const RECENT_SESSIONS: usize = 8;
 const RECENT_CALLS: usize = 6;
 
 /// One line in `$MEMNOTH_HOME/mcp-activity.jsonl`, written by `memnoth-mcp`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpCall {
     /// 1 was the original four-field record; 2 added client and workspace.
     #[serde(default)]
@@ -59,7 +59,7 @@ pub struct McpCall {
 }
 
 /// Calls and errors for one local day.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DayMcp {
     pub calls: u64,
     pub errors: u64,
@@ -67,7 +67,7 @@ pub struct DayMcp {
 
 /// The local MCP server's record, summarised. `calls == 0` is a measured zero
 /// only when `present`; otherwise the log has never been written.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct McpStats {
     pub present: bool,
     pub calls: u64,

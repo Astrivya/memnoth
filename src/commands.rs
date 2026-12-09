@@ -643,6 +643,40 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new("mcp.list", mcp::render_list(&report), data))
             }
+            McpCommand::Activity { json } => {
+                let now = memnoth_session::now_ms();
+                let stats = crate::stats::read_mcp(&ctx.home, now);
+                let data = serde_json::to_value(&stats)
+                    .context("serialize mcp activity")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let text = if *json {
+                    serde_json::to_string_pretty(&data)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
+                } else {
+                    let agents = stats
+                        .top_clients
+                        .iter()
+                        .map(|(name, calls)| format!("{name} ({calls})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let last = stats
+                        .last_ms
+                        .map(|at| format!("{}s ago", now.saturating_sub(at) / 1000))
+                        .unwrap_or_else(|| "never".to_string());
+                    if stats.present {
+                        format!(
+                            "mcp activity · {} calls · {} errors · {} agents\n  by agent: {}\n  last call: {last}",
+                            stats.calls,
+                            stats.errors,
+                            stats.top_clients.len(),
+                            if agents.is_empty() { "none" } else { &agents }
+                        )
+                    } else {
+                        "mcp activity · no ledger yet\n  start `memnoth mcp serve` and call a tool".to_string()
+                    }
+                };
+                Ok(Outcome::new("mcp.activity", text, data))
+            }
             McpCommand::Test {
                 tool,
                 profile,
