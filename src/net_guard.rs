@@ -217,7 +217,7 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "https://0.0.0.0",
             "https://224.0.0.1",
-            "https://192.0.2.10",
+            "https://198.51.100.10",
             "https://[fe80::1]",
             "https://[fc00::1]",
         ] {

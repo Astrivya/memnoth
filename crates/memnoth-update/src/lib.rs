@@ -1053,7 +1053,7 @@ pub fn save_cache(cache: &UpdateCache) -> Result<()> {
 ///
 /// The cache is a date and a claim about a version, not a receipt: the binary
 /// on disk is the proof. What this prevents is the same "update available →
-/// 0.2.1" line appearing after someone already took 0.2.1, until the next
+/// X" line appearing after someone already took X, until the next
 /// release or the next day's check has something new to say.
 pub fn record_installed_version(version: &str) -> Result<()> {
     let mut cache = load_cache()?;
@@ -1922,8 +1922,8 @@ mod tests {
     #[test]
     fn taking_a_release_clears_the_notice_that_announced_it() {
         let mut cache = cache_checked(2);
-        mark_installed(&mut cache, "v0.2.1");
-        assert_eq!(cache.installed_version.as_deref(), Some("0.2.1"));
+        mark_installed(&mut cache, "v9.9.9");
+        assert_eq!(cache.installed_version.as_deref(), Some("9.9.9"));
         assert_eq!(cache.latest_version, None);
         assert!(!cache.notification_shown);
         assert!(!wants_notification(&UpdateConfig::default(), &cache, false));

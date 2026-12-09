@@ -2,7 +2,7 @@
 //!
 //! A release is one archive but not one binary: `mn` carries the code graph and
 //! the vault in the CLI, and ships a separate `memnoth-mcp` server beside it.
-//! Saying "memnoth 0.2.1" after an update does not tell a person whether the
+//! Saying "memnoth 1.2.3" after an update does not tell a person whether the
 //! server moved with it. These rows are the answer, shared by `mn version
 //! --components` and the update receipt so the two cannot disagree.
 
