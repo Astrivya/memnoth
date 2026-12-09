@@ -841,6 +841,72 @@ pub fn install_verified_binary(
     atomic_swap(current_exe, new_exe)
 }
 
+/// Which components an update actually replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedUpdate {
+    /// The version the archive carried, after both binaries proved they report
+    /// it. This is the version now on disk, not the one in the running process.
+    pub version: String,
+    /// The bundled `memnoth-mcp` was shipped and swapped too.
+    pub mcp_updated: bool,
+}
+
+impl AppliedUpdate {
+    /// The component names for a person-facing update receipt.
+    pub fn components(&self) -> Vec<&'static str> {
+        let mut rows = vec!["cli", "kg", "vault"];
+        if self.mcp_updated {
+            rows.push("mcp");
+        }
+        rows
+    }
+}
+
+/// Name of the MCP server beside a CLI binary.
+pub fn mcp_binary_path(current_exe: &Path) -> PathBuf {
+    current_exe.with_file_name(format!("memnoth-mcp{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Verify both halves of a release before either is swapped.
+///
+/// Verifying the CLI and then swapping it, and only then examining the server,
+/// would leave a machine with a new CLI and an old server if the server turned
+/// out to be broken. Both `--version` checks happen first; after that the two
+/// renames are all that remain, and the `.old` slots hold the previous bytes.
+pub fn install_verified_components(
+    current_exe: &Path,
+    cli: &Path,
+    mcp: Option<&Path>,
+    expected_version: &str,
+) -> Result<AppliedUpdate> {
+    verify_new_binary(cli, expected_version)?;
+    if let Some(mcp) = mcp {
+        verify_new_binary(mcp, expected_version)?;
+    }
+
+    atomic_swap(current_exe, cli)?;
+    let mcp_updated = if let Some(mcp) = mcp {
+        let destination = mcp_binary_path(current_exe);
+        if destination.exists() {
+            atomic_swap(&destination, mcp)?;
+        } else if fs::rename(mcp, &destination).is_err() {
+            // A staged temp directory can be on another volume from the
+            // install directory. A copy leaves the source behind for the
+            // caller's cleanup either way.
+            fs::copy(mcp, &destination)
+                .with_context(|| format!("placing {}", destination.display()))?;
+        }
+        true
+    } else {
+        false
+    };
+
+    Ok(AppliedUpdate {
+        version: expected_version.trim_start_matches('v').to_string(),
+        mcp_updated,
+    })
+}
+
 /// Detect if current installation is managed by a package manager.
 pub fn detect_managed_install() -> Option<String> {
     let current_exe = std::env::current_exe().ok()?;
@@ -1015,7 +1081,7 @@ pub fn apply_update(
     explicit_version: bool,
     artifact_dir: &str,
     no_verify: bool,
-) -> Result<()> {
+) -> Result<AppliedUpdate> {
     let current_exe = std::env::current_exe()?;
     apply_update_to(
         &current_exe,
@@ -1041,7 +1107,7 @@ pub fn apply_update_to(
     explicit_version: bool,
     artifact_dir: &str,
     no_verify: bool,
-) -> Result<()> {
+) -> Result<AppliedUpdate> {
     // Detect managed install
     if let Some(manager) = detect_managed_install() {
         bail!(UpdateError::ManagedInstall { manager });
@@ -1112,52 +1178,93 @@ pub fn apply_update_to(
 
     let unpack_dir = temp_dir.join(format!("memnoth-update-{}-unpack", process::id()));
     let _ = fs::remove_dir_all(&unpack_dir);
-    let binary = match extract_binary(&archive, &unpack_dir) {
-        Ok(binary) => binary,
+    let artifacts = match extract_artifacts(&archive, &unpack_dir) {
+        Ok(artifacts) => artifacts,
         Err(error) => {
             let _ = fs::remove_file(&archive);
             return Err(error);
         }
     };
 
-    // Prove the artifact runs and is the version it claims, before it replaces
-    // anything: a broken build that answers the wrong version is cheap to
-    // refuse here and expensive to discover after a restart.
-    if let Err(error) = install_verified_binary(current_exe, &binary, &manifest.version) {
-        let _ = fs::remove_file(&archive);
-        let _ = fs::remove_dir_all(&unpack_dir);
-        return Err(error);
-    }
+    // Prove both artifacts run and answer the version the manifest claims,
+    // before either replaces anything. The CLI carries `kg` and `vault` with
+    // it; the separate server is the other half of an installed release.
+    let applied = match install_verified_components(
+        current_exe,
+        &artifacts.cli,
+        artifacts.mcp.as_deref(),
+        &manifest.version,
+    ) {
+        Ok(applied) => applied,
+        Err(error) => {
+            let _ = fs::remove_file(&archive);
+            let _ = fs::remove_dir_all(&unpack_dir);
+            return Err(error);
+        }
+    };
     let _ = fs::remove_file(&archive);
     let _ = fs::remove_dir_all(&unpack_dir);
 
-    // Make executable on Unix
+    // Make executable on Unix. The unpacked files carry the bit already, but a
+    // staged copy can lose it on the way to the install directory.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(current_exe)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(current_exe, perms)?;
+        for path in [Some(current_exe), artifacts.mcp.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let mut perms = fs::metadata(path)?.permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms)?;
+        }
     }
 
-    Ok(())
+    Ok(applied)
 }
 
-/// Unpack a release archive and return the binary inside it.
+/// The binaries one release archive carries.
+///
+/// A release is two binaries, not one: `memnoth` runs the CLI and
+/// `memnoth-mcp` is the server `memnoth mcp serve` execs from beside the CLI.
+/// The installer installs both, and the updater has to replace both — a CLI
+/// that answered a new `--version` next to a server from the last release was
+/// the mismatch this struct exists to prevent.
+#[derive(Debug, Default)]
+pub struct UpdateArtifacts {
+    /// The CLI. Required: an archive without it is not a release.
+    pub cli: PathBuf,
+    /// The bundled MCP server. Optional for hand-written test manifests, but
+    /// every published archive carries one.
+    pub mcp: Option<PathBuf>,
+}
+
+/// A component a release archive can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Component {
+    Cli,
+    Mcp,
+}
+
+/// Which component an archive entry is, by the name the installer uses.
+fn archive_component(path: &Path) -> Option<Component> {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("memnoth" | "memnoth.exe") => Some(Component::Cli),
+        Some("memnoth-mcp" | "memnoth-mcp.exe") => Some(Component::Mcp),
+        _ => None,
+    }
+}
+
+/// Unpack every component a release archive ships.
 ///
 /// The installer and the updater have to agree about what a release artifact
 /// is. They do: one archive per target, containing `memnoth` (or
-/// `memnoth.exe`). Unpacking here is the only way that agreement survives the
-/// download.
-fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf> {
-    fn is_binary(path: &Path) -> bool {
-        matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some("memnoth" | "memnoth.exe")
-        )
-    }
-
+/// `memnoth.exe`) and its `memnoth-mcp` server. Unpacking here is the only way
+/// that agreement survives the download.
+fn extract_artifacts(archive: &Path, dir: &Path) -> Result<UpdateArtifacts> {
     fs::create_dir_all(dir)?;
+    let mut found = UpdateArtifacts::default();
+
     let name = archive
         .file_name()
         .and_then(|name| name.to_str())
@@ -1630,7 +1737,62 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        assert!(extract_binary(&archive, &dir.path().join("unpack")).is_err());
+        assert!(extract_artifacts(&archive, &dir.path().join("unpack")).is_err());
+    }
+
+    #[cfg(unix)]
+    fn version_script(path: &Path, name: &str, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\necho '{name} {version}'\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_update_replaces_the_cli_and_the_server_beside_it() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("memnoth");
+        let mcp = dir.path().join("memnoth-mcp");
+        fs::write(&cli, b"old cli").unwrap();
+        fs::write(&mcp, b"old server").unwrap();
+        let new_cli = dir.path().join("new-cli");
+        let new_mcp = dir.path().join("new-server");
+        version_script(&new_cli, "memnoth", "1.2.3");
+        version_script(&new_mcp, "memnoth-mcp", "1.2.3");
+
+        let applied = install_verified_components(&cli, &new_cli, Some(&new_mcp), "v1.2.3")
+            .expect("both components verify and swap");
+        assert_eq!(applied.version, "1.2.3");
+        assert!(applied.mcp_updated);
+        assert_eq!(
+            fs::read(&cli).unwrap(),
+            b"#!/bin/sh\necho 'memnoth 1.2.3'\n"
+        );
+        assert_eq!(
+            fs::read(&mcp).unwrap(),
+            b"#!/bin/sh\necho 'memnoth-mcp 1.2.3'\n"
+        );
+        assert_eq!(fs::read(backup_path(&cli)).unwrap(), b"old cli");
+        assert_eq!(fs::read(backup_path(&mcp)).unwrap(), b"old server");
+        assert_eq!(applied.components(), ["cli", "kg", "vault", "mcp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_missing_from_the_install_is_placed_beside_the_new_cli() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("memnoth");
+        fs::write(&cli, b"old cli").unwrap();
+        let new_cli = dir.path().join("new-cli");
+        let new_mcp = dir.path().join("new-server");
+        version_script(&new_cli, "memnoth", "1.2.3");
+        version_script(&new_mcp, "memnoth-mcp", "1.2.3");
+
+        let applied = install_verified_components(&cli, &new_cli, Some(&new_mcp), "1.2.3")
+            .expect("a missing server is installed, not skipped");
+        assert!(applied.mcp_updated);
+        assert!(dir.path().join("memnoth-mcp").is_file());
+        assert!(!backup_path(&dir.path().join("memnoth-mcp")).exists());
     }
 
     #[test]
