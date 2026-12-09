@@ -831,7 +831,11 @@ impl StatsOverlay {
             t,
             mcp.calls,
             "CALLS",
-            &format!("{} tools used", mcp.top_tools.len()),
+            &format!(
+                "{} agents · {} tools",
+                mcp.top_clients.len(),
+                mcp.top_tools.len()
+            ),
             t.accent,
         );
         kpi_value(
@@ -876,10 +880,15 @@ impl StatsOverlay {
         let left_area = if wide { body[0] } else { rows[1] };
         let left = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(4), Constraint::Length(4)])
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Length(4),
+                Constraint::Length(4),
+            ])
             .split(left_area);
         self.mcp_tools(frame, left[0], t);
-        self.mcp_pulse(frame, left[1], t);
+        self.mcp_clients(frame, left[1], t);
+        self.mcp_pulse(frame, left[2], t);
         if wide {
             self.mcp_recent(frame, body[1], t);
         }
@@ -916,6 +925,42 @@ impl StatsOverlay {
                 bar(*count, bar_width, t.warning),
                 Span::styled(
                     format!(" {:>4}  {share:>3}%", compact(*count)),
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn mcp_clients(&self, frame: &mut Frame, area: Rect, t: Tokens) {
+        let block = panel("BY CALLING AGENT", t, t.accent);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let mcp = &self.snapshot.mcp;
+        if mcp.top_clients.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  no callers yet",
+                    Style::default().fg(t.muted),
+                ))),
+                inner,
+            );
+            return;
+        }
+        let mut lines = Vec::new();
+        for (client, count) in mcp.top_clients.iter().take(inner.height as usize) {
+            let share = if mcp.calls == 0 {
+                0
+            } else {
+                ((*count as f64 / mcp.calls as f64) * 100.0).round() as u64
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<16}", shorten(client, 16)),
+                    Style::default().fg(t.text),
+                ),
+                Span::styled(
+                    format!("{:>4}  {share:>3}%", compact(*count)),
                     Style::default().fg(t.muted),
                 ),
             ]));
@@ -1677,10 +1722,16 @@ mod tests {
                 p95_ms: 18,
                 last_ms: Some(now - 60_000),
                 top_tools: vec![("kg_search".into(), 7), ("mem_search".into(), 3)],
+                top_clients: vec![("claude-code".into(), 9), ("cursor".into(), 3)],
                 hourly: [0; 12],
                 hourly24: [0; 24],
                 daily: Default::default(),
                 recent: vec![stats::McpCall {
+                    schema: 2,
+                    call_id: "mcp-1-0".into(),
+                    client: "claude-code".into(),
+                    client_version: Some("2.1.0".into()),
+                    workspace: Some("deadbeef".into()),
                     at_ms: now - 60_000,
                     tool: "kg_search".into(),
                     ok: false,
@@ -1805,7 +1856,14 @@ mod tests {
         overlay.show();
         overlay.tab = Tab::Mcp;
         let text = render(&mut overlay, 120, 32);
-        for expected in ["CALLS", "SUCCESS", "2 errors", "kg_search", "kg_search"] {
+        for expected in [
+            "CALLS",
+            "SUCCESS",
+            "2 errors",
+            "kg_search",
+            "BY CALLING AGENT",
+            "claude-code",
+        ] {
             assert!(text.contains(expected), "mcp missing {expected:?}: {text}");
         }
     }

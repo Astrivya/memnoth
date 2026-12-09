@@ -37,6 +37,19 @@ const RECENT_CALLS: usize = 6;
 /// One line in `$MEMNOTH_HOME/mcp-activity.jsonl`, written by `memnoth-mcp`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct McpCall {
+    /// 1 was the original four-field record; 2 added client and workspace.
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub call_id: String,
+    /// Host from `initialize.clientInfo`, or `MEMNOTH_MCP_CLIENT_ID`.
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    /// Short workspace hash, never an absolute path.
+    #[serde(default)]
+    pub workspace: Option<String>,
     pub at_ms: i64,
     pub tool: String,
     #[serde(default)]
@@ -64,6 +77,8 @@ pub struct McpStats {
     pub p95_ms: u64,
     pub last_ms: Option<i64>,
     pub top_tools: Vec<(String, u64)>,
+    /// Calls per calling agent, ranked. `unknown` is not a guess at a name.
+    pub top_clients: Vec<(String, u64)>,
     /// Calls in each of the last twelve hours, oldest first.
     pub hourly: [u64; 12],
     /// Calls in each of the last twenty-four hours, oldest first.
@@ -287,6 +302,7 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
         ..McpStats::default()
     };
     let mut tools: BTreeMap<String, u64> = BTreeMap::new();
+    let mut clients: BTreeMap<String, u64> = BTreeMap::new();
     let mut latencies: Vec<u64> = Vec::new();
     let mut total_ms = 0u64;
     let hour_ms = 60 * 60 * 1000;
@@ -307,6 +323,12 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
             stats.last_ms = Some(call.at_ms);
         }
         *tools.entry(call.tool.clone()).or_default() += 1;
+        let client = if call.client.trim().is_empty() {
+            "unknown"
+        } else {
+            call.client.as_str()
+        };
+        *clients.entry(client.to_string()).or_default() += 1;
         let day = local_day(call.at_ms);
         let entry = stats.daily.entry(day).or_default();
         entry.calls += 1;
@@ -331,6 +353,10 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(6);
     stats.top_tools = ranked;
+    let mut by_client: Vec<(String, u64)> = clients.into_iter().collect();
+    by_client.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    by_client.truncate(6);
+    stats.top_clients = by_client;
     stats.recent.sort_by_key(|call| call.at_ms);
     if stats.recent.len() > RECENT_CALLS {
         let keep = stats.recent.len() - RECENT_CALLS;
@@ -723,6 +749,30 @@ mod tests {
         assert_eq!(stats.recent.len(), 3);
         assert_eq!(stats.recent[0].tool, "mem_search");
         assert_eq!(stats.daily.len(), 1);
+    }
+
+    #[test]
+    fn calls_are_ranked_by_calling_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 12 * 60 * 60 * 1000i64;
+        let lines = [
+            format!(
+                r#"{{"schema":2,"call_id":"a","client":"claude-code","at_ms":{},"tool":"kg_search","ok":true,"ms":4}}"#,
+                now - 1
+            ),
+            format!(
+                r#"{{"schema":2,"call_id":"b","client":"claude-code","at_ms":{},"tool":"mem_search","ok":true,"ms":6}}"#,
+                now - 2
+            ),
+            format!(
+                r#"{{"at_ms":{},"tool":"kg_status","ok":true,"ms":1}}"#,
+                now
+            ),
+        ];
+        std::fs::write(activity_path(dir.path()), lines.join("\n")).unwrap();
+        let stats = read_mcp(dir.path(), now);
+        assert_eq!(stats.top_clients[0], ("claude-code".to_string(), 2));
+        assert_eq!(stats.top_clients[1], ("unknown".to_string(), 1));
     }
 
     #[test]
