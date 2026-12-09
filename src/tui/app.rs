@@ -474,6 +474,12 @@ pub enum Parsed {
     },
     /// `/stats`: vault, graph and MCP activity on one page.
     StatsOverlay,
+    /// `/vault` and `/vault <subject>`: the browse surface, focused on the
+    /// subject when one was named. A bare `/vault` is the surface, not a list
+    /// of subcommands; `/vault help` is the list.
+    VaultOpen {
+        subject: Option<String>,
+    },
     /// `/diff`: open the diff overlay.
     DiffOverlay,
     /// `/rewind`: open the checkpoint picker.
@@ -5126,11 +5132,15 @@ fn parse_skill(args: &[String]) -> Parsed {
 }
 
 fn parse_vault(args: &[String]) -> Parsed {
+    // No argument opens the surface. A usage dump under a key that is supposed
+    // to be a place to look at beliefs is what made the vault feel like a
+    // database; `/vault help` still prints the verbs for anyone who wants them.
     let Some(action) = args.first() else {
-        return Parsed::Usage(VAULT_USAGE.to_string());
+        return Parsed::VaultOpen { subject: None };
     };
     let rest = &args[1..];
     match action.as_str() {
+        "help" => Parsed::Usage(VAULT_USAGE.to_string()),
         "init" => Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Init,
         })),
@@ -5502,7 +5512,12 @@ fn parse_vault(args: &[String]) -> Parsed {
                 },
             }))
         }
-        other => Parsed::Unknown(format!("unknown vault command {other:?}\n{VAULT_USAGE}")),
+        // A word that is not a verb is a subject: `/vault auth` asks about
+        // `auth`, which is the line someone types when a claim in the
+        // transcript names one.
+        _ => Parsed::VaultOpen {
+            subject: Some(args.join(" ")),
+        },
     }
 }
 
@@ -7170,6 +7185,31 @@ mod tests {
             parse_line("  /commands  "),
             Parsed::CommandsOverlay
         ));
+    }
+
+    #[test]
+    fn a_bare_vault_command_opens_the_surface_and_a_word_is_a_subject() {
+        assert!(matches!(
+            parse_line("/vault"),
+            Parsed::VaultOpen { subject: None }
+        ));
+        match parse_line("/vault auth") {
+            Parsed::VaultOpen {
+                subject: Some(subject),
+            } => assert_eq!(subject, "auth"),
+            other => panic!("{other:?}"),
+        }
+        // A known verb is still a verb: pointing the surface at a subject must
+        // not shadow history, correct, forget, or the rest.
+        assert!(matches!(
+            parse_line("/vault history auth"),
+            Parsed::Run(Verb::Vault(_))
+        ));
+        assert!(matches!(
+            parse_line("/vault correct auth --summary pinned"),
+            Parsed::Run(Verb::Vault(_))
+        ));
+        assert!(matches!(parse_line("/vault help"), Parsed::Usage(_)));
     }
 
     #[test]

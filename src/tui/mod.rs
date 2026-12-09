@@ -2596,6 +2596,30 @@ fn submit(
             open_overlay(app, crate::tui::overlays::OverlayKind::Sessions);
             None
         }
+        // `/vault` is a place, and `/vault <subject>` is that place already
+        // pointed at the claim: the chain for it is open when it paints.
+        Parsed::VaultOpen { subject } => {
+            match subject {
+                Some(subject) => crate::tui::overlays::present(
+                    app,
+                    Box::new(crate::tui::overlays::VaultOverlay::with_subject(subject)),
+                ),
+                None => open_overlay(app, crate::tui::overlays::OverlayKind::Vault),
+            }
+            None
+        }
+        // `/evidence <subject>` is a chain too, so it opens now rather than
+        // after a worker round trip. The overlay reads the same composer the
+        // verb answers with, so the two doors cannot disagree about the proof.
+        Parsed::Run(Verb::Evidence(args)) => {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::EvidenceOverlay::with_subject(
+                    args.subject,
+                )),
+            );
+            None
+        }
         // `/delegate` and `/rename` change state the handler cannot see: the
         // live session's spawn tree, and the name the session is written under.
         Parsed::Run(Verb::Delegate(args)) => {
