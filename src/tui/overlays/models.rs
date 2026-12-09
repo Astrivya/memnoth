@@ -2939,5 +2939,9 @@ mod tests {
             glyph_modifier.contains(Modifier::BOLD),
             "the glyph reads when colour is stripped"
         );
+        assert!(
+            !selected_ink().add_modifier.contains(Modifier::UNDERLINED),
+            "the selected model is not underlined"
+        );
     }
 }
