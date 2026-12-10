@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use memnoth_engine::{
     Entity, EntityKind, MemoryEngine, Relation, aliases_of, merge_entities, now_ms, vault_timeline,
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::Read;
@@ -352,12 +352,31 @@ pub fn asof(
 
     let mut asof_total = 0usize;
     let entities: Vec<Entity> = match name {
-        Some(name) => engine.find_entities_by_name(name, instant).map_err(|e| {
-            ErrorOutcome::new(ExitCode::Unexpected, "failed to search for entity")
-                .with_cause(e.to_string())
-                .with_fix("check the entity name spelling")
-                .with_docs_url(crate::context::docs_url("vault/asof"))
-        })?,
+        Some(name) => {
+            // Same lineage the MCP `vault_asof` uses. A correction writes its
+            // `supersedes`/`superseded_by` stamps in metadata; finding only the
+            // literal name stranded the caller on a closed generation (or
+            // returned nothing after a rename) while the tool returned the
+            // successor.
+            let ids = memnoth_engine::vault_history::lineage_ids(&engine, name).map_err(|e| {
+                ErrorOutcome::new(ExitCode::Unexpected, "failed to resolve belief lineage")
+                    .with_cause(e.to_string())
+                    .with_fix("check the entity name spelling")
+                    .with_docs_url(crate::context::docs_url("vault/asof"))
+            })?;
+            let mut found = Vec::new();
+            for id in ids {
+                if let Some(entity) = engine.entity_at(id, instant).map_err(|e| {
+                    ErrorOutcome::new(ExitCode::Unexpected, "failed to read entity history")
+                        .with_cause(e.to_string())
+                        .with_docs_url(crate::context::docs_url("vault/asof"))
+                })? {
+                    found.push(entity);
+                }
+            }
+            found.sort_by_key(|entity| entity.valid_from);
+            found
+        }
         None => {
             let mut all = engine.entities_as_of(instant).map_err(|e| {
                 ErrorOutcome::new(ExitCode::Unexpected, "failed to list entities")
@@ -505,19 +524,19 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
             .with_fix("run `memnoth vault init` to create the vault")
             .with_docs_url(crate::context::docs_url("vault/history"))
     })?;
-    let report = memnoth_engine::entity_history(&engine, name).map_err(|e| {
+    let report = memnoth_engine::vault_history::vault_history(&engine, name).map_err(|e| {
         ErrorOutcome::new(ExitCode::Unexpected, "failed to read entity history")
             .with_cause(e.to_string())
             .with_fix("check the entity name spelling")
             .with_docs_url(crate::context::docs_url("vault/history"))
     })?;
-    let mut versions = report["versions"].as_array().cloned().unwrap_or_default();
-    // Enrich each version with its source/date/author chain: the observations
-    // that made up that belief, who recorded each, and when.
-    for version in &mut versions {
-        let entity_id = version["entity_id"].as_i64().unwrap_or(0);
-        version["facts"] = json!(version_facts(&engine, entity_id)?);
-    }
+    let versions = report["versions"].as_array().cloned().unwrap_or_default();
+    // The facts in each version come from the engine's windowed `version_facts`
+    // (valid_from < close, valid_to > open): an observation that belonged to a
+    // *previous* generation must not be attached to this one just because it
+    // shares the entity id. The engine already stamped `chain` with that overlap
+    // — re-reading every row for the entity here was an unfiltered overwrite
+    // that made two generations look like they believed the same facts.
 
     let mut text = format!("history of {name}\n");
     let next_commands = if versions.is_empty() {
@@ -543,12 +562,18 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
             // Source/date/author chain: each observation that made up this
             // belief, with who recorded it and when. Absent when a version
             // carries no facts (e.g. a bare rename), which is why conditional.
-            if let Some(facts) = version.get("facts").and_then(Value::as_array) {
+            // `chain` is the engine's provenance-shaped projection: each fact
+            // carries `fact`, `author`, `agent`, `date`, `source` and `unknown`.
+            // A missing author is null (with "author" named in `unknown`), never
+            // filled in with the agent or the OS user.
+            if let Some(facts) = version.get("chain").and_then(Value::as_array) {
                 for fact in facts {
-                    let source = fact["content"].as_str().unwrap_or("unknown");
-                    let author = fact["provenance"]["user"].as_str().unwrap_or("unknown");
-                    let recorded = fact["recorded_at"].as_i64();
-                    let date = recorded.map(rfc3339).unwrap_or_else(|| rfc3339(from));
+                    let source = fact["fact"].as_str().unwrap_or("unknown");
+                    let author = fact["author"].as_str().unwrap_or("unknown");
+                    let date = fact["date"]
+                        .as_i64()
+                        .map(rfc3339)
+                        .unwrap_or_else(|| rfc3339(from));
                     text.push_str(&format!(
                         "      source: {source}\n        date:   {date}\n      author:   {author}\n",
                     ));
@@ -575,43 +600,10 @@ pub fn history(ctx: &AppContext, name: &str) -> Result<Outcome, ErrorOutcome> {
         json!({
             "name": name,
             "versions": versions,
+            "unattributed_facts": report["unattributed_facts"].clone(),
             "next_commands": next_commands,
         }),
     ))
-}
-
-/// The observations that made up one belief version: their text (source),
-/// when each was recorded (date), and who recorded it (author).
-fn version_facts(engine: &MemoryEngine, entity_id: i64) -> Result<Vec<Value>, ErrorOutcome> {
-    let conn = engine.connection();
-    let mut stmt = conn
-        .prepare(
-            "SELECT content, kind, confidence, valid_from, valid_to, recorded_at, provenance \
-         FROM observations WHERE entity_id = ?1 \
-           AND (invalid_at IS NULL OR invalid_at > ?2) \
-         ORDER BY valid_from, id",
-        )
-        .map_err(|e| vault_failure("history", "failed to prepare the fact query", e))?;
-    let rows = stmt
-        .query_map(params![entity_id, now_ms()], |r| {
-            let provenance: String = r.get(6)?;
-            Ok(json!({
-                "content": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "confidence": r.get::<_, f64>(2)?,
-                "valid_from": r.get::<_, i64>(3)?,
-                "valid_to": r.get::<_, Option<i64>>(4)?,
-                "recorded_at": r.get::<_, Option<i64>>(5)?,
-                "provenance": serde_json::from_str::<Value>(&provenance)
-                    .unwrap_or(Value::Null),
-            }))
-        })
-        .map_err(|e| vault_failure("history", "failed to read belief facts", e))?;
-    let mut facts = Vec::new();
-    for row in rows {
-        facts.push(row.map_err(|e| vault_failure("history", "failed to read belief facts", e))?);
-    }
-    Ok(facts)
 }
 
 /// `memnoth vault contradictions`.
@@ -647,7 +639,9 @@ pub fn contradictions(ctx: &AppContext, name: Option<&str>) -> Result<Outcome, E
     let scope = name.unwrap_or("the whole vault");
     let mut text = format!("contradictions in {scope}\n");
     let next_commands = if rows.is_empty() {
-        text.push_str("  none: nothing has been explicitly revoked or superseded with a reason\n");
+        text.push_str(
+            "  none: no relation was revoked and no belief was superseded with a reason\n",
+        );
         if let Some(name) = name {
             vec![
                 format!("memnoth vault history {}", name),
@@ -1197,6 +1191,25 @@ pub fn recall(
             .with_docs_url(crate::context::docs_url("vault/recall"))
     })?;
 
+    // The correction travels with the belief: every hit is checked against the
+    // engine's contradiction ledger in the same call, so an agent acting on a
+    // recalled fact sees why the vault changed its mind before it acts. This
+    // uses the engine API directly — no provider/model round-trip.
+    let names: Vec<&str> = hits
+        .iter()
+        .map(|(entity, _)| entity.name.as_str())
+        .collect();
+    let bundle = memnoth_engine::recall_with_contradictions(&engine, &names, instant)
+        .map_err(|e| vault_failure("recall", "failed to read contradictions", e))?;
+    let warnings: Vec<String> = bundle["warnings"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut text = format!("recall {query:?}\n");
     let next_commands = if hits.is_empty() {
         text.push_str("  nothing in the vault matches; try `memnoth kg search` for code\n");
@@ -1224,6 +1237,12 @@ pub fn recall(
             "\n  {} of at most {limit}\n",
             human_count(hits.len())
         ));
+        if !warnings.is_empty() {
+            text.push_str("\n  warnings about recalled beliefs\n");
+            for warning in &warnings {
+                text.push_str(&format!("    {warning}\n"));
+            }
+        }
         let mut cmds = vec![
             "memnoth vault asof --name <entity>".to_string(),
             "memnoth vault history <entity>".to_string(),
@@ -1247,6 +1266,8 @@ pub fn recall(
                 value
             }).collect::<Vec<_>>(),
             "count": hits.len(),
+            "warnings": warnings,
+            "contradictions": bundle["contradictions"].clone(),
             "next_commands": next_commands,
         }),
     ))
@@ -1844,9 +1865,19 @@ pub fn export(
     markdown.push_str(&format!("- exported_at: {}\n", rfc3339(now)));
     markdown.push_str(&format!("- include_history: {include_history}\n\n"));
     for entity in &entities {
-        let observations = engine
-            .observations_for(entity.id, now)
-            .map_err(|e| vault_failure("export", "failed to read observations", e))?;
+        let observations = read_observation_values(&engine, entity.id, now, include_history)?;
+        let change_reason: Option<String> = engine
+            .connection()
+            .query_row(
+                "SELECT change_reason FROM entity_versions WHERE entity_id = ?1 \
+                 ORDER BY id DESC LIMIT 1",
+                params![entity.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| vault_failure("export", "failed to read a change reason", e))?
+            .flatten();
+        let metadata: Value = serde_json::from_str(&entity.metadata).unwrap_or(Value::Null);
         entity_values.push(json!({
             "id": entity.id,
             "kind": entity.kind.as_str(),
@@ -1857,13 +1888,9 @@ pub fn export(
             "valid_from": entity.valid_from,
             "valid_from_iso": rfc3339(entity.valid_from),
             "valid_to": entity.valid_to,
-            "observations": observations.iter().map(|observation| json!({
-                "id": observation.id,
-                "kind": observation.kind,
-                "content": observation.content,
-                "confidence": observation.confidence,
-                "valid_from": observation.valid_from,
-            })).collect::<Vec<_>>(),
+            "metadata": metadata,
+            "change_reason": change_reason,
+            "observations": observations,
         }));
         markdown.push_str(&format!("## entity: {}\n", escape_markdown(&entity.name)));
         markdown.push_str(&format!("kind: {}\n", entity.kind.as_str()));
@@ -1872,12 +1899,36 @@ pub fn export(
             "summary: {}\n",
             escape_markdown(entity.summary.as_deref().unwrap_or(""))
         ));
+        markdown.push_str(&format!("valid_from: {}\n", entity.valid_from));
+        if let Some(to) = entity.valid_to {
+            markdown.push_str(&format!("valid_to: {}\n", to));
+        }
+        markdown.push_str(&format!("metadata: {metadata}\n"));
+        if let Some(reason) = &change_reason {
+            markdown.push_str(&format!("change_reason: {}\n", escape_markdown(reason)));
+        }
         for observation in &observations {
             markdown.push_str(&format!(
                 "- [{} {:.2}] {}\n",
-                observation.kind,
-                observation.confidence,
-                escape_markdown(&observation.content)
+                observation["kind"].as_str().unwrap_or("fact"),
+                observation["confidence"].as_f64().unwrap_or(0.9),
+                escape_markdown(observation["content"].as_str().unwrap_or_default())
+            ));
+            // Observation-level clocks travel beside the fact, so a Markdown
+            // round-trip keeps the window and attribution too.
+            markdown.push_str(&format!(
+                "  observation_valid_from: {}\n",
+                observation["valid_from"].as_i64().unwrap_or(0)
+            ));
+            if let Some(to) = observation["valid_to"].as_i64() {
+                markdown.push_str(&format!("  observation_valid_to: {to}\n"));
+            }
+            if let Some(at) = observation["recorded_at"].as_i64() {
+                markdown.push_str(&format!("  observation_recorded_at: {at}\n"));
+            }
+            markdown.push_str(&format!(
+                "  observation_provenance: {}\n",
+                observation["provenance"]
             ));
         }
         markdown.push('\n');
@@ -2012,6 +2063,10 @@ pub fn import(
     let mut observations_added = 0usize;
     let mut relations_added = 0usize;
 
+    // Name → row id for the entities this import wrote. Resolving a relation
+    // against `now` would miss a generation whose window has already closed.
+    let mut imported_ids: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+
     for entity in &entities {
         validate_import_entity(entity, "import")?;
         let existing = engine
@@ -2055,48 +2110,58 @@ pub fn import(
                 if dry_run {
                     0
                 } else {
+                    // The dedicated ingest path writes the full window and
+                    // metadata lineage. `add_entity` + a same-instant supersede
+                    // only to attach a summary produced two incarnations of a
+                    // single exported generation, and lost its close instant.
                     let id = engine
-                        .add_entity(
+                        .add_entity_full(
                             EntityKind::from_label(&entity.kind),
                             &entity.name,
+                            entity.summary.as_deref(),
                             entity.confidence,
-                            now,
+                            entity.valid_from.unwrap_or(now),
+                            entity.valid_to,
+                            &entity.metadata.to_string(),
                         )
                         .map_err(|e| vault_failure("import", "failed to create an entity", e))?;
-                    // `add_entity` has no summary parameter; the engine's own
-                    // supersede path is how a summary is attached without
-                    // mutating the row that was just written.
-                    match entity.summary.as_deref() {
-                        Some(summary) => engine
-                            .supersede_entity(
+                    if let Some(reason) = &entity.change_reason {
+                        engine
+                            .record_entity_version(
                                 id,
-                                None,
-                                Some(&entity.name),
-                                Some(summary),
-                                Some(entity.confidence),
-                                "vault import summary",
-                                now,
+                                &json!({
+                                    "name": entity.name,
+                                    "summary": entity.summary,
+                                })
+                                .to_string(),
+                                entity.valid_from.unwrap_or(now),
+                                entity.valid_to,
+                                Some(reason),
                             )
                             .map_err(|e| {
-                                vault_failure("import", "failed to attach an entity summary", e)
-                            })?,
-                        None => id,
+                                vault_failure("import", "failed to record a change reason", e)
+                            })?;
                     }
+                    id
                 }
             }
         };
+        imported_ids.insert(entity.name.clone(), entity_id);
         if dry_run || entity_id == 0 {
             observations_added += entity.observations.len();
             continue;
         }
         for observation in &entity.observations {
             engine
-                .ingest_observation_idempotent(
+                .add_observation_full(
                     entity_id,
                     &observation.content,
                     &observation.kind,
                     observation.confidence,
-                    now,
+                    observation.valid_from.unwrap_or(now),
+                    observation.valid_to,
+                    observation.recorded_at,
+                    &import_provenance(observation),
                 )
                 .map_err(|e| vault_failure("import", "failed to record an observation", e))?;
             observations_added += 1;
@@ -2104,16 +2169,18 @@ pub fn import(
     }
 
     for relation in &relations {
-        let source = engine
-            .find_entities_by_name(&relation.source, now)
-            .map_err(|e| vault_failure("import", "failed to resolve a relation source", e))?
-            .into_iter()
-            .next();
-        let target = engine
-            .find_entities_by_name(&relation.target, now)
-            .map_err(|e| vault_failure("import", "failed to resolve a relation target", e))?
-            .into_iter()
-            .next();
+        let source = imported_ids.get(&relation.source).copied().or_else(|| {
+            engine
+                .find_entities_by_name(&relation.source, now)
+                .ok()
+                .and_then(|rows| rows.first().map(|entity| entity.id))
+        });
+        let target = imported_ids.get(&relation.target).copied().or_else(|| {
+            engine
+                .find_entities_by_name(&relation.target, now)
+                .ok()
+                .and_then(|rows| rows.first().map(|entity| entity.id))
+        });
         let (Some(source), Some(target)) = (source, target) else {
             skipped += 1;
             continue;
@@ -2123,20 +2190,23 @@ pub fn import(
             continue;
         }
         let exists = engine
-            .outgoing_relations(source.id, now)
+            .outgoing_relations(source, relation.valid_from.unwrap_or(now))
             .map_err(|e| vault_failure("import", "failed to read relations", e))?
             .into_iter()
-            .any(|edge| edge.target_id == target.id && edge.kind == relation.kind);
+            .any(|edge| edge.target_id == target && edge.kind == relation.kind);
         if exists {
             continue;
         }
         engine
-            .add_relation(
-                source.id,
-                target.id,
+            .add_relation_at(
+                source,
+                target,
                 &relation.kind,
                 relation.confidence,
-                now,
+                relation.valid_from.unwrap_or(now),
+                relation.valid_to,
+                "{}",
+                "{}",
             )
             .map_err(|e| vault_failure("import", "failed to create a relation", e))?;
         relations_added += 1;
@@ -2250,7 +2320,14 @@ pub fn prune(ctx: &AppContext, keep_days: u32, apply: bool) -> Result<Outcome, E
             .map_err(|e| vault_failure("prune", "failed to open a transaction", e))?;
         for statement in [
             "DELETE FROM memory_links WHERE source_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1) OR target_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1)",
+            // relation_versions has an FK to relations: deleting the edge
+            // first failed with FOREIGN KEY constraint failed and rolled the
+            // whole prune back. Children go before parents.
+            "DELETE FROM relation_versions WHERE relation_id IN (SELECT id FROM relations WHERE source_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1) OR target_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1))",
             "DELETE FROM relations WHERE source_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1) OR target_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1)",
+            // An accepted proposal points at an observation; unlink it rather
+            // than deleting the decision that created the fact.
+            "UPDATE proposals SET observation_id = NULL WHERE observation_id IN (SELECT id FROM observations WHERE entity_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1))",
             "DELETE FROM observations WHERE entity_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1)",
             "DELETE FROM entity_versions WHERE entity_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1)",
             "DELETE FROM access_stats WHERE entity_id IN (SELECT id FROM entities WHERE valid_to IS NOT NULL AND valid_to < ?1)",
@@ -3239,6 +3316,55 @@ fn read_entities(
     Ok(entities)
 }
 
+/// Observations as the export writes them: the whole temporal record, not the
+/// projection `observations_for` returns. `provenance` is parsed so an import
+/// can re-emit the same JSON object rather than a stringified copy of it.
+/// `metadata` and `change_reason` are named fields even though the observations
+/// table stores them inside `provenance`; keeping them explicit in the document
+/// means a reader does not have to know that implementation detail.
+fn read_observation_values(
+    engine: &MemoryEngine,
+    entity_id: i64,
+    as_of: i64,
+    include_history: bool,
+) -> Result<Vec<Value>, ErrorOutcome> {
+    let sql = if include_history {
+        "SELECT id, content, kind, confidence, valid_from, valid_to, recorded_at, provenance \
+           FROM observations WHERE entity_id = ?1 \
+             AND (invalid_at IS NULL OR invalid_at > ?2) ORDER BY id"
+    } else {
+        "SELECT id, content, kind, confidence, valid_from, valid_to, recorded_at, provenance \
+           FROM observations WHERE entity_id = ?1 \
+             AND valid_from <= ?2 AND (valid_to IS NULL OR valid_to > ?2) \
+             AND (invalid_at IS NULL OR invalid_at > ?2) ORDER BY id"
+    };
+    let mut stmt = engine
+        .connection()
+        .prepare(sql)
+        .map_err(|e| vault_failure("export", "failed to prepare the observation query", e))?;
+    let rows = stmt
+        .query_map(params![entity_id, as_of], |row| {
+            let provenance: String = row.get(7)?;
+            let parsed: Value = serde_json::from_str(&provenance).unwrap_or(Value::Null);
+            let field = |key: &str| parsed.get(key).filter(|value| !value.is_null()).cloned();
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "content": row.get::<_, String>(1)?,
+                "kind": row.get::<_, String>(2)?,
+                "confidence": row.get::<_, f64>(3)?,
+                "valid_from": row.get::<_, i64>(4)?,
+                "valid_to": row.get::<_, Option<i64>>(5)?,
+                "recorded_at": row.get::<_, Option<i64>>(6)?,
+                "provenance": parsed.clone(),
+                "metadata": field("metadata").unwrap_or_else(|| json!({})),
+                "change_reason": field("change_reason"),
+            }))
+        })
+        .map_err(|e| vault_failure("export", "failed to read observations", e))?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| vault_failure("export", "failed to read observations", e))
+}
+
 fn read_relations(
     engine: &MemoryEngine,
     include_history: bool,
@@ -3333,6 +3459,13 @@ struct ImportEntity {
     kind: String,
     summary: Option<String>,
     confidence: f64,
+    /// None means "use the import instant", the legacy behaviour. A present
+    /// window is replayed verbatim so `asof` before and after a correction
+    /// reads the same two beliefs in the destination vault.
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    metadata: Value,
+    change_reason: Option<String>,
     observations: Vec<ImportObservation>,
 }
 
@@ -3341,6 +3474,12 @@ struct ImportObservation {
     content: String,
     kind: String,
     confidence: f64,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    recorded_at: Option<i64>,
+    provenance: Value,
+    metadata: Value,
+    change_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -3349,6 +3488,35 @@ struct ImportRelation {
     target: String,
     kind: String,
     confidence: f64,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+}
+
+fn temporal_int(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(Value::as_i64)
+}
+
+/// Rebuild the stored provenance object from the document's explicit fields.
+/// `metadata` and `change_reason` have no observation columns of their own —
+/// they travel inside `provenance` — but the exported document exposes them so
+/// a reader never needs to know that.
+fn import_provenance(observation: &ImportObservation) -> String {
+    let mut provenance = observation.provenance.clone();
+    if !provenance.is_object() {
+        provenance = json!({});
+    }
+    if let Some(object) = provenance.as_object_mut() {
+        object.insert("metadata".to_string(), observation.metadata.clone());
+        match &observation.change_reason {
+            Some(reason) => {
+                object.insert("change_reason".to_string(), json!(reason));
+            }
+            None => {
+                object.remove("change_reason");
+            }
+        }
+    }
+    provenance.to_string()
 }
 
 fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation>), ErrorOutcome> {
@@ -3378,6 +3546,12 @@ fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation
                     content: content.to_string(),
                     kind: "fact".to_string(),
                     confidence: 0.9,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: None,
+                    provenance: json!({}),
+                    metadata: json!({}),
+                    change_reason: None,
                 });
                 continue;
             }
@@ -3399,6 +3573,23 @@ fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation
                     .get("confidence")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.9),
+                valid_from: temporal_int(&observation, "valid_from"),
+                valid_to: temporal_int(&observation, "valid_to"),
+                recorded_at: temporal_int(&observation, "recorded_at"),
+                provenance: observation
+                    .get("provenance")
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+                metadata: observation
+                    .get("metadata")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+                change_reason: observation
+                    .get("change_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             });
         }
         entities.push(ImportEntity {
@@ -3416,6 +3607,17 @@ fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation
                 .get("confidence")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.9),
+            valid_from: temporal_int(&value, "valid_from"),
+            valid_to: temporal_int(&value, "valid_to"),
+            metadata: value
+                .get("metadata")
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            change_reason: value
+                .get("change_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             observations,
         });
     }
@@ -3444,6 +3646,8 @@ fn parse_json_import(raw: &str) -> Result<(Vec<ImportEntity>, Vec<ImportRelation
                 .get("confidence")
                 .and_then(Value::as_f64)
                 .unwrap_or(1.0),
+            valid_from: temporal_int(&value, "valid_from"),
+            valid_to: temporal_int(&value, "valid_to"),
         });
     }
     Ok((entities, relations))
@@ -3476,6 +3680,10 @@ fn parse_markdown_import(
                 kind: "concept".to_string(),
                 summary: None,
                 confidence: 0.9,
+                valid_from: None,
+                valid_to: None,
+                metadata: json!({}),
+                change_reason: None,
                 observations: Vec::new(),
             });
             continue;
@@ -3495,6 +3703,8 @@ fn parse_markdown_import(
                 target: target.trim().to_string(),
                 kind: "related_to".to_string(),
                 confidence: 1.0,
+                valid_from: None,
+                valid_to: None,
             });
             continue;
         }
@@ -3510,6 +3720,12 @@ fn parse_markdown_import(
                     kind: parts.next().unwrap_or("fact").to_string(),
                     confidence: parts.next().and_then(|v| v.parse().ok()).unwrap_or(0.9),
                     content,
+                    valid_from: None,
+                    valid_to: None,
+                    recorded_at: None,
+                    provenance: json!({}),
+                    metadata: json!({}),
+                    change_reason: None,
                 });
             }
             continue;
@@ -3523,6 +3739,8 @@ fn parse_markdown_import(
                     "confidence" => {
                         relation.confidence = value.parse().unwrap_or(1.0);
                     }
+                    "valid_from" => relation.valid_from = value.parse().ok(),
+                    "valid_to" => relation.valid_to = value.parse().ok(),
                     _ => {}
                 }
             } else if let Some(entity) = entity.as_mut() {
@@ -3531,6 +3749,36 @@ fn parse_markdown_import(
                     "confidence" => entity.confidence = value.parse().unwrap_or(0.9),
                     "summary" => {
                         entity.summary = (!value.is_empty()).then(|| value.to_string());
+                    }
+                    "valid_from" => entity.valid_from = value.parse().ok(),
+                    "valid_to" => entity.valid_to = value.parse().ok(),
+                    "change_reason" => {
+                        entity.change_reason = (!value.is_empty()).then(|| value.to_string());
+                    }
+                    "metadata" => {
+                        entity.metadata = serde_json::from_str(value).unwrap_or_else(|_| json!({}));
+                    }
+                    // Observation-level lines follow the fact they describe.
+                    "observation_valid_from" => {
+                        if let Some(last) = entity.observations.last_mut() {
+                            last.valid_from = value.parse().ok();
+                        }
+                    }
+                    "observation_valid_to" => {
+                        if let Some(last) = entity.observations.last_mut() {
+                            last.valid_to = value.parse().ok();
+                        }
+                    }
+                    "observation_recorded_at" => {
+                        if let Some(last) = entity.observations.last_mut() {
+                            last.recorded_at = value.parse().ok();
+                        }
+                    }
+                    "observation_provenance" => {
+                        if let Some(last) = entity.observations.last_mut() {
+                            last.provenance =
+                                serde_json::from_str(value).unwrap_or_else(|_| json!({}));
+                        }
                     }
                     _ => {}
                 }
@@ -3608,6 +3856,9 @@ mod tests {
     fn context(dir: &std::path::Path) -> AppContext {
         AppContext {
             root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.join("home"),
             vault_path: dir.join("home").join("vault.db"),
             namespace: "default".into(),

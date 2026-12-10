@@ -22,6 +22,46 @@ impl MemoryEngine {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Import/rewrite path: insert an edge with its whole temporal record
+    /// instead of only a `valid_from`. The export's close instant is what makes
+    /// an old edge stop applying at `asof` without deleting history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_relation_at(
+        &self,
+        source_id: i64,
+        target_id: i64,
+        kind: &str,
+        confidence: f64,
+        valid_from: i64,
+        valid_to: Option<i64>,
+        metadata: &str,
+        provenance: &str,
+    ) -> Result<i64> {
+        let valid_from = normalize_instant(valid_from);
+        let valid_to = valid_to.map(normalize_instant);
+        self.conn.execute(
+            "INSERT INTO relations
+                (source_id, target_id, kind, confidence, valid_from, valid_to,
+                 metadata, provenance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                source_id, target_id, kind, confidence, valid_from, valid_to, metadata, provenance
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Close an edge at `at`, journaling its snapshot and reason. The row is
+    /// never deleted: as-of before `at` still sees the old edge.
+    pub fn close_relation_at(&self, relation: &Relation, at: i64, reason: &str) -> Result<()> {
+        let at = normalize_instant(at);
+        self.conn.execute(
+            "UPDATE relations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
+            params![at, relation.id],
+        )?;
+        self.journal_relation(relation, Some(at), reason)
+    }
+
     /// Temporal invalidation (graphiti mechanism): close the conflicting edge
     /// and open its replacement. Journals both transitions.
     ///

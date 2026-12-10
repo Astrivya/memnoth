@@ -302,6 +302,12 @@ fn apply_w1_migrations(conn: &Connection) -> Result<()> {
         INSERT OR IGNORE INTO consolidation_watermark (id, last_run_at) VALUES (1, 0);
         CREATE INDEX IF NOT EXISTS idx_entities_content_hash ON entities(content_hash);
         CREATE INDEX IF NOT EXISTS idx_entities_invalid_at   ON entities(invalid_at);
+        -- Drop the pre-W1 definition (`WHERE valid_to IS NULL`) so an
+        -- expiry-staged row stops blocking a fresh belief under the same name.
+        -- `IF NOT EXISTS` alone could not replace an existing index.
+        DROP INDEX IF EXISTS idx_entities_open_belief;
+        CREATE UNIQUE INDEX idx_entities_open_belief ON entities(name)
+          WHERE valid_to IS NULL AND invalid_at IS NULL;
         CREATE INDEX IF NOT EXISTS idx_entities_consolidated_at ON entities(consolidated_at);
         CREATE INDEX IF NOT EXISTS idx_relations_invalid_at ON relations(invalid_at);
         CREATE INDEX IF NOT EXISTS idx_observations_content_hash ON observations(content_hash);
@@ -514,6 +520,18 @@ impl MemoryEngine {
         self.audit_failures.load(Ordering::Relaxed)
     }
 
+    /// The actor stamped on audited decisions, for the in-database belief
+    /// ledger as well as the external sink. With no ledger attached this is the
+    /// default `memnoth`; it is a claim about who wrote the row, never a
+    /// cryptographic identity (see `belief_events::NOT_MODELLED`).
+    pub fn audit_actor(&self) -> String {
+        self.audit
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|ledger| ledger.actor().to_string()))
+            .unwrap_or_else(|| "memnoth".to_string())
+    }
+
     /// Emit an event to the attached ledger, if any. Never fails the caller:
     /// see the type-level note on [`MemoryEngine`] for why.
     pub fn emit_audit(&self, action: &str, target: &str, outcome: &str, detail: Value, at: i64) {
@@ -558,6 +576,79 @@ impl MemoryEngine {
         let id = self.conn.last_insert_rowid();
         self.refresh_checksum(id)?;
         Ok(id)
+    }
+
+    /// Import path: create an entity with its **whole** temporal record —
+    /// validity window and metadata lineage — instead of only a `valid_from`.
+    ///
+    /// Export/import must round-trip a correction: the closed generation keeps
+    /// its `valid_to` and the `supersedes`/`superseded_by` stamps that make the
+    /// lineage resolve. Re-creating both as open rows with `add_entity` would
+    /// either collide with the unique open-belief index or silently fuse two
+    /// generations into one. `created_at` is still the import instant: when the
+    /// file arrived is not when the belief was first held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_entity_full(
+        &self,
+        kind: EntityKind,
+        name: &str,
+        summary: Option<&str>,
+        confidence: f64,
+        valid_from: i64,
+        valid_to: Option<i64>,
+        metadata: &str,
+    ) -> Result<i64> {
+        let valid_from = normalize_instant(valid_from);
+        let valid_to = valid_to.map(normalize_instant);
+        let hash = content_hash_entity(&kind, name, summary);
+        self.conn.execute(
+            "INSERT INTO entities
+                (kind, name, canonical_name, summary, confidence, valid_from, valid_to,
+                 metadata, created_at, content_hash, generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            params![
+                kind.as_str(),
+                name,
+                crate::consolidation::canonical_name(name),
+                summary,
+                confidence,
+                valid_from,
+                valid_to,
+                metadata,
+                now_ms(),
+                hash,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.refresh_checksum(id)?;
+        Ok(id)
+    }
+
+    /// Import path: write a journaled snapshot with its original close instant
+    /// and change reason. The export's `change_reason` lives on this row; an
+    /// import that drops it makes every correction look like an unexplained
+    /// bare rename.
+    pub fn record_entity_version(
+        &self,
+        entity_id: i64,
+        snapshot: &str,
+        valid_from: i64,
+        valid_to: Option<i64>,
+        change_reason: Option<&str>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO entity_versions
+                (entity_id, snapshot, valid_from, valid_to, change_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                entity_id,
+                snapshot,
+                normalize_instant(valid_from),
+                valid_to.map(normalize_instant),
+                change_reason,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Recompute and store the base checksum for `entity_id`.
@@ -1001,18 +1092,49 @@ impl MemoryEngine {
         // any of them.
         let mut copied = 0usize;
         {
+            // Copy the whole temporal record, not just content/kind/confidence.
+            // The old path used `add_observation`, which drops `recorded_at`
+            // and `provenance`; a corrected fact then looked anonymous in the
+            // successor's history even though the original named its author.
             let mut stmt = self.conn.prepare(
-                "SELECT content, kind, confidence, valid_from FROM observations \
+                "SELECT content, kind, confidence, valid_from, valid_to, recorded_at, provenance \
+                 FROM observations \
                  WHERE entity_id = ?1 AND valid_from <= ?2 AND (valid_to IS NULL OR valid_to > ?2)",
             )?;
-            let facts: Vec<(String, String, f64, i64)> = stmt
+            struct CopiedFact {
+                content: String,
+                kind: String,
+                confidence: f64,
+                valid_from: i64,
+                valid_to: Option<i64>,
+                recorded_at: Option<i64>,
+                provenance: String,
+            }
+            let facts: Vec<CopiedFact> = stmt
                 .query_map(params![target.id, now], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok(CopiedFact {
+                        content: r.get(0)?,
+                        kind: r.get(1)?,
+                        confidence: r.get(2)?,
+                        valid_from: r.get(3)?,
+                        valid_to: r.get(4)?,
+                        recorded_at: r.get(5)?,
+                        provenance: r.get(6)?,
+                    })
                 })?
                 .filter_map(|x| x.ok())
                 .collect();
-            for (content, kind, confidence, valid_from) in facts {
-                self.add_observation(successor_id, &content, &kind, confidence, valid_from)?;
+            for fact in facts {
+                self.add_observation_full(
+                    successor_id,
+                    &fact.content,
+                    &fact.kind,
+                    fact.confidence,
+                    fact.valid_from,
+                    fact.valid_to,
+                    fact.recorded_at,
+                    &fact.provenance,
+                )?;
                 copied += 1;
             }
         }
@@ -1032,37 +1154,71 @@ impl MemoryEngine {
             // revision and no way to see the rename. A history edge must survive
             // the operation that creates it.
             let mut stmt = self.conn.prepare(
-                "SELECT id, source_id, target_id FROM relations \
+                "SELECT id, source_id, target_id, kind, confidence, valid_from, valid_to, \
+                        revoked_at, metadata, provenance \
+                 FROM relations \
                  WHERE valid_to IS NULL AND revoked_at IS NULL AND kind <> 'supersedes' \
                  AND (source_id = ?1 OR target_id = ?1)",
             )?;
-            let edges: Vec<(i64, i64, i64)> = stmt
+            struct RewiredEdge {
+                id: i64,
+                source_id: i64,
+                target_id: i64,
+                kind: String,
+                confidence: f64,
+                metadata: String,
+                provenance: String,
+            }
+            let edges: Vec<RewiredEdge> = stmt
                 .query_map(params![target.id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
+                    Ok(RewiredEdge {
+                        id: r.get(0)?,
+                        source_id: r.get(1)?,
+                        target_id: r.get(2)?,
+                        kind: r.get(3)?,
+                        confidence: r.get(4)?,
+                        metadata: r.get(8)?,
+                        provenance: r.get(9)?,
+                    })
                 })?
                 .filter_map(|x| x.ok())
                 .collect();
-            for (rel_id, source, target_side) in edges {
-                let new_source = if source == target.id {
+            let tx = self.conn.unchecked_transaction()?;
+            for edge in edges {
+                let old = self.conn.query_row(
+                    "SELECT id, source_id, target_id, kind, confidence, valid_from, valid_to, \
+                                revoked_at, metadata \
+                         FROM relations WHERE id = ?1",
+                    params![edge.id],
+                    Self::row_to_relation,
+                )?;
+                let new_source = if edge.source_id == target.id {
                     successor_id
                 } else {
-                    source
+                    edge.source_id
                 };
-                let new_target = if target_side == target.id {
+                let new_target = if edge.target_id == target.id {
                     successor_id
                 } else {
-                    target_side
+                    edge.target_id
                 };
-                self.conn.execute(
-                    "UPDATE relations SET source_id = ?1, target_id = ?2 WHERE id = ?3",
-                    params![new_source, new_target, rel_id],
+                // The old edge is closed, never rewritten: as-of before `now`
+                // must still see the graph as it was. Only the NEW edge carries
+                // the successor endpoint.
+                self.close_relation_at(&old, now, &format!("superseded by {successor_id}"))?;
+                self.add_relation_at(
+                    new_source,
+                    new_target,
+                    &edge.kind,
+                    edge.confidence,
+                    now,
+                    None,
+                    &edge.metadata,
+                    &edge.provenance,
                 )?;
                 rewired += 1;
             }
+            tx.commit()?;
         }
 
         Ok((successor_id, copied, rewired))

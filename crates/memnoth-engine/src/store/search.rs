@@ -87,6 +87,49 @@ impl MemoryEngine {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Import path: write an observation with its full temporal record.
+    ///
+    /// `ingest_observation_attributed` deliberately refuses to overwrite the
+    /// provenance of a duplicate and always opens the window at `now`; an
+    /// importer needs the opposite — replay the window and attribution exactly
+    /// as exported, including the close instant of a fact that was later
+    /// corrected. Without this, `asof` before and after a correction reads the
+    /// same fact at both instants and the author recorded at the time is lost.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_observation_full(
+        &self,
+        entity_id: i64,
+        content: &str,
+        kind: &str,
+        confidence: f64,
+        valid_from: i64,
+        valid_to: Option<i64>,
+        recorded_at: Option<i64>,
+        provenance: &str,
+    ) -> Result<i64> {
+        let valid_from = normalize_instant(valid_from);
+        let valid_to = valid_to.map(normalize_instant);
+        let hash = content_hash_observation(content, kind);
+        self.conn.execute(
+            "INSERT INTO observations
+                (entity_id, content, kind, confidence, valid_from, valid_to,
+                 content_hash, recorded_at, provenance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entity_id,
+                content,
+                kind,
+                confidence,
+                valid_from,
+                valid_to,
+                hash,
+                recorded_at,
+                provenance,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
     /// Facts for an entity believed at `as_of`. Half-open + expiry-staged.
     pub fn observations_for(&self, entity_id: i64, as_of: i64) -> Result<Vec<Observation>> {
         let as_of = normalize_instant(as_of);

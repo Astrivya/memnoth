@@ -31,6 +31,46 @@ fn answer(args: &[&str], home: &std::path::Path) -> Value {
     serde_json::from_slice(&out.stdout).expect("JSON envelope")
 }
 
+/// A correction writes `supersedes`/`superseded_by` in metadata only. Asking
+/// as-of by the OLD name must still return the successor the MCP tool returns
+/// for the same name — one lineage implementation, two surfaces.
+#[test]
+fn asof_follows_a_correction_written_as_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    assert!(run(&["vault", "init"], &home).status.success());
+    assert!(
+        run(&["vault", "remember", "svc", "first"], &home)
+            .status
+            .success()
+    );
+    assert!(
+        run(
+            &[
+                "vault",
+                "correct",
+                "svc",
+                "--new-name",
+                "svc-v2",
+                "--reason",
+                "renamed",
+            ],
+            &home,
+        )
+        .status
+        .success()
+    );
+
+    let at = (memnoth_engine::now_ms() + 1_000).to_string();
+    let answer = answer(
+        &["--json", "vault", "asof", "--name", "svc", "--at", &at],
+        &home,
+    );
+    let entities = answer["data"]["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 1, "{answer}");
+    assert_eq!(entities[0]["name"], "svc-v2");
+}
+
 #[test]
 fn knew_filters_by_recorded_time_without_touching_valid_time() {
     let dir = tempfile::tempdir().unwrap();

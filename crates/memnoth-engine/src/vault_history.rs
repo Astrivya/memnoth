@@ -24,20 +24,30 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde_json::{Value, json};
 
-/// The id closure for `name`: every live row carrying the name (directly or as
-/// canonical name), plus every row linked to it through the
-/// `supersedes`/`superseded_by` metadata stamps, in both directions.
-fn lineage_ids(engine: &MemoryEngine, name: &str) -> Result<Vec<i64>> {
+/// The id closure for `name`: every row carrying the name (directly, as
+/// canonical name, or as a recorded alias), plus every row linked to it through
+/// the `supersedes`/`superseded_by` metadata stamps, in both directions.
+///
+/// This is the one lineage implementation. The MCP tools and the CLI `asof`
+/// both resolve a name through it, so a correction written as metadata by one
+/// surface is read the same way by the other.
+pub fn lineage_ids(engine: &MemoryEngine, name: &str) -> Result<Vec<i64>> {
     let conn = engine.connection();
     let mut ids: Vec<i64> = Vec::new();
 
-    // Seeds: live-table name matches (a closed generation keeps its name, so
-    // this finds every generation that ever carried the name).
+    // Seeds: name matches (a closed generation keeps its name, so this finds
+    // every generation that ever carried it), canonical forms, and aliases.
     {
+        let canonical = crate::consolidation::canonical_name(name);
         let mut stmt = conn
-            .prepare("SELECT id FROM entities WHERE name = ?1 OR canonical_name = ?1")
+            .prepare(
+                "SELECT id FROM entities WHERE name = ?1 OR canonical_name = ?1 \
+                   OR canonical_name = ?2 \
+                 UNION \
+                 SELECT entity_id FROM entity_aliases WHERE alias = ?1",
+            )
             .context("prepare lineage seed query")?;
-        let rows = stmt.query_map(params![name], |r| r.get::<_, i64>(0))?;
+        let rows = stmt.query_map(params![name, canonical], |r| r.get::<_, i64>(0))?;
         for id in rows {
             let id = id?;
             if !ids.contains(&id) {
@@ -291,6 +301,11 @@ pub fn provenance_of(provenance: Option<&str>, recorded_at: Option<i64>) -> Valu
         "author": author,
         "agent": agent,
         "source": source,
+        "run_id": field("run_id"),
+        "user": field("user"),
+        "turn": field("turn"),
+        "file": field("file"),
+        "line": field("line"),
         "date": recorded_at,
         "unknown": unknown,
         "recorded": parsed.is_some(),
@@ -645,10 +660,65 @@ pub fn vault_contradictions_all(engine: &MemoryEngine) -> Result<Value> {
     for row in rows {
         contradicted.push(row?);
     }
+
+    // The other half of a vault-wide audit: a belief the vault *replaced* is a
+    // contradiction too. Name-scoped `vault_contradictions` already reports
+    // these from the entity journal; the unscoped verb used to show only
+    // revoked relations, so `mn vault contradictions` printed "none" in a
+    // vault full of reasoned corrections — exactly the case it exists for.
+    let mut estmt = conn
+        .prepare(
+            "SELECT e.id, e.name, e.summary, e.valid_from, e.valid_to, e.metadata, \
+                    (SELECT v.change_reason FROM entity_versions v \
+                      WHERE v.entity_id = e.id ORDER BY v.id DESC LIMIT 1) \
+               FROM entities e \
+              WHERE e.valid_to IS NOT NULL \
+                AND EXISTS (SELECT 1 FROM entity_versions v \
+                             WHERE v.entity_id = e.id AND v.change_reason IS NOT NULL) \
+              ORDER BY e.valid_to DESC",
+        )
+        .context("prepare vault-wide supersession query")?;
+    let generations = estmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for generation in generations {
+        let (id, name, summary, valid_from, valid_to, metadata, reason) = generation?;
+        let successor_id: Option<i64> = serde_json::from_str::<Value>(&metadata)
+            .ok()
+            .and_then(|value| value.get("superseded_by").and_then(Value::as_i64));
+        let successor = successor_id.and_then(|sid| {
+            conn.query_row(
+                "SELECT name FROM entities WHERE id = ?1",
+                params![sid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+        contradicted.push(json!({
+            "entity_id": id,
+            "previous_name": name,
+            "previous_summary": summary,
+            "previous_valid_from": valid_from,
+            "valid_to": valid_to,
+            "reason": reason,
+            "current_belief": successor,
+        }));
+    }
+
     Ok(json!({
         "contradictions": contradicted,
         "count": contradicted.len(),
-        "guidance": "every revoked relation with the reason its revocation recorded; treat related beliefs with caution",
+        "guidance": "every revoked relation and every reasoned supersession in the vault; treat related beliefs with caution",
     }))
 }
 

@@ -45,6 +45,12 @@ use serde_json::Value;
 #[cfg(test)]
 const HASH_HEX_LEN: usize = 64;
 
+/// The actor stamped on an audit line written before actors were sealed. Old
+/// logs still parse; they simply cannot answer who did it.
+fn default_actor() -> String {
+    "memnoth".to_string()
+}
+
 /// One audited action.
 ///
 /// `seq` and the two hash fields make the event part of a chain; the rest is
@@ -56,6 +62,11 @@ pub struct AuditEvent {
     pub seq: u64,
     /// Wall-clock milliseconds since the epoch.
     pub at: i64,
+    /// Who/what performed the action (agent id, surface, user). Part of the
+    /// seal: changing the actor after the fact must break the chain, otherwise
+    /// an audit line cannot answer "who did this" honestly.
+    #[serde(default = "default_actor")]
+    pub actor: String,
     /// What happened, e.g. `entity.forget`, `entity.merge`, `vault.checkpoint`.
     pub action: String,
     /// What it happened to. Redacted before sealing.
@@ -101,6 +112,10 @@ fn preimage(
 }
 
 /// SHA-256 of an event's canonical preimage, hex-encoded.
+///
+/// The audit chain also binds `actor`; see [`seal_hash_with_actor`]. This
+/// seven-field seal stays the shared primitive for the in-database belief
+/// ledger, which does not carry an audit actor column.
 pub fn seal_hash(
     seq: u64,
     at: i64,
@@ -116,14 +131,50 @@ pub fn seal_hash(
     hex::encode(h.finalize())
 }
 
+/// The audit seal: the same canonical encoding with the actor bound as another
+/// length-prefixed field, so an edited "who" is tamper evidence, not a
+/// different-looking but valid event.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_hash_with_actor(
+    seq: u64,
+    at: i64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+    prev: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut s = String::with_capacity(160);
+    let mut field = |v: &str| {
+        s.push_str(&v.len().to_string());
+        s.push(':');
+        s.push_str(v);
+        s.push('|');
+    };
+    field(&seq.to_string());
+    field(&at.to_string());
+    field(actor);
+    field(action);
+    field(target);
+    field(outcome);
+    field(detail);
+    field(prev);
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
 impl AuditEvent {
     /// Recompute this event's hash from its fields. Equal means the fields and
     /// the hash agree; `false` means the event was edited after sealing.
     pub fn hash_matches(&self) -> bool {
         let detail = serde_json::to_string(&self.detail).unwrap_or_default();
-        seal_hash(
+        seal_hash_with_actor(
             self.seq,
             self.at,
+            &self.actor,
             &self.action,
             &self.target,
             &self.outcome,
@@ -391,7 +442,24 @@ impl AuditLedger {
     }
 
     /// A ledger that appends to `path` and continues an existing chain there.
+    ///
+    /// A tampered log is refused, not silently continued: resuming from a
+    /// broken head would let a new event launder the corrupted chain by
+    /// pointing at the last (possibly edited) hash as though it were valid.
     pub fn resume(path: &Path) -> Result<Self> {
+        if path.exists() {
+            let verdict = verify_log(path)?;
+            if !verdict.ok {
+                anyhow::bail!(
+                    "refusing to resume tampered audit log {}: seq {:?}: {}",
+                    path.display(),
+                    verdict.first_bad_seq,
+                    verdict
+                        .reason
+                        .unwrap_or_else(|| "invalid chain".to_string())
+                );
+            }
+        }
         let state = read_chain(path)?;
         let mut ledger = Self::new();
         ledger.add_sink(Box::new(JsonlFileSink::open(path)?));
@@ -439,9 +507,11 @@ impl AuditLedger {
         let detail = redact_value(&detail);
         let detail_json = serde_json::to_string(&detail)?;
         let seq = self.seq + 1;
-        let hash = seal_hash(
+        let actor = redact(&self.actor);
+        let hash = seal_hash_with_actor(
             seq,
             at,
+            &actor,
             action,
             &target,
             outcome,
@@ -451,6 +521,7 @@ impl AuditLedger {
         let event = AuditEvent {
             seq,
             at,
+            actor,
             action: action.to_string(),
             target,
             outcome: outcome.to_string(),
