@@ -15,7 +15,7 @@ use ratatui::widgets::{
 };
 
 use crate::output::ellipsize;
-use crate::tui::app::{App, EntryRole, Home, MentionRow};
+use crate::tui::app::{App, EntryRole, Home, MentionRow, USER_LABEL_WIDTH};
 use crate::tui::slash::Row;
 use crate::tui::theme::tokens;
 
@@ -1714,13 +1714,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let visual = app.visual_lines_with_entries(text_width as usize);
     let max = visual.len().saturating_sub(inner.height as usize);
-    #[cfg(test)]
-    eprintln!(
-        "DEBUG transcript area={area:?} inner={inner:?} text_width={text_width} visual={} scroll_before={} follow={}",
-        visual.len(),
-        app.scroll,
-        app.follow
-    );
     if app.follow {
         app.scroll = max;
     } else {
@@ -1774,10 +1767,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 let selected = app
                     .selection
                     .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
-                // A blank separator row carries no glyph: the space is the whole
-                // of its ink. A thinking header carries its own marker, and its
-                // body runs down a rail under it.
-                if line.width() == 0 {
+                // The user card's padding rows are blank on purpose but still
+                // carry the ash band; every other blank row stays ink-only.
+                // A thinking header carries its own marker, and its body runs
+                // down a rail under it.
+                let blank_user = *role == EntryRole::User && line.width() == 0;
+                if line.width() == 0 && !blank_user {
                     return Line::from("");
                 }
                 // Reasoning is metadata, not a second answer. Only the `◇`
@@ -1801,6 +1796,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         .fg(t.muted)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM),
                     (EntryRole::Tool, true) => Style::default().fg(t.text),
+                    // A failure is two quiet rows, not a red banner: the first
+                    // says what happened, the muted second says what to do.
+                    (EntryRole::Error, true) => Style::default().fg(t.text),
+                    (EntryRole::Error, false) => Style::default().fg(t.muted),
                     (EntryRole::Agent, _) => Style::default().fg(t.text),
                     (EntryRole::ToolDone, _) | (EntryRole::ToolInterrupted, _) => {
                         Style::default().fg(t.muted)
@@ -1826,10 +1825,16 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                         )
                     }
-                    (EntryRole::User, _) => (
-                        glyph.to_string(),
+                    // One prompt, one marker. Only the first visual line of a
+                    // user turn carries `❯`; a marker on every wrapped row
+                    // reads as several prompts when there was only one.
+                    (EntryRole::User, true) => (
+                        "❯ ".to_string(),
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
+                    // Continuation rows keep a blank gutter the width of the
+                    // marker, so the text lines up under the first row.
+                    (EntryRole::User, false) => ("  ".to_string(), Style::default()),
                     (EntryRole::Thinking, false) => {
                         ("┃   ".to_string(), Style::default().fg(t.muted))
                     }
@@ -1845,6 +1850,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     (EntryRole::ToolDone, true) if tool_summary => (
                         "✓ ".to_string(),
                         Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Error, _) => (
+                        "✗ ".to_string(),
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::Agent, _) => (
                         "↳ ".to_string(),
@@ -1878,7 +1887,26 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
                 }
-                let mut spans = vec![Span::styled(glyph, glyph_style)];
+                // Padding rows are pure band: no marker, no word, no text.
+                let mut spans = if blank_user {
+                    Vec::new()
+                } else {
+                    vec![Span::styled(glyph, glyph_style)]
+                };
+                if *role == EntryRole::User && !blank_user {
+                    // A fixed author slot between the gutter and the message:
+                    // `you` on the first row, five blanks on its continuations,
+                    // so the text starts at one column on every row. The wrap
+                    // budget was narrowed by this slot in `app.rs`, so drawing
+                    // it here adds no column after wrapping and scroll stays
+                    // exact. The word (not the ink) names the author under
+                    // NO_COLOR and to a screen reader.
+                    let label = if *header { "you" } else { "" };
+                    spans.push(Span::styled(
+                        format!("{label:<USER_LABEL_WIDTH$}"),
+                        Style::default().fg(t.muted),
+                    ));
+                }
                 for span in &line.spans {
                     // The row's colour belongs to the row; a span that named one
                     // (inline code, say) keeps it, and every span keeps its weight.
@@ -2306,7 +2334,12 @@ fn style_for(role: EntryRole) -> (Style, &'static str) {
     match role {
         EntryRole::User => (Style::default().fg(t.accent), "❯ "),
         EntryRole::Answer => (Style::default().fg(t.text), "  "),
-        EntryRole::Error => (Style::default().fg(t.error), "✗ "),
+        // A failure notice is calm: the word carries the meaning, so the ink
+        // stays muted rather than shouting in red across the transcript.
+        EntryRole::Error => (
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            "✗ ",
+        ),
         EntryRole::Info => (Style::default().fg(t.muted), "· "),
         EntryRole::Tool => (Style::default().fg(t.accent), "▌ "),
         EntryRole::ToolDone => (Style::default().fg(t.success), "✓ "),
@@ -3587,6 +3620,122 @@ mod tests {
             t.surface,
             "only the user's words get a surface band"
         );
+    }
+
+    #[test]
+    fn a_wrapped_user_turn_has_one_glyph_one_label_and_banded_padding_rows() {
+        let t = tokens();
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "an answer before the question");
+        app.push(
+            EntryRole::User,
+            "can u write a html file here, about car deisgn using html css js, more design and beautiful ones",
+        );
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 60, 12), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect();
+        let screen = rows.join("\n");
+
+        // One prompt, one marker and one author word, however many rows the
+        // message took. The answer's `◆` is not a `❯`, so the count is exact.
+        assert_eq!(
+            screen.matches('❯').count(),
+            1,
+            "a wrapped message must not look like several prompts: {screen}"
+        );
+        assert_eq!(
+            screen.matches("you").count(),
+            1,
+            "the author is named once, not on every wrapped row: {screen}"
+        );
+
+        let first = rows
+            .iter()
+            .position(|row| row.contains("can u write"))
+            .expect("the first user row was drawn");
+        let continuation = rows
+            .iter()
+            .position(|row| row.contains("beautiful ones"))
+            .expect("the wrapped user row was drawn");
+        assert!(continuation > first, "the message really wrapped");
+        // The transcript inset is two columns; the gutter starts after it.
+        assert!(
+            rows[first][2..].starts_with("❯ you  "),
+            "marker in the gutter, `you` in its five-column slot: {:?}",
+            rows[first]
+        );
+        assert!(
+            rows[continuation][2..].starts_with("       "),
+            "continuation has a blank gutter + blank label slot, aligned under the text: {:?}",
+            rows[continuation]
+        );
+
+        // The separator above and the row we added below are the card's
+        // padding: both are blank, both are banded, and both text rows are
+        // banded to the right edge.
+        for y in [first - 1, first, continuation, continuation + 1] {
+            assert!(
+                rows[y].trim().is_empty() || y == first || y == continuation,
+                "padding row {y} carries no words: {:?}",
+                rows[y]
+            );
+            assert_eq!(
+                buffer[(buffer.area.width - 2, y as u16)].bg,
+                t.surface,
+                "row {y} is inside the user card's band"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_notice_is_compact_and_names_no_url_path() {
+        let mut app = App::new("s", false);
+        app.push(
+            EntryRole::Error,
+            "the stream from https://ai-gateway.kilo.ai/api/v1/chat/completions ended without \
+             an answer. Retry the turn, or check the provider in /connect.",
+        );
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 80, 10), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+
+        assert!(!screen.contains("https://"), "no scheme: {screen}");
+        assert!(!screen.contains("/api/"), "no provider path: {screen}");
+        assert!(
+            screen.contains("ai-gateway.kilo.ai"),
+            "the host still says who failed: {screen}"
+        );
+        assert!(
+            screen.contains("Retry the turn"),
+            "the next action is shown"
+        );
+        assert!(
+            !screen.contains('─') && !screen.contains('│'),
+            "a notice, not a framed box or a long rule: {screen}"
+        );
+        for cell in buffer.content() {
+            assert_eq!(cell.bg, Color::Reset, "no fill on the notice: {cell:?}");
+        }
     }
 
     fn sample_mentions() -> Vec<MentionRow> {

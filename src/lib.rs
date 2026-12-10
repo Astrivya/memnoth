@@ -48,6 +48,7 @@ pub mod bench_stats;
 pub mod bench_trs;
 pub mod billing;
 pub mod budget;
+pub mod cd;
 pub mod checkpoint;
 pub mod cloud;
 pub mod commands;

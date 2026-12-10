@@ -647,6 +647,9 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             }
             McpCommand::Activity { json } => {
                 let now = memnoth_session::now_ms();
+                // Age-based retention on read: a small but ancient ledger is
+                // still stale, and a write threshold alone would never clean it.
+                mcp::compact_activity(&ctx.home, now);
                 let stats = crate::stats::read_mcp(&ctx.home, now);
                 let data = serde_json::to_value(&stats)
                     .context("serialize mcp activity")
@@ -1376,6 +1379,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Goal(args) => crate::tui::commands::goal::run(ctx, args.condition.as_deref()),
         Verb::Budget(args) => budget::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Trust(args) => trust::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::Cd(args) => crate::cd::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::Pwd(_) => Ok(crate::cd::pwd(ctx)),
         Verb::Demo => demo::run(ctx),
         Verb::Brief => crate::tui::commands::brief::run(ctx),
     }

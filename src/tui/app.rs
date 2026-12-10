@@ -18,7 +18,7 @@ use crate::cli::{
     AgentUnpackArgs, AgentsArgs, AgentsCommand, AskArgs, AuditArgs, AuditCommand, AuditExportArgs,
     AuditShowArgs, AuditVerifyArgs, AuthArgs, AuthCommand, AuthLoginArgs, AuthLogoutArgs,
     AuthStatusArgs, AutomationArgs, AutomationCommand, BatchCmdArgs, BillingCommand,
-    BillingCommands, BillingInvoicesArgs, BillingLimitsArgs, BillingPlanArgs, BtwArgs,
+    BillingCommands, BillingInvoicesArgs, BillingLimitsArgs, BillingPlanArgs, BtwArgs, CdArgs,
     CheckpointArgs, CiArgs, CiCommand, CiDetectArgs, CiIndexArgs, CloudArgs, CloudCommand,
     CompactArgs, CompletionArgs, CompletionCommand, CompletionInstallArgs, CompletionShowArgs,
     CompletionUninstallArgs, ConfigArgs, ConfigCommand, ConfigEditArgs, ConfigExplainArgs,
@@ -33,7 +33,7 @@ use crate::cli::{
     PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs,
     ProfileCommand, ProfileSetArgs, ProfileShowArgs, ProjectsArgs, ProjectsCommand,
     ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
-    ProjectsUnassignedArgs, ProjectsUseArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
+    ProjectsUnassignedArgs, ProjectsUseArgs, PwdArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
     ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs, ServeArgs, SessionArgs,
     SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs,
     SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs, SyncArgs, TeamAuditArgs,
@@ -963,6 +963,13 @@ pub enum SessionSwitch {
     Rename { from: String, to: String },
 }
 
+/// An untrusted `/cd` destination awaiting an explicit decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCd {
+    /// The path exactly as typed, so spaces survive.
+    pub raw: String,
+}
+
 /// The session screen's state.
 #[derive(Debug)]
 pub struct App {
@@ -1041,6 +1048,10 @@ pub struct App {
     pub rail_selection_lines: Vec<String>,
     pub rail_selection_origin: (u16, u16),
     pub rail_selection_width: u16,
+    /// An untrusted `/cd` destination awaiting an explicit decision. The
+    /// chosen mode is applied by the run loop, which has the context and the
+    /// session store; the pure state only holds what the person typed.
+    pub pending_cd: Option<PendingCd>,
     /// Set when Enter was pressed; the run loop performs the dispatch so the
     /// pure state never needs an `AppContext`.
     pub pending_submit: bool,
@@ -1643,6 +1654,76 @@ fn reasoning_gist(text: &str) -> Option<String> {
     (!gist.is_empty()).then(|| gist.to_string())
 }
 
+/// The rounded duration a settled reasoning header prints. Shared with the
+/// duplicate key, so two headers that show the same time compare equal.
+fn thinking_duration(elapsed: i64) -> String {
+    if elapsed < 1_000 {
+        "<1s".to_string()
+    } else if elapsed < 10_000 {
+        format!("{:.1}s", elapsed as f64 / 1000.0)
+    } else if elapsed < 60_000 {
+        format!("{}s", elapsed / 1000)
+    } else {
+        format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
+    }
+}
+
+/// Display-only key for a settled reasoning header: rounded duration plus the
+/// opening clause it quotes. A new reasoning phase after every tool used to
+/// print the same `Thought for 6.6s · …` again and again; consecutive headers
+/// with this key collapse to one row. Live headers are progress and are never
+/// deduped — they change every frame. Nothing here touches the stored entries.
+fn thinking_signature(entry: &Entry) -> Option<String> {
+    if entry.live {
+        return None;
+    }
+    let elapsed = entry.duration_ms?;
+    let gist = reasoning_gist(&entry.text).unwrap_or_default();
+    Some(format!("{}\u{1f}{gist}", thinking_duration(elapsed)))
+}
+
+/// A failure row names the host, not an API path. A URL is an endpoint to copy
+/// by mistake and a string that tells a person nothing about what to do next;
+/// the host alone still says which provider failed.
+fn error_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let start = rest[..scheme]
+            .rfind(char::is_whitespace)
+            .map_or(0, |at| at + 1);
+        out.push_str(&rest[..start]);
+        let after = &rest[scheme + 3..];
+        let host_end = after
+            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
+            .unwrap_or(after.len());
+        out.push_str(&after[..host_end]);
+        // Drop the whole path, not just its scheme: the rest of the notice
+        // resumes at the first space after the endpoint.
+        let tail = &after[host_end..];
+        let skip = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        rest = &tail[skip..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The compact notice: what happened on one line, what to do on the next.
+/// Both are wrapped to the pane, so neither is cut at the frame edge.
+fn error_display_lines(text: &str, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    let plain = error_display_text(text);
+    let parts: Vec<&str> = if let Some(at) = plain.find(". ") {
+        vec![&plain[..at + 1], &plain[at + 2..]]
+    } else {
+        vec![&plain]
+    };
+    parts
+        .into_iter()
+        .flat_map(|part| wrap_text(part, width))
+        .map(ratatui::text::Line::from)
+        .collect()
+}
+
 fn bounded_tool_detail(text: &str) -> String {
     const LIMIT: usize = 4_000;
     let redacted = memnoth_auth::redaction::redact_token(text);
@@ -1860,6 +1941,7 @@ impl App {
             rail_selection_lines: Vec::new(),
             rail_selection_origin: (0, 0),
             rail_selection_width: 0,
+            pending_cd: None,
             pending_submit: false,
             busy: false,
             stream_answer: None,
@@ -2476,6 +2558,19 @@ impl App {
             entry.live = false;
         }
         self.collapse_thinking();
+        // A turn can open several reasoning phases around its tool calls, and
+        // only the last one is `stream_think`. Settle every thinking row this
+        // turn opened so none keeps a live duration ticking after the stream
+        // ended — including a stream that ended without an answer.
+        let now = crate::session::now_ms();
+        for entry in self.entries.iter_mut() {
+            if entry.role == EntryRole::Thinking && entry.at_ms >= self.turn_started_ms {
+                if entry.live && entry.duration_ms.is_none() {
+                    entry.duration_ms = Some(now.saturating_sub(entry.at_ms).max(0));
+                }
+                entry.live = false;
+            }
+        }
         self.stream_answer = None;
         self.stream_answer_first = None;
         self.stream_think = None;
@@ -2483,17 +2578,10 @@ impl App {
         self.stream_wave = [0; crate::motion::WAVE_BUCKETS];
         self.stream_wave_at = 0;
         self.stream_last_ms = 0;
-        // A turn that ended with nothing to show has no artifact to explain it.
-        // Leave the reasoning open: it is the only record of what the model was
-        // doing, and hiding it is how an agent stops being auditable.
-        let answered = self.entries.iter().any(|entry| {
-            entry.role == EntryRole::Answer
-                && entry.at_ms >= self.turn_started_ms
-                && !entry.text.trim().is_empty()
-        });
-        if !answered {
-            self.reveal_reasoning();
-        }
+        // A failed turn keeps every word of its reasoning in the entry. It is
+        // no longer spilled raw under a still-live header: the compact settled
+        // header is clickable, and ctrl-r / the detail path opens the block.
+        // Nothing is deleted, so the turn remains auditable.
     }
 
     /// Attach concrete follow-ups to a finished answer, stamped to this entry.
@@ -3425,15 +3513,7 @@ impl App {
                 0
             }
         });
-        let duration = if elapsed < 1_000 {
-            "<1s".to_string()
-        } else if elapsed < 10_000 {
-            format!("{:.1}s", elapsed as f64 / 1000.0)
-        } else if elapsed < 60_000 {
-            format!("{}s", elapsed / 1000)
-        } else {
-            format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
-        };
+        let duration = thinking_duration(elapsed);
         // The marker is the drawer's glyph, not part of the words: one state,
         // one glyph. Sentence case in both tenses, because the header is a
         // sentence about the turn rather than a field label.
@@ -3481,14 +3561,31 @@ impl App {
         let width = width.saturating_sub(GUTTER).max(1);
         let mut out = Vec::new();
         let mut tool_group_end = 0;
+        // Only for drawing: a reasoning phase that settles at the same time and
+        // says the same thing as the one before it gets one header. Tool rows
+        // between the two phases do not break the run; a real answer or a new
+        // user turn does. The stored entries never change.
+        let mut last_thinking_signature: Option<String> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             if index < tool_group_end {
                 continue;
             }
-            // A turn ends with a blank line: the space is what separates the
-            // previous answer from the next question, not a rule and not a
-            // glyph. The blank never carries one either — a `›` on an empty
-            // row reads as a second prompt.
+            if entry.role != EntryRole::Thinking
+                && !matches!(
+                    entry.role,
+                    EntryRole::Tool
+                        | EntryRole::ToolDone
+                        | EntryRole::ToolFailed
+                        | EntryRole::ToolInterrupted
+                )
+            {
+                last_thinking_signature = None;
+            }
+            // A user turn opens with a blank visual line. It is the top padding
+            // of the ash card, not a rule and not a glyph: a `❯` on an empty
+            // row would read as a second prompt. The trailing padding is added
+            // after the message's rows, so both pads are real visual lines and
+            // the viewport, follow and hit-test math stay exact.
             if entry.role == EntryRole::User && index > 0 {
                 out.push((
                     EntryRole::User,
@@ -3595,17 +3692,14 @@ impl App {
                 continue;
             }
             if entry.role == EntryRole::Thinking {
-                // The industry shape, from Claude Code and friends: collapsed
-                // is one header row; the body is dimmer than any answer text;
-                // and while reasoning is still streaming, a *fixed-height*
-                // tail (three lines) shows the last of it. The fixed height
-                // is the point — a preview that grows and shrinks with the
-                // token count makes the whole screen jump on every chunk.
-                // The header says how long it took, and quotes the opening
-                // clause only when the block is hidden. A character count is
-                // noise the eye re-reads every frame; the expand hint lives
-                // under the pointer (see `ui::draw_transcript`), not in the
-                // text.
+                // One compact header row for a collapsed block, whatever the
+                // view: the duration says what reasoning cost, and the opening
+                // clause says whether opening it is worth anything. Raw partial
+                // reasoning is not a live preview — a tail that grows and
+                // shrinks with every chunk made the whole screen jump, and a
+                // failed turn left half-written prose on the screen. `auto`
+                // therefore keeps only the header; `always` still shows the
+                // three-line tail, and an expanded block keeps all of it.
                 // The body indents two columns deeper than the rail, so the
                 // wrap budget comes off the same two: nested reasoning under
                 // an accent rail cannot be mistaken for answer text at a
@@ -3617,21 +3711,13 @@ impl App {
                 } else {
                     crate::tui::markdown::lines(&entry.text, width.saturating_sub(2))
                 };
-                // Four states, one fixed height each: opened is the whole
-                // block, `always` keeps the tail after the turn, `auto` keeps
-                // it only while the reasoning is arriving, and `never` waits to
-                // be asked. A live block always shows its tail for `auto`, so
-                // `never` is the only mode that can hide reasoning that is
-                // currently being produced.
                 let tail = &wrapped[wrapped.len().saturating_sub(3)..];
                 let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
                     &wrapped
+                } else if self.thinking_view == ThinkingView::Always {
+                    tail
                 } else {
-                    match self.thinking_view {
-                        ThinkingView::Always => tail,
-                        ThinkingView::Auto if entry.live => tail,
-                        _ => &[][..],
-                    }
+                    &[][..]
                 };
                 // The header is built after the body, because whether the body
                 // is visible decides whether a preview would be a duplicate.
@@ -3640,9 +3726,29 @@ impl App {
                     width,
                     !shown.is_empty(),
                 ));
-                out.push((EntryRole::Thinking, header, true, None, Some(index)));
+                // A new reasoning phase after each tool often settles at the
+                // same rounded duration with the same opening clause. That is
+                // one fact written twice on screen; compare the display key and
+                // draw one header. The entries themselves are untouched, so the
+                // detail/ctrl-r path still reaches every block.
+                let signature = thinking_signature(entry);
+                if last_thinking_signature.as_ref() != signature.as_ref() || signature.is_none() {
+                    out.push((EntryRole::Thinking, header, true, None, Some(index)));
+                }
+                if let Some(signature) = signature {
+                    last_thinking_signature = Some(signature);
+                }
                 for line in shown {
                     out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
+                }
+                continue;
+            }
+            if entry.role == EntryRole::Error {
+                // A compact notice, not a stack trace: the host it failed on,
+                // then the next action. No URL path reaches the screen.
+                let lines = error_display_lines(&entry.text, width);
+                for (position, line) in lines.into_iter().enumerate() {
+                    out.push((EntryRole::Error, line, position == 0, None, Some(index)));
                 }
                 continue;
             }
@@ -3651,9 +3757,19 @@ impl App {
             // their hashes, bullets with a hanging indent, code without its
             // backticks. A prompt or a tool row is text the person typed or the
             // tool printed, so it is wrapped and never reinterpreted.
+            // A user turn spends a few columns on its `you` label, so wrap it
+            // to what is actually left. Without this the label would push the
+            // last word into an unaccounted row and break follow/scroll math.
+            let text_width = if entry.role == EntryRole::User {
+                width.saturating_sub(USER_LABEL_WIDTH).max(1)
+            } else {
+                width
+            };
             let rendered: Vec<ratatui::text::Line<'static>> = match entry.role {
-                EntryRole::Answer | EntryRole::Info => crate::tui::markdown::lines(&text, width),
-                _ => wrap_text(&text, width)
+                EntryRole::Answer | EntryRole::Info => {
+                    crate::tui::markdown::lines(&text, text_width)
+                }
+                _ => wrap_text(&text, text_width)
                     .into_iter()
                     .map(ratatui::text::Line::from)
                     .collect(),
@@ -3674,6 +3790,18 @@ impl App {
                     ));
                 }
                 out.push((entry.role, line, position == 0, None, Some(index)));
+            }
+            // Close the user's card with the same blank padded row that opened
+            // it. It carries no glyph and no author word — only space inside
+            // the band — and it is counted like any other visual line.
+            if entry.role == EntryRole::User {
+                out.push((
+                    EntryRole::User,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
             }
             // The pace line belongs to the answer, not to the session: one
             // dim row under it, and the next user's blank line reclaims the
@@ -3913,6 +4041,11 @@ impl App {
 /// Columns a transcript row spends on its glyph, before any text.
 pub const GUTTER: usize = 2;
 
+/// Columns reserved inside a user row for its `you` label. The wrap budget for
+/// a user turn is narrowed by this much, so the label never pushes the text
+/// into an extra terminal row that the viewport did not account for.
+pub const USER_LABEL_WIDTH: usize = 5;
+
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
@@ -4044,6 +4177,12 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // alias now, so both spellings open the surface that actually works.
         "model" | "models" => Parsed::ModelsOverlay,
         "mcps" => Parsed::McpsOverlay,
+        // `/cd` and `/pwd` are user-only session verbs, never model tools.
+        // Joining the arguments keeps paths with spaces intact.
+        "cd" => Parsed::Run(Verb::Cd(CdArgs {
+            path: (!args.is_empty()).then(|| args.join(" ")),
+        })),
+        "pwd" => Parsed::Run(Verb::Pwd(PwdArgs {})),
         "tasks" => parse_tasks(&args),
         "connect" => Parsed::ConnectOverlay,
         "login" => Parsed::Login,
@@ -7400,6 +7539,18 @@ mod tests {
     }
 
     #[test]
+    fn cd_and_pwd_parse_as_user_only_session_verbs() {
+        let Parsed::Run(Verb::Cd(args)) = parse_line("/cd my folder/with spaces") else {
+            panic!("/cd must parse as a verb");
+        };
+        assert_eq!(args.path.as_deref(), Some("my folder/with spaces"));
+        assert!(matches!(parse_line("/cd"), Parsed::Run(Verb::Cd(_))));
+        assert!(matches!(parse_line("/pwd"), Parsed::Run(Verb::Pwd(_))));
+        // A path in prose is still a question for the model, never a command.
+        assert!(matches!(parse_line("cd ../other"), Parsed::Ask(_)));
+    }
+
+    #[test]
     fn search_and_model_are_commands_rather_than_questions() {
         match parse_line("/search who calls open_vault") {
             Parsed::Search(words) => {
@@ -7474,6 +7625,9 @@ mod tests {
     #[test]
     fn streamed_pieces_coalesce_into_one_live_entry_each() {
         let mut app = App::new("s", false);
+        // The raw tail is an opt-in view now; Auto draws only the compact
+        // header while the turn is streaming.
+        app.thinking_view = ThinkingView::Always;
         for piece in ["one ", "two ", "three"] {
             app.append_stream_delta(piece);
         }
@@ -7538,7 +7692,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_stream_settles_thinking_without_hiding_it() {
+    fn finish_stream_settles_thinking_without_dropping_it() {
         let mut app = App::new("s", false);
         app.append_reasoning_delta("thinking before the cancel");
         assert!(
@@ -7557,8 +7711,91 @@ mod tests {
         assert!(!thought.live, "the thinking row must stop ticking");
         assert!(thought.duration_ms.is_some(), "a final duration is stamped");
         assert!(
-            thought.expanded,
-            "the only record of the turn stays visible"
+            thought.text.contains("thinking before the cancel"),
+            "the words stay in the entry for the detail path"
+        );
+        // The compact settled header is one row; the raw block is not spilled
+        // into the transcript, but ctrl-r opens the same stored entry.
+        let visual = app.visual_lines(96);
+        let headers: Vec<String> = visual
+            .iter()
+            .filter(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .map(|(_, line, _, _)| line.to_string())
+            .collect();
+        assert_eq!(headers.len(), 1, "one settled header: {visual:?}");
+        assert!(
+            headers[0].starts_with("Thought for"),
+            "a failed turn shows a settled duration, not a live tick: {:?}",
+            headers[0]
+        );
+        assert!(
+            !visual
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "no raw reasoning tail on a failed turn"
+        );
+        app.toggle_thinking();
+        assert!(
+            app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "ctrl-r still opens the preserved reasoning"
+        );
+    }
+
+    #[test]
+    fn repeated_reasoning_headers_collapse_and_auto_shows_no_raw_tail() {
+        let mut app = App::new("s", false);
+        // Two phases settling at the same rounded time with the same opening
+        // clause — what a tool-heavy turn used to print twice.
+        for _ in 0..2 {
+            app.append_reasoning_delta("We need to respond according to the guidelines.");
+            app.finish_reasoning();
+            // A new phase after a tool retires the old stream pointer.
+            app.stream_think = None;
+        }
+        let now = crate::session::now_ms();
+        for entry in app
+            .entries
+            .iter_mut()
+            .filter(|e| e.role == EntryRole::Thinking)
+        {
+            entry.at_ms = now - 6_600;
+            entry.duration_ms = Some(6_600);
+        }
+        // Keep the turn "running" so a live phase would still be eligible for a
+        // raw tail; auto never shows one, whatever the stream state.
+        app.busy = true;
+        let visual = app.visual_lines(96);
+        let headers: Vec<String> = visual
+            .iter()
+            .filter(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .map(|(_, line, _, _)| line.to_string())
+            .collect();
+        assert_eq!(
+            headers.len(),
+            1,
+            "the same duration and gist are drawn once: {visual:?}"
+        );
+        assert!(
+            headers[0].contains("Thought for 6.6s"),
+            "the compact header carries the duration: {:?}",
+            headers[0]
+        );
+        assert!(
+            !visual
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "auto never spills raw reasoning into the transcript: {visual:?}"
+        );
+
+        // Always is unchanged: the tail is an explicit opt-in.
+        app.thinking_view = ThinkingView::Always;
+        assert!(
+            app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "always still shows a tail"
         );
     }
 
@@ -7568,6 +7805,9 @@ mod tests {
         // the reasoning, not the whole of it: a preview that grows and
         // shrinks with the token count makes the screen jump.
         let mut app = App::new("s", false);
+        // `always` is the view that opts into a raw tail. Auto deliberately
+        // keeps only the compact header while reasoning is arriving.
+        app.thinking_view = ThinkingView::Always;
         app.append_reasoning_delta("first line\nsecond line\nthird line\nfourth line\nfifth line");
         // A fresh block is collapsed and live: the tail, not the whole.
         let visual = app.visual_lines(96);
@@ -7958,14 +8198,25 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_without_an_answer_leaves_its_reasoning_open() {
-        // A failed or stopped turn has no artifact to explain it; the reasoning
-        // is the only record of what the model was doing.
+    fn a_turn_without_an_answer_keeps_its_reasoning_but_settles_the_header() {
+        // A failed or stopped turn has no artifact to explain it, so the raw
+        // reasoning stays in the entry for the detail path. It is no longer
+        // spilled into the transcript under a still-ticking live header.
         let mut app = App::new("s", false);
         app.turn_started_ms = crate::session::now_ms();
         app.append_reasoning_delta("I should check the graph before editing");
         app.finish_stream();
-        assert!(app.entries[0].expanded, "no answer means no hiding");
+        assert!(
+            !app.entries[0].expanded,
+            "one compact settled header, not raw reasoning on screen"
+        );
+        assert!(!app.entries[0].live, "the duration stops ticking");
+        assert!(
+            app.entries[0]
+                .text
+                .contains("I should check the graph before editing"),
+            "the words are preserved, not deleted"
+        );
 
         // With an answer, the default holds and the block tucks away.
         let mut answered = App::new("s", false);
@@ -8025,7 +8276,11 @@ mod tests {
     fn the_thinking_view_decides_when_a_body_is_shown() {
         let mut app = App::new("s", false);
         app.append_reasoning_delta("A live thought that is long enough to wrap");
-        assert_eq!(app.visual_lines(60).len(), 2, "auto keeps the live tail");
+        assert_eq!(
+            app.visual_lines(60).len(),
+            1,
+            "auto keeps only the compact header, never a live raw tail"
+        );
 
         app.thinking_view = ThinkingView::Never;
         assert_eq!(app.visual_lines(60).len(), 1, "never hides live reasoning");

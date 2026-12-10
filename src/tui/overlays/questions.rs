@@ -30,7 +30,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::provider::{Answers, QuestionRequest};
 use crate::tui::app::App;
@@ -152,6 +152,107 @@ impl QuestionOverlay {
         self.answers[self.at] = vec![label];
         self.advance()
     }
+
+    /// Every row of the card, in reading order, sized to `room` columns.
+    ///
+    /// Building the rows before the box means the height is a fact about the
+    /// question, not a fixed budget from the composer it replaced. Every option
+    /// is present and numbered: a card that hides a choice to save a row asks
+    /// a different question than the one the model sent. Wrapping is measured
+    /// with the same greedy rule as the transcript, so what is counted here is
+    /// what the widget draws — no second row appears past the border.
+    fn card_lines(
+        &self,
+        question: &crate::provider::Question,
+        room: usize,
+        t: crate::tui::theme::Tokens,
+    ) -> Vec<Line<'static>> {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for chunk in crate::tui::app::wrap_text(&question.question, room) {
+            lines.push(Line::from(Span::styled(
+                chunk,
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            if question.multi_select {
+                "pick any · space toggles"
+            } else {
+                "pick one"
+            },
+            Style::default().fg(t.muted),
+        )));
+        lines.push(Line::from(""));
+
+        // One column width for every label, so descriptions line up down the
+        // card instead of ragging with the length of each answer.
+        let label_width = question
+            .options
+            .iter()
+            .map(|option| option.label.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(room.saturating_sub(30));
+        for (at, option) in question.options.iter().enumerate() {
+            let here = at == self.cursor;
+            let picked = self.answers[self.at].contains(&option.label);
+            let marker = if here { "❯" } else { " " };
+            let tick = if picked { "●" } else { "○" };
+            let mut spans = vec![
+                Span::styled(
+                    format!(" {marker} {tick} {}  ", at + 1),
+                    Style::default().fg(if here { t.accent } else { t.muted }),
+                ),
+                Span::styled(
+                    format!("{:<label_width$}", option.label),
+                    Style::default()
+                        .fg(if here { t.accent } else { t.text })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if option.recommended {
+                spans.push(Span::styled(
+                    "  recommended",
+                    Style::default().fg(t.success),
+                ));
+            }
+            if !option.description.is_empty() {
+                spans.push(Span::styled(
+                    format!("   {}", option.description),
+                    Style::default().fg(t.muted),
+                ));
+            }
+            let plain: String = spans
+                .iter()
+                .map(|span| span.content.as_ref().to_string())
+                .collect();
+            let chunks = crate::tui::app::wrap_text(&plain, room);
+            if chunks.len() == 1 {
+                lines.push(Line::from(spans));
+            } else {
+                // A rare long row keeps its words and its place in the count;
+                // the marker and the word still carry the state without ink.
+                let ink = if here {
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.text)
+                };
+                for chunk in chunks {
+                    lines.push(Line::from(Span::styled(chunk, ink)));
+                }
+            }
+        }
+        let custom_here = self.on_custom();
+        let custom = match &self.typing {
+            Some(text) if custom_here => format!("   ✎  {text}▏"),
+            _ => "   ✎  Their own answer…".to_string(),
+        };
+        let ink = if custom_here { t.accent } else { t.muted };
+        for chunk in crate::tui::app::wrap_text(&custom, room) {
+            lines.push(Line::from(Span::styled(chunk, Style::default().fg(ink))));
+        }
+        lines
+    }
 }
 
 impl Overlay for QuestionOverlay {
@@ -260,13 +361,35 @@ impl Overlay for QuestionOverlay {
             return;
         }
         let question = self.question();
-        // The card takes the composer's band: the same rounded surface, the same
-        // accent, and its key row underneath. It is the thing being answered, so
-        // it stands exactly where the answer would be typed.
-        let card = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
+        // The card takes the composer's band, but only as many rows as its own
+        // content needs. The old box kept fifteen rows for a two-option
+        // question, which left a hollow middle that looked like a broken page.
+        // One row of breathing room between the prompt and the choices is
+        // enough: the gap groups them without turning the card into a modal.
+        if area.width < 20 || area.height < 6 {
+            return;
+        }
+        let room = (area.width as usize).saturating_sub(2);
+        if room == 0 {
+            return;
+        }
+        let lines = self.card_lines(question, room, t);
+        let available = area.height.saturating_sub(1);
+        // Two borders wrap the content; the last row of the band is the key
+        // hint and is never part of the box. On a short window the content is
+        // clipped to what fits rather than spilling past the frame.
+        let height = (lines.len().saturating_add(2))
+            .min(available as usize)
+            .max(3) as u16;
+        let card = Rect::new(
+            area.x,
+            area.y + available.saturating_sub(height),
+            area.width,
+            height,
+        );
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.accent))
             .title(Span::styled(
                 format!(
@@ -278,78 +401,12 @@ impl Overlay for QuestionOverlay {
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ))
             .title_alignment(Alignment::Left);
+        frame.render_widget(Clear, card);
         let inner = block.inner(card);
         frame.render_widget(block, card);
-        if inner.height == 0 {
-            return;
-        }
-
-        // One column width for every label, so descriptions line up down the
-        // card instead of ragging with the length of each answer.
-        let label_width = question
-            .options
-            .iter()
-            .map(|option| option.label.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min((inner.width as usize).saturating_sub(30));
-        let mut lines = vec![
-            Line::from(Span::styled(
-                question.question.clone(),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                if question.multi_select {
-                    "pick any · space toggles"
-                } else {
-                    "pick one"
-                },
-                Style::default().fg(t.muted),
-            )),
-        ];
-        let room = (inner.height as usize).saturating_sub(lines.len());
-        let first = (self.cursor + 1).saturating_sub(room);
-        for (at, option) in question.options.iter().enumerate().skip(first) {
-            let here = at == self.cursor;
-            let picked = self.answers[self.at].contains(&option.label);
-            let marker = if here { "❯" } else { " " };
-            let tick = if picked { "●" } else { "○" };
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {marker} {tick} {}  ", at + 1),
-                    Style::default().fg(if here { t.accent } else { t.muted }),
-                ),
-                Span::styled(
-                    format!("{:<label_width$}", option.label),
-                    Style::default()
-                        .fg(if here { t.accent } else { t.text })
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ];
-            if option.recommended {
-                spans.push(Span::styled(
-                    "  recommended",
-                    Style::default().fg(t.success),
-                ));
-            }
-            if !option.description.is_empty() {
-                spans.push(Span::styled(
-                    format!("   {}", option.description),
-                    Style::default().fg(t.muted),
-                ));
-            }
-            lines.push(Line::from(spans));
-        }
-        let custom_here = self.on_custom();
-        let custom = match &self.typing {
-            Some(text) if custom_here => format!("   ✎  {text}▏"),
-            _ => "   ✎  Their own answer…".to_string(),
-        };
-        lines.push(Line::from(Span::styled(
-            custom,
-            Style::default().fg(if custom_here { t.accent } else { t.muted }),
-        )));
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        let mut shown = lines;
+        shown.truncate(height.saturating_sub(2) as usize);
+        frame.render_widget(Paragraph::new(shown), inner);
 
         // The key row sits where the composer's hint would be, so the eye does
         // not have to move: this surface has its own keys.
@@ -562,5 +619,80 @@ mod tests {
         assert!(overlay.on_custom(), "the last row is the custom answer");
         press(&mut overlay, &mut app, KeyCode::Up);
         assert!(!overlay.on_custom());
+    }
+
+    #[test]
+    fn the_card_fits_its_content_and_keeps_every_choice() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut overlay = QuestionOverlay::new(request(), tx);
+        let app = App::new("s", false);
+        overlay.show();
+
+        let screen = screen(&mut overlay, &app, 100, 24);
+        let rows: Vec<&str> = screen.lines().collect();
+        let top = rows
+            .iter()
+            .position(|row| row.contains('╭'))
+            .expect("the card has a top border");
+        let bottom = rows
+            .iter()
+            .position(|row| row.contains('╰'))
+            .expect("the card has a bottom border");
+        // prompt (1) + `pick one` (1) + one breathing row (1) + two options +
+        // the pencil row (1) = six content rows, plus two borders.
+        assert_eq!(
+            bottom - top + 1,
+            8,
+            "a two-option question must not get a fifteen-row box: {screen}"
+        );
+        let blanks = rows[top + 1..bottom]
+            .iter()
+            .filter(|row| row.trim().is_empty())
+            .count();
+        assert!(
+            blanks <= 1,
+            "at most one breathing row inside the card: {screen}"
+        );
+        assert!(screen.contains(" 1 "), "first option numbered: {screen}");
+        assert!(screen.contains(" 2 "), "second option numbered: {screen}");
+        assert!(screen.contains("✎"), "the free-text row stays: {screen}");
+        assert!(screen.contains("recommended"), "{screen}");
+        assert!(
+            screen.contains("↑↓ move · 1–6 pick · i type your own"),
+            "the keys stay under the card: {screen}"
+        );
+        assert!(screen.contains("esc dismiss"), "{screen}");
+    }
+
+    #[test]
+    fn the_card_reads_the_same_with_no_colour() {
+        use ratatui::style::Color;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let overlay = QuestionOverlay::new(request(), tx);
+        let plain = crate::tui::theme::Tokens::for_palette(crate::tui::theme::Palette::NoColor);
+        let lines = overlay.card_lines(&overlay.request.questions[0], 60, plain);
+        let mut text = String::new();
+        for line in &lines {
+            for span in &line.spans {
+                assert!(
+                    matches!(span.style.fg, None | Some(Color::Reset)),
+                    "NO_COLOR spent a foreground: {span:?}"
+                );
+                assert!(
+                    matches!(span.style.bg, None | Some(Color::Reset)),
+                    "NO_COLOR spent a background: {span:?}"
+                );
+                text.push_str(span.content.as_ref());
+            }
+            text.push('\n');
+        }
+        // The glyphs and words, not the ink, name the state.
+        assert!(text.contains('❯'), "{text}");
+        assert!(text.contains("1"), "{text}");
+        assert!(text.contains("2"), "{text}");
+        assert!(text.contains("✎  Their own answer"), "{text}");
+        assert!(text.contains("recommended"), "{text}");
+        assert!(text.contains("pick one"), "{text}");
     }
 }

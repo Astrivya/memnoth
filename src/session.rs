@@ -130,6 +130,37 @@ impl SessionStore {
             .with_context(|| format!("cannot write the session under {}", self.dir.display()))
     }
 
+    /// The sidecar that remembers a session's working directory.
+    ///
+    /// Kept beside the JSONL record rather than inside `memnoth-session`: a
+    /// directory change is session state, and a malformed sidecar can be
+    /// ignored without refusing to open a conversation.
+    pub fn cwd_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.cwd", validate_name(name)?)))
+    }
+
+    /// Remember where a session last worked.
+    pub fn save_cwd(&self, name: &str, root: &Path) -> Result<()> {
+        let path = self.cwd_path(name)?;
+        let temporary = path.with_extension("cwd.tmp");
+        std::fs::write(&temporary, root.to_string_lossy().as_bytes())
+            .with_context(|| format!("cannot write {}", temporary.display()))?;
+        std::fs::rename(&temporary, &path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    }
+
+    /// The last working directory, when the sidecar holds one.
+    pub fn load_cwd(&self, name: &str) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.cwd_path(name).ok()?).ok()?;
+        let text = text.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+
     /// The newest `limit` conversations, newest first.
     ///
     /// `list` parses every file because the picker draws them all. The home

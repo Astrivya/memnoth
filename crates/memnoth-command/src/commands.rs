@@ -4572,6 +4572,45 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "trust list",
             &["sandbox"],
         ),
+        // `/cd` is user-only: it is never exposed as a provider or MCP tool,
+        // so a file in the workspace cannot steer the session into another
+        // root. Bare `/cd` reports the current root and its usage, never home.
+        {
+            let mut spec = cloud_spec(
+                "cd",
+                &["cd"],
+                "Change this session's working directory",
+                vec![ParamSpec {
+                    required: false,
+                    positional: true,
+                    position: Some(0),
+                    ..ParamSpec::string(
+                        "directory",
+                        "Absolute path, path relative to the session root, ~, or - for previous",
+                    )
+                }],
+                DangerLevel::LocalWrite,
+                AuthLevel::None,
+                "cd ../other",
+                &["pwd", "trust"],
+            );
+            spec.slash.palette = Some("cd [directory]".into());
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pwd",
+                &["pwd"],
+                "Print this session's working directory",
+                vec![],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pwd",
+                &["cd"],
+            );
+            spec.slash.palette = Some("pwd".into());
+            spec
+        },
     ];
     builder = builder.commands(hidden_verbs).unwrap();
     builder.apply_public_surface()

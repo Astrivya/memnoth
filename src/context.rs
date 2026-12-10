@@ -27,6 +27,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::Cli;
 
+/// Make a private path private on Unix: 0700 for a directory, 0600 for a file.
+///
+/// A vault is a record of everything the agent has learned about a person. The
+/// OS default umask (often 022) leaves it readable by every other account on a
+/// shared machine. Applying the mode on every open also tightens files an older
+/// version created with the looser default. Windows has no meaningful POSIX
+/// mode here — its ACLs are managed by the installer — so this is a no-op
+/// there.
+fn restrict_private_mode(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        // A failure must not stop the command: the vault is still usable, and
+        // refusing to open it over a hardening best-effort would turn a
+        // security improvement into an outage on a read-only mount.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, is_dir);
+}
+
 /// The default endpoint clients are registered against.
 pub const DEFAULT_MCP_URL: &str = "https://memnoth.astrivya.ai/mcp";
 
@@ -334,7 +356,20 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct AppContext {
     /// Workspace root: what `kg` indexes and what `--root` names.
+    ///
+    /// This is session-scoped state. `/cd` changes it in place; the process cwd
+    /// is never changed, so other threads keep a stable meaning for relative
+    /// paths.
     pub root: PathBuf,
+    /// The root `/cd -` returns to, when there is one.
+    pub previous_root: Option<PathBuf>,
+    /// Roots added explicitly alongside the primary root.
+    ///
+    /// Empty today: `/add-dir` is a future command. The boundary a `/cd` is
+    /// checked against is the primary root plus these.
+    pub added_roots: Vec<PathBuf>,
+    /// `--trust-folder`: the one-run, non-persistent escape for headless use.
+    pub trust_folder: bool,
     /// `~/.memnoth`: the per-machine state directory.
     pub home: PathBuf,
     /// The vault file this invocation reads and writes.
@@ -377,6 +412,20 @@ impl AppContext {
         } else if !self.quiet && !self.json {
             eprintln!("{line}");
         }
+    }
+
+    /// Move the session's root in one step.
+    ///
+    /// Call only after every check in [`crate::cd`] has passed: this is the
+    /// commit point, and it mutates cwd-derived state and nothing else. The
+    /// graph follows the new root unless an explicit `MEMNOTH_GRAPH` overrides
+    /// it; the vault and sessions live under `~/.memnoth` and are deliberately
+    /// machine-scoped, so they do not move with the workspace.
+    pub fn retarget(&mut self, root: PathBuf) {
+        self.previous_root = Some(std::mem::replace(&mut self.root, root.clone()));
+        self.graph_path = std::env::var_os("MEMNOTH_GRAPH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
     }
 
     /// Resolve every path for this invocation.
@@ -433,6 +482,9 @@ impl AppContext {
 
         Ok(Self {
             root,
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: cli.trust_folder,
             sessions_dir: home.join("sessions"),
             config_path,
             config,
@@ -467,9 +519,11 @@ impl AppContext {
         if let Some(parent) = self.vault_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
+            restrict_private_mode(parent, true);
         }
         let engine = memnoth_engine::open_vault(&self.vault_path)
             .with_context(|| format!("cannot open the vault at {}", self.vault_path.display()))?;
+        restrict_private_mode(&self.vault_path, false);
         // Every vault open attaches the same destination, which is what makes
         // `mn audit` a record of the vault rather than of whichever command
         // happened to remember to write it. A malformed log fails the open: a
@@ -482,6 +536,7 @@ impl AppContext {
                 audit_path.display()
             )
         })?;
+        restrict_private_mode(&audit_path, false);
         ledger.set_actor(&self.actor());
         engine.attach_audit(ledger);
         Ok(engine)
@@ -608,7 +663,9 @@ impl AppContext {
     /// Create the per-machine state directory, if it does not exist.
     pub fn ensure_home(&self) -> Result<()> {
         std::fs::create_dir_all(&self.home)
-            .with_context(|| format!("cannot create {}", self.home.display()))
+            .with_context(|| format!("cannot create {}", self.home.display()))?;
+        restrict_private_mode(&self.home, true);
+        Ok(())
     }
 
     /// Get a reference to the config

@@ -309,6 +309,30 @@ fn discard_turn(
     true
 }
 
+/// The mode contract as the model receives it, with the check requirement
+/// scoped to work that actually has a repository check.
+///
+/// `mode::directive` is shared with the confirmation row and must stay the
+/// same words there. Only the BUILD sentence is narrowed at this boundary:
+/// "before claiming success" used to demand a repository check for *every*
+/// action, including a bare directory creation, which sent the model to read
+/// `Cargo.toml` before it could make a folder. Source, tests, build files and
+/// docs still require the check and the command/exit-code/output report.
+pub(crate) fn scoped_directive(mode: crate::mode::Mode, autonomy: crate::mode::Autonomy) -> String {
+    const UNSCOPED: &str = "Before claiming success, run the repository's own check through run_command and report the command, its exit code and what it printed.";
+    const SCOPED: &str = "Before claiming success on a change to source, tests, build files or docs, run the repository's own check through run_command and report the command, its exit code and what it printed. For a directory-only or note-only action, state what was created and stop — no repository check or command report.";
+    let directive = crate::mode::directive(mode, autonomy);
+    if directive.contains(UNSCOPED) {
+        directive.replace(UNSCOPED, SCOPED)
+    } else if mode == crate::mode::Mode::Build {
+        // A future edit to the shared directive must not silently restore the
+        // unscoped demand: append the scope instead of losing it.
+        format!("{directive}\n{SCOPED}")
+    } else {
+        directive
+    }
+}
+
 /// Run the line the composer just submitted.
 ///
 /// There is no command queue: a line typed while a turn is in flight steers —
@@ -317,31 +341,195 @@ fn discard_turn(
 /// a turn that may never settle.
 fn handle_submit(
     app: &mut App,
-    ctx: &AppContext,
+    ctx: &mut AppContext,
     store: &SessionStore,
     session: &mut Session,
     busy: &mut Option<Busy>,
     approval: &mut Option<Pending>,
 ) {
     app.pending_submit = false;
+    // `/cd` and `/pwd` are inline user verbs, never routed to a worker and
+    // never exposed as tools. Decide before the steering branch below: a `/cd`
+    // submitted during a turn must be refused, not quietly discard that turn.
+    // Read the line directly so a pending parser change cannot turn `/cd` into
+    // a prompt sent to the model.
+    let submitted = app.input.clone();
+    let inline = directory_verb(&submitted).is_some();
     // Remembered before the line is taken: `/` next time offers what was
     // actually run, at the top, without a filter. The history is written now
     // rather than on exit, so a session that is killed still keeps what it ran;
     // a failed write costs a ranking, not a turn.
     app.slash.record(&app.input);
     let _ = crate::tui::slash::save_usage(&store.usage_path(), &app.slash.usage());
-    if busy.is_some() {
+    if !inline && busy.is_some() {
         app.steer_next = false;
         discard_turn(app, busy, approval, "steering — previous turn discarded");
     }
     let line = app.take_input();
     if !line.is_empty() {
-        app.input = line;
+        app.input = line.clone();
+        if let Some((is_pwd, args)) = directory_verb(&line) {
+            if is_pwd {
+                app.push(EntryRole::User, line);
+                app.push(EntryRole::Info, crate::cd::pwd(ctx).text);
+            } else {
+                inline_cd(app, ctx, store, session, &line, &args);
+            }
+            app.sync_slash();
+            return;
+        }
         *busy = submit(app, ctx, store, session);
         refresh(ctx, app, session);
     }
     // The line is gone, so the dropdown that described it goes too.
     app.sync_slash();
+}
+
+/// Recognise the two directory verbs straight from the typed line.
+///
+/// Paths may contain spaces, so everything after `/cd ` is the path. This is
+/// not a second command registry: it is the inline door for two user-only
+/// verbs that never reach the worker or a model turn.
+fn directory_verb(line: &str) -> Option<(bool, crate::cli::CdArgs)> {
+    let trimmed = line.trim();
+    if trimmed == "/pwd" {
+        return Some((true, crate::cli::CdArgs::default()));
+    }
+    let tail = trimmed.strip_prefix("/cd")?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let path = tail.trim();
+    Some((
+        false,
+        crate::cli::CdArgs {
+            path: (!path.is_empty()).then(|| path.to_string()),
+        },
+    ))
+}
+
+/// Answer `/cd` inline. A transition is only attempted when the session is
+/// idle: a turn, a live background job or a queued line all refuse it with
+/// zero state change. Cancelling therefore never leaves a half-moved session.
+fn inline_cd(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    line: &str,
+    args: &crate::cli::CdArgs,
+) {
+    app.push(EntryRole::User, line);
+    let live_job = app.jobs.iter().any(|job| job.status.is_live());
+    if busy_running(app) || live_job || app.steer_next || app.pending_submit {
+        app.push(
+            EntryRole::Info,
+            "Cannot change directory while a task or background job is running",
+        );
+        return;
+    }
+    let Some(raw) = args.path.as_deref() else {
+        app.push(
+            EntryRole::Info,
+            format!(
+                "{}\nusage: /cd [directory] · /cd - returns to the previous directory · /pwd prints the current one",
+                crate::cd::display(&ctx.root)
+            ),
+        );
+        return;
+    };
+    let preview = match crate::cd::preview(ctx, raw) {
+        Ok(preview) => preview,
+        Err(error) => {
+            app.push(EntryRole::Info, format!("{error:#}"));
+            return;
+        }
+    };
+    if preview.resolved.canonical == ctx.root {
+        app.push(
+            EntryRole::Info,
+            format!("Already in {}", crate::cd::display(&ctx.root)),
+        );
+        return;
+    }
+    if !preview.trusted {
+        // An untrusted destination must not be silently accepted. Show what
+        // would activate and wait for an explicit key: y = move & trust,
+        // r = restricted (no project config/hooks/MCP), esc = stay put.
+        app.push(EntryRole::Info, preview.text());
+        app.push(
+            EntryRole::Info,
+            "y move & trust · r move restricted · esc cancel",
+        );
+        app.pending_cd = Some(crate::tui::app::PendingCd {
+            raw: raw.to_string(),
+        });
+        return;
+    }
+    finish_cd(app, ctx, store, session, raw, crate::cd::MoveMode::Trusted);
+}
+
+/// Apply a confirmed `/cd` and report the result in one place, so the inline
+/// path and the trust decision cannot drift.
+fn finish_cd(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    raw: &str,
+    mode: crate::cd::MoveMode,
+) {
+    app.pending_cd = None;
+    match crate::cd::change(ctx, raw, mode, ctx.trust_folder) {
+        Ok(change) => {
+            app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
+            if let Err(error) = store.save_cwd(&app.name, &ctx.root) {
+                app.push(
+                    EntryRole::Info,
+                    format!("directory changed, but it could not be saved for resume: {error}"),
+                );
+            }
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "Workspace: {}{}",
+                    crate::cd::display(&change.to),
+                    if change.trusted_now {
+                        " · trusted for this machine"
+                    } else if change.restricted {
+                        " · restricted (no project config or hooks)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            // A directory change retargets the derived graph too. The home
+            // brief still described the old workspace until this re-read, and
+            // the new root had no background index of its own. Launch decides
+            // the same way: read once, refresh the facts, and index off the UI
+            // thread when the graph is missing or behind.
+            let graph = graph_state(ctx);
+            refresh_with_graph(ctx, app, session, &graph);
+            if should_index_for(&graph) {
+                app.graph_index.start(ctx);
+            }
+        }
+        Err(error) => app.push(EntryRole::Info, format!("{error:#}")),
+    }
+}
+
+/// Whether a workspace needs a background index after a retarget or a launch.
+///
+/// Kept as one predicate so `/cd` and startup cannot disagree about when to
+/// rebuild, and so the decision is testable without a terminal.
+pub(crate) fn should_index_for(graph: &GraphStatus) -> bool {
+    !graph.indexed || graph.stale > 0 || graph.wrong_root
+}
+
+/// Whether a model turn is still in flight. Kept as a helper so the `/cd`
+/// idle rule reads next to the error it produces.
+fn busy_running(app: &App) -> bool {
+    app.running_verb.is_some() || app.busy
 }
 
 /// Open the session screen and run it until the user leaves.
@@ -364,7 +552,10 @@ fn copy_selection(app: &mut App, text: &str) {
 }
 
 pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
-    run_inner(ctx, name, false)
+    // The TUI owns a mutable copy: `/cd` retargets it in place. The process cwd
+    // and the caller's context stay untouched.
+    let mut ctx = ctx.clone();
+    run_inner(&mut ctx, name, false)
 }
 
 /// `mn onboarding`: the same launch, with the tour open over the brief.
@@ -373,7 +564,8 @@ pub fn run(ctx: &AppContext, name: &str) -> Result<()> {
 /// on a machine that has never finished the tour, where the first-run tour is
 /// already opening and a second copy would stack two of them.
 pub fn run_tour(ctx: &AppContext, name: &str) -> Result<()> {
-    run_inner(ctx, name, true)
+    let mut ctx = ctx.clone();
+    run_inner(&mut ctx, name, true)
 }
 
 /// Which work may run at each point of a launch.
@@ -540,7 +732,7 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
     // The graph is derived, so launch decides when it is rebuilt: a graph that
     // is missing or behind indexes itself off the UI thread and the home row
     // reports the stages. First paint never waits for it.
-    if plan.graph_index && (!graph.indexed || graph.stale > 0) {
+    if plan.graph_index && should_index_for(&graph) {
         app.graph_index.start(ctx);
     }
     if plan.context {
@@ -570,7 +762,7 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
     }
 }
 
-fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
+fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
 
@@ -645,6 +837,31 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     crate::tui::theme::init_palette(palette);
     app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
     app.seed(&session);
+    // A resumed session remembers where it last worked. Restore that root only
+    // when it is still a readable, trusted directory; a folder that was moved
+    // or deleted falls back to the launch root with a visible warning rather
+    // than starting in a path that no longer exists.
+    if resumed && let Some(saved) = store.load_cwd(name) {
+        match crate::cd::resolve(ctx, &saved.to_string_lossy()) {
+            Ok(resolved)
+                if crate::trust::is_trusted(&resolved.canonical)
+                    && resolved.canonical != ctx.root =>
+            {
+                ctx.retarget(resolved.canonical);
+                app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
+            }
+            _ => {
+                app.push(
+                    EntryRole::Info,
+                    format!(
+                        "Saved workspace {} is no longer available; using {}",
+                        crate::cd::display(&saved),
+                        display_path(&ctx.root)
+                    ),
+                );
+            }
+        }
+    }
     // The brief is what a launch shows, over whatever the file held. Splitting
     // the two — history loaded, brief in front — is what makes `mn` open the
     // same way on a fresh machine and on the fortieth day of a session, while
@@ -1244,7 +1461,33 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                 // this one is unreachable, so this must stay the only one.
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     attention = false;
-                    if let Some(pending) = app.pending_consent.take() {
+                    if let Some(pending) = app.pending_cd.take() {
+                        // An untrusted `/cd` waits for one explicit key. Any
+                        // other key leaves the decision standing, so a stray
+                        // character can never move the session.
+                        match key.code {
+                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => finish_cd(
+                                &mut app,
+                                ctx,
+                                &store,
+                                &session,
+                                &pending.raw,
+                                crate::cd::MoveMode::Trusted,
+                            ),
+                            KeyCode::Char('r' | 'R') => finish_cd(
+                                &mut app,
+                                ctx,
+                                &store,
+                                &session,
+                                &pending.raw,
+                                crate::cd::MoveMode::Restricted,
+                            ),
+                            KeyCode::Esc | KeyCode::Char('3' | 'n' | 'N') => {
+                                app.push(EntryRole::Info, "stay here · nothing was changed");
+                            }
+                            _ => app.pending_cd = Some(pending),
+                        }
+                    } else if let Some(pending) = app.pending_consent.take() {
                         // The parked verb is the verb that runs. A key that is
                         // not an answer leaves the question standing rather
                         // than quietly discarding it.
@@ -3790,10 +4033,12 @@ fn start_turn(
     let autonomy = app.autonomy;
     // The mode reaches the model as a contract, not as a hint: the same words
     // the confirmation row uses, so what the person sees on screen and what the
-    // model was told cannot drift.
+    // model was told cannot drift. The check requirement is scoped here, at the
+    // injection point, so a directory-only action does not send the model to
+    // read build manifests before it creates a folder.
     let asked_on_worker = format!(
         "{}\n\nUser request: {asked}",
-        crate::mode::directive(mode, autonomy)
+        scoped_directive(mode, autonomy)
     );
     let root = ctx.root.clone();
     let worker_ctx = ctx.clone();
@@ -4161,11 +4406,14 @@ fn home(
         label: "graph",
         value: if !graph.indexed {
             "not indexed".to_string()
+        } else if graph.wrong_root {
+            "graph built from another root".to_string()
         } else if graph.stale > 0 {
             let age = file_age(&ctx.graph_path)
                 .map(|age| format!(" · {age}"))
                 .unwrap_or_default();
-            format!("{} stale files{age}", graph.stale)
+            let bound = if graph.truncated { "+" } else { "" };
+            format!("{bound}{} stale files{age}", graph.stale)
         } else if graph.files > 0 {
             // The date is gone because it is no longer a decision: launch
             // keeps the graph current. What it holds is the useful fact.
@@ -4173,7 +4421,7 @@ fn home(
         } else {
             "up to date".to_string()
         },
-        state: if !graph.indexed {
+        state: if !graph.indexed || graph.wrong_root {
             HomeState::Missing
         } else if graph.stale > 0 {
             HomeState::Stale
@@ -4242,10 +4490,12 @@ fn home(
     if !model_ready {
         setup("/model", "configure a model for chat");
     }
-    if !graph.indexed || graph.stale > 0 {
+    if should_index_for(graph) {
         setup(
             "/kg index",
-            if graph.indexed {
+            if graph.wrong_root {
+                "index this workspace from its own root"
+            } else if graph.indexed {
                 "refresh stale files"
             } else {
                 "index this workspace"
@@ -4780,6 +5030,10 @@ pub(crate) struct GraphStatus {
     files: u64,
     /// Declarations in the graph after the last index.
     symbols: u64,
+    /// The staleness sweep hit its cap; the count is a lower bound.
+    truncated: bool,
+    /// The graph was built from another root; its paths are not this tree.
+    wrong_root: bool,
     /// What the header says when this needs a person, with the verb that fixes
     /// it. `None` when there is nothing to act on — decided here, beside the
     /// facts, so the header never has to parse a display string back apart.
@@ -4798,15 +5052,29 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
     match crate::commands::execute(ctx, &verb) {
         Ok(outcome) if outcome.data["indexed"].as_bool().unwrap_or(false) => {
             let stale = outcome.data["stale_files"].as_u64().unwrap_or(0);
+            let wrong_root = outcome.data["wrong_root"].as_bool().unwrap_or(false);
+            let truncated = outcome.data["truncated"].as_bool().unwrap_or(false);
+            let attention = if wrong_root {
+                Some(Attention {
+                    label: "graph built from another root".to_string(),
+                    fix: "/kg index".to_string(),
+                })
+            } else if stale > 0 {
+                Some(Attention {
+                    label: format!("graph {stale} stale"),
+                    fix: "/kg index".to_string(),
+                })
+            } else {
+                None
+            };
             GraphStatus {
                 indexed: true,
                 stale,
                 files: outcome.data["files"].as_u64().unwrap_or(0),
                 symbols: outcome.data["symbols"].as_u64().unwrap_or(0),
-                attention: (stale > 0).then(|| Attention {
-                    label: format!("graph {stale} stale"),
-                    fix: "/kg index".to_string(),
-                }),
+                truncated,
+                wrong_root,
+                attention,
             }
         }
         Ok(_) => GraphStatus {
@@ -4814,6 +5082,8 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
             stale: 0,
             files: 0,
             symbols: 0,
+            truncated: false,
+            wrong_root: false,
             attention: Some(Attention {
                 label: "graph not indexed".to_string(),
                 fix: "/kg index".to_string(),
@@ -4824,6 +5094,8 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
             stale: 0,
             files: 0,
             symbols: 0,
+            truncated: false,
+            wrong_root: false,
             attention: Some(Attention {
                 label: "graph unavailable".to_string(),
                 fix: "/doctor".to_string(),
@@ -5269,6 +5541,84 @@ mod tests {
     use super::*;
     use crate::context::Config;
 
+    /// The same decision drives launch and `/cd`: a graph that is absent,
+    /// behind, or describes another root must be rebuilt before its answers
+    /// are trusted. A fresh graph must not be reindexed on every retarget.
+    #[test]
+    fn a_retarget_decides_to_reindex_on_missing_stale_or_wrong_root_only() {
+        let fresh = GraphStatus {
+            indexed: true,
+            stale: 0,
+            files: 10,
+            symbols: 20,
+            truncated: false,
+            wrong_root: false,
+            attention: None,
+        };
+        assert!(!should_index_for(&fresh));
+        assert!(should_index_for(&GraphStatus {
+            stale: 2,
+            attention: Some(Attention {
+                label: "graph 2 stale".to_string(),
+                fix: "/kg index".to_string(),
+            }),
+            ..fresh.clone()
+        }));
+        assert!(should_index_for(&GraphStatus {
+            wrong_root: true,
+            ..fresh.clone()
+        }));
+        assert!(should_index_for(&GraphStatus {
+            indexed: false,
+            ..fresh
+        }));
+    }
+
+    /// The injected contract must not demand a repository check for a folder
+    /// creation or a note: only source-changing work has a check to run. The
+    /// BUILD directive itself stays intact for real code changes.
+    #[test]
+    fn the_injected_build_directive_scopes_the_check_to_code_changes() {
+        let build = scoped_directive(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
+        assert!(build.contains("change to source, tests, build files or docs"));
+        assert!(build.contains("directory-only or note-only action"));
+        assert!(build.contains("no repository check or command report"));
+        assert!(!build.contains("Before claiming success, run the repository's own check"));
+
+        // Other modes never carried the check demand, and must not gain one.
+        for mode in [
+            crate::mode::Mode::Ask,
+            crate::mode::Mode::Plan,
+            crate::mode::Mode::Review,
+        ] {
+            let text = scoped_directive(mode, crate::mode::Autonomy::Ask);
+            assert!(!text.contains("run the repository's own check"), "{text}");
+        }
+        // The source-level contract is unchanged: this is a boundary fix only.
+        assert!(
+            crate::mode::Mode::Build
+                .directive()
+                .contains("Before claiming success, run the repository's own check")
+        );
+    }
+
+    /// The inline door takes the whole rest of the line as the path, so a
+    /// directory with spaces or unicode is one argument, and `/cd` with no
+    /// argument stays a report rather than a jump home.
+    #[test]
+    fn directory_verb_keeps_paths_with_spaces_and_bare_cd_as_a_report() {
+        let (pwd, args) = directory_verb("/cd").unwrap();
+        assert!(!pwd);
+        assert!(args.path.is_none());
+        let (pwd, args) = directory_verb("/cd ../my repos/ünicode").unwrap();
+        assert!(!pwd);
+        assert_eq!(args.path.as_deref(), Some("../my repos/ünicode"));
+        let (pwd, _) = directory_verb("/pwd").unwrap();
+        assert!(pwd);
+        assert!(directory_verb("/cdfoo").is_none());
+        assert!(directory_verb("cd elsewhere").is_none());
+    }
+
     /// The launch budget is the contract for "immediately": nothing that can
     /// touch SQLite, the keyring, a host config or a network host is allowed
     /// before the first frame. `finish_launch` flips every one of these on
@@ -5566,7 +5916,7 @@ mod tests {
     #[test]
     fn a_second_prompt_while_busy_steers_now_instead_of_queuing() {
         let dir = tempfile::tempdir().unwrap();
-        let ctx = context(dir.path());
+        let mut ctx = context(dir.path());
         let store = SessionStore::new(ctx.sessions_dir.clone());
         let mut session = Session::new("s");
         let mut app = App::new("s", false);
@@ -5596,7 +5946,7 @@ mod tests {
         });
         handle_submit(
             &mut app,
-            &ctx,
+            &mut ctx,
             &store,
             &mut session,
             &mut busy,
@@ -6075,6 +6425,9 @@ mod tests {
     fn context(root: &std::path::Path) -> AppContext {
         AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: root.join(".memnoth"),
             vault_path: root.join(".memnoth").join("vault.db"),
             namespace: "default".into(),

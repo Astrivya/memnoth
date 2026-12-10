@@ -876,6 +876,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = crate::context::AppContext {
             root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.path().join("state"),
             vault_path: dir.path().join("state").join("vault.db"),
             namespace: "default".to_string(),

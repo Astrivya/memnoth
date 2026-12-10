@@ -37,6 +37,9 @@ fn init_repo(root: &Path) {
 fn context(root: &Path, state: &Path) -> AppContext {
     AppContext {
         root: root.to_path_buf(),
+        previous_root: None,
+        added_roots: Vec::new(),
+        trust_folder: false,
         home: state.to_path_buf(),
         vault_path: state.join("vault.db"),
         namespace: "default".to_string(),

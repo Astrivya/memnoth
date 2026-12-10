@@ -279,7 +279,30 @@ pub enum Verb {
     /// Compose the evidence chain for one subject: belief, author, approval, commit, impact.
     #[command(hide = true)]
     Evidence(EvidenceArgs),
+    /// Change this session's working directory (user-only, never a tool).
+    #[command(hide = true)]
+    Cd(CdArgs),
+    /// Print this session's working directory.
+    #[command(hide = true)]
+    Pwd(PwdArgs),
 }
+
+/// Arguments for `mn cd` / `/cd`.
+///
+/// A bare `/cd` reports the current root and the usage line; it never means
+/// "go home". Paths are resolved against the session root, never the process
+/// cwd.
+#[derive(Debug, Args, Default)]
+pub struct CdArgs {
+    /// Directory: absolute, relative to the session root, `~`, or `-` for the
+    /// previous directory.
+    #[arg(value_name = "DIRECTORY")]
+    pub path: Option<String>,
+}
+
+/// Arguments for `mn pwd` / `/pwd`.
+#[derive(Debug, Args, Default)]
+pub struct PwdArgs {}
 
 /// Arguments for `mn drift`.
 #[derive(Debug, Args)]
