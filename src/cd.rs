@@ -385,8 +385,13 @@ fn check_policy(
             continue;
         }
         let candidate = canonical_of(candidate);
+        // A parent of the workspace is part of reaching it, not an escape:
+        // macOS `/var` resolves to `/private/var`, so a hop at `/var` would
+        // otherwise be refused while the final target is still checked below.
         if grant_possible
-            || boundary.clone().any(|root| is_under(&candidate, root))
+            || boundary
+                .clone()
+                .any(|root| is_under(&candidate, root) || is_under(root, &candidate))
             || trust::is_trusted(&candidate)
         {
             continue;
