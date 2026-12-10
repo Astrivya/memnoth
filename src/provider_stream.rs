@@ -23,6 +23,19 @@ use serde_json::{Value, json};
 
 use crate::provider::Kind;
 
+/// The host a person can act on, without the raw endpoint path or query.
+///
+/// A failed turn should say where to look (the configured provider), not
+/// print a gateway URL with tokens or routing details into the transcript.
+fn endpoint_host(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -135,13 +148,16 @@ pub(crate) fn post_stream(
         request = request.header(name, value);
     }
     let response = request.send().map_err(|error| {
-        StreamError::Fallback(anyhow::Error::new(error).context(format!("cannot reach {url}")))
+        StreamError::Fallback(
+            anyhow::Error::new(error).context(format!("cannot reach {}", endpoint_host(url))),
+        )
     })?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
         return Err(StreamError::Fatal(anyhow::anyhow!(
-            "{url} answered {status}: {}",
+            "{} answered {status}: {}",
+            endpoint_host(url),
             crate::provider::clip(&text, 600)
         )));
     }
@@ -159,8 +175,8 @@ pub(crate) fn post_stream(
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                let error =
-                    anyhow::Error::new(error).context(format!("the stream from {url} broke"));
+                let error = anyhow::Error::new(error)
+                    .context(format!("the stream from {} broke", endpoint_host(url)));
                 return Err(if saw_chunk {
                     StreamError::Fatal(error)
                 } else {
@@ -194,7 +210,8 @@ pub(crate) fn post_stream(
                 // (an HTML error page): let the caller fall back to the
                 // whole-reply path rather than inventing a stream.
                 return Err(StreamError::Fallback(anyhow::anyhow!(
-                    "{url} did not answer with a stream"
+                    "{} did not answer with a stream",
+                    endpoint_host(url)
                 )));
             }
             Err(_) => continue,
@@ -202,7 +219,8 @@ pub(crate) fn post_stream(
     }
     if !saw_chunk {
         return Err(StreamError::Fallback(anyhow::anyhow!(
-            "{url} answered without a stream"
+            "{} answered without a stream",
+            endpoint_host(url)
         )));
     }
 
@@ -212,7 +230,8 @@ pub(crate) fn post_stream(
     };
     if outcome.text.trim().is_empty() && outcome.calls.is_empty() {
         return Err(StreamError::Fatal(anyhow::anyhow!(
-            "the stream from {url} ended without an answer"
+            "the model connection from {} ended before an answer - nothing was changed. Retry the turn, or check the provider in /connect.",
+            endpoint_host(url)
         )));
     }
     Ok(outcome)
@@ -656,6 +675,22 @@ fn reduce_anthropic(payloads: &[Value], on_delta: &mut dyn FnMut(Delta)) -> Stre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_endpoint_error_names_the_host_not_the_gateway_path() {
+        let url = "https://ai-gateway.kilo.ai/api/v1/chat/completions";
+        assert_eq!(endpoint_host(url), "ai-gateway.kilo.ai");
+        let message = format!(
+            "the model connection from {} ended before an answer - nothing was changed. Retry the turn, or check the provider in /connect.",
+            endpoint_host(url)
+        );
+        assert!(message.contains("ai-gateway.kilo.ai"));
+        assert!(
+            !message.contains("/api/v1"),
+            "raw endpoint paths leak: {message}"
+        );
+        assert!(message.contains("Retry the turn"), "{message}");
+    }
 
     fn openai_fixture() -> Vec<Value> {
         vec![

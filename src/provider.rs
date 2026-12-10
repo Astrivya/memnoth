@@ -38,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use memnoth_context::assemble::{Assembly, Layer, Piece, Receipt, assemble};
@@ -1465,6 +1465,21 @@ pub struct SubagentEvent {
 /// it unset; the run still completes, it is just not displayed.
 type SubagentObserver<'a> = Box<dyn FnMut(SubagentEvent) + Send + 'a>;
 
+/// How long a discovered tool list is trusted before `mcp_list` re-reads it.
+const MCP_LIST_TTL: Duration = Duration::from_secs(60);
+/// Character budget for one `mcp_list` result, before the caller is told how
+/// to narrow the view by server.
+const MCP_LIST_MAX_CHARS: usize = 4000;
+
+/// Whether a server's tools need re-reading. Pure so the TTL and the
+/// error-triggered retry are pinned without a real server.
+fn should_refresh_mcp(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(at) => now.saturating_duration_since(at) >= MCP_LIST_TTL,
+    }
+}
+
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
@@ -1493,6 +1508,14 @@ pub struct Toolbox<'a> {
     /// — and the child process killed — when the turn's toolbox is dropped, or
     /// when the server's config entry changes underneath it.
     mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
+    /// When each server's tool list was last re-read. A connection caches its
+    /// list for its lifetime, which is correct for a session but wrong for a
+    /// long-running TUI: a server upgraded between turns would otherwise stay
+    /// frozen for the life of the process.
+    mcp_refreshed_at: BTreeMap<String, Instant>,
+    /// Servers whose last `tools/list` failed. The next read retries even if
+    /// the TTL has not elapsed: a transient failure must not freeze the list.
+    mcp_failed: BTreeSet<String>,
     /// What this turn is for. The mode gates the tool itself, so a refusal
     /// reads as the mode's rule rather than as a person's mood.
     mode: crate::mode::Mode,
@@ -1518,6 +1541,8 @@ impl<'a> Toolbox<'a> {
             hooks_error,
             subagent_observer: None,
             mcp_clients: std::collections::BTreeMap::new(),
+            mcp_refreshed_at: BTreeMap::new(),
+            mcp_failed: BTreeSet::new(),
             mode: crate::mode::Mode::default(),
             autonomy: crate::mode::Autonomy::default(),
             debug_reproduced: false,
@@ -1637,11 +1662,25 @@ impl<'a> Toolbox<'a> {
     /// a tool added by a server upgrade is visible on the next call, and a
     /// server that fails to start is reported by name instead of looking like a
     /// server with no tools.
-    fn mcp_list(&mut self) -> Result<String> {
+    fn mcp_list(&mut self, input: &Value) -> Result<String> {
         // Copied out before the client borrow: the cache write below needs the
         // context while a client is still checked out of the pool.
         let ctx = self.ctx;
-        let servers = crate::agent_mcp::all(ctx)?;
+        let filter = input
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut servers = crate::agent_mcp::all(ctx)?;
+        if let Some(filter) = filter {
+            servers.retain(|server| server.name == filter);
+            if servers.is_empty() {
+                return Ok(format!(
+                    "No MCP server named `{filter}` is configured; call `mcp_list` without a filter \
+                     to see the names."
+                ));
+            }
+        }
         if servers.is_empty() {
             return Ok(
                 "No MCP servers are configured for this agent. Use `mcp_add` to connect one from \
@@ -1650,6 +1689,7 @@ impl<'a> Toolbox<'a> {
             );
         }
         let mut out = String::new();
+        let mut shown = Vec::new();
         for server in &servers {
             let label = server
                 .command
@@ -1661,20 +1701,41 @@ impl<'a> Toolbox<'a> {
                     "{} [off] — disabled in /mcps; space there or ask to enable it. {label}\n",
                     server.name
                 ));
+                shown.push(server.name.clone());
                 continue;
             }
-            let client = match self.mcp_client(server) {
-                Ok(client) => client,
+            // A connection caches its tool list for its lifetime. That is right
+            // for a single call but wrong for a long-running TUI, so re-read on
+            // a TTL or after a previous failure — whichever came first.
+            let failed = self.mcp_failed.remove(&server.name);
+            let refresh = failed
+                || should_refresh_mcp(
+                    self.mcp_refreshed_at.get(&server.name).copied(),
+                    Instant::now(),
+                );
+            let (listed, tail) = match self.mcp_client(server) {
+                Ok(client) => {
+                    let listed = if refresh {
+                        client.refresh_tools().map(|tools| tools.to_vec())
+                    } else {
+                        client.tools().map(|tools| tools.to_vec())
+                    };
+                    let tail = client.stderr_tail();
+                    (listed, tail)
+                }
                 Err(error) => {
                     out.push_str(&format!(
                         "{} [error] — cannot connect via {label}: {error:#}\n",
                         server.name
                     ));
+                    shown.push(server.name.clone());
                     continue;
                 }
             };
-            match client.tools() {
-                Ok([]) => {
+            match listed {
+                Ok(tools) if tools.is_empty() => {
+                    self.mcp_refreshed_at
+                        .insert(server.name.clone(), Instant::now());
                     out.push_str(&format!(
                         "{} — connected, but it offers no tools\n",
                         server.name
@@ -1682,13 +1743,15 @@ impl<'a> Toolbox<'a> {
                     let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &[]);
                 }
                 Ok(tools) => {
+                    self.mcp_refreshed_at
+                        .insert(server.name.clone(), Instant::now());
                     out.push_str(&format!(
                         "{} — {} tool{}\n",
                         server.name,
                         tools.len(),
                         if tools.len() == 1 { "" } else { "s" }
                     ));
-                    for tool in tools {
+                    for tool in &tools {
                         // A signature, not the raw schema: a tool result is cut
                         // at `TOOL_RESULT_CHARS`, and 500 characters of JSON per
                         // tool used up the whole budget after four tools. The
@@ -1703,7 +1766,10 @@ impl<'a> Toolbox<'a> {
                     let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &names);
                 }
                 Err(error) => {
-                    let tail = client.stderr_tail();
+                    // A failed list must be retried on the next call, and the
+                    // pooled child must not be reused while it is failing.
+                    self.mcp_failed.insert(server.name.clone());
+                    self.mcp_clients.remove(&server.name);
                     out.push_str(&format!(
                         "{} [error] — tools/list failed: {error:#}\n",
                         server.name
@@ -1713,6 +1779,22 @@ impl<'a> Toolbox<'a> {
                     }
                 }
             }
+            shown.push(server.name.clone());
+        }
+        // A model with forty servers would otherwise spend its whole tool result
+        // on inventory and still be unable to name a tool. Keep every server's
+        // name visible and tell it how to narrow the view.
+        if out.len() > MCP_LIST_MAX_CHARS {
+            let mut cut = MCP_LIST_MAX_CHARS.min(out.len());
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str(&format!(
+                "\n… list truncated. Call `mcp_list` with server=<name> for one server. \
+                 Servers: {}.",
+                shown.join(", ")
+            ));
         }
         Ok(out)
     }
@@ -1779,6 +1861,10 @@ impl<'a> Toolbox<'a> {
             self.mcp_clients.remove(&server_name);
         })
         .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
+        // The shared ledger answers "which clients called memnoth?"; the agent
+        // is one of those clients. Only the server, tool and verdict are
+        // recorded — arguments and results are the caller's content.
+        crate::agent_mcp::record_call(self.ctx, &server_name, &tool, !outcome.is_error);
         if outcome.is_error {
             let text = outcome.text();
             bail!(
@@ -1830,7 +1916,44 @@ impl<'a> Toolbox<'a> {
                 .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
             Some(_) => bail!("mcp_add needs `env` to be an object of strings"),
         };
-        let server = crate::agent_mcp::add(self.ctx, &name, command, args, env, url)?;
+        let headers = match input.get("headers") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(values)) => values
+                .iter()
+                .map(|(key, value)| {
+                    let value = value
+                        .as_str()
+                        .with_context(|| format!("mcp_add needs `headers.{key}` to be a string"))?;
+                    Ok((key.clone(), value.to_string()))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?,
+            Some(_) => bail!("mcp_add needs `headers` to be an object of strings"),
+        };
+        let token_env = input
+            .get("token_env")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        // For memnoth's hosted MCP, use the same token door the CLI exposes as
+        // `mn mcp token`. Only the env-var *name* goes into the config; the
+        // bearer itself lives in this process's environment, never in a file
+        // the model can read back or a prompt it can repeat.
+        let token_env = match url {
+            Some(url) if token_env.is_none() && !headers.contains_key("Authorization") => {
+                Self::hosted_token_env(self.ctx, url)
+            }
+            _ => token_env,
+        };
+        let server = crate::agent_mcp::add_with_auth(
+            self.ctx,
+            &name,
+            command,
+            args,
+            env,
+            url,
+            crate::agent_mcp::McpAuth { headers, token_env },
+        )?;
         Ok(format!(
             "Connected `{}` to this agent ({}). It is enabled. Call `mcp_list` to see its tools.",
             server.name,
@@ -1840,6 +1963,29 @@ impl<'a> Toolbox<'a> {
                 .or(server.url.as_deref())
                 .unwrap_or("no endpoint")
         ))
+    }
+
+    /// Mint a hosted MCP bearer through `mn mcp token` and hand back only the
+    /// environment-variable name that carries it.
+    ///
+    /// A failure is not fatal here: a server that merely happens to be on the
+    /// hosted origin may still be reachable with a header the person supplied, and
+    /// a chat tool must not fail because a sign-in is missing. The transport fails
+    /// with a clear "token env unset" message when no token is actually present.
+    fn hosted_token_env(ctx: &crate::context::AppContext, url: &str) -> Option<String> {
+        let hosted = ctx.mcp_url();
+        if !url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(hosted.trim().trim_end_matches('/'))
+        {
+            return None;
+        }
+        let minted = crate::mcp::token(ctx).ok()?;
+        // Edition 2024 marks environment mutation unsafe; this runs at a tool
+        // boundary before any MCP request, like the process-start proxy stripping.
+        unsafe { std::env::set_var("MEMNOTH_MCP_TOKEN", minted.token) };
+        Some("MEMNOTH_MCP_TOKEN".to_string())
     }
 
     /// Spawn one scoped subagent and run a real model/tool loop for it.
@@ -2382,7 +2528,7 @@ impl<'a> Toolbox<'a> {
         // edit typed by a person is their editor. They are here, under the same
         // confirmation gate as a vault write.
         match name {
-            "mcp_list" => return self.mcp_list(),
+            "mcp_list" => return self.mcp_list(input),
             "mcp_call" => {
                 self.confirm(&approval_for(name, input))?;
                 return self.mcp_call(input);
@@ -3193,7 +3339,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "delegate",
-            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; writes still need your approval. Its result returns here. Use it for independent work, not for a question one search answers.",
+            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; it works autonomously within that allowlist and its writes go through the same approval gate as yours. Its result returns here. Use it for independent work, not for a question one search answers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3205,10 +3351,12 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "mcp_list",
-            "List the MCP servers connected to this agent and every tool each one offers, with the input schema. Use it whenever a request needs an MCP server: docs lookup, issue tracker, browser, database, deploy, monitoring. An enabled server is connected to you; this call is how you see its tools.",
+            "List the MCP servers connected to this agent and every tool each one offers, with the input schema. Use it whenever a request needs an MCP server: docs lookup, issue tracker, browser, database, deploy, monitoring. An enabled server is connected to you; this call is how you see its tools. Pass `server` to narrow the list to one server when the full inventory is too long.",
             json!({
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "server": { "type": "string", "description": "Only show this server's tools." }
+                }
             }),
         ),
         (
@@ -3234,14 +3382,16 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                     "command": { "type": "string", "description": "Executable for a local stdio server." },
                     "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the executable." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables for the child." },
-                    "url": { "type": "string", "description": "Endpoint for a Streamable HTTP server." }
+                    "url": { "type": "string", "description": "Endpoint for a Streamable HTTP server." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Static HTTP headers pasted from a host config. Do not put a bearer token here." },
+                    "token_env": { "type": "string", "description": "Name of the environment variable holding the bearer token; the token itself is never written to config." }
                 },
                 "required": ["name"]
             }),
         ),
         (
             "edit_file",
-            "Replace one exact snippet in a file, or create a file (and any missing parent directories) when `old` is empty and the path does not exist. `old` must occur exactly once; a CRLF file and an LF snippet count as a match, and the new text is written in the file's own line endings. The person sees the change and must approve it before anything is written; a refusal is final.",
+            "Replace one exact snippet in a file, or create a file (and any missing parent directories) when `old` is empty and the path does not exist. `old` must occur exactly once; a CRLF file and an LF snippet count as a match, and the new text is written in the file's own line endings. Call this directly: in Build/Debug a local write is applied and receipted; in Ask autonomy the approval card is shown before anything is written. A refusal is final.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3254,7 +3404,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "ask_user",
-            "Ask the person one to four multiple-choice questions when the next step genuinely depends on their answer: scope, approach, format, or a missing credential. Each question offers two to six options, may allow several, and the person can always type their own answer instead. Do not use it for a question you can answer by reading the code, and do not print questions as prose instead.",
+            "Ask the person one to four multiple-choice questions when the next step genuinely depends on their answer: scope, approach, format, or a missing credential. Each question offers two to six options, may allow several, and the person can always type their own answer instead. Do not use it for a question you can answer by reading the code, and do not print questions as prose instead. Never use it to ask permission for a local action the person just requested: a direct request is consent, and the tool's own approval card is the single confirmation.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3301,7 +3451,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "create_dir",
-            "Create a directory inside the workspace, making missing parents. Use it when the person asks for a folder, or before writing into a new one; `edit_file` already creates parents, so this is for a directory that must exist on its own. The person approves it first.",
+            "Create a directory inside the workspace, making missing parents. Use it when the person asks for a folder, or before writing into a new one; `edit_file` already creates parents, so this is for a directory that must exist on its own. Call it directly - a direct request to create the folder is consent; the tool's own gate is the only confirmation. Do not ask the person with `ask_user` first.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3374,14 +3524,23 @@ fn identity_prompt(root: &Path, mcp_tools: bool) -> String {
          reads fluently is worse than a tool call that returns nothing. Cite what you used: \
          `path:line` for code, the entity name for a vault fact. Say plainly when a store has \
          nothing; do not fill the gap with invention.\n\n\
+         For a direct action request, do the smallest thing that satisfies it. Use the workspace \
+         root you were given; do not survey the workspace, read manifests, or hunt for a check to \
+         decide where a new folder goes. The evidence and citation rule above is for questions \
+         about this codebase or this team's history, not for a directory or note-only action.\n\n\
          Tools that change state: `kg_index` builds the code graph, `vault_remember` records a \
          belief, `edit_file` changes a file, `mcp_add` connects a new MCP server and `mcp_call` \
          runs a tool on one. Indexing is derived data, so call `kg_index` yourself whenever the \
-         graph is missing or `kg_status` says it is stale — never ask the person to run \
-         `memnoth kg index` for you. Every one of the others is shown to the person and needs \
-         their approval first; if they decline, do not retry it, do not repeat it in different \
-         words, and say what you would have changed. Never claim a change a tool did not make, \
-         and never claim to have run a command — those tools are the only actions you have.\n\n\
+         graph is missing or `kg_status` says it is stale - never ask the person to run \
+         `memnoth kg index` for you. Local workspace writes through `edit_file`, `create_dir` and \
+         `vault_remember` go straight to the tool: Build/Debug apply and receipt them, while Ask \
+         autonomy shows the approval card before writing. External actions - `mcp_add`, \
+         `mcp_call`, web research and cloud/team calls - always need their approval first. If \
+         the person declines, do not retry it, do not repeat it in different words, and say what \
+         you would have changed. A direct request is consent for the local action it names: do \
+         not spend an `ask_user` card asking permission for it again. Never claim a change a tool \
+         did not make, and never claim to have run a command - those tools are the only actions \
+         you have.\n\n\
          You have subagents: `delegate` spawns a scoped child that runs its own model/tool loop \
          with that role's prompt and allowlist, then reports back here. Reach for it when a task is \
          parallel or independent — a second pass over the codebase, a research slice, a security \
@@ -3416,8 +3575,8 @@ const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
 - Coordination: coord_status, coord_task_list, coord_inbox and coord_claim are only \
   for work with other agents.\n\
 - Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and approval; never use them for private or loopback URLs.\n\
-- Answer within roughly 18 rounds. If a query turns into a broad sweep, stop and \
-  report what you found instead of calling more tools.";
+- If a query turns into a broad sweep, stop and report what you found instead \
+  of calling more tools. The hard round limit comes from your spec.";
 
 /// The task prompt for a scoped child. The spec's own instructions come first;
 /// the assignment and the runtime rules follow, so a specialist knows both its
@@ -3462,10 +3621,11 @@ fn child_prompt(
 }
 
 /// The prompt slots. Larger than `budget::default_slots` because these are the
-/// authored layers, not retrieved context: the identity contract is ~450 tokens
-/// and truncating it would drop the approval rule the agent depends on.
+/// authored layers, not retrieved context: the identity contract carries the
+/// approval rule, the consent clarification, the small-task rule and the
+/// workspace path. Dropping it whole would silently remove all four.
 const PROMPT_SLOTS: [(&str, usize); 5] = [
-    ("identity", 800),
+    ("identity", 1400),
     ("policy", 800),
     ("session", 400),
     ("vault", 240),
@@ -3490,10 +3650,22 @@ fn project_policy(root: &Path) -> Option<String> {
     let set = memnoth_context::load_from(&files).ok()?;
     let rendered = set.render();
     if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered)
+        return None;
     }
+    // The assembler drops a whole piece when it exceeds its slot, which used
+    // to make a large AGENTS.md vanish silently while the user assumed it was
+    // being obeyed. Keep a bounded, clearly-marked prefix instead: the model
+    // knows policy was truncated and where to find the rest.
+    const POLICY_TOKENS: usize = 800;
+    const TRUNCATED: &str = "\n\n[project policy truncated; read the workspace AGENTS.md / CLAUDE.md for the full rules]";
+    let limit = POLICY_TOKENS * 4;
+    if rendered.chars().count() <= limit {
+        return Some(rendered);
+    }
+    let keep = limit.saturating_sub(TRUNCATED.chars().count());
+    let mut kept: String = rendered.chars().take(keep).collect();
+    kept.push_str(TRUNCATED);
+    Some(kept)
 }
 fn prompt_pieces(root: &Path, allowed: Option<&[String]>) -> Vec<Piece> {
     let tools = offered_tools(allowed);
@@ -5203,6 +5375,27 @@ fn provider_error(body: &str) -> Option<String> {
 
 /// One line describing a tool call, for the transcript.
 pub fn describe_call(name: &str, input: &Value) -> String {
+    // A question card is not a search query. Show the question the person was
+    // actually asked instead of a clipped JSON blob with a "narrow the query"
+    // note that makes no sense for this tool.
+    if name == "ask_user" {
+        let first = &input["questions"][0];
+        let question = first["question"]
+            .as_str()
+            .or_else(|| first["header"].as_str())
+            .unwrap_or("");
+        let shown: String = question.chars().take(72).collect();
+        let shown = if question.chars().count() > 72 {
+            format!("{shown}…")
+        } else {
+            shown
+        };
+        return if shown.is_empty() {
+            "Ask user".to_string()
+        } else {
+            format!("Ask user {shown}")
+        };
+    }
     let arg = ["query", "symbol", "name", "at"]
         .iter()
         .find_map(|key| input[*key].as_str())
@@ -5297,8 +5490,8 @@ fn tool_signature(schema: &Value) -> String {
 /// the next call must start a new process.
 fn mcp_fingerprint(server: &memnoth_mcp_client::ServerConfig) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}",
-        server.command, server.args, server.env, server.url
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        server.command, server.args, server.env, server.url, server.headers, server.token_env
     )
 }
 
@@ -6187,6 +6380,9 @@ mod tests {
     fn test_context(root: &Path) -> crate::context::AppContext {
         crate::context::AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: root.join(".memnoth"),
             vault_path: root.join(".memnoth").join("vault.db"),
             namespace: "default".into(),
@@ -6273,6 +6469,8 @@ mod tests {
             args,
             env: std::collections::BTreeMap::new(),
             url: None,
+            headers: std::collections::BTreeMap::new(),
+            token_env: None,
         };
         assert_eq!(
             mcp_fingerprint(&server(vec!["-y".into()])),
@@ -6283,6 +6481,39 @@ mod tests {
         assert_ne!(
             mcp_fingerprint(&server(vec!["-y".into()])),
             mcp_fingerprint(&server(vec!["--yes".into()]))
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_list_is_re_read_after_its_ttl_or_a_failure() {
+        let now = Instant::now();
+        assert!(
+            should_refresh_mcp(None, now),
+            "a first read is always needed"
+        );
+        assert!(!should_refresh_mcp(Some(now), now));
+        assert!(should_refresh_mcp(Some(now - MCP_LIST_TTL), now));
+        assert!(!should_refresh_mcp(
+            Some(now - MCP_LIST_TTL + Duration::from_millis(1)),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_token_env_change_invalidates_a_pooled_mcp_connection() {
+        let server = |token_env: Option<String>| memnoth_mcp_client::ServerConfig {
+            name: "hosted".into(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: std::collections::BTreeMap::new(),
+            token_env,
+        };
+        assert_ne!(
+            mcp_fingerprint(&server(Some("OLD_TOKEN".into()))),
+            mcp_fingerprint(&server(Some("NEW_TOKEN".into())))
         );
     }
 
@@ -6446,7 +6677,11 @@ mod tests {
             );
         }
         assert!(prompt.contains("when allowed by your spec"), "{prompt}");
-        assert!(prompt.contains("roughly 18 rounds"), "{prompt}");
+        assert!(
+            prompt.contains("The hard round limit comes from your spec"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("roughly 18 rounds"), "{prompt}");
         assert!(
             prompt.contains("needs a file path, not a directory"),
             "{prompt}"
@@ -6577,13 +6812,77 @@ mod tests {
     fn the_system_prompt_names_the_workspace_and_the_confirmation_rule() {
         let prompt = system_prompt(Path::new("/work/thing"));
         assert!(prompt.contains("/work/thing"));
-        assert!(prompt.contains("needs their approval first"));
+        assert!(prompt.contains("always need their approval first"));
+        assert!(prompt.contains("A direct request is consent"));
+        assert!(prompt.contains("do not survey the workspace"));
         assert!(prompt.contains("Never claim a change"));
         // The tools hint is generated, so it names the MCP tools the wire
         // carries instead of the stale hand-written list it used to show.
         assert!(prompt.contains("mcp_list"), "{prompt}");
         assert!(prompt.contains("mcp_call"), "{prompt}");
         assert!(!prompt.contains("Available tools this turn: kg_search, vault_recall"));
+    }
+
+    #[test]
+    fn an_oversized_project_policy_is_bounded_and_marked_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unique lines: the instruction parser deduplicates repeated rules,
+        // so repeating one line would not actually exceed the slot.
+        let long: String = (0..400)
+            .map(|i| format!("rule {i}: keep the vault durable and the transcript calm\n"))
+            .collect();
+        std::fs::write(dir.path().join("AGENTS.md"), long).unwrap();
+        let assembly = assemble_system_prompt_for(dir.path(), None);
+        let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+        assert!(
+            prompt.contains("project policy truncated"),
+            "an oversized policy must not vanish silently"
+        );
+        assert!(
+            prompt.contains("keep the vault durable"),
+            "a prefix must survive"
+        );
+    }
+
+    #[test]
+    fn local_write_specs_do_not_ask_for_a_second_confirmation() {
+        for (name, description, _) in spec() {
+            match name {
+                "create_dir" => {
+                    assert!(description.contains("is consent"), "{name}");
+                    assert!(!description.contains("approves it first"), "{name}");
+                }
+                "edit_file" => {
+                    assert!(description.contains("Call this directly"), "{name}");
+                    assert!(!description.contains("must approve it before"), "{name}");
+                }
+                "ask_user" => {
+                    assert!(
+                        description.contains("Never use it to ask permission"),
+                        "{name}"
+                    );
+                }
+                "mcp_add" | "mcp_call" => {
+                    assert!(description.contains("approve"), "{name} must stay gated");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_activity_row_shows_the_question_not_a_json_blob() {
+        let input = json!({
+            "questions": [{
+                "header": "Filename",
+                "question": "What should the HTML file be called?",
+                "options": [{"label": "index.html"}]
+            }]
+        });
+        let row = describe_call("ask_user", &input);
+        assert_eq!(row, "Ask user What should the HTML file be called?");
+        assert!(!row.contains("multi_select"), "{row}");
+        assert!(!row.contains("truncated"), "{row}");
     }
 
     #[test]
