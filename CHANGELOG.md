@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-10
+
+### Added
+
+- **OpenCode Console and OpenCode Go.** Two presets, one shared `OPENCODE_API_KEY`: Console (`https://opencode.ai/inference`, pay-as-you-go; `zen`/`opencode-zen` are aliases) and Go (`https://opencode.ai/inference/go`, subscription with included usage; Go/Go Plus/Go Teams are plan tiers on the one Go preset, not separate providers). Go requests carry a stable `x-opencode-session` header. Turn URLs resolve to `.../v1/chat/completions` without duplicating `/v1`.
+- **Mistral refresh.** Current model IDs (`mistral-large-4-0`, `mistral-small-latest`, `ministral-*`, `codestral-latest`), exact Large/Small pricing, and deprecated IDs filtered out of discovery.
+- **Command Code.** The `command-code` preset (`https://api.commandcode.ai/provider/v1`, `CMD_API_KEY` with `COMMAND_CODE_API_KEY` alias) with live model discovery filtered to Chat-Completions-capable routes and opt-in ZDR through the existing `[provider.headers]` map (`x-cmd-zdr: 1`).
+
+### Changed
+
+- **Provider identity is the preset.** Receipts, usage, `/connect`, `/models` and onboarding now distinguish `opencode-console` from `opencode-go` instead of collapsing both gateways to the OpenAI wire kind; `zen`/`opencode-zen` receipts resolve to Console. Keys still live in the keyring/`{env:VAR}` references, never in config.
+- **One provider list.** `memnoth-provider-config` no longer carries a second stale catalogue; it projects the registry, so there is one source of truth for presets, aliases, credential slots and billing.
+- Entitlement errors are explicit and host-only: 401 bad/revoked key, 402 enable billing or allowance exhausted, 403 plan/entitlement restriction, 429 back off. OpenCode Go is shown as included usage, never with an invented per-token price. Only models on supported OpenAI-compatible wires are offered; Anthropic-only and Google-native gateway models are filtered out rather than failing silently.
+
+### Fixed
+
+- Anthropic turn URLs no longer duplicate `/v1` (`/v1/v1/messages`); `mn config set provider.kind` accepts every supported kind via `Kind::parse`; `mn setup` can no longer write the rejected `memnoth` kind or mark an unwritten provider step complete.
+- Connect probe and turn URLs share one derivation from the preset models endpoint, so OpenCode, Mistral and Command Code all reach `.../chat/completions` correctly for both shell and streamed turns.
+
 ## [0.2.6] - 2026-12-10
 
 ### Added

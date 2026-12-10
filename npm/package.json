@@ -1,6 +1,6 @@
 {
   "name": "@astrivya/memnoth",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Memnoth: local-first terminal agent with a bi-temporal vault, code graph, and bundled MCP server. Ships the whole product.",
   "license": "Apache-2.0",
   "bin": {

@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-mcp-client"
-version = "0.2.6"
+version = "0.2.7"
 license.workspace = true
 edition = "2024"
 description = "MCP client core: stdio and Streamable HTTP transports, tool schema cache, health"
