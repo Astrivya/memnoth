@@ -2,9 +2,10 @@
 //!
 //! Three decisions worth stating, because each one is a place clients usually go wrong:
 //!
-//! * **Discovery is eager.** `connect` refuses to hand back a client that has not completed
-//!   `server/discover` for the named 2026-07-28 revision, so every later method can assume the
-//!   server speaks it. There is no `initialize` handshake to complete.
+//! * **Discovery is fast-path first, standard second.** `connect` tries memnoth's stateless
+//!   `server/discover`; a server that does not speak it falls back to the standard
+//!   `initialize` → `notifications/initialized` → `tools/list` lifecycle. The version the server
+//!   names during negotiation is carried on every later request.
 //! * **`tools/list` is read to exhaustion.** A `nextCursor` that is not followed is silent data
 //!   loss, and a model that cannot see the tool cannot call it.
 //! * **Definitions are cached for the connection.** The list is stable per session by design; a
@@ -83,10 +84,15 @@ pub struct Client {
     info: ServerInfo,
     tools: Option<Vec<ToolInfo>>,
     timeout: Duration,
+    /// The revision to declare on every request. Initially the stateless
+    /// revision; replaced by the server's answer to `initialize` on a legacy
+    /// connection.
+    protocol_version: String,
 }
 
 impl Client {
-    /// Run `server/discover`, or fail.
+    /// Connect to a server: memnoth's stateless `server/discover` first, then
+    /// the standard MCP lifecycle when that RPC is not available.
     pub fn connect(transport: Box<dyn Transport>, timeout: Duration) -> Result<Self> {
         let mut client = Self {
             transport,
@@ -94,35 +100,73 @@ impl Client {
             info: ServerInfo::default(),
             tools: None,
             timeout,
+            protocol_version: protocol::PROTOCOL_VERSION.to_string(),
         };
         let id = client.next_id();
-        let reply = client.request(protocol::discover(id), "server/discover")?;
-        // No extra context on a server error: `result_of` already carries the code and the
-        // server's own wording, and wrapping it hides both.
-        let result = protocol::result_of(&reply)?;
-        client.info.protocol = result
-            .get("protocolVersions")
-            .and_then(Value::as_array)
-            .and_then(|versions| versions.first())
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if client.info.protocol != protocol::PROTOCOL_VERSION {
-            bail!(
-                "server does not advertise the named {} revision (got {:?})",
-                protocol::PROTOCOL_VERSION,
-                result.get("protocolVersions")
-            );
+        // The fast path is deliberately permissive about *why* it failed: a
+        // missing method, a transport error or a version mismatch all mean the
+        // same thing — try the standard handshake before declaring defeat.
+        if let Ok(reply) = client.request(protocol::discover(id), "server/discover")
+            && let Ok(result) = protocol::result_of(&reply)
+        {
+            let speaks_named = result
+                .get("protocolVersions")
+                .and_then(Value::as_array)
+                .is_some_and(|versions| {
+                    versions
+                        .iter()
+                        .any(|version| version.as_str() == Some(protocol::PROTOCOL_VERSION))
+                });
+            if speaks_named {
+                client.info.protocol = protocol::PROTOCOL_VERSION.to_string();
+                if let Some(server) = result.get("serverInfo") {
+                    client.info.name = text_field(server, "name");
+                    client.info.version = text_field(server, "version");
+                }
+                if client.info.name.is_empty() {
+                    // A name is cosmetic; a working server is never refused over it.
+                    client.info.name = client.address();
+                }
+                return Ok(client);
+            }
         }
-        if let Some(server) = result.get("serverInfo") {
-            client.info.name = text_field(server, "name");
-            client.info.version = text_field(server, "version");
-        }
-        if client.info.name.is_empty() {
-            // Not fatal: a name is cosmetic, and refusing a working server over it helps nobody.
-            client.info.name = client.address();
-        }
+        client.connect_standard()?;
         Ok(client)
+    }
+
+    /// The fallback for a server that speaks the standard MCP lifecycle rather
+    /// than memnoth's stateless discovery. `initialize` names the revision the
+    /// server will actually speak; `tools/list` proves the handshake finished
+    /// before a client is handed back.
+    fn connect_standard(&mut self) -> Result<()> {
+        let id = self.next_id();
+        let reply = self.request(protocol::initialize(id), "initialize")?;
+        let result = protocol::result_of(&reply)?;
+        let negotiated = result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|version| !version.trim().is_empty())
+            .unwrap_or(protocol::NEGOTIATION_VERSION)
+            .to_string();
+        self.protocol_version = negotiated.clone();
+        self.info.protocol = negotiated.clone();
+        self.transport.set_protocol_version(&negotiated);
+        if let Some(server) = result.get("serverInfo") {
+            self.info.name = text_field(server, "name");
+            self.info.version = text_field(server, "version");
+        }
+        if self.info.name.is_empty() {
+            self.info.name = self.address();
+        }
+        // Notifications are acknowledged by silence. `notify` is the only
+        // correct path: `round_trip` would wait for a reply that never comes.
+        let ready = protocol::initialized();
+        self.transport.notify(&ready, self.timeout)?;
+        // Verify the handshake with a real tools/list and keep its result: a
+        // second identical call on the first `tools()` would be pure waste.
+        let tools = self.fetch_tools()?;
+        self.tools = Some(tools);
+        Ok(())
     }
 
     /// The next request id. One counter per connection, so a reply can never be matched to the
@@ -178,7 +222,10 @@ impl Client {
         let mut cursor: Option<String> = None;
         for _page in 0..MAX_TOOL_PAGES {
             let id = self.next_id();
-            let reply = self.request(protocol::tools_list(id, cursor.as_deref()), "tools/list")?;
+            let reply = self.request(
+                protocol::tools_list_version(id, cursor.as_deref(), &self.protocol_version),
+                "tools/list",
+            )?;
             let result = protocol::result_of(&reply)?;
             if let Some(tools) = result.get("tools").and_then(Value::as_array) {
                 collected.extend(tools.iter().filter_map(ToolInfo::from_wire));
@@ -201,7 +248,7 @@ impl Client {
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<CallOutcome> {
         let id = self.next_id();
         let reply = self.request(
-            protocol::tools_call(id, tool, arguments),
+            protocol::tools_call_version(id, tool, arguments, &self.protocol_version),
             &format!("tools/call `{tool}`"),
         )?;
         let result = protocol::result_of(&reply)?;

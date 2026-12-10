@@ -484,6 +484,9 @@ mod tests {
     fn ctx() -> AppContext {
         AppContext {
             root: PathBuf::from("/tmp/memnoth-app-test"),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: PathBuf::from("/tmp/memnoth-app-test/home"),
             vault_path: PathBuf::from("/tmp/memnoth-app-test/home/vault.db"),
             namespace: "default".to_string(),

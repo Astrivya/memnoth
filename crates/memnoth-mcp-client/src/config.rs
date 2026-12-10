@@ -36,6 +36,20 @@ pub struct ServerConfig {
     /// For Streamable HTTP: the endpoint.
     #[serde(default)]
     pub url: Option<String>,
+    /// Static headers for a Streamable HTTP server, from a pasted host entry.
+    ///
+    /// Values are sent verbatim. A bearer token does **not** belong here: use
+    /// [`ServerConfig::token_env`] so the secret stays in the environment and
+    /// never in a config file the prompt can read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Name of the environment variable holding this server's bearer token.
+    ///
+    /// Resolved on every request, so a short-lived hosted token can be rotated
+    /// without rewriting the config. When set, the transport sends
+    /// `Authorization: Bearer <token>` and the same-origin CSRF proof header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
 }
 
 impl ServerConfig {
@@ -48,7 +62,11 @@ impl ServerConfig {
             (Some(command), None) => Ok(Box::new(StdioTransport::spawn(
                 command, &self.args, &self.env,
             )?)),
-            (None, Some(url)) => Ok(Box::new(HttpTransport::new(url.clone())?)),
+            (None, Some(url)) => Ok(Box::new(HttpTransport::new(
+                url.clone(),
+                self.headers.clone(),
+                self.token_env.clone(),
+            )?)),
             (Some(_), Some(_)) => bail!(
                 "server `{}` sets both `command` and `url`; pick one",
                 self.name

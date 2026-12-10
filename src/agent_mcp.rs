@@ -66,6 +66,32 @@ pub fn add(
     env: BTreeMap<String, String>,
     url: Option<&str>,
 ) -> Result<ServerConfig> {
+    add_with_auth(ctx, name, command, args, env, url, McpAuth::default())
+}
+
+/// HTTP authentication attached to one server entry.
+///
+/// `token_env` names an environment variable holding a bearer token; the token
+/// itself is never written here. `headers` is for static headers a host config
+/// already supplied. Both travel with the server entry so the transport can
+/// send `Authorization` plus the CSRF proof on every request.
+#[derive(Debug, Default)]
+pub struct McpAuth {
+    pub headers: BTreeMap<String, String>,
+    pub token_env: Option<String>,
+}
+
+/// Add or replace one server with HTTP auth metadata.
+pub fn add_with_auth(
+    ctx: &AppContext,
+    name: &str,
+    command: Option<&str>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    url: Option<&str>,
+    auth: McpAuth,
+) -> Result<ServerConfig> {
+    let McpAuth { headers, token_env } = auth;
     let name = name.trim();
     if name.is_empty() {
         bail!("mcp_add needs a server name");
@@ -81,6 +107,27 @@ pub fn add(
     if command.is_some() == url.is_some() {
         bail!("mcp_add needs exactly one of `command` (stdio) or `url` (HTTP)");
     }
+    // A URL from chat is untrusted input. Check it before any config write so
+    // a model suggestion cannot register an internal service or a metadata
+    // endpoint for later calls. `validate_configured_url` refuses private and
+    // reserved literals; loopback is refused separately because a server name
+    // suggested in chat must not become a port scan against this machine.
+    if let Some(url) = url.as_deref() {
+        let parsed = crate::net_guard::validate_configured_url(url)
+            .map_err(|error| anyhow::anyhow!("refusing an unsafe MCP URL: {error}"))?;
+        if parsed.host_str().is_some_and(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host.eq_ignore_ascii_case("localhost.localdomain")
+                || host.ends_with(".localhost");
+            loopback
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }) {
+            bail!("refusing an unsafe MCP URL: loopback endpoints cannot be added from chat");
+        }
+    }
     let server = ServerConfig {
         name: name.to_string(),
         enabled: true,
@@ -88,6 +135,8 @@ pub fn add(
         args,
         env,
         url,
+        headers,
+        token_env,
     };
     add_to(&path(ctx), server)
 }
@@ -104,6 +153,12 @@ pub fn add_to(path: &Path, server: ServerConfig) -> Result<ServerConfig> {
         servers.push(server.clone());
     }
     memnoth_mcp_client::save_config(path, &servers)?;
+    // A replacement changes the tool surface. Forget what the old entry
+    // advertised so the next `mcp_list` discovers the new server's tools
+    // instead of describing it from a stale cache.
+    if let Some(home) = path.parent() {
+        let _ = forget_tools_in(home, &server.name);
+    }
     Ok(server)
 }
 
@@ -163,6 +218,59 @@ pub fn remember_tools_in(home: &Path, server: &str, tools: &[String]) -> Result<
     let text = serde_json::to_string_pretty(&cache)?;
     std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
 }
+
+/// Drop one server from the tool cache. `mcp_add` replaces an entry by name,
+/// so the tools remembered for the old endpoint must not survive the write.
+pub fn forget_tools_in(home: &Path, server: &str) -> Result<()> {
+    let path = home.join("mcp_tools.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut cache = load_tool_cache(home);
+    if cache.remove(server).is_none() {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&cache)?;
+    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// Append one agent-side row to the shared MCP call ledger.
+///
+/// Only the server, tool and outcome are written — never arguments or results,
+/// which belong to the caller's content. The caller is always `memnoth`: the
+/// agent is a first-class MCP client, and the ledger's "which client called?"
+/// question must include its own calls rather than showing them as `unknown`.
+pub fn record_call(ctx: &AppContext, server: &str, tool: &str, ok: bool) {
+    let path = ctx.home.join("mcp-activity.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let line = serde_json::json!({
+        "schema": 2,
+        "call_id": format!("agent-{}-{}-{}", std::process::id(), at_ms, HOME_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+        "client": "memnoth",
+        "client_version": env!("CARGO_PKG_VERSION"),
+        "workspace": crate::stats::workspace_key(&ctx.root),
+        "at_ms": at_ms,
+        "tool": format!("{server}.{tool}"),
+        "ok": ok,
+        "ms": 0,
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+static HOME_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One line for the model's prompt: what is on, what it offers, and how many
 /// servers are off.
@@ -267,6 +375,9 @@ mod tests {
         // the struct directly instead so these tests never touch a real home.
         AppContext {
             root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.join("state"),
             vault_path: dir.join("state").join("vault.db"),
             namespace: "default".into(),
@@ -413,6 +524,100 @@ mod tests {
         let hint = prompt_hint(&ctx);
         assert!(hint.contains("all disabled"), "{hint}");
         assert!(!hint.contains("connected to you: context7"), "{hint}");
+    }
+
+    #[test]
+    fn private_metadata_and_loopback_urls_are_refused_before_a_config_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        for refused in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/mcp",
+            "https://192.168.1.10/mcp",
+            "http://api.example.com/mcp",
+            "http://127.0.0.1:8788/mcp",
+            "http://localhost:8788/mcp",
+            "https://service.localhost/mcp",
+        ] {
+            let error = add(
+                &ctx,
+                "unsafe",
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(refused),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("unsafe MCP URL"), "{refused}: {error}");
+        }
+        assert!(all(&ctx).unwrap().is_empty(), "no config may be written");
+    }
+
+    #[test]
+    fn an_http_entry_keeps_only_the_token_env_name_not_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Tenant".to_string(), "acme".to_string());
+        add_with_auth(
+            &ctx,
+            "hosted",
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            Some("https://mcp.example.com/mcp"),
+            McpAuth {
+                headers,
+                token_env: Some("MEMNOTH_MCP_TOKEN".to_string()),
+            },
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(path(&ctx)).unwrap();
+        assert!(saved.contains("MEMNOTH_MCP_TOKEN"));
+        assert!(saved.contains("X-Tenant"));
+        assert!(!saved.contains("Bearer"));
+        assert!(!prompt_hint(&ctx).contains("MEMNOTH_MCP_TOKEN"));
+    }
+
+    #[test]
+    fn replacing_a_server_forgets_its_advertised_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        add(
+            &ctx,
+            "context7",
+            Some("npx"),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        remember_tools(&ctx, "context7", &["old_tool".to_string()]).unwrap();
+        add(
+            &ctx,
+            "context7",
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            Some("https://mcp.context7.com/mcp"),
+        )
+        .unwrap();
+        assert!(!prompt_hint(&ctx).contains("old_tool"));
+    }
+
+    #[test]
+    fn an_agent_call_is_a_thin_memnoth_row_with_no_arguments_or_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        record_call(&ctx, "github", "create_issue", true);
+        let text = std::fs::read_to_string(ctx.home.join("mcp-activity.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(row["client"], "memnoth");
+        assert_eq!(row["tool"], "github.create_issue");
+        assert_eq!(row["ok"], true);
+        assert!(row.get("arguments").is_none());
+        assert!(row.get("result").is_none());
     }
 
     #[test]

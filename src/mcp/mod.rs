@@ -69,6 +69,9 @@ pub struct DoctorReport {
     pub url: String,
     /// Profile name this build would serve.
     pub profile: String,
+    /// Where that profile came from. Registered host env wins; a CLI default
+    /// is labelled so the known context.rs/server-default mismatch is visible.
+    pub profile_source: String,
     /// How many tools that profile advertises.
     pub profile_tools: usize,
     /// Path to the server binary, when one was found.
@@ -100,7 +103,7 @@ pub struct HostLaunch {
     pub command: String,
     /// Whether the process started at all.
     pub started: bool,
-    /// Whether `initialize` came back with a protocol version.
+    /// Whether `server/discover` or `initialize` answered with a version.
     pub initialized: bool,
     /// Tools the server advertised after the handshake.
     pub tool_count: usize,
@@ -366,9 +369,15 @@ pub fn serve(
     let mut child = command
         .spawn()
         .with_context(|| format!("cannot start the MCP server at {}", binary.display()))?;
+    // Record this exact child so `mcp restart` can stop *this* server instead
+    // of every process whose command line happens to mention memnoth-mcp.
+    let pid_file = pid_path(ctx, SERVER_NAME);
+    let pid = child.id();
+    let _ = record_pid(&pid_file, pid);
     let status = child
         .wait()
         .with_context(|| format!("cannot wait for {}", binary.display()))?;
+    clear_pid(&pid_file, pid);
     if !status.success() {
         match status.code() {
             Some(code) => bail!("the MCP server exited with code {code}"),
@@ -401,8 +410,46 @@ fn absolute_vault(path: PathBuf) -> Result<PathBuf> {
 }
 
 /// `memnoth mcp doctor`.
+/// Read `MEMNOTH_MCP_PROFILE` from one host's stored env. Pure so a typo in
+/// a registration cannot silently widen the profile `doctor` reports.
+fn profile_from_registered_env(env: &BTreeMap<String, String>) -> Option<Profile> {
+    env.get("MEMNOTH_MCP_PROFILE")
+        .and_then(|name| Profile::from_name(name))
+}
+
+/// The profile a registered host will actually start, read from the stored
+/// env rather than assumed from the CLI default. `mcp add` writes
+/// `MEMNOTH_MCP_PROFILE` into each host entry; that is the profile a client
+/// sees, so `doctor` must report and selftest the same one.
+fn doctor_profile(ctx: &AppContext) -> (Profile, String) {
+    if let Some(home) = clients::home_dir() {
+        for kind in ClientKind::ALL {
+            let Some(launch) = clients::registered_launch(kind, &home, Some(&ctx.root)) else {
+                continue;
+            };
+            if let Some(profile) = profile_from_registered_env(&launch.env) {
+                let name = launch.env["MEMNOTH_MCP_PROFILE"].clone();
+                return (
+                    profile,
+                    format!(
+                        "{} registration env (MEMNOTH_MCP_PROFILE={name})",
+                        kind.name()
+                    ),
+                );
+            }
+        }
+    }
+    // The server's own default is `memory`; the CLI context default is wider.
+    // Until those two are aligned, say which one this report used.
+    let name = ctx.profile();
+    (
+        Profile::from_name(&name).unwrap_or(Profile::Full),
+        format!("CLI default `{name}` (server default is `memory`; see src/context.rs)"),
+    )
+}
+
 pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
-    let profile = Profile::from_name(&ctx.profile()).unwrap_or(Profile::Full);
+    let (profile, profile_source) = doctor_profile(ctx);
     let server = ctx.mcp_binary();
 
     let (server_ok, server_detail) = match &server {
@@ -441,6 +488,7 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
     Ok(DoctorReport {
         url: ctx.mcp_url(),
         profile: profile.name().to_string(),
+        profile_source,
         profile_tools: profile.tool_names().len(),
         server: server.map(|path| path.display().to_string()),
         server_ok,
@@ -546,9 +594,21 @@ fn run_host_launch(
 
     if let Some(mut stdin) = child.stdin.take() {
         for request in [
+            // The stateless probe first: it is the one this server answers for
+            // a modern host, and it names the revision before any tool call.
             json!({
                 "jsonrpc": "2.0",
                 "id": 1,
+                "method": "server/discover",
+                "params": {
+                    "clientInfo": {"name": "memnoth-doctor", "version": env!("CARGO_PKG_VERSION")}
+                }
+            }),
+            // Kept for hosts on the older lifecycle: one dead config must not
+            // hide a server that still answers `initialize`.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
                 "method": "initialize",
                 "params": {
                     "protocolVersion": "2024-11-05",
@@ -557,7 +617,7 @@ fn run_host_launch(
                 }
             }),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
         ] {
             if serde_json::to_writer(&mut stdin, &request).is_err()
                 || stdin.write_all(b"\n").is_err()
@@ -601,22 +661,36 @@ fn run_host_launch(
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect();
-    let initialized = replies.iter().any(|reply| {
-        reply.get("id").and_then(Value::as_i64) == Some(1)
-            && reply.pointer("/result/protocolVersion").is_some()
-    });
-    let init = replies
+    let discover = replies
         .iter()
         .find(|reply| {
             reply.get("id").and_then(Value::as_i64) == Some(1)
+                && reply.pointer("/result/protocolVersions").is_some()
+        })
+        .and_then(|reply| reply.get("result"));
+    let init = replies
+        .iter()
+        .find(|reply| {
+            reply.get("id").and_then(Value::as_i64) == Some(2)
                 && reply.pointer("/result/protocolVersion").is_some()
         })
         .and_then(|reply| reply.get("result"));
-    let protocol = init
-        .and_then(|result| result.get("protocolVersion"))
+    let initialized = discover.is_some() || init.is_some();
+    // The stateless revision named by server/discover wins; only a host still
+    // on the lifecycle handshake needs the initialize protocolVersion.
+    let protocol = discover
+        .and_then(|result| result.get("protocolVersions"))
+        .and_then(Value::as_array)
+        .and_then(|versions| versions.first())
         .and_then(Value::as_str)
-        .map(str::to_string);
-    let server_version = init
+        .map(str::to_string)
+        .or_else(|| {
+            init.and_then(|result| result.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let server_version = discover
+        .or(init)
         .and_then(|result| result.get("serverInfo"))
         .and_then(|info| info.get("version"))
         .and_then(Value::as_str)
@@ -629,7 +703,14 @@ fn run_host_launch(
     let detail = if timed_out {
         format!("did not answer within {}s", HOST_LAUNCH_TIMEOUT.as_secs())
     } else if initialized {
-        format!("initialize answered · {tool_count} tools")
+        format!(
+            "{} answered · {tool_count} tools",
+            if discover.is_some() {
+                "server/discover"
+            } else {
+                "initialize"
+            }
+        )
     } else {
         String::from_utf8_lossy(&stderr)
             .lines()
@@ -726,7 +807,20 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         // the registration is the personal vault.
         let vault = match team {
             Some(t) => {
-                let team_dir = ctx.home.join("teams").join(t);
+                // `--team` is chat/provider input in some callers. One safe
+                // component plus canonical containment keeps `../../etc` from
+                // becoming a "team vault" outside `<home>/teams`.
+                let safe = safe_server_component(t)
+                    .map_err(|error| anyhow::anyhow!("invalid team name: {error}"))?;
+                let teams_root = std::path::absolute(ctx.home.join("teams"))
+                    .with_context(|| "cannot resolve the teams directory")?;
+                let team_dir = teams_root.join(safe);
+                let contained = std::path::absolute(&team_dir)
+                    .map(|dir| dir.starts_with(&teams_root))
+                    .unwrap_or(false);
+                if !contained {
+                    bail!("team name `{safe}` escapes the teams directory");
+                }
                 let vault_path = team_dir.join("vault.db");
                 // A dry run resolves the path but leaves the filesystem alone.
                 if !dry_run {
@@ -2525,7 +2619,11 @@ pub fn logs_impl(
 
     // If URL is set (HTTP), we can connect and query
     if let Ok(http_url) = reqwest::Url::parse(&url) {
-        let transport = HttpTransport::new(http_url.to_string())?;
+        let transport = HttpTransport::new(
+            http_url.to_string(),
+            std::collections::BTreeMap::new(),
+            None,
+        )?;
         let mut client = Client::connect(Box::new(transport), CALL_TIMEOUT)
             .context("failed to connect to MCP server")?;
 
@@ -2622,76 +2720,277 @@ pub fn exposes(_ctx: &AppContext) -> Result<ExposesReport> {
     Ok(ExposesReport { profiles })
 }
 
-/// `memnoth mcp restart` implementation.
-pub fn restart_impl(
-    ctx: &AppContext,
-    _server: Option<String>,
-    _force: bool,
-) -> Result<RestartReport> {
-    // For HTTP servers, we can't easily restart from the client side
-    // This is mainly useful for stdio servers launched by the CLI
-    let binary = require_server(ctx)?;
-    let binary_path = binary.display().to_string();
-
-    // Try to gracefully stop any existing memnoth-mcp process
-    // Use SIGTERM (graceful) instead of SIGKILL to allow clean shutdown
-    let stopped = stop_mcp_server()?;
-
-    // The actual restart would be done by the host (Claude Code, etc.)
-    // This command signals the intent and stops the existing process
-    let message = if stopped {
-        "MCP server stopped gracefully; host should relaunch".to_string()
-    } else {
-        "No running MCP server found; host should launch".to_string()
+/// Compact the shared MCP ledger by **age on read**, not only when it crosses
+/// 2 MiB on write. A quiet installation can hold a year of calls in a small
+/// file; `/stats` must not keep counting ancient rows as recent activity.
+pub fn compact_activity(home: &Path, now_ms: i64) {
+    const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    const MAX_LINES: usize = 5_000;
+    let path = crate::stats::activity_path(home);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
     };
-
-    Ok(RestartReport {
-        success: true,
-        message,
-        server: Some(binary_path),
-    })
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|value| value.get("at_ms").and_then(Value::as_i64))
+                .is_none_or(|at| now_ms.saturating_sub(at) <= WEEK_MS)
+        })
+        .collect();
+    if lines.len() > MAX_LINES {
+        lines.drain(..lines.len() - MAX_LINES);
+    }
+    if lines.len() == text.lines().count() {
+        return;
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    if std::fs::write(&tmp, format!("{}\n", lines.join("\n"))).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
-/// Attempt to gracefully stop the memnoth-mcp server process.
-/// Returns Ok(true) if a process was stopped, Ok(false) if no process was found.
-fn stop_mcp_server() -> Result<bool> {
+/// One filename component naming a recorded server. Accepting separators or
+/// `..` here would let `--server` point the kill at a file outside the state
+/// directory, so the name is checked before it becomes a path.
+fn safe_server_component(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || std::path::Path::new(name).is_absolute()
+        || name.chars().any(|c| c.is_control())
+    {
+        bail!("invalid MCP server name `{name}`: expected a single path component");
+    }
+    Ok(name)
+}
+
+/// Where a server's recorded PID lives, scoped to this installation's home.
+fn pid_path(ctx: &AppContext, name: &str) -> PathBuf {
+    ctx.home.join("mcp").join(format!("{name}.pid"))
+}
+
+fn record_pid(path: &Path, pid: u32) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    std::fs::write(path, pid.to_string())
+        .with_context(|| format!("cannot record server PID in {}", path.display()))
+}
+
+/// Remove a PID file only when it still names our child. A host may have
+/// relaunched the server under a new PID between our spawn and our exit.
+fn clear_pid(path: &Path, pid: u32) {
+    if read_pid(path) == Some(pid) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+/// Whether that exact PID is alive. `kill -0` probes without signalling.
+fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
-        // On Windows, use taskkill with /T to kill the process tree
-        // First try graceful termination with /F omitted (sends CTRL_CLOSE_EVENT)
-        let output = std::process::Command::new("taskkill")
-            .args(["/IM", "memnoth-mcp.exe"])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                // Give it a moment to shut down gracefully
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                Ok(true)
-            }
-            Ok(_) => Ok(false),  // Process not found
-            Err(_) => Ok(false), // Command failed
-        }
+        // A *probe*: tasklist only reports, it never signals the process.
+        // Using taskkill here would stop the server while merely checking it.
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .output()
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+            })
+            .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
-        // On Unix, use pkill with SIGTERM (default) for graceful shutdown
-        let output = std::process::Command::new("pkill")
-            .args(["-f", "memnoth-mcp"])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                // Give it a moment to shut down gracefully
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                Ok(true)
-            }
-            Ok(_) => Ok(false),  // Process not found
-            Err(_) => Ok(false), // Command failed
-        }
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
     }
+}
+
+/// Arguments that target exactly one recorded PID. No `/IM`, no `pkill -f`.
+/// Kept pure so the "never machine-wide" rule is pinned by a test.
+fn kill_args(pid: u32, force: bool) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut args = vec!["/PID".to_string(), pid.to_string(), "/T".to_string()];
+        if force {
+            args.push("/F".to_string());
+        }
+        args
+    }
+    #[cfg(not(windows))]
+    {
+        vec![
+            if force { "-KILL" } else { "-TERM" }.to_string(),
+            pid.to_string(),
+        ]
+    }
+}
+
+fn kill_program() -> &'static str {
+    if cfg!(windows) { "taskkill" } else { "kill" }
+}
+
+/// Stop one recorded server by PID. Returns what actually happened, not an
+/// optimistic "restarted" line: the host, not this CLI, relaunches stdio MCP
+/// servers, so the honest report is whether the old process is gone.
+fn stop_mcp_server(path: &Path, force: bool) -> Result<(bool, String)> {
+    let Some(pid) = read_pid(path) else {
+        return Ok((
+            true,
+            format!("no recorded server at {}; nothing to stop", path.display()),
+        ));
+    };
+    if !pid_alive(pid) {
+        let _ = std::fs::remove_file(path);
+        return Ok((
+            true,
+            format!("recorded PID {pid} was not running; stale record removed"),
+        ));
+    }
+    let output = std::process::Command::new(kill_program())
+        .args(kill_args(pid, force))
+        .output()
+        .with_context(|| format!("cannot stop recorded MCP server PID {pid}"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if pid_alive(pid) {
+        return Ok((
+            false,
+            format!(
+                "recorded PID {pid} is still running after {} (exit {}); host cannot relaunch yet",
+                kill_program(),
+                output
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            ),
+        ));
+    }
+    let _ = std::fs::remove_file(path);
+    Ok((
+        true,
+        format!(
+            "stopped recorded MCP server PID {pid} with {}; host should relaunch",
+            kill_program()
+        ),
+    ))
+}
+
+/// `memnoth mcp restart` implementation.
+pub fn restart_impl(
+    ctx: &AppContext,
+    server: Option<String>,
+    force: bool,
+) -> Result<RestartReport> {
+    let name = match server {
+        Some(name) => safe_server_component(&name)?.to_string(),
+        None => SERVER_NAME.to_string(),
+    };
+    let binary = require_server(ctx)?;
+    let (success, message) = stop_mcp_server(&pid_path(ctx, &name), force)?;
+    Ok(RestartReport {
+        success,
+        message,
+        server: Some(binary.display().to_string()),
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ancient_ledger_is_compacted_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = crate::stats::activity_path(home);
+        let now = 2_000_000_000_000i64;
+        let week = 7 * 24 * 60 * 60 * 1000;
+        let lines = [
+            format!("{{\"at_ms\":{},\"tool\":\"old\"}}", now - week * 2),
+            format!("{{\"at_ms\":{},\"tool\":\"fresh\"}}", now - 1000),
+        ]
+        .join("\n");
+        std::fs::write(&path, format!("{lines}\n")).unwrap();
+        compact_activity(home, now);
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("fresh"));
+        assert!(!kept.contains("old"));
+        assert_eq!(kept.lines().count(), 1);
+    }
+
+    #[test]
+    fn doctor_reads_the_registered_profile_and_ignores_a_typo() {
+        let mut env = BTreeMap::new();
+        assert_eq!(profile_from_registered_env(&env), None);
+        env.insert("MEMNOTH_MCP_PROFILE".into(), "code".into());
+        assert_eq!(profile_from_registered_env(&env), Some(Profile::Code));
+        env.insert("MEMNOTH_MCP_PROFILE".into(), "fulll".into());
+        assert_eq!(
+            profile_from_registered_env(&env),
+            None,
+            "a typo must not widen the reported profile to full"
+        );
+    }
+
+    #[test]
+    fn a_restart_name_is_one_safe_component() {
+        assert_eq!(safe_server_component("memnoth").unwrap(), "memnoth");
+        for bad in ["", "  ", ".", "..", "../evil", "a/b", "a\\b", "/abs"] {
+            assert!(safe_server_component(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_restart_targets_one_recorded_pid_never_every_process() {
+        let args = kill_args(4242, false);
+        assert!(args.iter().any(|arg| arg == "4242"));
+        let all = args.join(" ");
+        assert!(!all.contains("/IM"), "no image-name kill: {all}");
+        assert!(!all.contains("memnoth-mcp"), "no name pattern: {all}");
+        assert!(!all.contains("-f"), "no process-name matching: {all}");
+        let forced = kill_args(4242, true).join(" ");
+        assert_ne!(
+            forced, all,
+            "--force must change how the recorded PID is killed"
+        );
+    }
+
+    #[test]
+    fn a_recorded_pid_round_trips_and_a_wrong_writer_cannot_clear_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("memnoth.pid");
+        record_pid(&path, 777).unwrap();
+        assert_eq!(read_pid(&path), Some(777));
+        clear_pid(&path, 778);
+        assert_eq!(
+            read_pid(&path),
+            Some(777),
+            "a stale writer must not clear it"
+        );
+        clear_pid(&path, 777);
+        assert_eq!(read_pid(&path), None);
+    }
 
     #[test]
     fn a_single_json_text_block_is_unwrapped_for_a_shell_caller() {
@@ -2756,6 +3055,9 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let ctx = crate::context::AppContext {
             root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: home.clone(),
             vault_path: home.join("vault.db"),
             namespace: "default".to_string(),
@@ -2801,6 +3103,49 @@ mod tests {
             "the dry run must succeed for the named client: {:?}",
             report.results
         );
+    }
+
+    #[test]
+    fn add_with_an_unsafe_team_name_never_resolves_a_vault_outside_teams() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = crate::context::AppContext {
+            root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: home.clone(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: home.join("sessions"),
+            config_path: home.join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        };
+        for bad in ["../evil", "a/b", "..", "/abs", ""] {
+            let result = add(
+                &ctx,
+                AddOptions {
+                    client_names: &["cursor".to_string()],
+                    profile: None,
+                    url: None,
+                    token: None,
+                    token_env: None,
+                    local: true,
+                    db: None,
+                    team: Some(bad),
+                    allow_writes: false,
+                    dry_run: true,
+                    home: None,
+                },
+            );
+            assert!(result.is_err(), "team `{bad}` must be refused");
+        }
     }
 
     /// A host launches the server with no terminal, so the trust prompt can

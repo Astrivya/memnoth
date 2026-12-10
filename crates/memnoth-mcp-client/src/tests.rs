@@ -9,7 +9,7 @@ use tempfile::tempdir;
 
 use crate::client::{Client, MAX_TOOL_PAGES};
 use crate::config::{ServerConfig, load_config};
-use crate::transport::{Transport, parse_http_body};
+use crate::transport::{HttpTransport, Transport, parse_http_body};
 
 type Handler = Box<dyn FnMut(&Value) -> Result<Value> + Send>;
 
@@ -39,6 +39,16 @@ impl Transport for Scripted {
             Err(poisoned) => poisoned.into_inner().push(message.clone()),
         }
         (self.handler)(message)
+    }
+
+    fn notify(&mut self, message: &Value, _timeout: Duration) -> Result<()> {
+        // No reply to correlate: record the notification, do not invoke the
+        // request handler.
+        match self.seen.lock() {
+            Ok(mut seen) => seen.push(message.clone()),
+            Err(poisoned) => poisoned.into_inner().push(message.clone()),
+        }
+        Ok(())
     }
 
     fn describe(&self) -> String {
@@ -258,6 +268,8 @@ fn a_config_entry_has_exactly_one_transport() {
         args: Vec::new(),
         env: Default::default(),
         url: Some("https://example.com/mcp".into()),
+        headers: Default::default(),
+        token_env: None,
     };
     let refused = match both.transport() {
         Ok(_) => panic!("a server with both a command and a url must be refused"),
@@ -271,6 +283,8 @@ fn a_config_entry_has_exactly_one_transport() {
         args: Vec::new(),
         env: Default::default(),
         url: None,
+        headers: Default::default(),
+        token_env: None,
     };
     assert!(neither.transport().is_err());
 }
@@ -306,4 +320,123 @@ fn a_duplicate_server_name_is_refused() {
     .unwrap();
     let error = load_config(&path).unwrap_err().to_string();
     assert!(error.contains("twice"), "{error}");
+}
+
+/// A standard MCP server has no `server/discover`: the client must negotiate
+/// with `initialize`, acknowledge with a notification, and verify with
+/// `tools/list` before handing back a usable client.
+#[test]
+fn a_standard_server_negotiates_with_initialize_and_the_notification_is_sent() {
+    let (mut client, seen) = client(Box::new(|message| match message["method"].as_str() {
+        Some("server/discover") => Ok(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "error": { "code": -32601, "message": "Method not found" }
+        })),
+        Some("initialize") => Ok(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "standard", "version": "9.9.9" }
+            }
+        })),
+        Some("tools/list") => Ok(page(message, json!([tool("standard_tool")]), None)),
+        _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+    }));
+
+    assert_eq!(client.server().protocol, "2024-11-05");
+    assert_eq!(client.server().name, "standard");
+    let tools = client.tools().unwrap();
+    assert_eq!(tools[0].name, "standard_tool");
+
+    let messages = seen.lock().unwrap();
+    let methods: Vec<&str> = messages
+        .iter()
+        .map(|message| message["method"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ],
+        "the notification must be on the wire, in order: {methods:?}"
+    );
+    // The negotiated version is declared on every later request, not just the
+    // handshake that produced it.
+    for message in messages.iter().filter(|message| {
+        matches!(
+            message["method"].as_str(),
+            Some("tools/list") | Some("tools/call")
+        )
+    }) {
+        assert_eq!(
+            message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+            "2024-11-05"
+        );
+    }
+}
+
+#[test]
+fn a_discover_reply_with_a_different_version_also_falls_back() {
+    let (_client, seen) = client(Box::new(|message| match message["method"].as_str() {
+        Some("server/discover") => Ok(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": { "protocolVersions": ["2025-11-25"] }
+        })),
+        Some("initialize") => Ok(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "serverInfo": { "name": "older", "version": "1" }
+            }
+        })),
+        Some("tools/list") => Ok(page(message, json!([]), None)),
+        _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+    }));
+    assert_eq!(seen.lock().unwrap()[1]["method"], "initialize");
+}
+
+#[test]
+fn http_headers_carry_the_bearer_and_csrf_proof_but_never_the_token_in_a_label() {
+    let env_name = "MEMNOTH_TEST_MCP_TOKEN_9F3B1";
+    unsafe { std::env::set_var(env_name, "a-test-bearer-value") };
+    let transport = HttpTransport::new(
+        "https://example.test/mcp",
+        Default::default(),
+        Some(env_name.into()),
+    )
+    .unwrap();
+    let headers = transport.request_headers().unwrap();
+    assert_eq!(
+        headers.get("authorization").unwrap().to_str().unwrap(),
+        "Bearer a-test-bearer-value"
+    );
+    assert_eq!(headers.get("x-memnoth-csrf").unwrap(), "1");
+    assert_eq!(
+        headers.get("mcp-protocol-version").unwrap(),
+        crate::protocol::PROTOCOL_VERSION
+    );
+    assert!(!transport.describe().contains("a-test-bearer-value"));
+    unsafe { std::env::remove_var(env_name) };
+
+    let missing = HttpTransport::new(
+        "https://example.test/mcp",
+        Default::default(),
+        Some(env_name.into()),
+    )
+    .unwrap();
+    let error = missing.request_headers().unwrap_err().to_string();
+    assert!(error.contains(env_name), "{error}");
+    assert!(
+        !error.contains("Bearer"),
+        "{error}: the token must not be echoed"
+    );
 }

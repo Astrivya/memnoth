@@ -1060,6 +1060,42 @@ async fn maybe_agent_response(
     Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
 }
 
+/// The identity carried on a stateless `server/discover` probe, when present.
+/// A missing or blank field names itself as `unknown` rather than inventing an
+/// identity; the ledger needs a label, not a guess.
+fn discover_client_info(params: &Value) -> Option<(String, String)> {
+    let info = params.get("clientInfo")?.as_object()?;
+    let field = |key: &str| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    Some((field("name"), field("version")))
+}
+
+#[cfg(test)]
+mod discover_identity_tests {
+    use super::*;
+
+    #[test]
+    fn discover_client_info_reads_the_host_name_without_inventing_one() {
+        let params = json!({
+            "clientInfo": { "name": "cursor", "version": "2.1.0" }
+        });
+        assert_eq!(
+            discover_client_info(&params),
+            Some(("cursor".to_string(), "2.1.0".to_string()))
+        );
+        assert_eq!(
+            discover_client_info(&json!({"clientInfo": {"version": "1"}})),
+            Some(("unknown".to_string(), "1".to_string()))
+        );
+        assert_eq!(discover_client_info(&json!({})), None);
+    }
+}
+
 /// Handle one JSON-RPC message at the default (full) profile.
 #[cfg(test)]
 pub(crate) fn handle_message(engine: &MemoryEngine, coord: &Coord, msg: Value) -> Option<Value> {
@@ -1134,15 +1170,24 @@ pub(crate) fn handle_message_for_profile(
         // without a version declaration because it is how a client learns
         // which version to declare. Legacy lifecycle negotiation is supported
         // separately by the stdio adapter for older MCP hosts.
-        "server/discover" => Ok(json!({
-            "protocolVersions": supported_protocol_versions(),
-            "capabilities": server_capabilities(),
-            "serverInfo": server_info(),
-            // Agent playbook: MCP clients surface this in the system
-            // prompt, steering the agent to explore-first behavior
-            // before it sees individual tool descriptions.
-            "instructions": SERVER_INSTRUCTIONS,
-        })),
+        "server/discover" => {
+            // The stateless revision has no `initialize`, so `clientInfo` on
+            // the discover probe is the only identity a modern host supplies.
+            // Record it before any tool is callable; the ledger's "which
+            // coding agent called memnoth?" question must include these hosts.
+            if let Some((name, version)) = discover_client_info(&params) {
+                activity::set_client(&name, &version);
+            }
+            Ok(json!({
+                "protocolVersions": supported_protocol_versions(),
+                "capabilities": server_capabilities(),
+                "serverInfo": server_info(),
+                // Agent playbook: MCP clients surface this in the system
+                // prompt, steering the agent to explore-first behavior
+                // before it sees individual tool descriptions.
+                "instructions": SERVER_INSTRUCTIONS,
+            }))
+        }
         "tools/list" => Ok(cacheable(
             json!({ "tools": crate::web::advertised_tools(profile) }),
             cache_ttl(CacheKind::Definitions),
@@ -8060,6 +8105,9 @@ fn kg_impact_schema() -> Value {
             },
             "impacted": {"type": "array"},
             "risk": {"type": "object"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "target", "precision", "counts"],
     )
@@ -8074,6 +8122,9 @@ fn kg_def_schema() -> Value {
             "resolved": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
             "definitions": {"type": "array"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "symbol", "resolved", "precision"],
     )
@@ -8089,6 +8140,9 @@ fn kg_refs_schema() -> Value {
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
             "references": {"type": "array"},
             "references_direct": {"type": "integer"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "symbol", "resolved", "precision"],
     )
@@ -8102,6 +8156,9 @@ fn kg_search_schema() -> Value {
             "query": {"type": "string"},
             "hits": {"type": "array"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "query", "hits", "precision"],
     )
@@ -8213,6 +8270,8 @@ fn kg_index_schema() -> Value {
             "codebases": {"type": "array"},
             "files_indexed": {"type": "integer"},
             "files": {"type": "integer"},
+            "files_total": {"type": "integer"},
+            "files_processed": {"type": "integer"},
             "symbols": {"type": "integer"},
             "symbols_extracted": {"type": "integer"},
             "references": {"type": "integer"},
@@ -8236,6 +8295,8 @@ fn kg_status_schema() -> Value {
             "symbols": {"type": "integer"},
             "references": {"type": "integer"},
             "stale_files": {"type": "integer"},
+            "truncated": {"type": "boolean"},
+            "wrong_root": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
         }),
         &[
