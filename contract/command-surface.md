@@ -1,6 +1,6 @@
 # Memnoth CLI Command Reference
 
-Version: 0.2.4
+Version: 0.2.5
 
 ---
 

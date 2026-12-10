@@ -7,13 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-10
+
+### Added
+
+- **Zero-friction install.** Both one-line installers now install into a writable directory that is already on PATH when one exists, so `mn` works immediately and in new shells with no profile edit or terminal restart. A shell profile / User PATH write remains only as a fallback. `--no-path` and `MEMNOTH_NO_PATH=1` still opt out, and checksum and signature verification are unchanged.
+- **Transcript user band.** User turns now render on the ash-toned surface band in the live transcript (including wrapped continuation rows). Tool activity stays grouped and long transcripts still build widgets only for the visible viewport.
+
+### Changed
+
+- **Faster startup.** The clap tree is built once, the harness handshake runs after argument parsing and is skipped for pure output verbs, and the first TUI frame no longer waits on vault preparation, graph status, onboarding, provider discovery, account/project lookups, reporting or the update thread. Those reads start immediately after the first draw. `mn --version` never constructs an AppContext.
+- **Honest update status.** `/update` names the manifest version, channel and release host it actually read. A package install is pointed at `npm install -g @astrivya/memnoth@latest` instead of being told "no update is available" when npm has a newer build. `dist.sh` and the npm assemblers refuse to publish a bundle whose manifest or vendored binary disagrees with the release version.
+- **The perf gate compares like with like.** The RSS baseline records its Cargo profile and platform; the 10% relative check only runs when both match the baseline. Absolute ceilings still bound every run. Evaluated against the release profile the CI job actually measures.
+
+### Fixed
+
+- **Windows self-update into an npm package no longer fails at the final move.** The new binary is staged beside the destination before the rename (so a different-volume `%TEMP%` cannot break it), a short retry absorbs transient antivirus or npm file locks, and a failed move restores the previous binary instead of leaving only `memnoth.exe.old`. The MCP server uses the same staged path.
+- **Install logs no longer disappear.** The PowerShell installer no longer calls `exit` under `irm … | iex`, which terminated the host shell and scrolled every line away; progress is now plain newline-terminated milestones on both platforms, and the final line gives the exact `mn --version` check.
+- **`mn` is reachable after a one-line install** on POSIX too: a single idempotent PATH export is written only when no existing PATH directory was usable.
+- **`mn privacy show-data` matches the published inventory.** Local MCP call counts and opt-in web research are now enumerated in `OUTBOUND_PATHS`, and the guard requires both names.
+- **A corrected 0.2.4 note:** the ash band and viewport windowing shipped; the answer frame and word labels mentioned in the previous release note did not and are not claimed here.
+
 ## [0.2.4] - 2026-12-10
 
 ### Added
 
 - **Web research tools.** `web_search` and `web_fetch` are available to memnoth's own agent and to MCP clients when `MEMNOTH_WEB_RESEARCH=1`: Exa when `MEMNOTH_EXA_API_KEY` is set, otherwise keyless DuckDuckGo HTML; Jina reader or a guarded direct GET for pages. Results are bounded, labelled by source, and private/loopback targets are refused.
 - **Mode switching during a turn.** `Shift+Tab` changes the mode while the model is generating; the running turn keeps its original contract and the new mode applies from the next prompt or follow-up.
-- **A calmer transcript.** User turns sit on an ash-toned band, answers get a soft frame, edits get a titled diff card, tool activity collapses into counted rows, authors get word labels, and long transcripts only build widgets for the visible viewport.
+- **A calmer transcript.** Tool activity collapses into counted rows, turns are separated by whitespace, and long transcripts only build widgets for the visible viewport. An ash-toned user band and a structured answer/word-label treatment were planned here; the band landed in 0.2.5, the other two did not ship.
 - **A structured approval card** with an eyebrow, its own command band, the reason, the question and labelled `y` / `n` / `esc` chips. The Agent Deck now has section eyebrows, aligned counters and collapsed repeated tool/error rows.
 - **Delegation reliability.** Out-of-round turns return a bounded evidence summary instead of failing; one wrap-up nudge arrives late in the budget; a repeated failing tool call is named and then blocked; delegated agents receive a compact tool guide.
 
