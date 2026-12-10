@@ -480,6 +480,9 @@ fn finish_cd(
     mode: crate::cd::MoveMode,
 ) {
     app.pending_cd = None;
+    // The workspace is retargeted: rows selected from the old tree no longer
+    // describe what is on screen, and the graph facts below replace them.
+    app.reset_selection();
     match crate::cd::change(ctx, raw, mode, ctx.trust_folder) {
         Ok(change) => {
             app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
@@ -807,6 +810,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         }
         if let Some(view) = ui.thinking.as_deref() {
             app.thinking_view = crate::tui::app::ThinkingView::parse(view).unwrap_or_default();
+            app.touch_visual();
         }
         if let Some(mode) = ui.mode.as_deref() {
             app.mode = crate::mode::Mode::parse(mode).unwrap_or_default();
@@ -1383,16 +1387,16 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 {
                                     app.rail_selection_anchor = Some(row);
                                     app.rail_selection = None;
-                                    app.selection_anchor = None;
-                                    app.selection = None;
+                                    app.reset_selection();
                                 } else {
                                     app.rail_selection_anchor = None;
                                     app.rail_selection = None;
-                                    app.selection = None;
+                                    app.reset_selection();
                                 }
-                                if app.rail_selection_anchor.is_none() && mouse.row > 0 {
-                                    let line = app.scroll.saturating_add(mouse.row as usize - 1);
-                                    app.selection_anchor = Some(line);
+                                if app.rail_selection_anchor.is_none()
+                                    && let Some(line) = app.visual_line_at_pointer(mouse.row)
+                                {
+                                    app.begin_selection(line);
                                 }
                             }
                         }
@@ -1402,8 +1406,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 let row =
                                     mouse.row.saturating_sub(app.rail_selection_origin.1) as usize;
                                 app.extend_rail_selection(row);
-                            } else if mouse.row > 0 {
-                                let line = app.scroll.saturating_add(mouse.row as usize - 1);
+                            } else if let Some(line) = app.visual_line_at_pointer(mouse.row) {
                                 app.extend_selection(line);
                             }
                         }
@@ -1420,15 +1423,14 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                     app.rail_selection_anchor = None;
                                 }
                             } else if app.selection.is_some() {
-                                if mouse.row > 0 {
-                                    let line = app.scroll.saturating_add(mouse.row as usize - 1);
+                                if let Some(line) = app.visual_line_at_pointer(mouse.row) {
                                     app.extend_selection(line);
                                 }
                                 if let Some(text) = app.finish_selection() {
                                     copy_selection(&mut app, &text);
                                 }
                             } else {
-                                app.selection_anchor = None;
+                                app.reset_selection();
                             }
                         }
                         // Pointer motion is tracked for one thing only: the
@@ -2505,11 +2507,8 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             app.move_right();
             app.sync_slash();
         }
-        KeyCode::Home => {
-            app.cancel_completion();
-            app.move_home();
-            app.sync_slash();
-        }
+        // Plain Home owns the transcript; ctrl-a is the composer's line home.
+        KeyCode::Home => app.to_top(),
         // End is "newest output", which is the key people reach for while a
         // transcript is running; ctrl-e is end-of-line.
         KeyCode::End => app.to_bottom(),
@@ -4208,6 +4207,7 @@ fn settle(
                 }
                 answer_index = Some(app.entries.len() - 1);
             }
+            app.touch_visual();
             app.finish_stream();
             // Offer concrete next steps only for a successful, substantive
             // answer. Ask, Plan and Review are read-only turns, so no
@@ -5293,6 +5293,10 @@ fn switch_session(
     app.home_reset_cursor();
     app.scroll = 0;
     app.follow = true;
+    // A drag from the previous conversation would point at visual rows that no
+    // longer exist; drop it with the transcript it belonged to.
+    app.reset_selection();
+    app.touch_visual();
     refresh(ctx, app, session);
     Ok(())
 }
@@ -5449,6 +5453,7 @@ fn execute_shell_command(app: &mut App, ctx: &AppContext, cmd: &str) {
         };
         entry.text = format!("shell · exit {code}");
         entry.live = false;
+        app.touch_visual();
     }
     match output {
         Ok(result) => {

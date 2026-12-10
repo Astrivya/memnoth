@@ -58,7 +58,6 @@ use crate::tui::overlays::provider_key::{KeyForm, KeyInput};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::tokens;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use memnoth_ui::palette::fuzzy_match;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -88,48 +87,246 @@ pub(crate) struct ModelRow {
     /// Kept for the source line in the header; the row no longer repeats it.
     pub live: bool,
     pub connected: bool,
-    /// Lowercase id + label + provider, built once so typing does not allocate
-    /// three strings per row per keystroke.
-    search_key: String,
+    /// Lowercase fields the search sees, built once so typing does not rebuild
+    /// the strings per row per keystroke. Apart from id, label and provider this
+    /// holds derived aliases (the tail of a gateway id, a separator-free id)
+    /// and capability tags, so a person who knows only part of a name, a
+    /// provider, or a capability still finds the row.
+    search_fields: Vec<String>,
 }
 
 impl ModelRow {
-    fn refresh_search_key(&mut self) {
-        self.search_key = format!(
-            "{} {} {}",
+    fn refresh_search_fields(&mut self) {
+        let mut fields = vec![
             self.id.to_ascii_lowercase(),
             self.label.to_ascii_lowercase(),
-            self.provider.to_ascii_lowercase()
-        );
+            self.provider.to_ascii_lowercase(),
+        ];
+        // The tail of `anthropic/claude-sonnet-4.5` is what people say out
+        // loud; the compact form lets `gpt4o` hit `gpt-4o` as a verbatim
+        // substring instead of only as a scattered subsequence.
+        if let Some((_, tail)) = self.id.split_once('/') {
+            fields.push(tail.to_ascii_lowercase());
+        }
+        let compact: String = self
+            .id
+            .chars()
+            .filter(|ch| !matches!(ch, '-' | '_' | '/' | '.' | ' '))
+            .collect();
+        if !compact.is_empty() && compact != self.id {
+            fields.push(compact);
+        }
+        // Capability tags are searchable too: "vision" and "high" are the
+        // words people reach for when they do not know an id.
+        if self.tools {
+            fields.push("tools".to_string());
+        }
+        if self.vision {
+            fields.push("vision".to_string());
+        }
+        if self.json {
+            fields.push("json".to_string());
+        }
+        for effort in &self.variants {
+            fields.push(effort.to_ascii_lowercase());
+        }
+        self.search_fields = fields;
     }
 }
+
+/// Score bands. The gaps are wide enough that a weak token on one row cannot
+/// outrank a row where every token landed strongly. Lower is better.
+///
+/// Exact (a whole field or word) beats prefix, which beats a mid-word
+/// substring, which beats an ordered subsequence, which beats a one-character
+/// typo. Verbatim hits always win, and the typo band — the one that can
+/// surprise — is the last resort, never the first thing offered.
+const SCORE_EXACT: u32 = 0;
+const SCORE_PREFIX: u32 = 64;
+const SCORE_SUBSTRING: u32 = 128;
+const SCORE_SUBSEQUENCE: u32 = 1024;
+const SCORE_TYPO: u32 = 2048;
 
 /// How well one row answers a query. Lower is better; `None` means it does not
 /// answer at all.
 ///
-/// Every word in the query must land somewhere. A literal substring wins over
-/// a spread-out fuzzy match, and an early match wins over a late one, so
-/// `claude sonnet` puts the model people meant at the top instead of the first
-/// row that happened to contain the letter `c`. The precomputed lowercase key
-/// means a keystroke scans strings already in memory: no per-row allocation.
+/// Every whitespace-separated token must land somewhere in the searchable
+/// text, as a substring, as letters in order, or — for tokens of four or more
+/// characters — as a single-character mistake. Empty queries score zero and
+/// show every row.
 fn search_score(row: &ModelRow, query: &str) -> Option<u32> {
-    let query = query.trim();
+    let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return Some(0);
     }
-    let key = row.search_key.as_str();
     let mut total = 0u32;
-    for word in query.split_whitespace() {
-        if let Some(at) = key.find(word) {
-            total += at.min(256) as u32 + 1;
-        } else {
-            let hits = fuzzy_match(key, word)?;
-            let first = hits.first().copied().unwrap_or(0);
-            let span = hits.last().copied().unwrap_or(first).saturating_sub(first);
-            total += 512 + first.min(256) as u32 + (span as u32).saturating_mul(8).min(512);
-        }
+    for token in query.split_whitespace() {
+        total = total.saturating_add(token_score(&row.search_fields, token)?);
     }
     Some(total)
+}
+
+/// The best field for one token wins: a model is findable by its id, its
+/// display name, its provider, an alias or a tag without the query having to
+/// say which one it meant.
+fn token_score(fields: &[String], token: &str) -> Option<u32> {
+    fields
+        .iter()
+        .filter_map(|field| field_token_score(field, token))
+        .min()
+}
+
+/// The best way one token can land in one lowercase field.
+fn field_token_score(field: &str, token: &str) -> Option<u32> {
+    if field.is_empty() || token.is_empty() {
+        return None;
+    }
+    let mut best: Option<u32> = None;
+
+    // A verbatim substring, including one that crosses a separator
+    // (`claude-sonnet` in an id). A whole-field hit is exact, position zero is
+    // a prefix, a word boundary is a word prefix, and anything else is a
+    // mid-word substring ranked by where it starts.
+    if let Some(at) = field.find(token) {
+        if field == token {
+            consider(&mut best, SCORE_EXACT);
+        } else if at == 0 {
+            consider(&mut best, SCORE_PREFIX);
+        } else if is_word_start(field, at) {
+            consider(&mut best, SCORE_PREFIX + at.min(31) as u32);
+        } else {
+            consider(&mut best, SCORE_SUBSTRING + at.min(512) as u32);
+        }
+    }
+
+    // A whole word equal to the token is the strongest verbatim hit:
+    // `sonnet` lands on the word in `claude-sonnet-4-5`.
+    for word in field.split(|ch: char| !ch.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == token {
+            consider(&mut best, SCORE_EXACT);
+            break;
+        }
+        if word.starts_with(token) {
+            let at = field.find(word).unwrap_or(0);
+            consider(&mut best, SCORE_PREFIX + at.min(31) as u32);
+        }
+    }
+    if best == Some(SCORE_EXACT) {
+        return best;
+    }
+
+    // Ordered subsequence: separators and unrelated letters can be skipped,
+    // so `gpt4o` reaches `gpt-4o` and `sonnet` reaches `claude-3-5-sonnet`.
+    if let Some((first, span)) = subsequence_span(field, token) {
+        consider(
+            &mut best,
+            SCORE_SUBSEQUENCE + first.min(512) as u32 + span.min(512) as u32 * 2,
+        );
+    }
+
+    // One-character mistakes are the last resort, and only for tokens long
+    // enough that a typo would otherwise make everything match. Both the
+    // whole field and its words are candidates, so `gtp-5` finds `gpt-5`.
+    if token.chars().count() >= 4 {
+        if within_one_edit(token, field) {
+            consider(&mut best, SCORE_TYPO);
+        }
+        for word in field.split(|ch: char| !ch.is_alphanumeric()) {
+            if !word.is_empty()
+                && let Some(at) = field.find(word)
+                && within_one_edit(token, word)
+            {
+                consider(&mut best, SCORE_TYPO + at.min(512) as u32);
+            }
+        }
+    }
+    best
+}
+
+/// Keep the lowest score offered for a field.
+fn consider(best: &mut Option<u32>, score: u32) {
+    *best = Some(best.map_or(score, |current| current.min(score)));
+}
+
+/// Whether a byte offset in a field begins a word (the field start counts).
+fn is_word_start(field: &str, at: usize) -> bool {
+    at == 0
+        || field[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+/// The character offsets of the first and last letters of `needle` when it
+/// appears in `haystack` in order, with any gaps skipped.
+fn subsequence_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let mut positions = haystack.char_indices();
+    let mut first = None;
+    let mut last = 0usize;
+    for wanted in needle.chars() {
+        let (at, _) = positions.by_ref().find(|(_, ch)| *ch == wanted)?;
+        if first.is_none() {
+            first = Some(at);
+        }
+        last = at;
+    }
+    first.map(|first| (first, last.saturating_sub(first)))
+}
+
+/// Bounded edit distance ≤ 1: insert, delete, substitute, or swap two
+/// neighbours. Longer strings and multi-character mistakes are rejected
+/// without building a matrix, so a keystroke stays cheap on a long live list.
+fn within_one_edit(left: &str, right: &str) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    if left.len() == right.len() {
+        let mut differences = Vec::new();
+        for (at, (a, b)) in left.iter().zip(&right).enumerate() {
+            if a != b {
+                differences.push(at);
+                if differences.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return match differences.as_slice() {
+            [] | [_] => true,
+            [first, second] => {
+                *second == *first + 1
+                    && left[*first] == right[*second]
+                    && left[*second] == right[*first]
+            }
+            _ => false,
+        };
+    }
+    // One insertion/deletion: walk both strings, allowing exactly one skip
+    // in the longer one.
+    let (short, long) = if left.len() < right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    let mut i = 0;
+    let mut j = 0;
+    let mut skipped = false;
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
 }
 
 /// The catalogue this build ships.
@@ -255,9 +452,9 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
                     deprecated: false,
                     live: false,
                     connected: false,
-                    search_key: String::new(),
+                    search_fields: Vec::new(),
                 };
-                row.refresh_search_key();
+                row.refresh_search_fields();
                 row
             },
         )
@@ -710,9 +907,9 @@ impl ModelsOverlay {
                 deprecated: previous.map(|row| row.deprecated).unwrap_or(false),
                 live: true,
                 connected: true,
-                search_key: String::new(),
+                search_fields: Vec::new(),
             };
-            row.refresh_search_key();
+            row.refresh_search_fields();
             self.rows.push(row);
         }
         self.apply_filters();
@@ -2225,7 +2422,10 @@ impl Overlay for ModelsOverlay {
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("/models", "The models your provider lists (alias: /model)"),
-            ("type", "Filter by id, name or provider — typing searches"),
+            (
+                "type",
+                "Find by any word in id, name, provider or capability — partial and fuzzy",
+            ),
             ("↑/↓", "Move through models; ↑ at the top reaches the tabs"),
             ("←/→", "Effort on a model row, tabs on the tab bar"),
             ("Enter", "Use this model, and make it the default"),
@@ -2469,6 +2669,209 @@ mod tests {
             Some("claude-sonnet-4-5"),
             "the model people named comes first"
         );
+    }
+
+    /// A fragment of a word is enough — the person does not have to know the
+    /// whole id or even where the fragment sits.
+    #[test]
+    fn partial_words_find_models_by_a_fragment() {
+        let rows = catalogue();
+        let claude = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        assert!(search_score(claude, "aude").is_some(), "mid-word fragment");
+        assert!(search_score(claude, "net").is_some(), "tail fragment");
+        assert!(search_score(claude, "claude").is_some(), "whole word");
+
+        let mut overlay = opened_overlay();
+        overlay.search = "aude".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].id.contains("claude")),
+            "only rows with the fragment survive"
+        );
+    }
+
+    /// Token order in the query is irrelevant, and the tokens may sit far apart
+    /// in the id: "claude sonnet" reaches `claude-3-5-sonnet` too.
+    #[test]
+    fn out_of_order_tokens_still_find_the_model() {
+        let rows = catalogue();
+        let sonnet = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        assert_eq!(
+            search_score(sonnet, "sonnet claude"),
+            search_score(sonnet, "claude sonnet"),
+            "the order of the typed words does not matter"
+        );
+
+        let spaced = ModelRow {
+            id: "claude-3-5-sonnet".into(),
+            label: "Claude 3.5 Sonnet".into(),
+            provider: "anthropic".into(),
+            context: 200_000,
+            max_output: 8_192,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            variants: Vec::new(),
+            tools: true,
+            vision: true,
+            json: false,
+            deprecated: false,
+            live: false,
+            connected: false,
+            search_fields: Vec::new(),
+        };
+        let mut spaced = spaced;
+        spaced.refresh_search_fields();
+        assert!(
+            search_score(&spaced, "claude sonnet").is_some(),
+            "words with numbers between them still match"
+        );
+        assert!(
+            search_score(&spaced, "c3s").is_some(),
+            "letters in order skip the separators and digits"
+        );
+    }
+
+    /// Single-character mistakes in long tokens still land, while a short
+    /// token is never allowed to typo-match everything on the screen.
+    #[test]
+    fn a_single_character_typo_matches_long_tokens_only() {
+        let rows = catalogue();
+        let gpt5 = rows
+            .iter()
+            .find(|row| row.id == "gpt-5")
+            .expect("gpt-5 is in the catalogue");
+        assert!(
+            search_score(gpt5, "gtp-5").is_some(),
+            "two swapped letters still find the model"
+        );
+
+        // Directly on a field, so the tier and the length gate are both
+        // checked without another field offering a luckier match.
+        assert!(
+            field_token_score("openai", "openia").is_some(),
+            "a swap in a five-letter token is a typo hit"
+        );
+        assert!(
+            field_token_score("openai", "xpe").is_none(),
+            "a three-letter token must not typo-match everything"
+        );
+        assert!(
+            field_token_score("gpt", "gxpt").is_some(),
+            "one inserted letter in a four-letter token is allowed"
+        );
+        assert!(
+            !within_one_edit("openia", "anthropic"),
+            "bounded to one edit"
+        );
+    }
+
+    /// A provider the person knows by name — not by model id — finds its rows.
+    #[test]
+    fn provider_name_search_finds_that_providers_models() {
+        let mut overlay = opened_overlay();
+        overlay.search = "openai".into();
+        overlay.apply_filters();
+        assert!(!overlay.filtered.is_empty(), "the provider is searchable");
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].provider == "openai"),
+            "only that provider's rows survive"
+        );
+
+        overlay.search = "anthropic".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .any(|index| overlay.rows[*index].provider == "anthropic"),
+            "the other provider is searchable too"
+        );
+        assert!(
+            overlay.filtered.iter().all(|index| {
+                let row = &overlay.rows[*index];
+                row.provider == "anthropic" || row.id.contains("anthropic")
+            }),
+            "a gateway id that names anthropic may match, but nothing else does"
+        );
+    }
+
+    /// A query that shares nothing with any field finds nothing, rather than
+    /// filling the list with arbitrary rows.
+    #[test]
+    fn a_query_with_no_overlap_matches_nothing() {
+        let rows = catalogue();
+        assert!(
+            rows.iter().all(|row| search_score(row, "zzqvx").is_none()),
+            "no row claims a gibberish query"
+        );
+        let mut overlay = opened_overlay();
+        overlay.search = "zzqvx".into();
+        overlay.apply_filters();
+        assert!(overlay.filtered.is_empty(), "the list is empty");
+        assert!(overlay.table.offset() == 0 && overlay.row().is_none());
+    }
+
+    /// Verbatim beats prefix, which beats a mid-word substring, which beats a
+    /// scattered subsequence, which beats a typo. Ties keep the column order.
+    #[test]
+    fn match_quality_is_ranked_exact_prefix_substring_subsequence_typo() {
+        let field = "gpt-4o";
+        let exact = field_token_score(field, "gpt-4o").expect("exact");
+        let prefix = field_token_score(field, "gpt-").expect("prefix");
+        let substring = field_token_score(field, "pt-").expect("substring");
+        let subsequence = field_token_score(field, "g4o").expect("subsequence");
+        let typo = field_token_score(field, "gtp-4o").expect("typo");
+        assert!(
+            exact < prefix && prefix < substring && substring < subsequence && subsequence < typo,
+            "exact {exact} < prefix {prefix} < substring {substring} \
+             < subsequence {subsequence} < typo {typo}"
+        );
+
+        // The compact alias makes a separator-free query an exact hit, so it
+        // outranks a longer model that only starts with those letters.
+        let rows = catalogue();
+        let gpt4o = rows
+            .iter()
+            .find(|row| row.id == "gpt-4o")
+            .expect("gpt-4o is in the catalogue");
+        let mini = rows
+            .iter()
+            .find(|row| row.id == "gpt-4o-mini")
+            .expect("gpt-4o-mini is in the catalogue");
+        let strong = search_score(gpt4o, "gpt4o").expect("gpt4o matches");
+        let weak = search_score(mini, "gpt4o").expect("the mini also matches");
+        assert!(strong < weak, "the exact alias wins over a prefix hit");
+    }
+
+    /// Nothing typed means no filter at all, and a zero score cannot change
+    /// the order the columns already impose.
+    #[test]
+    fn an_empty_query_shows_every_model() {
+        let rows = catalogue();
+        assert!(rows.iter().all(|row| search_score(row, "") == Some(0)));
+        assert!(rows.iter().all(|row| search_score(row, "   ") == Some(0)));
+        let overlay = opened_overlay();
+        assert_eq!(overlay.filtered.len(), overlay.rows.len());
+        let mut sorted: Vec<usize> = (0..overlay.rows.len()).collect();
+        sorted.sort_by(|left, right| {
+            overlay.rows[*left]
+                .provider
+                .cmp(&overlay.rows[*right].provider)
+                .then(overlay.rows[*left].id.cmp(&overlay.rows[*right].id))
+        });
+        assert_eq!(overlay.filtered, sorted, "the column order is untouched");
     }
 
     /// Enter on a model whose provider has no key asks for the key here and

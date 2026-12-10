@@ -15,7 +15,7 @@ use ratatui::widgets::{
 };
 
 use crate::output::ellipsize;
-use crate::tui::app::{App, EntryRole, Home, MentionRow, USER_LABEL_WIDTH};
+use crate::tui::app::{App, EntryRole, Home, MentionRow};
 use crate::tui::slash::Row;
 use crate::tui::theme::tokens;
 
@@ -1711,16 +1711,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let bar = inner.width > 4;
     let text_width = inner.width.saturating_sub(u16::from(bar));
     app.set_viewport(text_width as usize, inner.height as usize);
+    app.set_transcript_origin(inner.y);
 
-    let visual = app.visual_lines_with_entries(text_width as usize);
-    let max = visual.len().saturating_sub(inner.height as usize);
-    if app.follow {
-        app.scroll = max;
-    } else {
-        app.scroll = app.scroll.min(max);
-    }
+    // Wrapping is cached: an idle frame gets the same rows back instead of
+    // re-formatting the whole transcript. The cache key includes the width and
+    // a content fingerprint, so a resize or a new turn rebuilds it.
+    let visual = app.visual_rows_cached(text_width as usize);
+    let height = inner.height as usize;
+    // Follow pins to the exact last page, never one row short of it; otherwise
+    // the offset is clamped after every resize, turn, `/clear`, session switch
+    // and `/cd` retarget, any of which can shrink the transcript under it.
+    app.clamp_scroll();
+    let max = app.max_scroll();
+    // A drag is anchored to content, so re-wrap cannot move it to another
+    // passage. Refresh its screen coordinates against the rows drawn now.
+    app.sync_selection(&visual);
     let start = app.scroll.min(visual.len());
-    let end = (start + inner.height as usize).min(visual.len());
+    let end = (start + height).min(visual.len());
 
     // The pointer's row, translated into the visible window. Every detail
     // header is clickable, including historical ones that `ctrl-r` cannot
@@ -1830,7 +1837,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     // reads as several prompts when there was only one.
                     (EntryRole::User, true) => (
                         "❯ ".to_string(),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                     ),
                     // Continuation rows keep a blank gutter the width of the
                     // marker, so the text lines up under the first row.
@@ -1893,20 +1900,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     vec![Span::styled(glyph, glyph_style)]
                 };
-                if *role == EntryRole::User && !blank_user {
-                    // A fixed author slot between the gutter and the message:
-                    // `you` on the first row, five blanks on its continuations,
-                    // so the text starts at one column on every row. The wrap
-                    // budget was narrowed by this slot in `app.rs`, so drawing
-                    // it here adds no column after wrapping and scroll stays
-                    // exact. The word (not the ink) names the author under
-                    // NO_COLOR and to a screen reader.
-                    let label = if *header { "you" } else { "" };
-                    spans.push(Span::styled(
-                        format!("{label:<USER_LABEL_WIDTH$}"),
-                        Style::default().fg(t.muted),
-                    ));
-                }
                 for span in &line.spans {
                     // The row's colour belongs to the row; a span that named one
                     // (inline code, say) keeps it, and every span keeps its weight.
@@ -1993,9 +1986,19 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 
     // A quiet thumb marks position without drawing a permanent rail beside the
-    // transcript. It appears only when content actually overflows.
-    if bar && visual.len() > inner.height as usize {
-        let mut state = ScrollbarState::new(max).position(app.scroll);
+    // transcript. When the content fits, the whole viewport is the thumb and
+    // there is nothing to indicate, so no track is drawn.
+    if bar && max > 0 {
+        // Ratatui lays out the thumb over `content_length - 1 + viewport`
+        // positions. Passing the scrollable *range* there left the thumb one
+        // row short at the bottom and mis-sized it everywhere else. Give it
+        // `max + 1` as the content length and the viewport explicitly: the
+        // denominator becomes the real row count, so `scroll == max` puts the
+        // thumb flush with the last track cell and its size is the visible
+        // window's share of the transcript.
+        let mut state = ScrollbarState::new(max.saturating_add(1))
+            .position(app.scroll)
+            .viewport_content_length(height);
         let track = Rect {
             x: area.x + area.width.saturating_sub(1),
             y: area.y,
@@ -2332,7 +2335,12 @@ fn mouse_selection_style(style: Style, t: crate::tui::theme::Tokens) -> Style {
 fn style_for(role: EntryRole) -> (Style, &'static str) {
     let t = tokens();
     match role {
-        EntryRole::User => (Style::default().fg(t.accent), "❯ "),
+        // A user's own words are the brightest thing on the band: white ink
+        // (the theme's text token) on the ash surface, not accent blue.
+        EntryRole::User => (
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            "❯ ",
+        ),
         EntryRole::Answer => (Style::default().fg(t.text), "  "),
         // A failure notice is calm: the word carries the meaning, so the ink
         // stays muted rather than shouting in red across the transcript.
@@ -3646,19 +3654,17 @@ mod tests {
             .collect();
         let screen = rows.join("\n");
 
-        // One prompt, one marker and one author word, however many rows the
-        // message took. The answer's `◆` is not a `❯`, so the count is exact.
+        // One prompt, one marker, no author word. The answer's `◆` is not the
+        // user's `❯`, so the count is exact.
         assert_eq!(
             screen.matches('❯').count(),
             1,
             "a wrapped message must not look like several prompts: {screen}"
         );
-        assert_eq!(
-            screen.matches("you").count(),
-            1,
-            "the author is named once, not on every wrapped row: {screen}"
+        assert!(
+            !screen.contains("you"),
+            "the user turn is identified by the band and glyph, not a label: {screen}"
         );
-
         let first = rows
             .iter()
             .position(|row| row.contains("can u write"))
@@ -3670,16 +3676,15 @@ mod tests {
         assert!(continuation > first, "the message really wrapped");
         // The transcript inset is two columns; the gutter starts after it.
         assert!(
-            rows[first][2..].starts_with("❯ you  "),
-            "marker in the gutter, `you` in its five-column slot: {:?}",
+            rows[first][2..].starts_with("❯ "),
+            "one white marker in the gutter, then the message: {:?}",
             rows[first]
         );
         assert!(
-            rows[continuation][2..].starts_with("       "),
-            "continuation has a blank gutter + blank label slot, aligned under the text: {:?}",
+            rows[continuation][2..].starts_with("  "),
+            "continuation has a blank gutter aligned under the text: {:?}",
             rows[continuation]
         );
-
         // The separator above and the row we added below are the card's
         // padding: both are blank, both are banded, and both text rows are
         // banded to the right edge.
@@ -3909,6 +3914,56 @@ mod tests {
             active.spans[0].style.fg,
             Some(Color::Reset),
             "NO_COLOR spends no ink"
+        );
+    }
+
+    /// The thumb is the visible window's share of the transcript: it starts at
+    /// the top when scrolled up and sits on the last track cell at the end.
+    #[test]
+    fn scrollbar_thumb_matches_the_visible_window() {
+        let mut app = App::new("s", false);
+        for index in 0..60 {
+            app.push(EntryRole::Answer, format!("answer line {index:02}"));
+        }
+        let terminal = |app: &mut App| {
+            let backend = TestBackend::new(70, 10);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 70, 10), app))
+                .expect("transcript must draw");
+            terminal
+        };
+        let thumb_rows = |terminal: &Terminal<TestBackend>| -> Vec<u16> {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .filter(|y| buffer[(buffer.area.width - 1, *y)].symbol() == "▏")
+                .collect()
+        };
+
+        // Following: the newest line is on screen and the thumb touches the
+        // bottom of the track.
+        app.to_bottom();
+        let drawn = terminal(&mut app);
+        let rows = thumb_rows(&drawn);
+        assert!(!rows.is_empty(), "an overflowing transcript shows a thumb");
+        assert_eq!(rows.last(), Some(&9), "the thumb ends at the last row");
+
+        // Scrolled to the oldest line, the thumb starts at the top and no
+        // longer covers the bottom.
+        app.to_top();
+        let drawn = terminal(&mut app);
+        let rows = thumb_rows(&drawn);
+        assert_eq!(rows.first(), Some(&0), "the thumb starts at the first row");
+        assert!(!rows.contains(&9), "the bottom is track again");
+
+        // A transcript shorter than the viewport has nothing to scroll, so no
+        // thumb is painted at all rather than a misleading full-height rail.
+        let mut short = App::new("s", false);
+        short.push(EntryRole::Answer, "a single answer");
+        let drawn = terminal(&mut short);
+        assert!(
+            thumb_rows(&drawn).is_empty(),
+            "no scrollbar when the content fits"
         );
     }
 }

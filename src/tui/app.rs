@@ -854,6 +854,9 @@ type VisualLine = (
     Option<usize>,
 );
 
+/// Wrapped rows cached across frames: `(fingerprint, width, rows)`.
+type VisualCache = std::cell::RefCell<Option<(u64, usize, std::rc::Rc<Vec<VisualLine>>)>>;
+
 /// One entry in the transcript. Wrapped lines still belong to one entry.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -1033,9 +1036,16 @@ pub struct App {
     pub follow_up_line_indices: Vec<(usize, usize)>,
     /// Short-lived footer status, such as a clipboard confirmation.
     pub notification: Option<(String, std::time::Instant)>,
-    /// Visual transcript lines being selected by a mouse drag.
+    /// Visual transcript lines being selected by a mouse drag. These are the
+    /// current screen coordinates, refreshed from the keys below on every draw.
     pub selection_anchor: Option<usize>,
     pub selection: Option<(usize, usize)>,
+    /// Stable identity of the drag endpoints: `(entry index, wrapped row within
+    /// that entry)`. Visual indices change when text re-wraps on a resize or a
+    /// new turn lands; these do not, so a selection never drifts to a different
+    /// passage when the viewport changes.
+    selection_anchor_key: Option<(usize, usize)>,
+    selection_key: Option<((usize, usize), (usize, usize))>,
     /// Rendered home rows and their selection state, indexed from the top row.
     pub home_selection_anchor: Option<usize>,
     pub home_selection: Option<(usize, usize)>,
@@ -1124,6 +1134,15 @@ pub struct App {
     /// Last transcript viewport, in characters/lines, for scrolling.
     view_width: usize,
     view_height: usize,
+    /// First screen row of the transcript. The composer and header move it; a
+    /// mouse drag has to map a terminal row through it, not assume row zero.
+    transcript_origin_y: u16,
+    /// Bumped whenever the rendered transcript changes. Paired with the width
+    /// this is the cache key for the wrapped rows, so an idle frame reuses them.
+    visual_revision: u64,
+    /// The last wrapped transcript. `Rc` keeps a cache hit O(1): the drawer gets
+    /// a cheap handle instead of re-wrapping the whole history every frame.
+    visual_cache: VisualCache,
     /// Set by the run loop; quitting is read after the draw.
     pub quit: bool,
     /// First ctrl-c while a turn is running cancels; the second quits. Reset by
@@ -1849,6 +1868,7 @@ impl App {
     /// return value says whether it outlived the session.
     pub fn set_thinking(&mut self, view: ThinkingView) -> bool {
         self.thinking_view = view;
+        self.touch_visual();
         self.config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
         self.config.save(&self.config_path).is_ok()
     }
@@ -1923,6 +1943,9 @@ impl App {
             scroll: 0,
             follow: true,
             mouse_row: None,
+            transcript_origin_y: 0,
+            visual_revision: 0,
+            visual_cache: std::cell::RefCell::new(None),
             follow_ups: Vec::new(),
             follow_up_focus: None,
             follow_up_rows: Vec::new(),
@@ -1931,6 +1954,8 @@ impl App {
             notification: None,
             selection_anchor: None,
             selection: None,
+            selection_anchor_key: None,
+            selection_key: None,
             home_selection_anchor: None,
             home_selection: None,
             home_selection_lines: Vec::new(),
@@ -2078,6 +2103,7 @@ impl App {
                 follow_ups: Vec::new(),
             });
         }
+        self.touch_visual();
         self.follow = true;
     }
 
@@ -2177,6 +2203,7 @@ impl App {
                 );
                 if let Some(row) = self.entries.len().checked_sub(1) {
                     self.entries[row].tool_call_id = Some(event.run_id.clone());
+                    self.touch_visual();
                 }
             }
         }
@@ -2248,7 +2275,14 @@ impl App {
         });
         self.home_visible = false;
         self.home_reset_cursor();
-        self.follow = true;
+        self.touch_visual();
+        // The person's own turn is an explicit request to look at it, so it
+        // snaps the view. Work the agent does afterwards (a tool row, a card,
+        // an info notice) must not yank someone who scrolled up to read — that
+        // is what `follow` is for.
+        if role == EntryRole::User {
+            self.follow = true;
+        }
     }
 
     /// One streamed text piece: appended to the turn's live answer entry,
@@ -2284,6 +2318,7 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.touch_visual();
         self.note_stream(piece.chars().count());
         // Deliberately no `follow = true` here: a token is not a request to
         // look at it. Forcing the view back to the bottom on every delta
@@ -2346,6 +2381,7 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.touch_visual();
         self.note_stream(piece.chars().count());
     }
 
@@ -2455,6 +2491,7 @@ impl App {
         if self.finished_group_len(index) > 1 {
             if let Some(entry) = self.entries.get_mut(index) {
                 entry.group_expanded = !entry.group_expanded;
+                self.touch_visual();
                 return true;
             }
             return false;
@@ -2467,6 +2504,7 @@ impl App {
             return false;
         };
         entry.expanded = !entry.expanded;
+        self.touch_visual();
         true
     }
 
@@ -2501,6 +2539,7 @@ impl App {
                 entry.group_expanded = !open;
             }
         }
+        self.touch_visual();
     }
 
     /// Reasoning has stopped. Freeze its real duration and stop the live tail;
@@ -2520,6 +2559,7 @@ impl App {
                 entry.duration_ms = Some(crate::session::now_ms().saturating_sub(entry.at_ms));
             }
             entry.live = false;
+            self.touch_visual();
         }
     }
 
@@ -2546,6 +2586,7 @@ impl App {
             && let Some(entry) = self.entries.get_mut(index)
         {
             entry.expanded = true;
+            self.touch_visual();
         }
     }
 
@@ -2578,6 +2619,7 @@ impl App {
         self.stream_wave = [0; crate::motion::WAVE_BUCKETS];
         self.stream_wave_at = 0;
         self.stream_last_ms = 0;
+        self.touch_visual();
         // A failed turn keeps every word of its reasoning in the entry. It is
         // no longer spilled raw under a still-live header: the compact settled
         // header is clickable, and ctrl-r / the detail path opens the block.
@@ -2596,6 +2638,7 @@ impl App {
             _ => Vec::new(),
         };
         self.follow_up_focus = None;
+        self.touch_visual();
     }
 
     /// Drop all follow-ups. Called whenever the answer they belonged to stops
@@ -2604,6 +2647,7 @@ impl App {
         self.follow_ups.clear();
         self.follow_up_focus = None;
         self.follow_up_rows.clear();
+        self.touch_visual();
     }
 
     /// True while a new turn is being composed: any draft is kept, but offers
@@ -2659,6 +2703,7 @@ impl App {
             .unwrap_or(if delta > 0 { -1 } else { 0 });
         let next = (current + delta).rem_euclid(len as isize) as usize;
         self.follow_up_focus = Some(next);
+        self.touch_visual();
     }
 
     /// Append a child's card to the parent timeline: the delegation row a person
@@ -2709,6 +2754,7 @@ impl App {
                 entry.live = false;
             }
         }
+        self.touch_visual();
     }
 
     /// Start one provider-identified call. Duplicate starts do not create a
@@ -2727,6 +2773,7 @@ impl App {
         if let Some(entry) = self.entries.last_mut() {
             entry.tool_call_id = Some(call_id.to_string());
             entry.tool_name = Some(name.to_string());
+            self.touch_visual();
         }
     }
 
@@ -2745,6 +2792,7 @@ impl App {
             return;
         };
         entry.text = tool_label(&name, &input);
+        self.touch_visual();
     }
 
     /// Settle only the row identified by the provider's call ID. An orphan,
@@ -2766,6 +2814,7 @@ impl App {
             entry.tool_detail = Some(bounded_tool_detail(output));
         }
         entry.live = false;
+        self.touch_visual();
     }
 
     /// Mark calls with no observed terminal event as interrupted. Used for
@@ -2778,6 +2827,7 @@ impl App {
                 entry.live = false;
             }
         }
+        self.touch_visual();
     }
 
     /// Empty the transcript, which brings the startup screen back (this is
@@ -2788,7 +2838,9 @@ impl App {
         self.follow = true;
         self.home_visible = false;
         self.home_reset_cursor();
+        self.reset_selection();
         self.clear_follow_ups();
+        self.touch_visual();
     }
 
     /// Whether the brief owns the transcript area: on an empty session, or
@@ -3304,6 +3356,13 @@ impl App {
         self.scroll = self.scroll.saturating_sub(self.view_height.max(1));
     }
 
+    /// Scroll to the oldest line. Plain `Home` owns the transcript; `ctrl-a`
+    /// still moves the composer cursor to the start of its line.
+    pub fn to_top(&mut self) {
+        self.scroll = 0;
+        self.follow = false;
+    }
+
     /// Move the transcript by one wheel notch.
     ///
     /// A touchpad sends a stream of these, so the step is small enough that one
@@ -3323,23 +3382,125 @@ impl App {
         }
     }
 
+    /// Where a visual row lives in the content, independent of wrapping.
+    /// Padding rows have no entry, so they cannot start a drag; an extension
+    /// onto one resolves to the nearest text row above it.
+    fn visual_key(rows: &[VisualLine], index: usize) -> Option<(usize, usize)> {
+        let entry = rows.get(index)?.4?;
+        let offset = rows[..index]
+            .iter()
+            .rev()
+            .take_while(|row| row.4 == Some(entry))
+            .count();
+        Some((entry, offset))
+    }
+
+    fn visual_index_for_key(rows: &[VisualLine], key: (usize, usize)) -> Option<usize> {
+        let mut found = None;
+        let mut offset = 0;
+        for (index, row) in rows.iter().enumerate() {
+            if row.4 == Some(key.0) {
+                if offset == key.1 {
+                    return Some(index);
+                }
+                found = Some(index);
+                offset += 1;
+            }
+        }
+        // The entry may have lost rows (a tool run folded). Keep the selection
+        // on its last surviving line rather than dropping the whole drag.
+        found
+    }
+
+    /// Recompute the screen coordinates of a drag after the transcript or the
+    /// wrapping changed. Called from the drawer, so the highlight follows the
+    /// same passage even through a resize.
+    pub(crate) fn sync_selection(&mut self, rows: &[VisualLine]) {
+        self.selection_anchor = self
+            .selection_anchor_key
+            .and_then(|key| Self::visual_index_for_key(rows, key));
+        let Some((first, last)) = self.selection_key else {
+            // A click that never became a drag must not copy a single line.
+            self.selection = None;
+            return;
+        };
+        let (Some(first), Some(last)) = (
+            Self::visual_index_for_key(rows, first),
+            Self::visual_index_for_key(rows, last),
+        ) else {
+            self.reset_selection();
+            return;
+        };
+        self.selection = Some((first.min(last), first.max(last)));
+    }
+
+    /// Resolve a terminal row to an absolute visual-line index in the current
+    /// viewport. The transcript's first row is `transcript_origin_y`, not a
+    /// hard-coded one: a narrow window drops the header.
+    pub fn visual_line_at_pointer(&self, row: u16) -> Option<usize> {
+        let offset = row.checked_sub(self.transcript_origin_y)? as usize;
+        if offset >= self.view_height {
+            return None;
+        }
+        let line = self.scroll.saturating_add(offset);
+        (line < self.visual_rows_cached(self.view_width).len()).then_some(line)
+    }
+
+    /// Start a drag on a visual line. The anchor is recorded by content so it
+    /// survives a re-wrap; the screen index is kept for immediate highlighting.
+    pub fn begin_selection(&mut self, line: usize) {
+        let Some(key) = Self::visual_key(&self.visual_rows_cached(self.view_width), line) else {
+            self.reset_selection();
+            return;
+        };
+        self.selection_anchor_key = Some(key);
+        // The drag has not covered anything yet: only an anchor exists. A
+        // click without movement still ends with no selection to copy.
+        self.selection_key = None;
+        self.selection_anchor = Some(line);
+        self.selection = None;
+    }
+
     /// Extend the active selection to another visual line.
     pub fn extend_selection(&mut self, line: usize) {
-        if let Some(anchor) = self.selection_anchor {
-            self.selection = Some((anchor.min(line), anchor.max(line)));
-        }
+        let Some(anchor) = self.selection_anchor_key else {
+            return;
+        };
+        let rows = self.visual_rows_cached(self.view_width);
+        // A padding row carries no entry; fall back to the closest text row.
+        let key = Self::visual_key(&rows, line).or_else(|| {
+            (0..line)
+                .rev()
+                .find_map(|index| Self::visual_key(&rows, index))
+        });
+        let Some(key) = key else {
+            return;
+        };
+        self.selection_key = Some((anchor.min(key), anchor.max(key)));
+        self.sync_selection(&rows);
+    }
+
+    /// Drop the drag state. Called by `/clear`, a session switch and a `/cd`
+    /// retarget, where the old rows no longer exist.
+    pub fn reset_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection = None;
+        self.selection_anchor_key = None;
+        self.selection_key = None;
     }
 
     /// Finish the drag and return selected transcript text for clipboard copy.
     pub fn finish_selection(&mut self) -> Option<String> {
+        self.selection_anchor_key = None;
+        let keys = self.selection_key.take()?;
+        let rows = self.visual_rows_cached(self.view_width);
+        let first = Self::visual_index_for_key(&rows, keys.0)?;
+        let last = Self::visual_index_for_key(&rows, keys.1)?;
+        self.selection = None;
         self.selection_anchor = None;
-        let (first, last) = self.selection?;
-        let lines = self.visual_lines(self.view_width);
-        let text = lines
+        let text = rows[first.min(last)..=first.max(last)]
             .iter()
-            .skip(first)
-            .take(last.saturating_sub(first) + 1)
-            .map(|(_, line, _, _)| {
+            .map(|(_, line, _, _, _)| {
                 line.spans
                     .iter()
                     .map(|span| span.content.as_ref())
@@ -3467,9 +3628,25 @@ impl App {
         self.follow = true;
     }
 
-    /// The last scroll offset that still shows content.
+    /// Apply the draw-time scroll rule: following pins to the exact last page,
+    /// otherwise the offset is clamped to what still exists. Every path that
+    /// can change the row count or the viewport goes through this, so a resize,
+    /// a new turn, `/clear`, a session switch and `/cd` cannot leave an offset
+    /// pointing past the end.
+    pub fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
+        if self.follow {
+            self.scroll = max;
+        } else {
+            self.scroll = self.scroll.min(max);
+        }
+    }
+
+    /// The last scroll offset that still shows content. Uses the cached rows,
+    /// so even the footer's percentage and a wheel notch are O(1) on an idle
+    /// frame rather than a full re-wrap.
     pub fn max_scroll(&self) -> usize {
-        self.visual_lines(self.view_width)
+        self.visual_rows_cached(self.view_width)
             .len()
             .saturating_sub(self.view_height.max(1))
     }
@@ -3478,6 +3655,11 @@ impl App {
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.view_width = width.max(1);
         self.view_height = height.max(1);
+    }
+
+    /// Remember where the transcript starts on screen, for pointer hit-testing.
+    pub fn set_transcript_origin(&mut self, y: u16) {
+        self.transcript_origin_y = y;
     }
 
     /// The wrapped transcript, one entry possibly spanning many lines.
@@ -3492,10 +3674,77 @@ impl App {
         &self,
         width: usize,
     ) -> Vec<(EntryRole, ratatui::text::Line<'static>, bool, Option<usize>)> {
-        self.visual_lines_with_entries(width)
-            .into_iter()
-            .map(|(role, line, header, follow, _entry)| (role, line, header, follow))
+        self.visual_rows_cached(width)
+            .iter()
+            .map(|(role, line, header, follow, _entry)| (*role, line.clone(), *header, *follow))
             .collect()
+    }
+
+    /// Mark the rendered transcript as changed. Every writer of visual state
+    /// calls this; the cache key also folds in a cheap fingerprint, so a direct
+    /// field write cannot leave a stale frame on screen.
+    pub(crate) fn touch_visual(&mut self) {
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    /// Cheap cache key. The revision is the primary signal; the fingerprint is
+    /// a safety net for state that is written directly (a config load, a test,
+    /// an overlay) and deliberately bypasses `touch_visual`. It reads only
+    /// lengths and flags — no allocation, no wrapping, no formatting.
+    fn visual_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.visual_revision.hash(&mut hash);
+        (self.thinking_view as u8).hash(&mut hash);
+        self.follow_ups.len().hash(&mut hash);
+        self.follow_up_focus.hash(&mut hash);
+        let mut has_live = false;
+        for entry in &self.entries {
+            (entry.role as u8).hash(&mut hash);
+            entry.text.len().hash(&mut hash);
+            has_live |= entry.live;
+            entry.live.hash(&mut hash);
+            entry.expanded.hash(&mut hash);
+            entry.group_expanded.hash(&mut hash);
+            entry.duration_ms.is_some().hash(&mut hash);
+            entry.at_ms.hash(&mut hash);
+            entry.stats.as_ref().map_or(0, String::len).hash(&mut hash);
+            entry
+                .tool_detail
+                .as_ref()
+                .map_or(0, String::len)
+                .hash(&mut hash);
+            entry
+                .follow_ups
+                .iter()
+                .fold(0usize, |sum, item| {
+                    sum.wrapping_add(item.label.len())
+                        .wrapping_add(item.prompt.len())
+                })
+                .hash(&mut hash);
+        }
+        // A live reasoning header reads the clock. Refresh it on a coarse
+        // bucket instead of freezing the timer or re-wrapping every frame.
+        if has_live {
+            (crate::session::now_ms() / 1000).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    /// The wrapped transcript, cached by `(fingerprint, width)`. An idle frame
+    /// gets the same `Rc` back instead of re-wrapping every row.
+    pub(crate) fn visual_rows_cached(&self, width: usize) -> std::rc::Rc<Vec<VisualLine>> {
+        let width = width.max(1);
+        let fingerprint = self.visual_fingerprint();
+        if let Some((cached_key, cached_width, rows)) = self.visual_cache.borrow().as_ref()
+            && *cached_key == fingerprint
+            && *cached_width == width
+        {
+            return std::rc::Rc::clone(rows);
+        }
+        let rows = std::rc::Rc::new(self.build_visual_lines(width));
+        *self.visual_cache.borrow_mut() = Some((fingerprint, width, std::rc::Rc::clone(&rows)));
+        rows
     }
 
     /// The one-row reasoning header: live duration while it streams, then a
@@ -3555,6 +3804,12 @@ impl App {
     /// historical header. The public four-tuple stays the stable view for
     /// tests and the drawing code that does not need the index.
     pub fn visual_lines_with_entries(&self, width: usize) -> Vec<VisualLine> {
+        (*self.visual_rows_cached(width)).clone()
+    }
+
+    /// Build the wrapped transcript. Only called on a cache miss; everything
+    /// that decides what a row says lives here and nowhere else.
+    fn build_visual_lines(&self, width: usize) -> Vec<VisualLine> {
         // Every row is drawn after a [`GUTTER`]-wide glyph, so the text may only
         // use what is left of the pane. Wrapping to the full width let the
         // terminal re-wrap the last word onto a line of its own.
@@ -3757,19 +4012,9 @@ impl App {
             // their hashes, bullets with a hanging indent, code without its
             // backticks. A prompt or a tool row is text the person typed or the
             // tool printed, so it is wrapped and never reinterpreted.
-            // A user turn spends a few columns on its `you` label, so wrap it
-            // to what is actually left. Without this the label would push the
-            // last word into an unaccounted row and break follow/scroll math.
-            let text_width = if entry.role == EntryRole::User {
-                width.saturating_sub(USER_LABEL_WIDTH).max(1)
-            } else {
-                width
-            };
             let rendered: Vec<ratatui::text::Line<'static>> = match entry.role {
-                EntryRole::Answer | EntryRole::Info => {
-                    crate::tui::markdown::lines(&text, text_width)
-                }
-                _ => wrap_text(&text, text_width)
+                EntryRole::Answer | EntryRole::Info => crate::tui::markdown::lines(&text, width),
+                _ => wrap_text(&text, width)
                     .into_iter()
                     .map(ratatui::text::Line::from)
                     .collect(),
@@ -3803,10 +4048,30 @@ impl App {
                     None,
                 ));
             }
-            // The pace line belongs to the answer, not to the session: one
-            // dim row under it, and the next user's blank line reclaims the
-            // spacing. It is the only post-answer row the design keeps.
+            // One unbanded row of air after the user's card. Without it the
+            // next reasoning header sits directly on the surface band and the
+            // turn reads as one dense block.
+            if entry.role == EntryRole::User {
+                out.push((
+                    EntryRole::Info,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            // The pace line belongs to the answer, not to the session. Give it
+            // its own row of air so the answer is not followed immediately by
+            // a second line of numbers. The next user's leading blank closes
+            // the gap before their card.
             if is_answer && let Some(stats) = stats {
+                out.push((
+                    EntryRole::Info,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
                 out.push((
                     EntryRole::Info,
                     ratatui::text::Line::from(stats),
@@ -4040,11 +4305,6 @@ impl App {
 /// hard so it can never overflow and hide the rest of the line.
 /// Columns a transcript row spends on its glyph, before any text.
 pub const GUTTER: usize = 2;
-
-/// Columns reserved inside a user row for its `you` label. The wrap budget for
-/// a user turn is narrowed by this much, so the label never pushes the text
-/// into an extra terminal row that the viewport did not account for.
-pub const USER_LABEL_WIDTH: usize = 5;
 
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
@@ -8174,7 +8434,14 @@ mod tests {
             .iter()
             .position(|text| text == "the answer")
             .expect("the answer renders");
-        assert_eq!(texts[position + 1], "17s · 3 tools · 6 tok/s");
+        // The pace gets its own row of air, so it is the next non-blank row
+        // after the answer rather than the immediate neighbour.
+        let stats = texts
+            .iter()
+            .skip(position + 1)
+            .find(|text| !text.trim().is_empty())
+            .expect("the pace line renders");
+        assert_eq!(stats, "17s · 3 tools · 6 tok/s");
     }
 
     #[test]
@@ -8492,7 +8759,10 @@ mod tests {
         app.follow = false;
         app.scroll = 0;
         app.push(EntryRole::Answer, "newest");
-        assert!(app.follow, "new output snaps to the bottom");
+        assert!(!app.follow, "new agent output must not yank a reader back");
+        assert_eq!(app.scroll, 0);
+        app.push(EntryRole::User, "my turn");
+        assert!(app.follow, "the person's own turn does snap to the bottom");
     }
 
     /// Following must leave the newest line inside the viewport: the slice the
@@ -9125,6 +9395,246 @@ mod tests {
         app.cursor = 0;
         app.sync_slash();
         assert!(!app.mentions.is_open());
+    }
+
+    /// A long transcript makes the off-by-one visible: following must end on
+    /// the last visual row, and work that arrives while someone is reading
+    /// history must leave their offset alone.
+    #[test]
+    fn following_pins_exactly_and_new_work_never_yanks_a_reader() {
+        let mut app = App::new("s", false);
+        for index in 0..40 {
+            app.push(EntryRole::Answer, format!("answer line {index:02}"));
+        }
+        app.set_viewport(50, 6);
+        app.to_bottom();
+        app.clamp_scroll();
+        let max = app.max_scroll();
+        assert_eq!(app.scroll, max, "follow must sit on the exact last page");
+        assert_eq!(
+            app.scroll + app.view_height,
+            app.visual_rows_cached(app.view_width).len(),
+            "the newest visual line must be inside the viewport"
+        );
+
+        // New work while following keeps the pin, at the new exact max.
+        app.push_tool("read something".to_string());
+        app.append_stream_delta("a new answer");
+        app.clamp_scroll();
+        assert_eq!(app.scroll, app.max_scroll());
+
+        // A reader who scrolled up keeps their absolute line through the same
+        // work. Only their own next turn is an explicit request to look down.
+        app.page_up();
+        let held = app.scroll;
+        assert!(!app.follow);
+        app.push_tool("another read".to_string());
+        app.append_stream_delta("more words");
+        app.set_follow_ups(None, vec![]);
+        app.clamp_scroll();
+        assert!(!app.follow, "agent work must not re-enable following");
+        assert_eq!(app.scroll, held, "the reader's position did not move");
+        app.push(EntryRole::User, "my next question");
+        assert!(app.follow, "the person's own turn snaps to the newest line");
+    }
+
+    #[test]
+    fn page_and_home_end_move_by_the_viewport_with_no_off_by_one() {
+        let mut app = App::new("s", false);
+        for index in 0..30 {
+            app.push(EntryRole::Answer, format!("line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.clamp_scroll();
+        let max = app.max_scroll();
+        assert!(max >= 10, "the fixture must actually overflow");
+
+        app.page_up();
+        assert_eq!(app.scroll, max.saturating_sub(5));
+        app.page_up();
+        app.page_up();
+        app.page_up();
+        app.page_up();
+        assert_eq!(app.scroll, 0, "PgUp clamps at the top, not below it");
+        assert!(!app.follow);
+
+        app.page_down();
+        assert_eq!(app.scroll, 5, "PgDn moves exactly one viewport");
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        assert_eq!(app.scroll, max, "PgDn lands on the exact last page");
+        assert!(app.follow, "reaching the end resumes following");
+
+        app.to_top();
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+        app.to_bottom();
+        assert_eq!(app.scroll, app.max_scroll());
+        assert!(app.follow);
+
+        // A transcript shorter than the viewport has a single valid offset.
+        let mut short = App::new("s", false);
+        short.push(EntryRole::Answer, "one line");
+        short.set_viewport(80, 20);
+        short.page_down();
+        short.clamp_scroll();
+        assert_eq!(short.max_scroll(), 0);
+        assert_eq!(short.scroll, 0);
+    }
+
+    #[test]
+    fn a_resize_clamps_the_offset_without_losing_the_reading_position() {
+        let mut app = App::new("s", false);
+        for index in 0..60 {
+            app.push(EntryRole::Answer, format!("a long answer line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.clamp_scroll();
+        app.page_up();
+        let held = app.scroll;
+        assert!(!app.follow);
+
+        // A shorter viewport grows the max: the same line stays on screen.
+        app.set_viewport(40, 3);
+        app.clamp_scroll();
+        assert_eq!(app.scroll, held.min(app.max_scroll()));
+        assert!(!app.follow);
+
+        // A taller viewport can swallow the whole transcript. The offset is
+        // clamped to zero and the reader is not silently flipped to following.
+        app.set_viewport(40, 500);
+        app.clamp_scroll();
+        assert_eq!(app.max_scroll(), 0);
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+    }
+
+    #[test]
+    fn padding_rows_are_real_visual_lines_in_the_scroll_math() {
+        let mut app = App::new("s", false);
+        app.push(
+            EntryRole::Answer,
+            "a first turn so the card is not row zero",
+        );
+        app.push(EntryRole::User, "a question with an answer");
+        app.push(EntryRole::Answer, "an answer");
+        app.entries[2].stats = Some("17s · 3 tools · 6 tok/s".to_string());
+        app.touch_visual();
+        app.set_viewport(40, 4);
+
+        let rows = app.visual_rows_cached(40);
+        let padding = rows
+            .iter()
+            .filter(|(_, _, _, _, entry)| entry.is_none())
+            .count();
+        // Both card pads + the gap after the card + the answer's air row and
+        // pace row. All five are drawn and all five count towards `max_scroll`.
+        assert_eq!(padding, 5, "every added row is a visual line: {rows:?}");
+        assert_eq!(app.max_scroll(), rows.len().saturating_sub(4));
+    }
+
+    #[test]
+    fn wrapped_rows_are_cached_and_invalidated_on_every_content_change() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "a line long enough to wrap when narrow");
+        let first = app.visual_rows_cached(80);
+        let same = app.visual_rows_cached(80);
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &same),
+            "an idle frame reuses the wrapped rows"
+        );
+
+        // A width change is part of the key.
+        let narrow = app.visual_rows_cached(20);
+        assert!(!std::rc::Rc::ptr_eq(&same, &narrow));
+        assert!(
+            narrow.len() > same.len(),
+            "narrower text wraps to more rows"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&narrow, &app.visual_rows_cached(20)),
+            "the new width is cached too"
+        );
+
+        // An explicit invalidation, a new turn and a format change all rebuild.
+        app.touch_visual();
+        assert!(!std::rc::Rc::ptr_eq(&narrow, &app.visual_rows_cached(20)));
+        app.push(EntryRole::Answer, "another line");
+        let grown = app.visual_rows_cached(80);
+        assert!(!std::rc::Rc::ptr_eq(&first, &grown));
+        app.set_thinking(ThinkingView::Always);
+        assert!(!std::rc::Rc::ptr_eq(&grown, &app.visual_rows_cached(80)));
+        assert!(
+            app.visual_rows_cached(80)
+                .last()
+                .is_some_and(|row| row.1.width() > 0),
+            "the rebuilt rows still render the transcript"
+        );
+    }
+
+    #[test]
+    fn a_drag_holds_its_passage_through_a_repeat() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "alpha on the first long line of text");
+        app.push(EntryRole::Answer, "omega on the second long line of text");
+        app.set_viewport(20, 6);
+        app.clamp_scroll();
+        let rows = app.visual_rows_cached(20);
+        let first = rows
+            .iter()
+            .position(|(_, line, _, _, _)| {
+                line.spans.iter().any(|span| span.content.contains("alpha"))
+            })
+            .expect("alpha is drawn");
+        let last = rows
+            .iter()
+            .position(|(_, line, _, _, _)| {
+                line.spans.iter().any(|span| span.content.contains("omega"))
+            })
+            .expect("omega is drawn");
+        app.begin_selection(first);
+        app.extend_selection(last);
+        let key = app.selection_key;
+
+        // Re-wrapping at a different width changes the visual indices, but the
+        // selection is keyed to the same content.
+        app.set_viewport(45, 6);
+        let rows = app.visual_rows_cached(45);
+        app.sync_selection(&rows);
+        assert_eq!(app.selection_key, key, "the anchor is content, not a row");
+        let (start, end) = app.selection.expect("the drag is still active");
+        let selected: String = rows[start..=end]
+            .iter()
+            .map(|(_, line, _, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(selected.contains("alpha") && selected.contains("omega"));
+    }
+
+    #[test]
+    fn pointer_rows_map_through_the_transcript_origin() {
+        let mut app = App::new("s", false);
+        for index in 0..20 {
+            app.push(EntryRole::Answer, format!("line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.set_transcript_origin(1);
+        app.scroll = 3;
+        assert_eq!(app.visual_line_at_pointer(0), None, "above the transcript");
+        assert_eq!(app.visual_line_at_pointer(1), Some(3));
+        assert_eq!(app.visual_line_at_pointer(5), Some(7));
+        assert_eq!(
+            app.visual_line_at_pointer(6),
+            None,
+            "below the visible viewport"
+        );
     }
 }
 
