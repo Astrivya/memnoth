@@ -54,6 +54,10 @@ fn command(fx: &Fixture, skip: Option<&str>, json: bool) -> Command {
         .env_remove("OPENAI_API_KEY")
         .env_remove("KILO_API_KEY")
         .env_remove("KILOCODE_API_KEY")
+        .env_remove("MISTRAL_API_KEY")
+        .env_remove("OPENCODE_API_KEY")
+        .env_remove("CMD_API_KEY")
+        .env_remove("COMMAND_CODE_API_KEY")
         // An unsupported shell makes the completion step report honestly
         // instead of writing into the real user's completion directory.
         .env("SHELL", "/definitely/not/a/shell");
@@ -217,6 +221,27 @@ fn yes_never_starts_auth_or_configures_a_provider() {
     assert_eq!(report["config_saved"], false);
     assert!(!fx.home.join("config.toml").exists());
     assert_eq!(credentials_before, credential_fingerprint());
+}
+
+#[test]
+fn an_account_token_alone_never_writes_a_memnoth_provider_kind() {
+    let fx = fixture();
+    let mut cmd = command(&fx, None, true);
+    // An account/MEMNOTH_API_KEY credential is not a BYOK model key: setup
+    // must not turn it into `provider.kind = "memnoth"`, which Settings
+    // rejects. The NEW_* provider keys stay removed by `command`.
+    cmd.env("MEMNOTH_API_KEY", "account-token-not-a-model-key");
+    let out = cmd.output().expect("run setup");
+    let report = data(&out);
+    assert_eq!(report["config_saved"], false);
+    if let Ok(text) = std::fs::read_to_string(fx.home.join("config.toml")) {
+        assert!(
+            !text.contains("memnoth") || !text.contains("kind"),
+            "setup wrote a provider kind from an account token:\n{text}"
+        );
+    }
+    let provider = step(&report, "provider");
+    assert_eq!(provider["completed"], false, "{provider}");
 }
 
 #[test]

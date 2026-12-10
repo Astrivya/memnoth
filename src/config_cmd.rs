@@ -33,7 +33,12 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         key: "provider.kind",
-        description: "Provider kind (anthropic, openai)",
+        description: "Wire shape: anthropic, openai, or kilo (see provider.name for the preset)",
+        value_type: "string",
+    },
+    ConfigKey {
+        key: "provider.name",
+        description: "Provider preset identity, also the credential slot (anthropic, opencode-go, …)",
         value_type: "string",
     },
     ConfigKey {
@@ -190,6 +195,12 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
             }
             (json!(Value::Null), "default")
         }
+        "provider.name" => config
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.name.as_ref())
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(Value::Null), "provider.kind")),
         "provider.model" => {
             if let Some(ref p) = config.provider
                 && let Some(ref v) = p.model
@@ -275,6 +286,7 @@ fn get_config_file_value(config: &Config, key: &str) -> Option<Value> {
         "profile" => config.profile.clone().map(|v| json!(v)),
         "vault" => config.vault.clone().map(|v| json!(v)),
         "provider.kind" => config.provider.as_ref()?.kind.clone().map(|v| json!(v)),
+        "provider.name" => config.provider.as_ref()?.name.clone().map(|v| json!(v)),
         "provider.model" => config.provider.as_ref()?.model.clone().map(|v| json!(v)),
         "provider.base_url" => config.provider.as_ref()?.base_url.clone().map(|v| json!(v)),
         "provider.auth_style" => config
@@ -436,7 +448,7 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
     let key_info = validate_key(&args.key)?;
 
     // Parse the value based on the expected type
-    let parsed_value: Value =
+    let mut parsed_value: Value =
         if key_info.key == "ui.onboarded" || key_info.key == "provider.allow_local_network" {
             json!(matches!(
                 args.value.to_ascii_lowercase().as_str(),
@@ -486,15 +498,29 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
         }
         "vault" => config.vault = Some(args.value.clone()),
         "provider.kind" => {
-            let valid_kinds = ["anthropic", "openai"];
-            if !valid_kinds.contains(&args.value.as_str()) {
-                bail!(
-                    "invalid provider kind '{}'; must be one of: {}",
-                    args.value,
-                    valid_kinds.join(", ")
-                );
-            }
-            config.provider.get_or_insert_default().kind = Some(args.value.clone());
+            // `Kind::parse` is the same parser the turn path uses. A second
+            // allow-list here used to reject `kilo` in config while accepting it
+            // everywhere else; storing the canonical name also normalises
+            // aliases such as `gateway`.
+            let kind = crate::provider::Kind::parse(&args.value)?;
+            parsed_value = json!(kind.name());
+            config.provider.get_or_insert_default().kind = Some(kind.name().to_string());
+        }
+        "provider.name" => {
+            let preset =
+                memnoth_provider_registry::resolve_alias(&args.value).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown provider preset '{}'; choose one of: {}",
+                        args.value,
+                        memnoth_provider_registry::provider_names().join(", ")
+                    )
+                })?;
+            parsed_value = json!(preset.name);
+            config.provider.get_or_insert_default().name = Some(preset.name.to_string());
+            // The wire shape follows the preset, so a hand-edited config cannot
+            // keep an incompatible kind after a preset switch.
+            config.provider.get_or_insert_default().kind =
+                Some(preset.wire_format.name().to_string());
         }
         "provider.model" => {
             config.provider.get_or_insert_default().model = Some(args.value.clone())
@@ -736,7 +762,86 @@ mod tests {
     fn test_validate_key() {
         assert!(validate_key("mcp_url").is_ok());
         assert!(validate_key("provider.model").is_ok());
+        assert!(validate_key("provider.name").is_ok());
         assert!(validate_key("unknown_key").is_err());
+    }
+
+    fn scratch_context(dir: &std::path::Path) -> crate::context::AppContext {
+        crate::context::AppContext {
+            root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: dir.to_path_buf(),
+            vault_path: dir.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: dir.join(".memnoth/graph.db"),
+            sessions_dir: dir.join("sessions"),
+            config_path: dir.join("config.toml"),
+            config: crate::context::Config::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("mn"),
+        }
+    }
+
+    #[test]
+    fn provider_kind_uses_the_runtime_parser_not_a_second_allow_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        for (input, expected) in [
+            ("kilo", "kilo"),
+            ("gateway", "kilo"),
+            ("open-ai", "openai"),
+            ("anthropic", "anthropic"),
+        ] {
+            set(
+                &ctx,
+                &crate::cli::ConfigSetArgs {
+                    key: "provider.kind".to_string(),
+                    value: input.to_string(),
+                    json: false,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{input} must be accepted: {error:#}"));
+            let saved: crate::context::Config =
+                toml::from_str(&std::fs::read_to_string(&ctx.config_path).unwrap()).unwrap();
+            assert_eq!(saved.provider.unwrap().kind.as_deref(), Some(expected));
+        }
+        let error = set(
+            &ctx,
+            &crate::cli::ConfigSetArgs {
+                key: "provider.kind".to_string(),
+                value: "memnoth".to_string(),
+                json: false,
+            },
+        )
+        .expect_err("managed inference is not offered");
+        assert!(
+            format!("{error:#}").contains("not offered"),
+            "the error must explain the retired path: {error:#}"
+        );
+    }
+
+    #[test]
+    fn provider_name_accepts_a_preset_alias_and_sets_its_wire_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        set(
+            &ctx,
+            &crate::cli::ConfigSetArgs {
+                key: "provider.name".to_string(),
+                value: "opencode-zen".to_string(),
+                json: false,
+            },
+        )
+        .unwrap();
+        let saved: crate::context::Config =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).unwrap()).unwrap();
+        let provider = saved.provider.unwrap();
+        assert_eq!(provider.name.as_deref(), Some("opencode-console"));
+        assert_eq!(provider.kind.as_deref(), Some("openai"));
     }
 
     #[test]
