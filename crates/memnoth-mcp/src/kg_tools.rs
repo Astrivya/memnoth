@@ -139,6 +139,39 @@ fn unsupported(tool: &str, reason: &str, instead: Option<&str>) -> Value {
     answer
 }
 
+/// An unindexed workspace cannot answer a graph question.
+///
+/// Returning an empty list with `supported: true` reads as "there are none",
+/// and a model acts on that. The typed fields stay present so a host validating
+/// `outputSchema` still sees the shape it declared; the boolean and the reason
+/// say why the zeros are not a finding. `with_support` never overwrites `false`.
+fn unindexed(tool: &str, mut answer: Value) -> Value {
+    answer["tool"] = json!(tool);
+    answer["supported"] = json!(false);
+    answer["reason"] =
+        json!("this workspace has no code graph — call kg_index first, then ask again");
+    answer["instead"] = json!("kg_index");
+    answer
+}
+
+/// Whether a path looks like a test, for `include_tests: false`.
+///
+/// Same conventions as the CLI's `kg` reports, so an agent asking both
+/// surfaces the same question sees the same rows.
+fn looks_like_test(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.starts_with("tests/")
+        || path.contains("/tests/")
+        || path.contains("/test/")
+        || path.contains("__tests__")
+        || name.starts_with("test_")
+        || name.ends_with("_test.rs")
+        || name.ends_with(".test.ts")
+        || name.ends_with(".test.tsx")
+        || name.ends_with(".spec.ts")
+        || name.ends_with(".spec.tsx")
+}
+
 /// The server's own graph, opened only when this workspace actually has one.
 ///
 /// `Store::open` creates the file it is given, so opening it unconditionally
@@ -221,6 +254,25 @@ fn callees_from_cli_graph(
                 .flatten(),
         );
     }
+    // The extractor records the innermost declaration's own name as the
+    // container, so `Type::method` lives under `method`. Ask for both spellings
+    // or a qualified name would report "this calls nothing".
+    let mut segments: Vec<String> = Vec::new();
+    for name in &names {
+        let segment = name
+            .rsplit("::")
+            .next()
+            .unwrap_or(name)
+            .rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .to_string();
+        if !names.contains(&segment) && !segments.contains(&segment) {
+            segments.push(segment);
+        }
+    }
+    names.extend(segments);
+
     if names.is_empty() {
         return Ok(json!({
             "graph": "memnoth kg",
@@ -235,10 +287,16 @@ fn callees_from_cli_graph(
 
     let limit = limit.max(1);
     let placeholders = vec!["?"; names.len()].join(",");
+    // The same declaration scoping `kg callees` uses: a mention counts only
+    // when it sits inside this declaration and the name it mentions is itself
+    // declared. A file-level co-occurrence list would answer a different
+    // question under this tool's name.
     let sql = format!(
-        "SELECT name, path, line FROM refs WHERE container IN ({placeholders})
-         ORDER BY path, line LIMIT {}",
-        limit.saturating_add(1)
+        "SELECT r.name, r.path, r.line FROM refs r
+          WHERE r.container IN ({placeholders})
+            AND EXISTS (SELECT 1 FROM symbols s WHERE s.name = r.name)
+          ORDER BY r.path, r.line LIMIT {}",
+        limit.saturating_add(1).saturating_mul(4)
     );
     let rows: Vec<(String, String, i64)> = {
         let mut statement = conn.prepare(&sql)?;
@@ -249,16 +307,17 @@ fn callees_from_cli_graph(
             .flatten()
             .collect()
     };
-    let truncated = rows.len() > limit;
-    let rows = &rows[..rows.len().min(limit)];
+    let mut truncated = rows.len() >= limit.saturating_mul(4);
 
     // One read per file, as every other row-carrying tool does: the context
     // line is what makes a list of names judgeable without opening an editor.
+    // A mention in a comment is not a call, so the same `is_call_shaped` rule
+    // the CLI uses decides which rows are listed here.
     let mut cache: HashMap<String, Vec<String>> = HashMap::new();
     let mut callees: Vec<Value> = Vec::new();
     for (name, path, line) in rows {
         let lines = cache.entry(path.clone()).or_insert_with(|| {
-            std::fs::read_to_string(root.join(path))
+            std::fs::read_to_string(root.join(&path))
                 .map(|text| text.lines().map(|line| line.trim().to_string()).collect())
                 .unwrap_or_default()
         });
@@ -266,13 +325,20 @@ fn callees_from_cli_graph(
             .get(line.saturating_sub(1) as usize)
             .cloned()
             .unwrap_or_default();
+        if !memnoth_codegraph::is_call_shaped(&context, &name) {
+            continue;
+        }
+        if callees.len() >= limit {
+            truncated = true;
+            break;
+        }
         callees.push(json!({
             "name": name,
             "path": path,
             "line": line,
             "context": context,
             "kind": "callee",
-            "call_shaped": context.contains(&format!("{name}(")),
+            "call_shaped": true,
         }));
     }
 
@@ -303,6 +369,18 @@ pub(crate) fn call(name: &str, args: &Value) -> Result<Value> {
     dispatch(name, args).map(with_support)
 }
 
+/// The evidence behind every answer in this module.
+///
+/// The CLI graph stores textual mentions from the line scanner in
+/// `src/kg/extract.rs`; the bundled fallback uses its own line extractor.
+/// Neither asks tree-sitter or a language server for an edge, so the wire
+/// stamp is `lexical` even when a stronger backend is compiled into this
+/// build. `best_available()` describes the build, not the edges, and using it
+/// here was the bug `tests/kg_precision_truth.rs` now catches.
+fn graph_precision() -> &'static str {
+    memnoth_codegraph::Precision::Lexical.label()
+}
+
 /// Stamp `supported: true` on a successful answer. `unsupported` already answers
 /// with `false`, and `or_insert` is what keeps it from being overwritten here.
 fn with_support(mut answer: Value) -> Value {
@@ -329,13 +407,22 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             // rows the person sees.
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 let impact = graph.impact(&symbol, depth)?;
-                let impacted = impact["references"].as_array().cloned().unwrap_or_default();
+                let mut impacted = impact["references"].as_array().cloned().unwrap_or_default();
+                // `include_tests` is not decorative: a caller asking for
+                // production call sites does not want a test file listed
+                // because the CLI graph happens to mention the name there.
+                if !include_tests {
+                    impacted
+                        .retain(|row| !looks_like_test(row["path"].as_str().unwrap_or_default()));
+                }
                 let direct = impacted.len();
                 return Ok(json!({
                     "target": symbol,
-                    "precision": memnoth_codegraph::best_available().label(),
+                    "precision": graph_precision(),
                     "counts": {"exact": 0, "likely": 0, "direct": direct, "transitive": 0},
                     "impacted": impacted,
+                    "truncated": impact["truncated"].clone(),
+                    "include_tests": include_tests,
                 }));
             }
             match legacy_store(root) {
@@ -374,12 +461,15 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 // outputSchema, and an error envelope is not an answer a host
                 // validating against that schema can read. The empty report is
                 // the honest one: nothing is indexed, so nothing is impacted.
-                Err(_) => Ok(json!({
-                    "target": symbol,
-                    "precision": "lexical",
-                    "counts": {"exact": 0, "likely": 0, "direct": 0, "transitive": 0},
-                    "impacted": [],
-                })),
+                Err(_) => Ok(unindexed(
+                    "kg_impact",
+                    json!({
+                        "target": symbol,
+                        "precision": "lexical",
+                        "counts": {"exact": 0, "likely": 0, "direct": 0, "transitive": 0},
+                        "impacted": [],
+                    }),
+                )),
             }
         }
         "kg_trace" => {
@@ -428,6 +518,11 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 }
                 return callees_from_cli_graph(root, &symbol, limit, subject["indexed"].clone());
             }
+            // With no graph at all, the answer is not "this graph cannot say
+            // what it calls" — there is no graph. Name the missing index.
+            if !root.join(".memnoth").join("kg.db").is_file() {
+                return Ok(unindexed("kg_callees", json!({"symbol": symbol})));
+            }
             // The bundled graph records mentions, not the declaration a mention
             // sits in, so it cannot answer this one at all.
             Ok(unsupported(
@@ -452,7 +547,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 return Ok(json!({
                     "symbol": symbol,
                     "resolved": resolved,
-                    "precision": memnoth_codegraph::best_available().label(),
+                    "precision": graph_precision(),
                     "definitions": definitions,
                 }));
             }
@@ -481,12 +576,15 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                     }))
                 }
                 // Unindexed workspace: the typed answer, empty. See `kg_impact`.
-                Err(_) => Ok(json!({
-                    "symbol": symbol,
-                    "resolved": false,
-                    "precision": "lexical",
-                    "definitions": [],
-                })),
+                Err(_) => Ok(unindexed(
+                    "kg_def",
+                    json!({
+                        "symbol": symbol,
+                        "resolved": false,
+                        "precision": "lexical",
+                        "definitions": [],
+                    }),
+                )),
             }
         }
         "kg_refs" => {
@@ -502,7 +600,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                 return Ok(json!({
                     "symbol": symbol,
                     "resolved": impact["resolved"].clone(),
-                    "precision": memnoth_codegraph::best_available().label(),
+                    "precision": graph_precision(),
                     "references": references,
                     "references_direct": listed,
                 }));
@@ -541,13 +639,16 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                     }))
                 }
                 // Unindexed workspace: see `kg_impact`.
-                Err(_) => Ok(json!({
-                    "symbol": symbol,
-                    "resolved": false,
-                    "precision": "lexical",
-                    "references": [],
-                    "references_direct": 0,
-                })),
+                Err(_) => Ok(unindexed(
+                    "kg_refs",
+                    json!({
+                        "symbol": symbol,
+                        "resolved": false,
+                        "precision": "lexical",
+                        "references": [],
+                        "references_direct": 0,
+                    }),
+                )),
             }
         }
         "kg_status" => {
@@ -555,17 +656,24 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let max_checks = arg_usize(args, "max_checks", 64);
             let root = std::path::Path::new(&workspace);
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
-                let status = graph.status();
+                let status = graph.status_with_checks(max_checks);
+                let stale = &status["stale"];
+                // `stale` is a report, not a list: changed, deleted and added
+                // are three subcounts. Reading its array length always yielded
+                // zero, so a changed workspace looked freshly indexed.
+                let stale_files = ["changed", "deleted", "added"]
+                    .iter()
+                    .map(|key| stale[key].as_u64().unwrap_or(0))
+                    .sum::<u64>();
                 return Ok(json!({
                     "workspace": workspace,
                     "files_indexed": status["files"].clone(),
                     "symbols": status["symbols"].clone(),
                     "references": status["references"].clone(),
-                    "stale_files": status["stale"]
-                        .as_array()
-                        .map(|rows| rows.len())
-                        .unwrap_or(0),
-                    "precision": memnoth_codegraph::best_available().label(),
+                    "stale_files": stale_files,
+                    "truncated": stale["truncated"].clone(),
+                    "wrong_root": stale["wrong_root"].clone(),
+                    "precision": graph_precision(),
                 }));
             }
             match legacy_store(root) {
@@ -593,20 +701,27 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
                         "files_indexed": table_count(&store, "files"),
                         "symbols": table_count(&store, "symbols"),
                         "references": table_count(&store, "relations"),
-                        "stale_files": freshness.report.stale_files,
-                        "precision": memnoth_codegraph::best_available().label(),
+                        "stale_files": freshness.report.stale_files
+                            + freshness.report.added_files,
+                        "truncated": freshness.report.checked as usize >= max_checks && max_checks > 0,
+                        "wrong_root": false,
+                        "precision": graph_precision(),
                     }))
                 }
-                // Unindexed workspace: see `kg_impact`. Zeros are the truth —
-                // there is no graph, so zero files are indexed.
-                Err(_) => Ok(json!({
-                    "workspace": workspace,
-                    "files_indexed": 0,
-                    "symbols": 0,
-                    "references": 0,
-                    "stale_files": 0,
-                    "precision": "lexical",
-                })),
+                // Unindexed workspace: zeros are true (nothing is indexed),
+                // but "stale_files: 0" alone reads as a fresh graph. Say why
+                // the answer has no edges and what would produce them.
+                Err(_) => Ok(unindexed(
+                    "kg_status",
+                    json!({
+                        "workspace": workspace,
+                        "files_indexed": 0,
+                        "symbols": 0,
+                        "references": 0,
+                        "stale_files": 0,
+                        "precision": "lexical",
+                    }),
+                )),
             }
         }
         "kg_explore" => {
@@ -647,21 +762,36 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let root = std::path::Path::new(&workspace);
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
                 let found = graph.search(&query, limit)?;
-                return Ok(json!({
+                // The CLI graph is name matching: it has no vectors, so a
+                // `hybrid: true` request cannot be honoured here. Say that
+                // instead of quietly returning lexical hits under a hybrid
+                // request and letting a caller assume RRF ran.
+                let mut answer = json!({
                     "query": query,
                     "hits": found["hits"].clone(),
-                    "precision": memnoth_codegraph::best_available().label(),
-                }));
+                    "precision": graph_precision(),
+                    "ranking": "lexical (this graph has no vectors)",
+                    "hybrid": hybrid,
+                    "hybrid_available": false,
+                });
+                if hybrid {
+                    answer["note"] =
+                        json!("hybrid ranking is unavailable on this graph; hits are name matches");
+                }
+                return Ok(answer);
             }
             let store = match legacy_store(root) {
                 Ok(store) => store,
                 // Unindexed workspace: see `kg_impact`.
                 Err(_) => {
-                    return Ok(json!({
-                        "query": query,
-                        "hits": [],
-                        "precision": "lexical",
-                    }));
+                    return Ok(unindexed(
+                        "kg_search",
+                        json!({
+                            "query": query,
+                            "hits": [],
+                            "precision": "lexical",
+                        }),
+                    ));
                 }
             };
 
@@ -725,7 +855,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             Ok(json!({
                 "query": query,
                 "hits": value["hits"].clone(),
-                "precision": memnoth_codegraph::best_available().label(),
+                "precision": graph_precision(),
             }))
         }
         "kg_coverage" => {
@@ -733,7 +863,7 @@ fn dispatch(name: &str, args: &Value) -> Result<Value> {
             let max_checks = arg_usize(args, "max_checks", 64);
             let root = std::path::Path::new(&workspace);
             if let Some(graph) = crate::cli_graph::CliGraph::open(root) {
-                return Ok(graph.coverage());
+                return Ok(graph.coverage_with_checks(max_checks));
             }
             let store = legacy_store(root)?;
             let ledger_rows = memnoth_codegraph::ledger(&store)?;
@@ -1248,5 +1378,142 @@ mod tests {
             Some(Path::new("/repo/.memnoth/vault.db")),
         );
         assert!(filled.get("workspace").is_none(), "{filled}");
+    }
+
+    /// Every graph answer on this surface is scanner-produced.
+    #[test]
+    fn cli_graph_answers_are_stamped_lexical_not_the_builds_best_tier() {
+        let root = workspace_with_a_cli_graph("precision");
+        let workspace = root.display().to_string();
+        assert_ne!(
+            memnoth_codegraph::best_available(),
+            memnoth_codegraph::Precision::Lexical,
+            "the fixture is only meaningful when a stronger tier is compiled in"
+        );
+        for (tool, args) in [
+            ("kg_impact", json!({"symbol": "probe"})),
+            ("kg_def", json!({"symbol": "probe"})),
+            ("kg_refs", json!({"symbol": "probe"})),
+            ("kg_status", json!({})),
+            ("kg_search", json!({"query": "probe"})),
+        ] {
+            let mut request = args;
+            request["workspace"] = json!(workspace.clone());
+            let answer = call(tool, &request).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            assert_eq!(
+                answer["precision"], "lexical",
+                "{tool} overstated its edges: {answer}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The stale report has subcounts, not an array of rows.
+    #[test]
+    fn kg_status_sums_stale_subcounts_and_honours_max_checks() {
+        use rusqlite::{Connection, params};
+
+        let root =
+            std::env::temp_dir().join(format!("memnoth-mcp-kg-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        crate::cli_graph::write_test_graph(&root);
+        std::fs::write(root.join("src/a.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn beta() {}\n").unwrap();
+
+        let meta = |path: &str| {
+            let m = std::fs::metadata(root.join(path)).unwrap();
+            (
+                m.len() as i64,
+                m.modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            )
+        };
+        let (a_bytes, a_ms) = meta("src/a.rs");
+        let (b_bytes, b_ms) = meta("src/b.rs");
+        let conn = Connection::open(root.join(".memnoth/graph.db")).unwrap();
+        conn.execute(
+            "INSERT INTO files (path, language, bytes, mtime_ms, symbols) VALUES (?1, 'rust', ?2, ?3, 1)",
+            params!["src/a.rs", a_bytes, a_ms],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (path, language, bytes, mtime_ms, symbols) VALUES (?1, 'rust', ?2, ?3, 1)",
+            params!["src/b.rs", b_bytes, b_ms],
+        )
+        .unwrap();
+        drop(conn);
+        std::fs::remove_file(root.join("src/b.rs")).unwrap();
+        std::fs::write(root.join("src/c.rs"), "fn gamma() {}\n").unwrap();
+
+        let workspace = root.display().to_string();
+        let full = call("kg_status", &json!({"workspace": workspace.clone()})).unwrap();
+        // one deleted indexed file + one new source file
+        assert_eq!(full["stale_files"], 2, "{full}");
+        assert_eq!(full["truncated"], false, "{full}");
+
+        let capped = call(
+            "kg_status",
+            &json!({"workspace": workspace, "max_checks": 1}),
+        )
+        .unwrap();
+        assert_eq!(
+            capped["truncated"], true,
+            "max_checks was ignored: {capped}"
+        );
+        assert_eq!(
+            capped["stale_files"], 1,
+            "only the added file was seen: {capped}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unindexed_workspace_says_to_call_kg_instead_of_claiming_no_matches() {
+        let root =
+            std::env::temp_dir().join(format!("memnoth-mcp-kg-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = root.display().to_string();
+        for (tool, args) in [
+            ("kg_impact", json!({"symbol": "x"})),
+            ("kg_def", json!({"symbol": "x"})),
+            ("kg_refs", json!({"symbol": "x"})),
+            ("kg_search", json!({"query": "x"})),
+            ("kg_status", json!({})),
+        ] {
+            let mut request = args;
+            request["workspace"] = json!(workspace.clone());
+            let answer = call(tool, &request).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            assert_eq!(
+                answer["supported"], false,
+                "{tool} looked authoritative: {answer}"
+            );
+            assert_eq!(answer["instead"], "kg_index", "{tool}: {answer}");
+            assert!(
+                answer["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("kg_index")),
+                "{tool}: {answer}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hybrid_request_on_a_lexical_graph_says_so() {
+        let root = workspace_with_a_cli_graph("hybrid");
+        let answer = call(
+            "kg_search",
+            &json!({"workspace": root.display().to_string(), "query": "probe", "hybrid": true}),
+        )
+        .unwrap();
+        assert_eq!(answer["hybrid_available"], false, "{answer}");
+        assert_eq!(answer["ranking"], "lexical (this graph has no vectors)");
+        assert!(answer["note"].as_str().is_some(), "{answer}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -202,18 +202,13 @@ static RUST_CALLERS: &[ExpectedHit] = &[
     },
 ];
 static RUST_CALLEES: &[ExpectedHit] = &[
+    // `callees` means calls made from the declaration's container. A prose
+    // mention of the same name is a reference, not a callee.
     ExpectedHit {
         path: "src/lib.rs",
         line: 8,
         name: "compute",
         call_shaped: true,
-        resolution: Resolution::UnresolvedLexical,
-    },
-    ExpectedHit {
-        path: "src/lib.rs",
-        line: 9,
-        name: "compute",
-        call_shaped: false,
         resolution: Resolution::UnresolvedLexical,
     },
 ];
@@ -263,22 +258,13 @@ static PY_CALLERS: &[ExpectedHit] = &[
         resolution: Resolution::UnresolvedLexical,
     },
 ];
-static PY_CALLEES: &[ExpectedHit] = &[
-    ExpectedHit {
-        path: "pkg.py",
-        line: 6,
-        name: "helper",
-        call_shaped: true,
-        resolution: Resolution::UnresolvedLexical,
-    },
-    ExpectedHit {
-        path: "pkg.py",
-        line: 7,
-        name: "helper",
-        call_shaped: false,
-        resolution: Resolution::UnresolvedLexical,
-    },
-];
+static PY_CALLEES: &[ExpectedHit] = &[ExpectedHit {
+    path: "pkg.py",
+    line: 6,
+    name: "helper",
+    call_shaped: true,
+    resolution: Resolution::UnresolvedLexical,
+}];
 static PY_UNRESOLVED: &[UnresolvedEdge] = &[UnresolvedEdge {
     path: "pkg.py",
     line: 15,
@@ -340,23 +326,11 @@ static TS_CALLERS: &[ExpectedHit] = &[
     },
 ];
 static TS_CALLEES: &[ExpectedHit] = &[
+    // `callee_query` is `load`; only calls made inside that method belong in
+    // its callees. The identical call in `cache` is a different container.
     ExpectedHit {
         path: "src/service.ts",
         line: 7,
-        name: "fetchRecord",
-        call_shaped: true,
-        resolution: Resolution::UnresolvedLexical,
-    },
-    ExpectedHit {
-        path: "src/service.ts",
-        line: 11,
-        name: "fetchRecord",
-        call_shaped: false,
-        resolution: Resolution::UnresolvedLexical,
-    },
-    ExpectedHit {
-        path: "src/service.ts",
-        line: 12,
         name: "fetchRecord",
         call_shaped: true,
         resolution: Resolution::UnresolvedLexical,

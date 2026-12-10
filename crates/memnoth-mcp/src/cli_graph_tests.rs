@@ -39,8 +39,14 @@ fn create_current(root: &Path) -> Connection {
          CREATE TABLE refs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                             path TEXT NOT NULL, line INTEGER NOT NULL, container TEXT);
          INSERT INTO meta VALUES ('schema', '3');
-         INSERT INTO meta VALUES ('built_at_ms', '1700000000000');
-         INSERT INTO meta VALUES ('root', '/repo');",
+         INSERT INTO meta VALUES ('built_at_ms', '1700000000000');",
+    )
+    .unwrap();
+    // A fixture that claimed to be from `/repo` would now (correctly) be
+    // reported as a graph of another root. Name the scratch workspace itself.
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('root', ?1)",
+        rusqlite::params![root.display().to_string()],
     )
     .unwrap();
     conn
@@ -221,7 +227,7 @@ fn staleness_names_changed_and_deleted_files_and_nothing_else() {
     std::fs::write(root.join("src/fresh.rs"), "fn a() {}\n").unwrap();
 
     let graph = CliGraph::open(&root).unwrap();
-    let stale = graph.staleness();
+    let stale = graph.staleness(0);
     assert_eq!(stale["changed"], 1, "{stale}");
     assert_eq!(stale["deleted"], 1, "{stale}");
     assert_eq!(stale["stale"], true);
@@ -234,7 +240,7 @@ fn staleness_names_changed_and_deleted_files_and_nothing_else() {
 }
 
 #[test]
-fn staleness_detects_new_indexable_sources_but_ignores_excluded_and_non_source_files() {
+fn staleness_uses_the_indexers_walker_for_new_files_and_ignores_excluded_trees() {
     let root = scratch("new-source");
     let conn = create_current(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -249,10 +255,17 @@ fn staleness_detects_new_indexable_sources_but_ignores_excluded_and_non_source_f
     drop(conn);
 
     let graph = CliGraph::open(&root).unwrap();
-    let stale = graph.staleness();
+    let stale = graph.staleness(0);
 
-    assert_eq!(stale["added"], 1, "{stale}");
-    assert_eq!(stale["added_examples"][0], "src/added.rs");
+    // The CLI indexes every readable text file, prose included, through the
+    // same walker. Only the ignored dependency tree stays out of the count.
+    assert_eq!(stale["added"], 2, "{stale}");
+    assert_eq!(stale["added_examples"][0], "notes.md");
+    assert_eq!(stale["added_examples"][1], "src/added.rs");
+    assert!(stale["added_examples"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .all(|row| !row.as_str().unwrap_or_default().contains("node_modules"))
+    }));
     assert_eq!(stale["stale"], true, "{stale}");
     assert!(
         stale["hint"].as_str().unwrap().contains("memnoth kg index"),
@@ -282,7 +295,7 @@ fn a_current_graph_says_so_rather_than_staying_silent() {
     drop(conn);
 
     let graph = CliGraph::open(&root).unwrap();
-    let stale = graph.staleness();
+    let stale = graph.staleness(0);
     assert_eq!(stale["stale"], false, "{stale}");
     assert_eq!(stale["changed"], 0);
 }
@@ -399,7 +412,7 @@ fn coverage_reports_what_the_graph_holds_without_claiming_resolution() {
     drop(conn);
 
     let graph = CliGraph::open(&root).unwrap();
-    let coverage = graph.coverage();
+    let coverage = graph.coverage_with_checks(0);
     assert_eq!(coverage["files"], 1);
     assert_eq!(coverage["symbols"], 1);
     assert_eq!(coverage["references"], 1);
@@ -434,7 +447,7 @@ fn doctor_passes_a_graph_that_is_current_and_says_what_it_did_not_check() {
     let root = scratch("doctor-clean");
     let conn = create_current(&root);
     conn.execute_batch(
-        "INSERT INTO files VALUES ('src/a.rs', 'rust', 10, 0, 1);
+        "INSERT INTO files VALUES ('src/a.rs', 'rust', 16, 0, 1);
          INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
               VALUES ('src/a.rs', 'run', 'function', 1, 2, NULL, 1);",
     )

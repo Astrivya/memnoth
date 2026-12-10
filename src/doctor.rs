@@ -1141,6 +1141,17 @@ fn graph_section(ctx: &AppContext) -> Section {
             data["symbols"] = json!(status.symbols);
             data["references"] = json!(status.references);
             data["stale_files"] = json!(status.stale_files);
+            data["stale_check_truncated"] = json!(status.truncated);
+            data["wrong_root"] = json!(status.wrong_root);
+            if status.truncated {
+                text.push_str("  checked    capped — the stale count is a lower bound\n");
+            }
+            if status.wrong_root {
+                text.push_str(&format!(
+                    "  root       mismatch — graph built from {}, not {}\n",
+                    status.root, status.workspace
+                ));
+            }
         }
         Err(error) => {
             text.push_str(&format!("  unreadable {error}\n"));
@@ -1445,6 +1456,9 @@ mod bundle_tests {
     fn context(root: &std::path::Path) -> AppContext {
         AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: root.join("home"),
             vault_path: root.join("home").join("vault.db"),
             namespace: "default".to_string(),

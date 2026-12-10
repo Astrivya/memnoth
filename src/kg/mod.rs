@@ -48,7 +48,7 @@ use crate::context::AppContext;
 use extract::{ExtractedSymbol, KEYWORDS};
 use memnoth_codegraph::impact::{RiskInputs, RiskScore};
 use memnoth_codegraph::precision::{Precision, capabilities};
-use memnoth_search::workspace::{SearchScope, collect_file_entries, read_text_file};
+use memnoth_search::workspace::read_text_file;
 use store::{FileRow, Graph, SymbolRow};
 
 /// The precision an answer from this module may honestly claim.
@@ -85,6 +85,12 @@ pub(crate) const MAX_REFS: usize = 500_000;
 /// is short.
 const MIN_REF_NAME_LEN: usize = 3;
 
+/// Indexed rows one `status` call compares before reporting a bounded count.
+const MAX_STALENESS_STATS: usize = 4000;
+
+/// References returned by one `explore` call before it truncates.
+const MAX_EXPLORE_REFS: usize = 50;
+
 /// References returned by one `impact` call before it truncates.
 const MAX_IMPACT_REFS: usize = 500;
 
@@ -97,21 +103,9 @@ const MAX_SEARCH_SCAN: usize = 5_000;
 /// Mention paths inspected for the test list.
 const MAX_TEST_REFS: usize = 2_000;
 
-/// Build and cache directories. The walker already honours `.gitignore`; this
-/// list catches trees that are not ignored but are never source (a checked-in
-/// `node_modules`, a `dist/` with generated bundles).
-const SKIP_SEGMENTS: [&str; 10] = [
-    "/.memnoth/",
-    "/.git/",
-    "/target/",
-    "/node_modules/",
-    "/.venv/",
-    "/dist/",
-    "/.output/",
-    "/vendor/",
-    "/.next/",
-    "/__pycache__/",
-];
+// Build and cache directories are owned by the one walker in
+// `memnoth-codegraph`; the CLI used to keep a second list here, and the two
+// could disagree about whether a file existed. See `should_skip`.
 
 /// Files and symbols per language.
 #[derive(Debug, Clone, Serialize)]
@@ -152,7 +146,9 @@ pub struct IndexReport {
 pub struct IndexStatus {
     /// Whether a graph this build understands exists.
     pub indexed: bool,
-    /// Workspace it was built from.
+    /// Workspace this status was asked about.
+    pub workspace: String,
+    /// Workspace the graph was built from.
     pub root: String,
     /// Graph file.
     pub path: String,
@@ -166,6 +162,12 @@ pub struct IndexStatus {
     pub built_at_ms: i64,
     /// Files that changed, appeared or disappeared since the index.
     pub stale_files: usize,
+    /// Whether the staleness sweep stopped at its cap before checking every
+    /// indexed row. A bounded count must say it is bounded.
+    pub truncated: bool,
+    /// Whether the graph was built from a different root than this workspace.
+    /// Its relative paths then describe another tree, so a miss says nothing.
+    pub wrong_root: bool,
     /// Per-language totals.
     pub languages: Vec<LanguageCount>,
     /// Embedding model, when one was used. `None` in this build.
@@ -894,15 +896,24 @@ pub fn status(ctx: &AppContext) -> Result<IndexStatus> {
     let root = graph
         .get_meta("root")?
         .unwrap_or_else(|| ctx.root.display().to_string());
+    let recorded_root = PathBuf::from(&root);
+    let current_root = ctx.root.canonicalize().unwrap_or_else(|_| ctx.root.clone());
+    let recorded_root = recorded_root.canonicalize().unwrap_or(recorded_root);
+    let (stale_files, truncated) = stale_files(ctx, &graph)?;
     Ok(IndexStatus {
         indexed: true,
+        workspace: root_label(&ctx.root),
         root,
         path,
         files: counts.files,
         symbols: counts.symbols,
         references: counts.references,
         built_at_ms,
-        stale_files: stale_files(ctx, &graph)?,
+        stale_files,
+        truncated,
+        // A graph of the parent directory is not a graph of this workspace:
+        // every path in it is relative to the wrong root.
+        wrong_root: recorded_root != current_root,
         languages: graph.language_counts()?,
         embed_model: None,
     })
@@ -913,6 +924,7 @@ pub fn status(ctx: &AppContext) -> Result<IndexStatus> {
 fn no_graph_status(ctx: &AppContext, path: &str) -> IndexStatus {
     IndexStatus {
         indexed: false,
+        workspace: root_label(&ctx.root),
         root: root_label(&ctx.root),
         path: path.to_string(),
         files: 0,
@@ -920,6 +932,8 @@ fn no_graph_status(ctx: &AppContext, path: &str) -> IndexStatus {
         references: 0,
         built_at_ms: 0,
         stale_files: 0,
+        truncated: false,
+        wrong_root: false,
         languages: Vec::new(),
         embed_model: None,
     }
@@ -1277,10 +1291,14 @@ pub fn explore(ctx: &AppContext, symbol: &str) -> Result<ExploreReport> {
         None
     };
 
-    // Get references
-    let references: Vec<ImpactHit> = graph
-        .refs_for(&names, MAX_IMPACT_REFS)?
+    // `explore` is one tool result: cap every list well inside
+    // `TOOL_RESULT_CHARS` and say when a cap applied. `impact` keeps its wider
+    // budget for a report whose whole purpose is enumeration.
+    let all_references = graph.refs_for(&names, MAX_IMPACT_REFS)?;
+    let mut truncated = all_references.len() > MAX_EXPLORE_REFS;
+    let references: Vec<ImpactHit> = all_references
         .into_iter()
+        .take(MAX_EXPLORE_REFS)
         .map(|row| {
             let context =
                 lines
@@ -1301,17 +1319,17 @@ pub fn explore(ctx: &AppContext, symbol: &str) -> Result<ExploreReport> {
             }
         })
         .collect();
-    let mut truncated = references.len() >= MAX_IMPACT_REFS;
 
-    // Get callers: functions that reference this symbol
-    let callers = find_callers(&graph, &names, &mut lines, MAX_IMPACT_REFS)?;
-    if callers.len() >= MAX_IMPACT_REFS {
+    // Get callers and callees, asking for one extra row so a full page is
+    // reported as truncated rather than as "there are exactly 50".
+    let mut callers = find_callers(&graph, &names, &mut lines, MAX_EXPLORE_REFS + 1)?;
+    if callers.len() > MAX_EXPLORE_REFS {
+        callers.truncate(MAX_EXPLORE_REFS);
         truncated = true;
     }
-
-    // Get callees: symbols declared in the same container as the definition
-    let callees = find_callees(&graph, &names, &mut lines, MAX_IMPACT_REFS)?;
-    if callees.len() >= MAX_IMPACT_REFS {
+    let mut callees = find_callees(&graph, &names, &mut lines, MAX_EXPLORE_REFS + 1)?;
+    if callees.len() > MAX_EXPLORE_REFS {
+        callees.truncate(MAX_EXPLORE_REFS);
         truncated = true;
     }
 
@@ -1625,7 +1643,14 @@ pub fn diff_impact(ctx: &AppContext, staged: bool) -> Result<DiffImpactReport> {
     })
 }
 
-/// Get a snippet of lines around a definition.
+/// How much source one definition may quote.
+///
+/// `kg explore` is a finding, not a file view. A long function used to ship
+/// its entire body inside the tool result, which pushed the useful rows past
+/// `TOOL_RESULT_CHARS`; the same cap is used by the MCP reader.
+const SNIPPET_LINES: usize = 12;
+
+/// Get a bounded snippet of lines around a definition.
 fn get_snippet(root: &Path, path: &str, start_line: usize, end_line: usize) -> Result<Vec<String>> {
     let full_path = root.join(path);
     let text = std::fs::read_to_string(&full_path)
@@ -1635,7 +1660,11 @@ fn get_snippet(root: &Path, path: &str, start_line: usize, end_line: usize) -> R
     let start = start_line.saturating_sub(3).min(lines.len());
     let end = (end_line + 2).min(lines.len());
 
-    Ok(lines[start..end].to_vec())
+    Ok(lines[start..end]
+        .iter()
+        .take(SNIPPET_LINES)
+        .cloned()
+        .collect())
 }
 
 /// Find callers: functions that reference the given symbol names.
@@ -1669,57 +1698,69 @@ fn find_callers(
     Ok(out)
 }
 
-/// Find callees: symbols called by the given symbol's definition.
+/// Find callees: declarations mentioned in *this declaration's* body.
+///
+/// The old version took every name declared in the same file as the subject
+/// and then looked for those names anywhere in the workspace. In a file with
+/// two functions that reports each function's calls against the other — it is
+/// a file-level co-occurrence list wearing a call-graph label. `refs.container`
+/// is the innermost declaration around a mention, so `Graph::callees_of`
+/// followed by a container-scoped reference query is the answer the name
+/// actually asks for. Only call-shaped lines count, with the same lexical test
+/// the MCP `kg_callees` answer uses.
 fn find_callees(
     graph: &Graph,
     names: &[String],
     lines: &mut LineCache<'_>,
     limit: usize,
 ) -> Result<Vec<ImpactHit>> {
-    // Get the file(s) where the symbol is defined
     let defs = graph.definitions_for(names)?;
-    if defs.is_empty() {
+    if defs.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
 
-    // Get all symbols declared in those files
-    let paths: Vec<String> = defs.iter().map(|d| d.path.clone()).collect();
-    let declared_names = graph.names_in_files(&paths)?;
-
-    // Filter out the original names
-    let original: std::collections::HashSet<_> = names.iter().collect();
-    let callee_names: Vec<String> = declared_names
-        .into_iter()
-        .filter(|n| !original.contains(n))
-        .filter(|n| n.len() >= MIN_REF_NAME_LEN)
-        .filter(|n| !KEYWORDS.contains(&n.as_str()))
-        .collect();
-
-    if callee_names.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Find references to those callees
-    let refs = graph.refs_for(&callee_names, limit)?;
-    let mut out = Vec::new();
-    for row in refs {
-        let context =
-            lines
-                .get(&row.path, row.line)
-                .unwrap_or_else(|| match row.container.as_deref() {
-                    Some(container) => format!("{} calls {container}", row.name),
-                    None => format!("{} calls", row.name),
-                });
-        let call = lines
-            .raw(&row.path, row.line)
-            .is_some_and(|source| is_call_shaped(&source, &row.name));
-        out.push(ImpactHit {
-            context,
-            path: row.path,
-            line: row.line,
-            kind: "callee".to_string(),
-            call_shaped: call,
-        });
+    let original: HashSet<&String> = names.iter().collect();
+    let mut out: Vec<ImpactHit> = Vec::new();
+    let mut seen: HashSet<(String, usize, String)> = HashSet::new();
+    for def in &defs {
+        if out.len() >= limit {
+            break;
+        }
+        // For a top-level function the extractor records the function itself
+        // as the container of a mention in its body; for a method it records
+        // the method. Either way it is the declaration's own name.
+        let container = def.name.as_str();
+        let callee_names: Vec<String> = graph
+            .callees_of(container)?
+            .into_iter()
+            .filter(|name| !original.contains(name))
+            .filter(|name| name.len() >= MIN_REF_NAME_LEN)
+            .filter(|name| !KEYWORDS.contains(&name.as_str()))
+            .collect();
+        if callee_names.is_empty() {
+            continue;
+        }
+        for row in graph.refs_in_container(&callee_names, container, limit)? {
+            let Some(source) = lines.raw(&row.path, row.line) else {
+                continue;
+            };
+            if !memnoth_codegraph::is_call_shaped(&source, &row.name) {
+                continue;
+            }
+            if !seen.insert((row.path.clone(), row.line, row.name.clone())) {
+                continue;
+            }
+            out.push(ImpactHit {
+                context: lines.get(&row.path, row.line).unwrap_or(source),
+                path: row.path,
+                line: row.line,
+                kind: "callee".to_string(),
+                call_shaped: true,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
     }
     Ok(out)
 }
@@ -3111,31 +3152,30 @@ fn workspace_relative(root: &Path, given: &str) -> String {
 }
 
 /// Walk the workspace and read every file this build indexes.
+///
+/// One collector now decides what exists: `kg_index` in the MCP server,
+/// `CliGraph::staleness` and this function all call `indexable_files`. The
+/// walker already applies the hidden rule, `.gitignore`, the skip segments and
+/// the size cap, so there is no second filter here to drift from those.
 fn walk(root: &Path) -> Vec<SourceFile> {
-    let scope = SearchScope {
-        root,
-        file_type: None,
-        glob: None,
-        hidden: false,
-        no_ignore: false,
-    };
     let mut files = Vec::new();
-    for entry in collect_file_entries(&scope) {
-        if should_skip(&entry.relative_path) {
+    for relative in memnoth_codegraph::indexable_files(root) {
+        if should_skip(&relative) {
             continue;
         }
-        let Ok(metadata) = std::fs::metadata(&entry.path) else {
+        let path = root.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
         if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
             continue;
         }
         files.push(SourceFile {
-            language: extract::language_for(&entry.relative_path),
-            relative: entry.relative_path,
+            language: extract::language_for(&relative),
+            relative,
             bytes: metadata.len() as i64,
             mtime_ms: mtime_ms(&metadata),
-            path: entry.path,
+            path,
         });
     }
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
@@ -3167,11 +3207,12 @@ fn is_generated(relative_path: &str) -> bool {
 }
 
 /// Paths the walker returns but this graph never wants.
+///
+/// The list, the hidden-file rule and `.gitignore` are shared with the MCP
+/// readers, so an indexed file cannot be invisible to `kg_status` or a new
+/// file can read as "no change" on one surface and "stale" on the other.
 fn should_skip(relative_path: &str) -> bool {
-    let wrapped = format!("/{}/", relative_path.trim_matches('/'));
-    SKIP_SEGMENTS
-        .iter()
-        .any(|segment| wrapped.contains(segment))
+    memnoth_codegraph::skipped_path(relative_path)
 }
 
 fn mtime_ms(metadata: &std::fs::Metadata) -> i64 {
@@ -3200,41 +3241,41 @@ fn preflight(path: &Path) -> Option<(i64, Option<String>)> {
 /// How many files on disk differ from the graph's rows.
 ///
 /// Metadata only: `status` must be cheap enough to run from `doctor`.
-fn stale_files(ctx: &AppContext, graph: &Graph) -> Result<usize> {
-    let scope = SearchScope {
-        root: &ctx.root,
-        file_type: None,
-        glob: None,
-        hidden: false,
-        no_ignore: false,
-    };
-    // The metadata plus the path: a file that is on disk but not in the graph
-    // may simply be one the indexer refuses to read (non-UTF-8, a lockfile
-    // blob). Counting it as "new" would make the stale count permanently
-    // non-zero, so the readability check has to happen before it counts.
+fn stale_files(ctx: &AppContext, graph: &Graph) -> Result<(usize, bool)> {
+    // The same walk `walk()` uses for an index: the readability and size checks
+    // are inside `indexable_files`, so a binary blob the indexer refuses cannot
+    // make this count permanently non-zero, and a hidden or ignored file cannot
+    // make one surface report a change the other does not see.
     let mut on_disk: BTreeMap<String, (i64, i64, std::path::PathBuf)> = BTreeMap::new();
-    for entry in collect_file_entries(&scope) {
-        if should_skip(&entry.relative_path) {
+    for relative in memnoth_codegraph::indexable_files(&ctx.root) {
+        if should_skip(&relative) {
             continue;
         }
-        let Ok(metadata) = std::fs::metadata(&entry.path) else {
+        let path = ctx.root.join(&relative);
+        let Ok(metadata) = std::fs::metadata(&path) else {
             continue;
         };
         if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
             continue;
         }
-        on_disk.insert(
-            entry.relative_path,
-            (metadata.len() as i64, mtime_ms(&metadata), entry.path),
-        );
+        on_disk.insert(relative, (metadata.len() as i64, mtime_ms(&metadata), path));
     }
 
     let mut stale = 0usize;
+    let mut truncated = false;
     let mut known: BTreeSet<String> = BTreeSet::new();
-    for row in graph.existing_files()? {
+    for (checked, row) in graph.existing_files()?.into_iter().enumerate() {
+        if checked >= MAX_STALENESS_STATS {
+            truncated = true;
+            break;
+        }
         known.insert(row.path.clone());
         match on_disk.get(&row.path) {
-            Some((bytes, mtime, _)) if *bytes == row.bytes && *mtime == row.mtime_ms => {}
+            // A second of slack keeps a file written in the same second it was
+            // indexed from reading as changed forever. A size change is still
+            // a change even inside that window.
+            Some((bytes, mtime, _))
+                if *bytes == row.bytes && (*mtime - row.mtime_ms).abs() <= 1000 => {}
             _ => stale += 1,
         }
     }
@@ -3247,7 +3288,7 @@ fn stale_files(ctx: &AppContext, graph: &Graph) -> Result<usize> {
             stale += 1;
         }
     }
-    Ok(stale)
+    Ok((stale, truncated))
 }
 
 fn root_label(root: &Path) -> String {
@@ -3263,67 +3304,10 @@ fn root_label(root: &Path) -> String {
 /// it already say they are blast-radius evidence, and this narrows that evidence
 /// without upgrading it.
 fn is_call_shaped(source: &str, name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let bytes = source.as_bytes();
-    let mut from = 0usize;
-    while let Some(found) = source[from..].find(name) {
-        let start = from + found;
-        let end = start + name.len();
-        from = end;
-
-        // A whole word: `recallee(` must not count as a call to `callee`.
-        let before = source[..start].chars().last();
-        if before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
-            continue;
-        }
-        // A declaration line names the symbol, it does not call it. `.` and `:`
-        // are allowed on the left so `store::open(` and `self.open(` still read
-        // as calls.
-        let prefix = source[..start].trim_end();
-        if prefix.ends_with("fn") || prefix.ends_with("def") || prefix.ends_with("function") {
-            continue;
-        }
-
-        // Skip whitespace, then one `::<…>` turbofish or `<…>` type-argument
-        // list: `store::open::<u32>(1)` calls `open` just as `store::open(1)`
-        // does, and Rust's parser puts the colon before the angle bracket.
-        let mut cursor = end;
-        while bytes
-            .get(cursor)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b':')
-        {
-            cursor += 1;
-        }
-        if bytes.get(cursor) == Some(&b'<') {
-            let mut depth = 0usize;
-            while let Some(&byte) = bytes.get(cursor) {
-                match byte {
-                    b'<' => depth += 1,
-                    b'>' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            cursor += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                cursor += 1;
-            }
-            while bytes
-                .get(cursor)
-                .is_some_and(|byte| byte.is_ascii_whitespace())
-            {
-                cursor += 1;
-            }
-        }
-        if bytes.get(cursor) == Some(&b'(') {
-            return true;
-        }
-    }
-    false
+    // The MCP `kg_explore` and `kg_callees` answers use the same test. Keeping
+    // this thin wrapper lets the existing tests exercise the shared rule from
+    // the CLI side as well.
+    memnoth_codegraph::is_call_shaped(source, name)
 }
 
 /// Source lines for impact context, read once per file touched.
@@ -3503,6 +3487,9 @@ mod tests {
 
     fn context(root: PathBuf) -> AppContext {
         AppContext {
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             graph_path: root.join(".memnoth").join("graph.db"),
             home: root.join("home"),
             vault_path: root.join("home").join("vault.db"),
@@ -3633,6 +3620,33 @@ mod tests {
     }
 
     #[test]
+    fn callees_are_scoped_to_the_declaration_not_to_the_file() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        // Both declarations live in `src/lib.rs`; a file-level co-occurrence
+        // list would give both of them the same answer.
+        let caller = callees(&ctx, "caller", 50).unwrap();
+        assert!(
+            caller
+                .callees
+                .iter()
+                .any(|hit| hit.context.contains("callee") && hit.call_shaped),
+            "caller calls callee: {:?}",
+            caller.callees
+        );
+        let callee = callees(&ctx, "callee", 50).unwrap();
+        assert!(
+            !callee
+                .callees
+                .iter()
+                .any(|hit| hit.context.contains("caller")),
+            "callee does not call caller just because they share a file: {:?}",
+            callee.callees
+        );
+    }
+
+    #[test]
     fn the_second_run_with_no_changes_does_not_rebuild() {
         let (_dir, ctx) = fixture();
         let first = index(&ctx, false, true, &mut |_| {}).unwrap();
@@ -3678,6 +3692,19 @@ mod tests {
         assert!(error.contains("memnoth kg index"), "{error}");
         assert!(!ctx.graph_path.exists());
         drop(dir);
+    }
+
+    #[test]
+    fn status_render_says_when_the_check_was_capped_or_the_root_was_wrong() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+        let mut status = super::status(&ctx).unwrap();
+        assert!(!status.wrong_root, "the fixture indexes its own root");
+        status.truncated = true;
+        status.wrong_root = true;
+        let text = super::render_status(&status);
+        assert!(text.contains("capped"), "{text}");
+        assert!(text.contains("mismatch"), "{text}");
     }
 
     #[test]

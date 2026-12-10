@@ -22,6 +22,9 @@ use serde_json::json;
 fn test_context(root: &Path) -> AppContext {
     AppContext {
         root: root.to_path_buf(),
+        previous_root: None,
+        added_roots: Vec::new(),
+        trust_folder: false,
         home: root.to_path_buf(),
         vault_path: root.join("vault.db"),
         namespace: "default".to_string(),
@@ -88,8 +91,12 @@ fn answer_stamps(ctx: &AppContext) -> Vec<(&'static str, Precision)> {
         "the unresolved branch must be exercised"
     );
 
+    let deeper = kg::impact(ctx, "truth_probe", 2).unwrap();
+    assert!(deeper.resolved, "the depth-2 branch must be exercised");
+
     vec![
         ("impact/resolved", resolved.precision),
+        ("impact/depth-2", deeper.precision),
         ("tests-for/resolved", tests.precision),
         ("impact/unresolved", miss.precision),
         ("tests-for/unresolved", test_miss.precision),
@@ -155,4 +162,42 @@ fn a_lexical_sourced_answer_is_labelled_lexical() {
         serde_json::to_value(&tests).unwrap()["precision"],
         json!("lexical")
     );
+}
+
+#[test]
+fn every_scanner_answer_is_bounded_and_none_claims_a_parser_tier() {
+    let (_dir, ctx) = indexed_fixture();
+
+    // Only `impact` and `tests_for` carry a precision field today. The rule is
+    // about the edge source, so a new verb that starts claiming one is caught
+    // here even if it is not in `answer_stamps` yet.
+    let answers = [
+        serde_json::to_value(kg::explore(&ctx, "truth_probe").unwrap()).unwrap(),
+        serde_json::to_value(kg::refs(&ctx, "truth_probe", 10).unwrap()).unwrap(),
+        serde_json::to_value(kg::def(&ctx, "truth_probe").unwrap()).unwrap(),
+        serde_json::to_value(kg::callers(&ctx, "truth_probe", 10).unwrap()).unwrap(),
+        serde_json::to_value(kg::callees(&ctx, "truth_probe", 10).unwrap()).unwrap(),
+    ];
+    for answer in &answers {
+        assert!(
+            answer
+                .get("precision")
+                .is_none_or(|stamp| stamp == &json!("lexical")),
+            "a scanner answer claimed a stronger tier: {answer}"
+        );
+    }
+
+    let explore = kg::explore(&ctx, "truth_probe").unwrap();
+    assert!(
+        explore.references.len() <= 50
+            && explore.callers.len() <= 50
+            && explore.callees.len() <= 50,
+        "explore is one tool result and must stay inside the result budget"
+    );
+    if let Some(definition) = &explore.definition {
+        assert!(
+            definition.snippet.len() <= 12,
+            "a definition quotes at most 12 lines, not its whole body"
+        );
+    }
 }

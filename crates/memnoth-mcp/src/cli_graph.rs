@@ -182,28 +182,38 @@ impl CliGraph {
 
     /// Which indexed files no longer match what is on disk.
     ///
-    /// Statting the indexed paths catches edits and deletions exactly. It does
-    /// not catch a *new* file, which needs a walk of the tree; that is what
-    /// `memnoth kg status` does, so the answer says so rather than implying the
-    /// graph is complete.
-    fn staleness(&self) -> Value {
+    /// Statting the indexed paths catches edits and deletions. A *new* file
+    /// needs the same tree walk the indexer uses, which is why the added list
+    /// comes from `indexable_files` and honours gitignore, hidden files and the
+    /// skip segments. `max_checks` bounds the stat sweep (0 = every row) and
+    /// the answer says when that bound was hit.
+    fn staleness(&self, max_checks: usize) -> Value {
         let Ok(mut statement) = self
             .conn
-            .prepare("SELECT path, mtime_ms FROM files ORDER BY path")
+            .prepare("SELECT path, mtime_ms, bytes FROM files ORDER BY path")
         else {
             return json!({"checked": 0, "note": "graph has no file table"});
         };
-        let rows: Vec<(String, i64)> = statement
+        let rows: Vec<(String, i64, i64)> = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default();
         let indexed_files = rows.len();
+        let limit = if max_checks == 0 {
+            usize::MAX
+        } else {
+            max_checks.min(MAX_STALENESS_STATS)
+        };
 
         let mut changed: Vec<String> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
-        for (path, stored_ms) in rows.iter().take(MAX_STALENESS_STATS) {
+        for (path, stored_ms, stored_bytes) in rows.iter().take(limit) {
             match std::fs::metadata(self.root.join(path)) {
                 Ok(meta) => {
                     let on_disk = meta
@@ -212,28 +222,44 @@ impl CliGraph {
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|delta| delta.as_millis() as i64);
                     // Filesystems round mtimes; a second of slack keeps a file
-                    // that was indexed in the same second it was written from
-                    // reading as changed forever.
-                    if let Some(on_disk) = on_disk
-                        && on_disk.saturating_sub(*stored_ms).abs() > 1000
-                    {
+                    // written in the same second it was indexed from reading
+                    // as changed forever. A size change is a change even
+                    // inside that window, so a same-name edit is not lost.
+                    let mtime_changed = on_disk
+                        .is_some_and(|on_disk| on_disk.saturating_sub(*stored_ms).abs() > 1000);
+                    if mtime_changed || (meta.len() as i64) != *stored_bytes {
                         changed.push(path.clone());
                     }
                 }
                 Err(_) => deleted.push(path.clone()),
             }
         }
+        let checked = indexed_files.min(limit);
+        let truncated = indexed_files > checked;
 
-        let indexed_paths: HashSet<&str> = rows.iter().map(|(path, _)| path.as_str()).collect();
-        let added: Vec<String> = memnoth_codegraph::source_files(&self.root)
+        let indexed_paths: HashSet<&str> = rows.iter().map(|(path, _, _)| path.as_str()).collect();
+        let added: Vec<String> = memnoth_codegraph::indexable_files(&self.root)
             .into_iter()
             .filter(|path| !indexed_paths.contains(path.as_str()))
             .collect();
 
         let stale = !changed.is_empty() || !deleted.is_empty() || !added.is_empty();
+        // A graph built from another root describes a different tree. Every
+        // path in it is relative to that root, so the counts are not evidence
+        // about this workspace and the answer must say so.
+        let recorded_root = self.meta("root").map(PathBuf::from);
+        let wrong_root = recorded_root.is_some_and(|recorded| {
+            let recorded = recorded.canonicalize().unwrap_or(recorded);
+            let current = self
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| self.root.clone());
+            recorded != current
+        });
         json!({
             "indexed_files": indexed_files,
-            "checked": indexed_files.min(MAX_STALENESS_STATS),
+            "checked": checked,
+            "truncated": truncated,
             "changed": changed.len(),
             "deleted": deleted.len(),
             "added": added.len(),
@@ -241,6 +267,7 @@ impl CliGraph {
             "deleted_examples": examples(&deleted),
             "added_examples": examples(&added),
             "stale": stale,
+            "wrong_root": wrong_root,
             "hint": if stale {
                 "run `memnoth kg index` (incremental) before trusting a miss"
             } else {
@@ -250,7 +277,17 @@ impl CliGraph {
     }
 
     /// What the graph was built from, and how much is in it.
+    ///
+    /// Defaults to a bounded sweep, cheap enough for a status row. Callers
+    /// with an explicit `max_checks` use [`Self::status_with_checks`] so the
+    /// count they asked to bound is actually the count they get.
     pub(crate) fn status(&self) -> Value {
+        self.status_with_checks(MAX_STALENESS_STATS)
+    }
+
+    /// The same status, with the staleness sweep capped at `max_checks` rows
+    /// (0 checks every row).
+    pub(crate) fn status_with_checks(&self, max_checks: usize) -> Value {
         json!({
             "graph": "memnoth kg",
             "path": self.path(),
@@ -264,7 +301,7 @@ impl CliGraph {
             // miss: names, not meaning, is why `search` can come back empty.
             "search": "lexical (name matching)",
             "indexed": self.provenance(),
-            "stale": self.staleness(),
+            "stale": self.staleness(max_checks),
         })
     }
 
@@ -552,10 +589,11 @@ impl CliGraph {
         }
 
         let impact = self.impact(symbol, 1)?;
-        let references: Vec<Value> = impact["references"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        let all_references: Vec<Value> =
+            impact["references"].as_array().cloned().unwrap_or_default();
+        let truncated = impact["truncated"].as_bool().unwrap_or(false)
+            || all_references.len() > MAX_EXPLORE_REFERENCES;
+        let references: Vec<Value> = all_references
             .into_iter()
             .take(MAX_EXPLORE_REFERENCES)
             .collect();
@@ -573,6 +611,7 @@ impl CliGraph {
             "references": references,
             "callers": callers,
             "files": impact["files"],
+            "truncated": truncated,
             "note": "callers are mention lines whose shape looks like an import, JSX use or call",
             "indexed": self.provenance(),
         }))
@@ -822,7 +861,8 @@ impl CliGraph {
         let files = self.count("files");
         let symbols = self.count("symbols");
         let references = self.count("refs");
-        let staleness = self.staleness();
+        // A health check samples nothing: 0 checks every indexed row.
+        let staleness = self.staleness(0);
         let languages = self.languages();
         let mut findings: Vec<String> = Vec::new();
 
@@ -846,6 +886,18 @@ impl CliGraph {
         if deleted > 0 {
             findings.push(format!(
                 "{deleted} indexed file(s) no longer exist — their rows still answer queries; run `memnoth kg index`"
+            ));
+        }
+        if staleness["truncated"].as_bool().unwrap_or(false) {
+            findings.push(
+                "the staleness check stopped at its cap — the counts below are a lower bound"
+                    .to_string(),
+            );
+        }
+        if staleness["wrong_root"].as_bool().unwrap_or(false) {
+            findings.push(format!(
+                "this graph was built from {} rather than this workspace — its paths describe another tree; run `memnoth kg index` here",
+                self.meta("root").unwrap_or_else(|| "an unknown root".to_string())
             ));
         }
         // Each of these is a column this reader needs and an older build did
@@ -917,7 +969,10 @@ impl CliGraph {
     }
 
     /// What the graph covers, and what it could not read.
-    pub(crate) fn coverage(&self) -> Value {
+    ///
+    /// The caller supplies the staleness cap (0 checks every row) so the
+    /// `max_checks` an MCP caller asked for is actually applied here.
+    pub(crate) fn coverage_with_checks(&self, max_checks: usize) -> Value {
         json!({
             "graph": "memnoth kg",
             "path": self.path(),
@@ -925,7 +980,7 @@ impl CliGraph {
             "symbols": self.count("symbols"),
             "references": self.count("refs"),
             "languages": self.languages(),
-            "stale": self.staleness(),
+            "stale": self.staleness(max_checks),
             "resolution": "mentions only: this graph records where a name appears, not what it binds to",
             "indexed": self.provenance(),
         })
