@@ -145,6 +145,10 @@ def main() -> int:
         "ANTHROPIC_API_KEY",
         "KILO_API_KEY",
         "KILOCODE_API_KEY",
+        "OPENCODE_API_KEY",
+        "MISTRAL_API_KEY",
+        "CMD_API_KEY",
+        "COMMAND_CODE_API_KEY",
         "GROQ_API_KEY",
         "MEMNOTH_MODEL",
     ):

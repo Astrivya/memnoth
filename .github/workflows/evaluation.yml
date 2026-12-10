@@ -126,8 +126,12 @@ jobs:
           MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          CMD_API_KEY: ${{ secrets.CMD_API_KEY }}
+          COMMAND_CODE_API_KEY: ${{ secrets.COMMAND_CODE_API_KEY }}
         run: |
-          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENCODE_API_KEY$MISTRAL_API_KEY$CMD_API_KEY$COMMAND_CODE_API_KEY" ]; then
             echo "have=true" >> "$GITHUB_OUTPUT"
           else
             echo "have=false" >> "$GITHUB_OUTPUT"
@@ -187,8 +191,12 @@ jobs:
           MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          CMD_API_KEY: ${{ secrets.CMD_API_KEY }}
+          COMMAND_CODE_API_KEY: ${{ secrets.COMMAND_CODE_API_KEY }}
         run: |
-          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENCODE_API_KEY$MISTRAL_API_KEY$CMD_API_KEY$COMMAND_CODE_API_KEY" ]; then
             echo "have=true" >> "$GITHUB_OUTPUT"
           else
             echo "have=false" >> "$GITHUB_OUTPUT"
