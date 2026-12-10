@@ -69,7 +69,10 @@ PATH_ALREADY_HAS_DIR=0
 writable_dir() {
     wd_probe="$1/.memnoth-write-test-$$"
     [ -d "$1" ] || return 1
-    if : > "$wd_probe" 2> /dev/null; then
+    # `touch` is an external command: a failed redirection on the special
+    # builtin `:` exits a POSIX shell even inside `if`, which killed the
+    # installer on CI hosts whose PATH contains an unwritable /usr/local/sbin.
+    if touch "$wd_probe" 2> /dev/null; then
         rm -f "$wd_probe" 2> /dev/null || true
         return 0
     fi
