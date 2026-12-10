@@ -452,6 +452,32 @@ struct LaunchInputs<'a> {
     update_tx: &'a mpsc::Sender<Option<crate::update_cmd::UpdateNotice>>,
 }
 
+/// Present the first-run tour before the first frame when one is due.
+///
+/// Everything else in `finish_launch` can land a frame later, but an overlay
+/// that appears *after* the person has already started typing steals those
+/// keystrokes: a `/org` typed into a fresh session becomes "next page" on the
+/// tour. The tour itself is I/O-free (`OnboardingOverlay::first_run`), so it
+/// belongs before the draw. The idempotent `top_is` guard keeps a replay or a
+/// deferred finish from opening it twice.
+fn present_launch_onboarding(app: &mut App, first_run: bool, tour: bool) {
+    use crate::tui::overlays::OverlayKind;
+    if app.overlay_stack.top_is(OverlayKind::Onboarding) {
+        return;
+    }
+    if first_run {
+        crate::tui::overlays::present(
+            app,
+            Box::new(crate::tui::overlays::OnboardingOverlay::first_run()),
+        );
+    } else if tour {
+        crate::tui::overlays::present(
+            app,
+            Box::new(crate::tui::overlays::OnboardingOverlay::replay()),
+        );
+    }
+}
+
 /// Run everything the first frame did not need. Called once, immediately after
 /// the first draw; every item can fail or be slow without corrupting a frame.
 fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: LaunchInputs<'_>) {
@@ -484,17 +510,7 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
     };
 
     if plan.onboarding {
-        if first_run {
-            crate::tui::overlays::present(
-                app,
-                Box::new(crate::tui::overlays::OnboardingOverlay::first_run()),
-            );
-        } else if tour {
-            crate::tui::overlays::present(
-                app,
-                Box::new(crate::tui::overlays::OnboardingOverlay::replay()),
-            );
-        }
+        present_launch_onboarding(app, first_run, tour);
     }
     if plan.session_usage {
         app.slash
@@ -699,6 +715,9 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     // here on belongs to it, so the answer can resolve them without guessing
     // from text.
     let mut tools_from: Option<usize> = None;
+    // A due tour is part of the first screen, not a late arrival that eats the
+    // first keys. Everything else still waits for the draw below.
+    present_launch_onboarding(&mut app, first_run, tour);
     while !app.quit {
         // the answer is applied here, on the UI thread, so the session file has
         // exactly one writer.

@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`mn` is reachable after a one-line install** on POSIX too: a single idempotent PATH export is written only when no existing PATH directory was usable.
 - **`/uninstall` no longer fails with `Access is denied`.** On Windows any binary a live process still holds (the MCP server, an `.old` copy, or the running CLI) is scheduled for deletion after this process exits, with retries, instead of failing the whole uninstall.
 - **`mn privacy show-data` matches the published inventory.** Local MCP call counts and opt-in web research are now enumerated in `OUTBOUND_PATHS`, and the guard requires both names.
+- **The first-run tour is on the first frame again.** Deferring it made a `/org` or `?` typed immediately after launch become a tour keypress; the tour is I/O-free and now opens before the draw, while every slower launch read still waits.
 - **A corrected 0.2.4 note:** the ash band and viewport windowing shipped; the answer frame and word labels mentioned in the previous release note did not and are not claimed here.
 
 ## [0.2.4] - 2026-12-10
