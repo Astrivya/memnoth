@@ -13,8 +13,8 @@
 
 use anyhow::{Result, anyhow, bail};
 use memnoth_update::{
-    Channel, Manifest, UpdateConfig, check_for_update, detect_managed_install, fetch_manifest,
-    fetch_manifest_at,
+    Channel, Manifest, UpdateCheckResult, UpdateConfig, check_for_update, detect_managed_install,
+    fetch_manifest, fetch_manifest_at, running_from_npm_package,
 };
 use std::env;
 use std::fs;
@@ -29,12 +29,20 @@ fn failure(error: impl std::fmt::Display) -> ErrorOutcome {
     ErrorOutcome::new(ExitCode::Unexpected, error.to_string())
 }
 
+/// The release host the one-line installers and `/download` use.
+const CANONICAL_DIST_BASE: &str = "https://memnoth.astrivya.ai/dist";
+
+/// The npm command that replaces a package-managed binary with a newer build.
+const NPM_UPGRADE_COMMAND: &str = "npm install -g @astrivya/memnoth@latest";
+
 /// The configuration every branch shares.
 ///
 /// `MEMNOTH_UPDATE_BASE` exists so a staging host — the same one the installer
 /// already accepts — can be tested end to end. Without it the only reachable
 /// release host was the production one, which made the update path untestable
-/// except in production.
+/// except in production. The npm launcher passes its environment through
+/// untouched, so the same override works for a package install; a stale value
+/// in the shell is the other way someone can end up reading an old manifest.
 fn config_for(channel: Channel) -> UpdateConfig {
     UpdateConfig {
         channel,
@@ -151,12 +159,7 @@ fn run_update(
         Ok(result) if result.update_available => {
             apply(&config, &result.manifest, "latest", false, args)
         }
-        Ok(result) => Ok(Outcome::text(status_text(
-            &config.current_version,
-            &result.manifest.version,
-            result.manifest.channel.dist_subdir(),
-            result.latest_version < result.current_version,
-        ))),
+        Ok(result) => Ok(Outcome::text(status_for(&config, &result))),
         Err(e) => Err(failure(e)),
     }
 }
@@ -852,12 +855,7 @@ fn check_update(
                 }),
             ))
         }
-        Ok(result) => Ok(Outcome::text(status_text(
-            &config.current_version,
-            &result.manifest.version,
-            result.manifest.channel.dist_subdir(),
-            result.latest_version < result.current_version,
-        ))),
+        Ok(result) => Ok(Outcome::text(status_for(config, &result))),
         Err(e) => Err(failure(e)),
     }
 }
@@ -1022,20 +1020,65 @@ impl UpdateNotice {
 
 /// What `/update` says when it did not install anything.
 ///
-/// A mirror that advertises an older build than the one running is not the
-/// same thing as being current: it means the release host is behind. Calling
-/// that "up to date" is how a stale `/dist` (0.1.1 while 0.1.7 was on npm)
-/// stayed invisible for four releases. Say which side is older, so the next
-/// report names the actual failure.
-fn status_text(current: &str, latest: &str, channel: &str, mirror_is_older: bool) -> String {
-    if mirror_is_older {
-        format!(
-            "memnoth {current} is newer than the latest published build ({latest}) on channel \
-             {channel}; the release mirror is stale. No update is available."
-        )
-    } else {
-        format!("memnoth {current} is up to date (channel: {channel})")
+/// A release host that serves an older build than the one running is not the
+/// same thing as being current: calling it "up to date" is how a stale `/dist`
+/// (0.2.0 while 0.2.4 was on npm) stayed invisible for four releases.
+///
+/// The old wording said the *latest published build* was 0.2.0, which stops
+/// being true the moment npm carries a newer package, and told a
+/// package-managed install that "no update is available" when its package
+/// manager has one. State only what was checked — the manifest this channel
+/// actually served — and name a door that can deliver an update.
+fn status_text(
+    current: &str,
+    latest: &str,
+    channel: &str,
+    channel_is_older: bool,
+    base: &str,
+    from_npm: bool,
+) -> String {
+    if !channel_is_older {
+        return format!("memnoth {current} is up to date (channel: {channel})");
     }
+
+    let mut text = format!(
+        "memnoth {current} is newer than the build served by {base} ({latest}, channel \
+         {channel}), so there is no self-update from this release channel."
+    );
+    if from_npm {
+        text.push_str("\n\nThis build was installed by npm. Upgrade the package instead:\n  ");
+        text.push_str(NPM_UPGRADE_COMMAND);
+        text.push_str("\nor use the one-line installer at https://memnoth.astrivya.ai/download.");
+    } else {
+        text.push_str(
+            "\n\nInstall the signed release with the one-line installer at \
+             https://memnoth.astrivya.ai/download.",
+        );
+    }
+    if base != CANONICAL_DIST_BASE {
+        text.push_str(
+            "\n\nMEMNOTH_UPDATE_BASE points at a non-canonical release host; unset it to use ",
+        );
+        text.push_str(CANONICAL_DIST_BASE);
+        text.push('.');
+    }
+    text
+}
+
+/// Build the no-update answer from the facts the check actually observed.
+///
+/// Both versions were semver-parsed in `check_for_update`, so this branch only
+/// decides which side is older; the number printed is the manifest's own, not
+/// a literal that goes stale on the next release.
+fn status_for(config: &UpdateConfig, result: &UpdateCheckResult) -> String {
+    status_text(
+        &config.current_version,
+        &result.manifest.version,
+        result.manifest.channel.dist_subdir(),
+        result.latest_version < result.current_version,
+        &config.dist_base_url,
+        running_from_npm_package(),
+    )
 }
 
 /// The sentence a session shows when a newer release exists.
@@ -1091,18 +1134,109 @@ mod tests {
         assert!(!wants_shell_notice(&update, true, false));
     }
 
+    const FIXTURE_V0_2_0: &str = r#"{
+  "version": "0.2.0",
+  "channel": "stable",
+  "targets": [],
+  "checksums": {"sha256": ""},
+  "signatures": {"minisign": null, "cosign": null},
+  "previous_versions": [],
+  "published_at": "2026-12-05T12:25:31Z",
+  "notes": null
+}"#;
+
+    const FIXTURE_V0_2_4: &str = r#"{
+  "version": "0.2.4",
+  "channel": "stable",
+  "targets": [],
+  "checksums": {"sha256": ""},
+  "signatures": {"minisign": null, "cosign": null},
+  "previous_versions": [],
+  "published_at": "2026-12-09T20:00:00Z",
+  "notes": null
+}"#;
+
+    fn stage_fixture_manifest(version: &str, json: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("latest")).unwrap();
+        fs::write(dir.path().join("latest").join("manifest.json"), json).unwrap();
+        let parsed: Manifest = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.version, version);
+        dir
+    }
+
     #[test]
-    fn a_stale_mirror_is_not_reported_as_up_to_date() {
-        let text = status_text("0.1.3", "0.1.1", "stable", true);
-        assert!(text.contains("newer than"), "{text}");
-        assert!(text.contains("0.1.1"), "{text}");
-        assert!(text.contains("mirror is stale"), "{text}");
-        assert!(!text.contains("is up to date"), "{text}");
+    fn a_stale_release_channel_is_reported_with_its_actual_version() {
+        // The exact answer a 0.2.3 build saw from the 0.2.0 mirror. It names
+        // what was checked and a way forward; it does not claim 0.2.0 is the
+        // newest build anywhere, or that no update exists.
+        let dir = stage_fixture_manifest("0.2.0", FIXTURE_V0_2_0);
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.3".into(),
+            ..Default::default()
+        };
+        let result = check_for_update(&config).unwrap();
+        assert!(!result.update_available);
+
+        let text = status_for(&config, &result);
+        let expected = format!(
+            "memnoth 0.2.3 is newer than the build served by {} (0.2.0, channel stable), so there is no self-update from this release channel.\n\nInstall the signed release with the one-line installer at https://memnoth.astrivya.ai/download.\n\nMEMNOTH_UPDATE_BASE points at a non-canonical release host; unset it to use https://memnoth.astrivya.ai/dist.",
+            config.dist_base_url
+        );
+        assert_eq!(text, expected);
+        assert!(!text.contains("latest published build"), "{text}");
+        assert!(!text.contains("No update is available"), "{text}");
+    }
+
+    #[test]
+    fn a_fixture_manifest_for_0_2_4_is_never_reported_as_0_2_0() {
+        let dir = stage_fixture_manifest("0.2.4", FIXTURE_V0_2_4);
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.5".into(),
+            ..Default::default()
+        };
+        let result = check_for_update(&config).unwrap();
+        let text = status_for(&config, &result);
+        assert!(text.contains("0.2.4"), "{text}");
+        assert!(!text.contains("0.2.0"), "{text}");
+
+        // A 0.2.3 build on the same channel sees an update, not a stale answer.
+        let older = UpdateConfig {
+            current_version: "0.2.3".into(),
+            ..config
+        };
+        assert!(check_for_update(&older).unwrap().update_available);
+    }
+
+    #[test]
+    fn an_npm_install_is_told_to_upgrade_the_package() {
+        let text = status_text("0.2.3", "0.2.0", "stable", true, CANONICAL_DIST_BASE, true);
+        assert!(text.contains("installed by npm"), "{text}");
+        assert!(text.contains(NPM_UPGRADE_COMMAND), "{text}");
+        assert!(!text.contains("mirror is stale"), "{text}");
+        assert!(!text.contains("No update is available"), "{text}");
+        assert!(!text.contains("MEMNOTH_UPDATE_BASE"), "{text}");
+    }
+
+    #[test]
+    fn the_no_update_answer_names_the_manifest_channel() {
+        let text = status_text("0.2.3", "0.2.0", "beta", true, CANONICAL_DIST_BASE, false);
+        assert!(text.contains("channel beta"), "{text}");
+        assert!(!text.contains("channel stable"), "{text}");
     }
 
     #[test]
     fn a_current_build_still_gets_the_ordinary_message() {
-        let text = status_text("0.1.7", "0.1.7", "stable", false);
+        let text = status_text(
+            "0.1.7",
+            "0.1.7",
+            "stable",
+            false,
+            CANONICAL_DIST_BASE,
+            false,
+        );
         assert_eq!(text, "memnoth 0.1.7 is up to date (channel: stable)");
     }
 

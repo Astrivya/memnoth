@@ -393,6 +393,20 @@ done
 cp "$MANIFEST" "$OUT/$VERSION/manifest.json"
 cp "$MANIFEST" "$OUT/latest/manifest.json"
 
+# Fail closed on a bundle that would tell `mn update` the wrong version. A
+# stale `latest/` copied in from a previous run, or a manifest whose version
+# drifted from the requested tag, is exactly how a release can leave clients
+# reading 0.2.0 while npm has already published 0.2.4.
+grep -q "\"version\": \"$VERSION_NUM\"" "$OUT/$VERSION/manifest.json" \
+    || fail "manifest version does not match $VERSION_NUM; nothing was published"
+cmp -s "$OUT/$VERSION/manifest.json" "$OUT/latest/manifest.json" \
+    || fail "latest/manifest.json differs from $VERSION/manifest.json; nothing was published"
+while read -r name digest; do
+    [ -n "$name" ] || continue
+    [ -f "$OUT/$VERSION/$name" ] \
+        || fail "manifest target $name is missing from $OUT/$VERSION; nothing was published"
+done < "$DIGESTS"
+
 # ---------------------------------------------------------------- summary
 printf 'memnoth dist %s — %s artifact(s)\n\n' "$VERSION" "$COUNT"
 printf '  %s/install.sh\n' "$OUT"

@@ -13,6 +13,29 @@ The package carries a native binary for Linux x64/arm64, macOS x64/arm64 and
 Windows x64. The postinstall is a plain launcher, not a downloader, so installs
 work offline once the package is in the npm cache.
 
+## Versions, PATH and updates
+
+The package version and the bundled binaries are assembled from the same
+release tag. `memnoth --version` should print the same number as
+`npm ls @astrivya/memnoth`. If it does not, your shell is resolving a *different*
+`memnoth` earlier on `PATH` — an older installer install commonly shadows npm's
+shim on Windows. Check with `where memnoth` (Windows) or `which memnoth`
+(macOS/Linux) and put npm's shim first, or upgrade the older install. The
+launcher itself never falls back to a binary on `PATH`.
+
+`/update` reads the same signed manifest as the one-line installer. When the
+release host has not published a newer build, it says so and points you at npm;
+it never claims no update exists when a newer npm package is available:
+
+```bash
+npm install -g @astrivya/memnoth@latest
+```
+
+You can also install the signed release directly with the one-line command at
+<https://memnoth.astrivya.ai/download>. `MEMNOTH_UPDATE_BASE` is inherited
+unchanged by the launcher for staging; unset it if a stale override makes
+`/update` read an old release mirror.
+
 ## Start a session
 
 ```bash

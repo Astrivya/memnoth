@@ -15,6 +15,13 @@ The launcher resolution order is:
 The bundled standalone binary is used when `MEMNOTH_BIN` is unset. If the package has no bundled
 binary for the current platform, the launcher falls back to `memnoth` on `PATH`.
 
+`npx -y @astrivya/memnoth-mcp@latest --version` prints the package version without
+starting a server. If `memnoth --version` in the same shell reports a different
+number, check `where memnoth` / `which memnoth`: an older install earlier on
+`PATH` is a separate binary, not this package's server. Upgrade it with
+`npm install -g @astrivya/memnoth@latest` or the installer at
+<https://memnoth.astrivya.ai/download>.
+
 ## Install
 
 ```bash

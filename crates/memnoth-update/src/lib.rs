@@ -685,6 +685,48 @@ pub fn atomic_swap_unix(current_exe: &Path, new_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Place `source` at `destination` on Windows, tolerating both a stale handle
+/// and a source on another volume.
+///
+/// `fs::rename` alone fails in two real installs: `%TEMP%` can be on a
+/// different drive from an npm vendor directory (`ERROR_NOT_SAME_DEVICE`), and
+/// an antivirus or an npm child that just ran `source --version` can hold the
+/// file for a few hundred milliseconds. Staging beside the destination keeps
+/// the final move on one volume, and a short retry absorbs the transient lock.
+#[cfg(windows)]
+fn windows_place(source: &Path, destination: &Path) -> Result<()> {
+    let name = destination
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "memnoth.exe".to_string());
+    let staging = destination.with_file_name(format!(
+        ".{name}.new-{}-{}",
+        process::id(),
+        Utc::now().timestamp_millis()
+    ));
+    fs::copy(source, &staging).with_context(|| {
+        format!(
+            "staging {} next to {}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+
+    let mut last_error = None;
+    for _ in 0..20 {
+        match fs::rename(&staging, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    let error = last_error.unwrap_or_else(|| std::io::Error::other("rename did not run"));
+    let _ = fs::remove_file(&staging);
+    Err(error).with_context(|| format!("Failed to move new exe to {}", destination.display()))
+}
+
 /// Perform atomic swap of binary on Windows (rename running exe to .old then move new).
 ///
 /// Windows refuses to write over a running image, but it does allow the image
@@ -716,9 +758,20 @@ pub fn atomic_swap_windows(current_exe: &Path, new_exe: &Path) -> Result<()> {
     fs::rename(current_exe, &old_path)
         .with_context(|| format!("Failed to rename {} to .old", current_exe.display()))?;
 
-    // Move new exe into place
-    fs::rename(new_exe, current_exe)
-        .with_context(|| format!("Failed to move new exe to {}", current_exe.display()))?;
+    // Move new exe into place. A failed move must put the old bytes back:
+    // leaving the install directory with only `memnoth.exe.old` turns a
+    // recoverable update error into an unusable `mn` on the next launch.
+    if let Err(error) = windows_place(new_exe, current_exe) {
+        let restored = fs::rename(&old_path, current_exe).is_ok();
+        return Err(error.context(format!(
+            "the previous binary was {}",
+            if restored {
+                "restored; nothing was changed"
+            } else {
+                "left at the .old slot; run `mn update --rollback`"
+            }
+        )));
+    }
 
     // The previous binary stays at `backup_path` rather than being deleted: a
     // release that answers `--version` can still be wrong for the machine, and
@@ -845,7 +898,6 @@ mod rollback_tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     #[test]
     fn a_rollback_restores_the_server_with_the_cli() {
         let exe = temp_exe("restore-both");
@@ -875,6 +927,62 @@ mod rollback_tests {
 
         assert_eq!(fs::read(&exe).expect("read restored"), b"old");
         let _ = fs::remove_dir_all(exe.parent().expect("parent"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_place_tests {
+    use super::*;
+
+    fn dirs(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("memnoth-place-{tag}-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let source_dir = root.join("source");
+        let install_dir = root.join("install");
+        fs::create_dir_all(&source_dir).expect("source dir");
+        fs::create_dir_all(&install_dir).expect("install dir");
+        (source_dir, install_dir)
+    }
+
+    #[test]
+    fn a_staged_file_lands_at_the_destination_without_leaving_a_temp_name() {
+        let (source_dir, install_dir) = dirs("ok");
+        let source = source_dir.join("memnoth.exe");
+        let destination = install_dir.join("memnoth.exe");
+        fs::write(&source, b"new build").expect("write source");
+
+        windows_place(&source, &destination).expect("place across directories");
+
+        assert_eq!(
+            fs::read(&destination).expect("read destination"),
+            b"new build"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&install_dir)
+            .expect("read install dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".new-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging file was left behind: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(source_dir.parent().expect("root"));
+    }
+
+    #[test]
+    fn a_failed_stage_never_touches_an_existing_install() {
+        let (source_dir, install_dir) = dirs("failure");
+        let source = source_dir.join("memnoth.exe");
+        let destination = install_dir.join("memnoth.exe");
+        fs::write(&destination, b"old build").expect("write destination");
+
+        windows_place(&source, &destination).expect_err("missing source must fail");
+
+        assert_eq!(
+            fs::read(&destination).expect("destination intact"),
+            b"old build"
+        );
+        let _ = fs::remove_dir_all(source_dir.parent().expect("root"));
     }
 }
 
@@ -942,12 +1050,17 @@ pub fn install_verified_components(
         let destination = mcp_binary_path(current_exe);
         if destination.exists() {
             atomic_swap(&destination, mcp)?;
-        } else if fs::rename(mcp, &destination).is_err() {
+        } else {
             // A staged temp directory can be on another volume from the
-            // install directory. A copy leaves the source behind for the
-            // caller's cleanup either way.
-            fs::copy(mcp, &destination)
-                .with_context(|| format!("placing {}", destination.display()))?;
+            // install directory. Stage beside the destination first, then
+            // rename, so no reader ever sees a half-written server.
+            #[cfg(windows)]
+            windows_place(mcp, &destination)?;
+            #[cfg(not(windows))]
+            if fs::rename(mcp, &destination).is_err() {
+                fs::copy(mcp, &destination)
+                    .with_context(|| format!("placing {}", destination.display()))?;
+            }
         }
         installed.push(destination);
         true
@@ -1029,6 +1142,30 @@ pub fn detect_managed_install() -> Option<String> {
     }
 
     None
+}
+
+/// Whether a binary path is the vendored binary inside an npm package.
+///
+/// The full-product package places `memnoth` and `memnoth-mcp` under
+/// `node_modules/@astrivya/memnoth/vendor/<platform>-<arch>/`. Those are real
+/// binaries the updater can swap in place, so an npm install is not refused as
+/// "managed" here: when the release channel does carry a newer signed build,
+/// `/update` replaces both halves of the package just as it does an installer
+/// install. The no-update answer uses this predicate to point at npm rather
+/// than blaming the package for a release mirror that has not caught up.
+///
+/// Both separator styles are accepted because the same package is installed on
+/// Windows and Unix. The standalone `@astrivya/memnoth-mcp` package is included
+/// so its launcher gets the same honest answer.
+pub fn is_npm_package_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    normalized.contains("/node_modules/@astrivya/memnoth/")
+        || normalized.contains("/node_modules/@astrivya/memnoth-mcp/")
+}
+
+/// Whether the running executable came from an npm package layout.
+pub fn running_from_npm_package() -> bool {
+    std::env::current_exe().is_ok_and(|exe| is_npm_package_path(&exe))
 }
 
 /// Get the cache file path for passive update checks.
@@ -1468,6 +1605,105 @@ mod tests {
         assert!(v3 > v2);
         assert!(v4 > v3);
         assert!(v6 > v5);
+    }
+
+    /// A fixture release directory, so the version comparison in
+    /// `check_for_update` is exercised against a real manifest read.
+    fn stage_manifest(dir: &tempfile::TempDir, version: &str) {
+        fs::create_dir_all(dir.path().join("latest")).expect("latest dir");
+        let manifest = Manifest {
+            version: version.to_string(),
+            channel: Channel::Stable,
+            targets: Vec::new(),
+            checksums: Checksums::default(),
+            signatures: Signatures {
+                minisign: None,
+                cosign: None,
+            },
+            uninstall: None,
+            previous_versions: Vec::new(),
+            published_at: Utc::now(),
+            notes: None,
+        };
+        fs::write(
+            dir.path().join("latest").join("manifest.json"),
+            serde_json::to_vec(&manifest).expect("serialize fixture manifest"),
+        )
+        .expect("write fixture manifest");
+    }
+
+    #[test]
+    fn a_fixture_manifest_0_2_4_is_not_mistaken_for_a_stale_0_2_0() {
+        let dir = tempdir().unwrap();
+        stage_manifest(&dir, "0.2.4");
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.3".to_string(),
+            ..Default::default()
+        };
+
+        let found = check_for_update(&config).expect("read fixture manifest");
+        assert_eq!(found.manifest.version, "0.2.4");
+        assert!(
+            found.update_available,
+            "0.2.4 is newer than the running 0.2.3"
+        );
+
+        // Semver, not a string sort: 0.2.10 must sort above 0.2.9 and 0.2.4.
+        let newer = UpdateConfig {
+            current_version: "0.2.10".to_string(),
+            ..config.clone()
+        };
+        let found = check_for_update(&newer).expect("read fixture manifest");
+        assert!(!found.update_available, "0.2.10 is already installed");
+        let manifest_10 = tempdir().unwrap();
+        stage_manifest(&manifest_10, "0.2.10");
+        let config_10 = UpdateConfig {
+            dist_base_url: manifest_10.path().to_string_lossy().to_string(),
+            current_version: "0.2.9".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            check_for_update(&config_10)
+                .expect("read 0.2.10 fixture")
+                .update_available
+        );
+    }
+
+    #[test]
+    fn npm_vendor_paths_are_recognized_on_both_platforms() {
+        assert!(is_npm_package_path(Path::new(
+            "/usr/local/lib/node_modules/@astrivya/memnoth/vendor/linux-x64/memnoth"
+        )));
+        assert!(is_npm_package_path(Path::new(
+            r"C:\Users\me\AppData\Roaming\npm\node_modules\@astrivya\memnoth\vendor\win32-x64\memnoth.exe"
+        )));
+        assert!(is_npm_package_path(Path::new(
+            "/home/me/.npm/_npx/abc123/node_modules/@astrivya/memnoth-mcp/vendor/darwin-arm64/memnoth-mcp"
+        )));
+    }
+
+    #[test]
+    fn an_installer_binary_path_is_not_an_npm_package() {
+        assert!(!is_npm_package_path(Path::new(
+            "/home/me/.local/bin/memnoth"
+        )));
+        assert!(!is_npm_package_path(Path::new(
+            r"C:\Users\me\AppData\Local\memnoth\bin\memnoth.exe"
+        )));
+    }
+
+    #[test]
+    fn the_npm_vendor_directory_holds_the_server_the_updater_swaps() {
+        // The npm layout does not prevent self-replacement: the server is
+        // beside the vendored CLI, which is where `apply_update_to` looks.
+        let cli =
+            Path::new("/usr/local/lib/node_modules/@astrivya/memnoth/vendor/linux-x64/memnoth");
+        let expected = PathBuf::from(format!(
+            "/usr/local/lib/node_modules/@astrivya/memnoth/vendor/linux-x64/memnoth-mcp{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(mcp_binary_path(cli), expected);
     }
 
     #[test]
