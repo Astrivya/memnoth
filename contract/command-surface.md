@@ -1,6 +1,6 @@
 # Memnoth CLI Command Reference
 
-Version: 0.2.5
+Version: 0.2.6
 
 ---
 
@@ -378,6 +378,26 @@ memnoth budget
 ```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CD
+
+### `memnoth cd`
+
+Change this session's working directory
+
+**Examples:**
+
+```bash
+memnoth cd ../other
+```
+
+**Optional arguments:**
+
+- `--directory` (string) — Absolute path, path relative to the session root, ~, or - for previous
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
 ---
 
@@ -2125,6 +2145,22 @@ memnoth connect test
 **Optional arguments:**
 
 - `--provider` (string) — Provider name to test (defaults to the configured provider) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PWD
+
+### `memnoth pwd`
+
+Print this session's working directory
+
+**Examples:**
+
+```bash
+memnoth pwd
+```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 

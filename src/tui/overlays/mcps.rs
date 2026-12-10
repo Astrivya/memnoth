@@ -3592,6 +3592,9 @@ mod tests {
     fn agent_context(dir: &std::path::Path) -> AppContext {
         AppContext {
             root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.join("state"),
             vault_path: dir.join("state").join("vault.db"),
             namespace: "default".into(),

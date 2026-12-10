@@ -1,5 +1,5 @@
 {
-  "command_count": 167,
+  "command_count": 169,
   "commands": [
     {
       "cli_path": [
@@ -10602,6 +10602,100 @@
       "streaming": false,
       "tags": [
         "trust"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "cd"
+      ],
+      "handler": "cd",
+      "id": "cd",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "pwd",
+        "trust"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "cd"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Change this session's working directory",
+        "examples": [
+          "cd ../other"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "cd",
+        "overlay": "none",
+        "palette": "cd [directory]",
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Absolute path, path relative to the session root, ~, or - for previous",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "directory",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "cd"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "pwd"
+      ],
+      "handler": "pwd",
+      "id": "pwd",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "cd"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "pwd"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Print this session's working directory",
+        "examples": [
+          "pwd"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "pwd",
+        "overlay": "none",
+        "palette": "pwd",
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "pwd"
       ],
       "timeout_secs": null
     }

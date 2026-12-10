@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-10
+
+### Added
+
+- **`/cd` and `/pwd`.** Move the session to another workspace without touching the process cwd. Absolute, relative, `~` and `-` paths; canonicalization with symlink-hop boundary checks; idle-only atomic moves; untrusted destinations show what would activate and offer *move & trust*, *move restricted* or *cancel*. The graph, sandbox config, MCP spawn, jobs, completions and mentions all follow the session root. Both verbs are user-only — never model tools.
+- **Compact question cards.** The agent's choice card is sized to its content, keeps every option numbered, and no longer fills the terminal with empty rows.
+
+### Changed
+
+- **A calmer transcript.** A user turn is one ash-toned card: a single `❯` on the first row, a muted `you` label, blank aligned gutter on wrapped rows and padded top/bottom rows. Reasoning in the default view no longer streams raw tails and repeated equal-duration headers collapse. A failed stream settles its thinking row and shows a two-line, host-only error with the next action.
+- **Less agent overthinking.** Local writes are described as applied and receipted in Build/Debug with the approval card as the single confirmation in Ask; a direct request is consent, so the model no longer spends an `ask_user` card re-asking permission. Repository checks are required only for code changes, not for making a folder. Delegates no longer get "roughly 18 rounds" narration prompts.
+- **Truthful graph answers.** MCP graph tools stamp `lexical`, `kg_status` reports real stale counts and truncation/wrong-root, a single gitignore-aware walker drives indexing and staleness, `callees` are scoped to the declaration's container, and CLI explore/snippet output is bounded before the 4,000-character tool clip.
+- **Honest MCP compatibility.** The agent speaks standard `initialize`/`tools/list` to third-party servers as well as memnoth's fast `server/discover`, sends hosted bearer tokens and the CSRF proof, validates chat-supplied URLs before any config write, refreshes tool caches, and scopes `mcp restart` to recorded PIDs.
+
+### Fixed
+
+- **Vault decisions stay attributable and bi-temporal.** CLI history uses the engine's overlap-windowed facts; supersede copies keep provenance and recorded time and close+reopen edges instead of rewriting history; belief events are written in the same transaction; export/import preserves valid/recorded time; audit records the actor and verifies the chain on resume; both CLI and MCP `vault asof` walk the same lineage.
+- **MCP ledger and privacy.** Calls to external servers now appear in `mn mcp activity --json` with the `memnoth` caller and no arguments/results; team vault names are confined under `<home>/teams`; the ledger compacts by age.
+- **Graph correctness.** `kg_status` no longer reports zero stale files; wrong-root and truncated indexes are named in status, doctor and the TUI; an unindexed workspace returns `call kg_index` instead of an empty answer that reads as absence.
+- **Oversized project policy is no longer silently dropped** — it is bounded and marked with a truncation note.
+
 ## [0.2.5] - 2026-12-10
 
 ### Added
