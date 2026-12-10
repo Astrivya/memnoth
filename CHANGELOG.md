@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Windows self-update into an npm package no longer fails at the final move.** The new binary is staged beside the destination before the rename (so a different-volume `%TEMP%` cannot break it), a short retry absorbs transient antivirus or npm file locks, and a failed move restores the previous binary instead of leaving only `memnoth.exe.old`. The MCP server uses the same staged path.
 - **Install logs no longer disappear.** The PowerShell installer no longer calls `exit` under `irm … | iex`, which terminated the host shell and scrolled every line away; progress is now plain newline-terminated milestones on both platforms, and the final line gives the exact `mn --version` check.
 - **`mn` is reachable after a one-line install** on POSIX too: a single idempotent PATH export is written only when no existing PATH directory was usable.
+- **`/uninstall` no longer fails with `Access is denied`.** On Windows any binary a live process still holds (the MCP server, an `.old` copy, or the running CLI) is scheduled for deletion after this process exits, with retries, instead of failing the whole uninstall.
 - **`mn privacy show-data` matches the published inventory.** Local MCP call counts and opt-in web research are now enumerated in `OUTBOUND_PATHS`, and the guard requires both names.
 - **A corrected 0.2.4 note:** the ash band and viewport windowing shipped; the answer frame and word labels mentioned in the previous release note did not and are not claimed here.
 

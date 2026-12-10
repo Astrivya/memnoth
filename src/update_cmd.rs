@@ -690,45 +690,52 @@ fn remove_installation(
     running: &Path,
 ) -> Result<Vec<String>, ErrorOutcome> {
     let mut removed = Vec::new();
-    let mut deferred: Option<&Path> = None;
+    let mut deferred: Vec<&Path> = Vec::new();
 
     for path in files {
-        // Only Windows locks the image it is running from; elsewhere the
-        // running binary is unlinked like any other file.
+        // Only Windows locks images that a process is running from; elsewhere
+        // the running binary is unlinked like any other file. On Windows the
+        // MCP server can be held by an editor and an `.old` copy by another
+        // CLI, so any permission-denied removal is deferred, not just our own
+        // image. One deferred helper then cleans up all of them after exit.
         if cfg!(windows) && path == running {
-            deferred = Some(path);
+            deferred.push(path);
             continue;
         }
-        fs::remove_file(path).map_err(failure)?;
-        removed.push(file_label(path, install_dir));
+        match fs::remove_file(path) {
+            Ok(()) => removed.push(file_label(path, install_dir)),
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                deferred.push(path);
+            }
+            Err(error) => return Err(failure(error)),
+        }
     }
 
-    match deferred {
-        Some(running) => {
-            // It cannot go before this process exits, and neither can the
-            // directory that holds it, so one helper does both afterwards.
-            let mut dirs = vec![install_dir.to_path_buf()];
-            if let Some(parent) = install_dir.parent()
-                && parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case("memnoth"))
-            {
-                dirs.push(parent.to_path_buf());
-            }
-            defer_removal(running, &dirs)?;
-            removed.push(file_label(running, install_dir));
-            removed.push("install directory (after this process exits)".to_string());
+    if !deferred.is_empty() {
+        // The locked files cannot go before their processes exit, and neither
+        // can the directory that holds them, so one helper does both after.
+        let mut dirs = vec![install_dir.to_path_buf()];
+        if let Some(parent) = install_dir.parent()
+            && parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("memnoth"))
+        {
+            dirs.push(parent.to_path_buf());
         }
-        None => {
-            for dir in empty_dirs_to_remove(install_dir) {
-                fs::remove_dir(&dir).map_err(failure)?;
-                removed.push(if dir == install_dir {
-                    "install directory".to_string()
-                } else {
-                    dir.display().to_string()
-                });
-            }
+        defer_removal(&deferred, &dirs)?;
+        for path in &deferred {
+            removed.push(file_label(path, install_dir));
+        }
+        removed.push("install directory (after this process exits)".to_string());
+    } else {
+        for dir in empty_dirs_to_remove(install_dir) {
+            fs::remove_dir(&dir).map_err(failure)?;
+            removed.push(if dir == install_dir {
+                "install directory".to_string()
+            } else {
+                dir.display().to_string()
+            });
         }
     }
 
@@ -777,19 +784,34 @@ fn empty_dirs_to_remove(install_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Delete a running image (and the directories it blocks) after this process
-/// exits. The updater's rollback uses the same shape: a short-lived shell with
-/// a wait long enough for the image handle to close.
-#[cfg(windows)]
-fn defer_removal(running: &Path, dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
-    use std::os::windows::process::CommandExt;
-    let mut script = format!(
-        "ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\"",
-        running.display()
-    );
+/// The command line a deferred uninstall runs after this process exits.
+///
+/// Every locked file is retried for a few seconds: an MCP client can hold the
+/// server open longer than the old single `ping -n 3` waited, and a second CLI
+/// can hold an `.old` copy. `rd /Q` removes the directory only once it is
+/// empty, so a file that is still locked leaves the directory in place rather
+/// than taking anything else with it.
+fn deferred_removal_script(files: &[&Path], dirs: &[PathBuf]) -> String {
+    let mut script = String::from("ping -n 2 127.0.0.1 >NUL");
+    for file in files {
+        script.push_str(&format!(
+            " & for /L %i in (1,1,30) do @(if exist \"{0}\" del /F /Q \"{0}\" & ping -n 1 127.0.0.1 >NUL)",
+            file.display()
+        ));
+    }
     for dir in dirs {
         script.push_str(&format!(" & rd /Q \"{}\"", dir.display()));
     }
+    script
+}
+
+/// Delete files a live process is holding (and the directories they block)
+/// after this process exits. The updater's rollback uses the same shape: a
+/// short-lived shell with a wait long enough for the image handle to close.
+#[cfg(windows)]
+fn defer_removal(files: &[&Path], dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
+    use std::os::windows::process::CommandExt;
+    let script = deferred_removal_script(files, dirs);
     std::process::Command::new("cmd")
         .arg("/C")
         .raw_arg(script)
@@ -799,7 +821,7 @@ fn defer_removal(running: &Path, dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
 }
 
 #[cfg(not(windows))]
-fn defer_removal(_running: &Path, _dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
+fn defer_removal(_files: &[&Path], _dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
     Ok(())
 }
 
@@ -1098,6 +1120,27 @@ fn notice_text(current: &str, latest: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deferred_uninstall_retries_every_locked_image_then_removes_the_dir() {
+        let cli = Path::new(r"C:\apps\memnoth\memnoth.exe");
+        let server = Path::new(r"C:\apps\memnoth\memnoth-mcp.exe");
+        let script = deferred_removal_script(&[cli, server], &[PathBuf::from(r"C:\apps\memnoth")]);
+        assert!(
+            script.contains("(1,1,30)"),
+            "retry loop is missing: {script}"
+        );
+        assert_eq!(
+            script.matches("del /F /Q").count(),
+            2,
+            "both locked images must be scheduled: {script}"
+        );
+        assert!(script.contains("memnoth-mcp.exe"), "{script}");
+        assert!(
+            script.contains("rd /Q"),
+            "the install directory must be removed: {script}"
+        );
+    }
 
     #[test]
     fn the_notice_names_both_versions_and_the_door_to_use() {
