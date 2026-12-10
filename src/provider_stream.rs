@@ -141,8 +141,27 @@ pub(crate) fn post_stream(
     headers: Vec<(String, String)>,
     body: &Value,
     kind: Kind,
+    provider_name: Option<&str>,
     on_delta: &mut dyn FnMut(Delta),
 ) -> Result<StreamOutcome, StreamError> {
+    // Scrub candidate: the credential rides in a header value, so recover
+    // the bare secret (never log it) to keep it out of a provider error body.
+    let secret = headers.iter().find_map(|(name, value)| {
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("authorization") {
+            Some(
+                value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                    .unwrap_or(value)
+                    .to_string(),
+            )
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            Some(value.to_string())
+        } else {
+            None
+        }
+    });
     let mut request = client.post(url).json(body);
     for (name, value) in headers {
         request = request.header(name, value);
@@ -155,10 +174,13 @@ pub(crate) fn post_stream(
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
-        return Err(StreamError::Fatal(anyhow::anyhow!(
-            "{} answered {status}: {}",
-            endpoint_host(url),
-            crate::provider::clip(&text, 600)
+        return Err(StreamError::Fatal(crate::provider::provider_status_error(
+            status.as_u16(),
+            &text,
+            kind,
+            provider_name,
+            secret.as_deref(),
+            url,
         )));
     }
 
@@ -675,6 +697,23 @@ fn reduce_anthropic(payloads: &[Value], on_delta: &mut dyn FnMut(Delta)) -> Stre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_error_names_the_host_and_never_echoes_a_secret() {
+        let error = crate::provider::provider_status_error(
+            401,
+            r#"{"error":{"message":"bad key sk-secret-9 for /chat/completions"}}"#,
+            Kind::OpenAi,
+            Some("command-code"),
+            Some("sk-secret-9"),
+            "https://api.commandcode.ai/provider/v1/chat/completions",
+        );
+        let text = format!("{error:#}");
+        assert!(text.contains("api.commandcode.ai"), "{text}");
+        assert!(text.contains("401"), "{text}");
+        assert!(!text.contains("sk-secret-9"), "secret leaked: {text}");
+        assert!(!text.contains("/provider/v1/chat/completions"), "{text}");
+    }
 
     #[test]
     fn an_endpoint_error_names_the_host_not_the_gateway_path() {

@@ -461,6 +461,19 @@ impl Pricing {
 /// Fireworks is three different prices for one model name, so a table keyed by
 /// the model alone would print a number the host did not charge.
 pub(crate) fn builtin_price(model: &str) -> Option<Pricing> {
+    // OpenCode Go spends an included allowance with its own rolling caps.
+    // There is no per-token rate to print, and guessing one from a model name
+    // would make `/models` and `session status` disagree with the plan. This
+    // must be checked on the full id: stripping the prefix first would turn
+    // `opencode-go/gpt-4.1` into the bare family name and price it.
+    if model
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+        .starts_with("opencode-go/")
+    {
+        return None;
+    }
     // A gateway names the model `vendor/model`; the vendor prefix is routing,
     // not part of the price. `anthropic/claude-sonnet-4.5` is a Sonnet. Dots
     // become dashes so `gpt-4.1-mini` and `gpt-4-1-mini` are one family.
@@ -518,8 +531,12 @@ pub(crate) fn builtin_price(model: &str) -> Option<Pricing> {
         ("deepseek-chat", 0.27, 1.1),
         ("deepseek-coder", 0.27, 1.1),
         ("deepseek-reasoner", 0.55, 2.19),
+        // Mistral Large 4 / Small first-party list (source-backed); the older
+        // Mistral Large keeps its own rate. Ministral stays unpriced until a
+        // reliable first-party rate is recorded rather than guessed.
+        ("mistral-large-4", 0.7, 2.1),
         ("mistral-large", 2.0, 6.0),
-        ("mistral-small", 0.2, 0.6),
+        ("mistral-small", 0.15, 0.6),
         ("codestral", 0.3, 0.9),
         ("pixtral-12b", 0.15, 0.15),
         ("command-r-plus", 2.5, 10.0),
@@ -674,7 +691,7 @@ impl Settings {
         };
         let preset = preset_name
             .as_deref()
-            .and_then(memnoth_provider_registry::provider_by_name);
+            .and_then(memnoth_provider_registry::resolve_alias);
         let auth_style = match section.auth_style.as_deref() {
             Some(raw) => AuthStyle::parse(raw)?,
             None => match preset {
@@ -832,6 +849,20 @@ impl Settings {
 /// collapsed `kind` — every OpenAI-compatible gateway is `openai` — cannot tell
 /// them apart. After that the account token and the environment, then the key
 /// stored under the kind's own name.
+/// Credential accounts a preset may read, in priority order.
+///
+/// The two OpenCode lanes share the `opencode` slot by design. The older
+/// Go-only slot is accepted by Go alone, so a key saved for a subscription lane
+/// can never silently answer a pay-as-you-go Console turn.
+pub(crate) fn credential_candidates(name: &str) -> Vec<&str> {
+    let mut candidates = vec![memnoth_provider_registry::credential_slot(name)];
+    if name.eq_ignore_ascii_case("opencode-go") {
+        candidates.push("opencode-go");
+    }
+    candidates.dedup();
+    candidates
+}
+
 fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, Option<String>) {
     let stored = |name: &str| {
         let credential = format!("provider_api_key_{name}");
@@ -849,10 +880,12 @@ fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, 
             })
     };
 
-    if let Some(name) = provider_name
-        && let Some(key) = stored(name)
-    {
-        return (Some(key), Some(format!("stored for {name}")));
+    if let Some(name) = provider_name {
+        for account in credential_candidates(name) {
+            if let Some(key) = stored(account) {
+                return (Some(key), Some(format!("stored for {account}")));
+            }
+        }
     }
 
     if matches!(kind, Kind::Memnoth)
@@ -923,21 +956,14 @@ pub fn fetch_memnoth_models(base_url: &str, api_key: Option<&str>) -> Result<Vec
         .with_context(|| format!("cannot read the reply from {}", url))?;
 
     if !status.is_success() {
-        if status.as_u16() == 402 {
-            bail!(
-                "out of credits — run `mn billing` to check balance, top up at {}",
-                crate::context::console_url("usage")
-            );
-        }
-        bail!(
-            "{} answered {}: {}",
-            url,
-            status,
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 600)),
-                api_key
-            )
-        );
+        return Err(provider_status_error(
+            status.as_u16(),
+            &text,
+            Kind::Memnoth,
+            None,
+            api_key,
+            &url,
+        ));
     }
 
     let value: Value = serde_json::from_str(&text).with_context(|| {
@@ -999,6 +1025,7 @@ pub fn fetch_provider_models(
     api_key: Option<&str>,
     models_endpoint: Option<&str>,
     allow_local_network: bool,
+    provider_name: Option<&str>,
 ) -> Result<Vec<ProviderModel>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -1008,13 +1035,16 @@ pub fn fetch_provider_models(
         .build()
         .context("cannot build the HTTP client")?;
 
-    // Anthropic serves `/v1/models`, the OpenAI shape serves `/models` on the
-    // base URL that already ends in `/v1` for most gateways. A gateway with a
-    // different discovery path can say so in config.
-    let path = models_endpoint.unwrap_or(match kind {
-        Kind::Anthropic => "/v1/models",
-        _ => "/models",
-    });
+    // Explicit config wins; otherwise the preset's own catalogue path wins
+    // (OpenCode serves `/v1/models` under an unversioned base), and only then
+    // the wire-shape default. Anthropic's override is the fixed drift case.
+    let preset = provider_name.and_then(memnoth_provider_registry::resolve_alias);
+    let path = models_endpoint
+        .or(preset.map(|entry| entry.models_endpoint))
+        .unwrap_or(match kind {
+            Kind::Anthropic => "/v1/models",
+            _ => "/models",
+        });
     let url = format!("{}{}", base_url.trim_end_matches('/'), path);
 
     crate::net_guard::validate_provider_url(&url, allow_local_network)
@@ -1038,15 +1068,14 @@ pub fn fetch_provider_models(
         .with_context(|| format!("cannot read the reply from {}", url))?;
 
     if !status.is_success() {
-        bail!(
-            "{} answered {}: {}",
-            url,
-            status,
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 300)),
-                api_key
-            )
-        );
+        return Err(provider_status_error(
+            status.as_u16(),
+            &text,
+            kind,
+            provider_name,
+            api_key,
+            &url,
+        ));
     }
 
     let value: Value =
@@ -1061,6 +1090,14 @@ pub fn fetch_provider_models(
             let id = ["id", "name", "modelId"]
                 .iter()
                 .find_map(|key| model[*key].as_str())?;
+            // A gateway may advertise a model it can only serve on a wire we
+            // do not speak. Offering that id would produce a 404 on the first
+            // turn, so it is filtered here and named nowhere in the UI.
+            if !model_speaks_chat_completions(model)
+                || memnoth_provider_registry::is_deprecated_model(id)
+            {
+                return None;
+            }
             Some(ProviderModel {
                 id: id.to_string(),
                 context_window: provider_model_context_window(model),
@@ -1069,6 +1106,33 @@ pub fn fetch_provider_models(
         })
         .collect();
     Ok(models)
+}
+
+/// Whether a catalogue entry has a route this build can actually use.
+///
+/// An absent `supported_endpoints` field means the provider did not constrain
+/// the model, so the OpenAI-compatible route stays available. A present field
+/// is authority: entries that only list `/messages` or Google's
+/// `generateContent` are excluded instead of being offered as broken rows.
+pub(crate) fn model_speaks_chat_completions(model: &Value) -> bool {
+    let Some(endpoints) = model["supported_endpoints"].as_array() else {
+        return true;
+    };
+    endpoints.iter().any(|endpoint| {
+        let text = endpoint.as_str().map(str::to_string).or_else(|| {
+            ["path", "endpoint", "url", "name"]
+                .iter()
+                .find_map(|key| endpoint[key].as_str().map(str::to_string))
+        });
+        let Some(endpoint) = text else { return false };
+        let endpoint = endpoint.trim().to_ascii_lowercase();
+        // Only the Chat Completions wire this build speaks counts. A bare
+        // `openai`/`responses` label or an Anthropic/Google route is not it.
+        endpoint.contains("chat/completions")
+            || endpoint.contains("chat_completion")
+            || endpoint == "chat"
+            || endpoint.ends_with("/chat")
+    })
 }
 
 fn provider_model_reasoning_efforts(model: &Value, id: &str) -> Option<Vec<String>> {
@@ -4024,8 +4088,15 @@ pub fn run_turn_attached(
         .build()
         .context("cannot build the HTTP client")?;
 
-    let mut conversation =
-        Conversation::new_with(settings, root, &history, prompt, attachments, allowed_tools);
+    let mut conversation = Conversation::new_with(
+        settings,
+        root,
+        &history,
+        prompt,
+        attachments,
+        allowed_tools,
+        session_id,
+    );
     // What the model has said so far. A turn that spends its whole tool budget
     // still owes the person anything the model already wrote, so this is kept
     // beside the loop rather than dropped when the loop runs out.
@@ -4061,6 +4132,7 @@ pub fn run_turn_attached(
             headers.clone(),
             &stream_body,
             settings.kind,
+            settings.provider_name.as_deref(),
             &mut |delta| {
                 let event = match delta {
                     crate::provider_stream::Delta::Text(text) => ApiEvent::TextDelta {
@@ -4115,6 +4187,7 @@ pub fn run_turn_attached(
                     headers,
                     &body,
                     settings.kind,
+                    settings.provider_name.as_deref(),
                     settings.api_key.as_deref(),
                 )?;
                 conversation.absorb(&reply)?
@@ -4258,6 +4331,7 @@ pub fn run_turn_attached(
             headers,
             &body,
             settings.kind,
+            settings.provider_name.as_deref(),
             settings.api_key.as_deref(),
         ) && let Ok(step) = conversation.absorb(&reply)
             && !step.text.trim().is_empty()
@@ -4577,12 +4651,74 @@ struct ProviderUsage {
     cache_write: Option<u64>,
 }
 
+/// Join a base URL and a path fragment without duplicating the fragment's
+/// first segment (`.../v1` + `/v1/messages` -> `.../v1/messages`). Mirrors the
+/// connect probe, so a turn and a probe can never disagree about the URL.
+fn join_url_fragment(base: &str, fragment: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let fragment = if fragment.starts_with('/') {
+        fragment.to_string()
+    } else {
+        format!("/{fragment}")
+    };
+    if let Some(first) = fragment.trim_start_matches('/').split('/').next()
+        && !first.is_empty()
+        && base
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{first}").to_ascii_lowercase())
+    {
+        return format!("{}{}", base, &fragment[first.len() + 1..]);
+    }
+    format!("{base}{fragment}")
+}
+
+/// Chat path implied by a models path (`/v1/models` -> `/v1/chat/completions`,
+/// `/models` -> `/chat/completions`). Query strings on the models path (e.g.
+/// Azure's `api-version`) do not carry over to a turn.
+fn chat_fragment_for_models_endpoint(models_endpoint: &str) -> String {
+    let path = models_endpoint.split('?').next().unwrap_or(models_endpoint);
+    match path.trim_end_matches('/').strip_suffix("/models") {
+        Some(prefix) => format!("{prefix}/chat/completions"),
+        None => "/chat/completions".to_string(),
+    }
+}
+
+/// The URL a turn is POSTed to, derived the same way model discovery is:
+/// explicit `models_endpoint` config wins, then the preset's own path, then
+/// the wire default. OpenCode presets serve `/v1/models` under an unversioned
+/// base, so their turns go to `/v1/chat/completions`; Mistral/Command Code
+/// bases already end in `/v1` with a `/models` path, so theirs stay plain
+/// `/chat/completions`. `join_url_fragment` refuses to duplicate a `/v1` a
+/// user-overridden base already carries.
+pub(crate) fn turn_url(settings: &Settings) -> String {
+    match settings.kind {
+        Kind::Anthropic => join_url_fragment(&settings.base_url, "/v1/messages"),
+        Kind::OpenAi | Kind::Memnoth | Kind::Kilo => {
+            let preset = settings
+                .provider_name
+                .as_deref()
+                .and_then(memnoth_provider_registry::resolve_alias);
+            let models_endpoint = settings
+                .models_endpoint
+                .as_deref()
+                .or_else(|| preset.map(|entry| entry.models_endpoint))
+                .unwrap_or("/models");
+            let fragment = chat_fragment_for_models_endpoint(models_endpoint);
+            join_url_fragment(&settings.base_url, &fragment)
+        }
+    }
+}
+
 /// The credential header plus any configured extras.
 ///
 /// One place, so a turn and the one final request after the tool budget cannot
 /// disagree about how a gateway authenticates. A keyless local server sends no
 /// auth header at all rather than an empty `Bearer `.
-fn request_headers(settings: &Settings) -> Vec<(String, String)> {
+///
+/// A preset's derived headers are applied here too: OpenCode Go needs the
+/// session id on every request, so it cannot be left to a config field that a
+/// person might copy between sessions.
+fn request_headers(settings: &Settings, session_id: &str) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     if !settings.keyless
         && let Some(key) = settings
@@ -4597,7 +4733,26 @@ fn request_headers(settings: &Settings) -> Vec<(String, String)> {
         ));
     }
     for (name, value) in &settings.headers {
+        // A session-derived header is never taken from config: the current
+        // preset gets the live value below, and every other preset gets none
+        // (a stale Go header must not leak into a Console request).
+        let session_header = memnoth_provider_registry::KNOWN_PROVIDERS
+            .iter()
+            .flat_map(|provider| memnoth_provider_registry::required_headers(provider.name))
+            .any(|required| required.from_session_id && required.name.eq_ignore_ascii_case(name));
+        if session_header {
+            continue;
+        }
         headers.push((name.clone(), value.clone()));
+    }
+    for required in settings
+        .provider_name
+        .as_deref()
+        .into_iter()
+        .flat_map(memnoth_provider_registry::required_headers)
+        .filter(|required| required.from_session_id && !session_id.trim().is_empty())
+    {
+        headers.push((required.name.to_string(), session_id.to_string()));
     }
     headers
 }
@@ -4668,6 +4823,9 @@ struct Conversation<'a> {
     /// Tools removed from the wire after three consecutive identical failures.
     /// A child that keeps asking for one is told to answer from evidence.
     blocked_tools: BTreeSet<String>,
+    /// The session id a derived header (OpenCode Go) is built from. It is a
+    /// turn fact, not config, so it cannot be pasted or persisted by mistake.
+    session_id: String,
 }
 
 impl<'a> Conversation<'a> {
@@ -4678,7 +4836,7 @@ impl<'a> Conversation<'a> {
         history: &'a [Exchange],
         prompt: &'a str,
     ) -> Self {
-        Self::new_with(settings, root, history, prompt, &[], None)
+        Self::new_with(settings, root, history, prompt, &[], None, "")
     }
 
     fn new_with(
@@ -4688,6 +4846,7 @@ impl<'a> Conversation<'a> {
         prompt: &'a str,
         attachments: &'a [Attachment],
         allowed_tools: Option<&[String]>,
+        session_id: &str,
     ) -> Self {
         let assembly =
             assemble_system_prompt_with(root, Some(settings.prompt_budget()), allowed_tools);
@@ -4714,6 +4873,7 @@ impl<'a> Conversation<'a> {
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
             wrap_up_nudged: false,
             blocked_tools: BTreeSet::new(),
+            session_id: session_id.to_string(),
         };
         conversation.seed();
         conversation
@@ -4819,7 +4979,7 @@ impl<'a> Conversation<'a> {
                         Some(&self.blocked_tools),
                     ),
                 }));
-                let url = format!("{}/v1/messages", self.settings.base_url);
+                let url = turn_url(self.settings);
                 let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
                 // Anthropic's messages API takes the credential in `x-api-key`,
                 // not the OpenAI-style Authorization header. A configurable
@@ -4850,8 +5010,8 @@ impl<'a> Conversation<'a> {
                     ),
                     "tool_choice": "auto",
                 }));
-                let url = format!("{}/chat/completions", self.settings.base_url);
-                (body, url, request_headers(self.settings))
+                let url = turn_url(self.settings);
+                (body, url, request_headers(self.settings, &self.session_id))
             }
             Kind::Memnoth => {
                 let body = self.sampled(json!({
@@ -4865,8 +5025,8 @@ impl<'a> Conversation<'a> {
                     ),
                     "tool_choice": "auto",
                 }));
-                let url = format!("{}/chat/completions", self.settings.base_url);
-                (body, url, request_headers(self.settings))
+                let url = turn_url(self.settings);
+                (body, url, request_headers(self.settings, &self.session_id))
             }
         }
     }
@@ -5326,6 +5486,7 @@ fn post_json(
     headers: Vec<(String, String)>,
     body: &Value,
     kind: Kind,
+    provider_name: Option<&str>,
     secret: Option<&str>,
 ) -> Result<Value> {
     let mut request = client.post(url).json(body);
@@ -5340,20 +5501,14 @@ fn post_json(
         .text()
         .with_context(|| format!("cannot read the reply from {url}"))?;
     if !status.is_success() {
-        // Handle 402 (out of credits) specially for Memnoth provider
-        if status.as_u16() == 402 && matches!(kind, Kind::Memnoth) {
-            bail!(
-                "out of credits — run `mn billing` to check balance, top up at {}",
-                crate::context::console_url("usage")
-            );
-        }
-        bail!(
-            "{url} answered {status}: {}",
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 600)),
-                secret
-            )
-        );
+        return Err(provider_status_error(
+            status.as_u16(),
+            &text,
+            kind,
+            provider_name,
+            secret,
+            url,
+        ));
     }
     serde_json::from_str(&text).with_context(|| {
         format!(
@@ -5371,6 +5526,89 @@ fn provider_error(body: &str) -> Option<String> {
         .iter()
         .find_map(|key| value[*key].as_str().map(str::to_string))
         .or_else(|| value["error"]["message"].as_str().map(str::to_string))
+}
+
+/// One error mapping for every BYOK lane, streaming or not.
+///
+/// 401, 402, 403 and 429 mean four different things and only the provider can
+/// decide them: a key problem must not be reported as a billing problem, and a
+/// plan restriction must not look like a rate limit. The wording is explicit
+/// that memnoth does not resell inference — a PAYG vendor's bill and the cloud
+/// credit ledger are separate things.
+pub(crate) fn provider_status_error(
+    status: u16,
+    body: &str,
+    kind: Kind,
+    provider_name: Option<&str>,
+    secret: Option<&str>,
+    url: &str,
+) -> anyhow::Error {
+    let detail = scrub_secrets(
+        &provider_error(body).unwrap_or_else(|| clip(body, 300)),
+        secret,
+    );
+    let preset = provider_name.and_then(memnoth_provider_registry::resolve_alias);
+    let label = preset
+        .map(|entry| entry.display_name)
+        .unwrap_or_else(|| kind.display_name());
+    let lane = provider_name.unwrap_or_else(|| kind.name());
+    let key_var = preset
+        .filter(|entry| !entry.api_key_env_var.is_empty())
+        .map(|entry| match entry.alt_key_env_var {
+            Some(alt) if !alt.is_empty() => {
+                format!("{} (or {})", entry.api_key_env_var, alt)
+            }
+            _ => entry.api_key_env_var.to_string(),
+        })
+        .unwrap_or_else(|| kind.key_env().to_string());
+
+    let message = match status {
+        402 if kind == Kind::Memnoth => {
+            return anyhow::anyhow!(
+                "out of credits — run `mn billing` to check balance, top up at {}",
+                crate::context::console_url("usage")
+            );
+        }
+        401 => format!(
+            "bad or revoked API key for {label} — export {key_var} or run `mn connect add {lane}` ({detail})"
+        ),
+        402 => {
+            let reason = match provider_name.map(memnoth_provider_registry::billing_for) {
+                Some(memnoth_provider_registry::Billing::IncludedUsage) => {
+                    "the included allowance is exhausted or the plan is not active"
+                }
+                _ => "billing is not enabled for this key, or its balance is exhausted",
+            };
+            format!(
+                "{label} refused the turn: {reason} ({detail}); memnoth does not resell inference"
+            )
+        }
+        403 => format!(
+            "{label} says this model is not entitled to your key or is restricted to a plan/free tier ({detail}) — pick a model your account allows"
+        ),
+        429 => {
+            let caps = if provider_name
+                .map(memnoth_provider_registry::billing_for)
+                .is_some_and(|billing| billing == memnoth_provider_registry::Billing::IncludedUsage)
+            {
+                " Go plans also have rolling 5-hour and weekly caps."
+            } else {
+                ""
+            };
+            format!("{label} rate limited the request ({detail}). Back off and retry.{caps}")
+        }
+        _ => detail.to_string(),
+    };
+    // Name the host, never the raw gateway path: paths can carry routing or
+    // token material and add nothing a person can act on.
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url);
+    anyhow::anyhow!("{host} answered {status}: {message}")
 }
 
 /// One line describing a tool call, for the transcript.
@@ -5549,7 +5787,7 @@ mod tests {
         assert!(!names(&after).contains(&"read_file".to_string()));
     }
 
-    fn settings(kind: Kind) -> Settings {
+    pub(super) fn settings(kind: Kind) -> Settings {
         Settings {
             kind,
             model: "test-model".into(),
@@ -5591,18 +5829,18 @@ mod tests {
 
     #[test]
     fn a_keyless_local_server_is_ready_without_a_credential() {
-        let mut settings = settings(Kind::OpenAi);
+        let mut settings = super::tests::settings(Kind::OpenAi);
         settings.keyless = true;
         settings.api_key = None;
         assert!(settings.ready());
-        assert!(request_headers(&settings).is_empty());
+        assert!(request_headers(&settings, "").is_empty());
 
         settings.keyless = false;
         assert!(!settings.ready());
 
         settings.api_key = Some("a-key".into());
         settings.headers.insert("X-Router".into(), "main".into());
-        let headers = request_headers(&settings);
+        let headers = request_headers(&settings, "");
         assert!(
             headers
                 .iter()
@@ -7070,7 +7308,7 @@ mod tests {
             "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
         });
         let mock = RepeatMock::start(vec![failing.clone(), failing.clone(), failing, closing]);
-        let mut settings = settings(Kind::OpenAi);
+        let mut settings = super::tests::settings(Kind::OpenAi);
         settings.base_url = mock.base_url.clone();
         let mut tools = FailTools { calls: Vec::new() };
         let answer = run_turn(
@@ -7280,5 +7518,280 @@ mod attachment_tests {
         let text = blocks[0]["text"].as_str().unwrap();
         assert!(text.contains("Hello from a PDF"), "{text}");
         assert!(!text.contains("base64"), "the bytes are not sent");
+    }
+
+    #[test]
+    fn the_anthropic_default_model_matches_the_registry_preset() {
+        let preset = memnoth_provider_registry::provider_by_name("anthropic").unwrap();
+        assert_eq!(Kind::Anthropic.default_model(), preset.default_models[0]);
+    }
+
+    #[test]
+    fn a_go_only_credential_never_answers_a_console_turn() {
+        assert_eq!(
+            credential_candidates("opencode-console"),
+            vec!["opencode"],
+            "the pay-as-you-go lane reads only the shared slot"
+        );
+        assert_eq!(
+            credential_candidates("opencode-go"),
+            vec!["opencode", "opencode-go"],
+            "Go accepts the shared slot and its own legacy slot"
+        );
+        assert!(!credential_candidates("opencode-console").contains(&"opencode-go"));
+        assert_eq!(credential_candidates("command-code"), vec!["command_code"]);
+    }
+
+    #[test]
+    fn opencode_go_requests_carry_the_session_header() {
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.provider_name = Some("opencode-go".to_string());
+        settings
+            .headers
+            .insert("x-opencode-session".into(), "stale".into());
+        let headers = request_headers(&settings, "session-42");
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-42"],
+            "a copied config value must not override the live session id"
+        );
+
+        let mut console = settings.clone();
+        console.provider_name = Some("opencode-console".to_string());
+        assert!(
+            !request_headers(&console, "session-42")
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+        );
+    }
+
+    #[test]
+    fn turn_urls_follow_the_preset_models_path_without_duplicating_v1() {
+        let url_for = |kind: Kind, provider: Option<&str>, base: &str| {
+            let mut settings = super::tests::settings(kind);
+            settings.provider_name = provider.map(str::to_string);
+            settings.base_url = base.to_string();
+            turn_url(&settings)
+        };
+        // OpenCode: unversioned base, `/v1/models` preset -> `/v1/chat/completions`.
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-console"),
+                "https://opencode.ai/inference"
+            ),
+            "https://opencode.ai/inference/v1/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-go"),
+                "https://opencode.ai/inference/go"
+            ),
+            "https://opencode.ai/inference/go/v1/chat/completions"
+        );
+        // Alias resolves to the Console lane.
+        assert_eq!(
+            url_for(Kind::OpenAi, Some("zen"), "https://opencode.ai/inference"),
+            "https://opencode.ai/inference/v1/chat/completions"
+        );
+        // Mistral / Command Code: `/v1`-suffixed base, `/models` preset.
+        assert_eq!(
+            url_for(Kind::OpenAi, Some("mistral"), "https://api.mistral.ai/v1"),
+            "https://api.mistral.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("command-code"),
+                "https://api.commandcode.ai/provider/v1"
+            ),
+            "https://api.commandcode.ai/provider/v1/chat/completions"
+        );
+        // Anthropic wire, with and without a user-supplied `/v1` base.
+        assert_eq!(
+            url_for(
+                Kind::Anthropic,
+                Some("anthropic"),
+                "https://api.anthropic.com"
+            ),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            url_for(
+                Kind::Anthropic,
+                Some("anthropic"),
+                "https://api.anthropic.com/v1"
+            ),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Custom/no-preset bases keep the plain append; an already-versioned
+        // user base under a `/v1` preset must not gain a second `/v1`.
+        assert_eq!(
+            url_for(Kind::OpenAi, None, "https://example.com/gateway"),
+            "https://example.com/gateway/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-go"),
+                "https://example.com/inference/go/v1"
+            ),
+            "https://example.com/inference/go/v1/chat/completions"
+        );
+        // An explicit models-endpoint override drives the derivation too.
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = "https://example.com/gateway".to_string();
+        settings.models_endpoint = Some("/v1/models".to_string());
+        assert_eq!(
+            turn_url(&settings),
+            "https://example.com/gateway/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn status_errors_name_the_lane_and_the_remedy() {
+        let body = r#"{"error":{"message":"no active plan"}}"#;
+        let key_errors = provider_status_error(
+            401,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            Some("secret-123"),
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{key_errors:#}");
+        assert!(text.contains("401"), "{text}");
+        assert!(text.contains("OpenCode Go"), "{text}");
+        assert!(text.contains("OPENCODE_API_KEY"), "{text}");
+        assert!(!text.contains("secret-123"), "a key is never echoed");
+        assert!(
+            !text.contains("/chat/completions"),
+            "raw gateway path must not be displayed: {text}"
+        );
+
+        let billing = provider_status_error(
+            402,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{billing:#}");
+        assert!(text.contains("402"), "{text}");
+        assert!(text.contains("included allowance"), "{text}");
+        assert!(text.contains("does not resell inference"), "{text}");
+
+        let entitlement = provider_status_error(
+            403,
+            body,
+            Kind::OpenAi,
+            Some("command-code"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{entitlement:#}");
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("not entitled"), "{text}");
+
+        let limited = provider_status_error(
+            429,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{limited:#}");
+        assert!(text.contains("429"), "{text}");
+        assert!(text.contains("Back off and retry"), "{text}");
+        assert!(text.contains("5-hour"), "{text}");
+
+        let credits = provider_status_error(
+            402,
+            body,
+            Kind::Memnoth,
+            None,
+            None,
+            "https://example.test/chat/completions",
+        );
+        assert!(
+            format!("{credits:#}").contains("out of credits"),
+            "the cloud's own 402 keeps its billing wording"
+        );
+    }
+
+    #[test]
+    fn included_usage_has_no_invented_per_token_price() {
+        assert!(builtin_price("opencode-go/gpt-4.1").is_none());
+        assert!(builtin_price("OpenCode-Go/gpt-4.1").is_none());
+        assert!(builtin_price("opencode-go/mistral-large-4-0").is_none());
+        assert!(builtin_price("opencode-go/some-free").is_none());
+        assert!(builtin_price("opencode/gpt-4.1").is_some());
+        assert!(builtin_price("command-code/gpt-4.1-mini").is_some());
+        let large = builtin_price("mistral-large-4-0").expect("Large 4 is priced");
+        assert_eq!(large.input_per_mtok, 0.7);
+        assert_eq!(large.output_per_mtok, 2.1);
+        let small = builtin_price("mistral-small-latest").expect("Small is priced");
+        assert_eq!(small.input_per_mtok, 0.15);
+        assert_eq!(small.output_per_mtok, 0.6);
+        // No source-backed rate recorded: stay unknown rather than guess.
+        assert!(builtin_price("ministral-8b-latest").is_none());
+    }
+
+    #[test]
+    fn command_code_zdr_is_opt_in_via_configured_headers_only() {
+        // The existing `[provider.headers]` map is the opt-in mechanism: a
+        // configured `x-cmd-zdr` passes through, and nothing is added by
+        // default (no broad config schema, no invented value).
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.provider_name = Some("command-code".to_string());
+        assert!(
+            !request_headers(&settings, "session-42")
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-cmd-zdr")),
+            "ZDR must not be sent unless the person opted in via headers"
+        );
+        settings.headers.insert("x-cmd-zdr".into(), "true".into());
+        let headers = request_headers(&settings, "session-42");
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-cmd-zdr"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["true"]
+        );
+    }
+
+    #[test]
+    fn only_chat_completion_routes_are_offered_from_a_live_catalogue() {
+        assert!(model_speaks_chat_completions(&json!({ "id": "x" })));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["chat/completions", "responses"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["/messages"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["generateContent"] })
+        ));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["/v1/chat/completions"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["openai/responses"] }),
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": [] })
+        ));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": [{ "path": "/chat/completions" }] })
+        ));
     }
 }
