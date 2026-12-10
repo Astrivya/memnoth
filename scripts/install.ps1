@@ -170,6 +170,9 @@ if (-not $doSetup) {
     }
 }
 $setupOk = $false
+$pathAddedToProcess = $false
+$script:InstallDirWasExplicit = $PSBoundParameters.ContainsKey('InstallDir')
+$script:InstallDirAlreadyOnPath = $false
 
 # ------------------------------------------------------------ helpers
 function Write-Log {
@@ -220,10 +223,74 @@ function Write-UiHeader {
     Write-Host "  $Target · $Version" -ForegroundColor DarkGray
 }
 
+# Zero-friction PATH: a child process cannot export PATH into the shell that
+# launched it, so a registry write alone always costs a terminal restart. When
+# a writable directory that a NEW shell already inherits is found, install
+# there instead: `mn` works immediately and forever, with nothing to do.
+function Find-InstallDirectoryOnPath {
+    param([string]$Fallback)
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($scope in @('User', 'Machine')) {
+        try {
+            $raw = [Environment]::GetEnvironmentVariable('Path', $scope)
+        } catch {
+            $raw = $null
+        }
+        if (-not $raw) { continue }
+        foreach ($entry in ($raw -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            try {
+                $expanded = [Environment]::ExpandEnvironmentVariables($entry).Trim().TrimEnd('\')
+            } catch {
+                continue
+            }
+            if (-not $expanded -or -not $seen.Add($expanded)) { continue }
+            $candidates.Add($expanded)
+        }
+    }
+
+    # Prefer a user-owned directory: installing into a shared/system bin is
+    # not something an installer should do merely because it is writable.
+    $userPrefixes = @()
+    foreach ($prefix in @($env:USERPROFILE, $env:LOCALAPPDATA)) {
+        if (-not [string]::IsNullOrWhiteSpace($prefix)) { $userPrefixes += $prefix.TrimEnd('\') }
+    }
+    $preferred = @()
+    if ($userPrefixes.Count -gt 0) {
+        $preferred = @($candidates | Where-Object {
+            $dir = $_
+            @($userPrefixes | Where-Object { $dir -like "$_*" }).Count -gt 0
+        })
+    }
+    $ordered = @($preferred) + @($candidates | Where-Object { $preferred -notcontains $_ })
+
+    foreach ($dir in $ordered) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        $probe = Join-Path $dir ".memnoth-write-test-$([guid]::NewGuid().ToString('N'))"
+        try {
+            [System.IO.File]::WriteAllText($probe, '')
+            Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        } catch {
+            continue
+        }
+        Write-Log "Installing into $dir, which is already on PATH"
+        $script:InstallDirAlreadyOnPath = $true
+        return $dir
+    }
+    $script:InstallDirAlreadyOnPath = $false
+    return $Fallback
+}
+
+# `exit` inside `iex` terminates the HOST shell, not just this script: the user's
+# terminal window closes and every log line scrolls away. That is the reported
+# "logs disappear" bug. `throw` ends the script with a terminating error while
+# leaving the interactive host alive; invoked as a file it still yields exit 1.
 function Fail {
     param([string]$Message)
     Write-Log $Message 'Error'
-    exit 1
+    throw 'memnoth: installation aborted'
 }
 
 function Get-Sha256 {
@@ -316,21 +383,31 @@ function Invoke-DownloadProgress {
         try {
             $buffer = New-Object byte[] 65536
             $done = 0
+            $lastMilestone = -1
             while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
                 $file.Write($buffer, 0, $read)
                 $done += $read
+                # Plain, progressive lines with a newline. Write-Progress draws
+                # a transient bar that is wiped when the process (or, worse,
+                # the host under `iex`) exits; a line already written survives.
                 if ($total -gt 0) {
                     $percent = [Math]::Min(100, [int]($done * 100 / $total))
-                    Write-Progress -Activity 'memnoth installer' -Status ("{0:N1} MB / {1:N1} MB" -f ($done / 1MB), ($total / 1MB)) -PercentComplete $percent
-                } else {
-                    Write-Progress -Activity 'memnoth installer' -Status ("{0:N1} MB" -f ($done / 1MB))
+                    $milestone = [int]($percent / 25)
+                    if ($milestone -gt $lastMilestone) {
+                        $lastMilestone = $milestone
+                        Write-Log ("Downloaded {0:N1} MB / {1:N1} MB ({2}%)" -f ($done / 1MB), ($total / 1MB), $percent)
+                    }
                 }
             }
         } finally {
             $file.Dispose()
             $stream.Dispose()
         }
-        Write-Progress -Activity 'memnoth installer' -Completed
+        if ($total -gt 0) {
+            Write-Log ("Downloaded {0:N1} MB / {1:N1} MB (100%)" -f ($done / 1MB), ($total / 1MB))
+        } else {
+            Write-Log ("Downloaded {0:N1} MB" -f ($done / 1MB))
+        }
         $response.Dispose()
         $client.Dispose()
         return 0
@@ -523,7 +600,9 @@ Write-Log "memnoth installer starting..."
 if ($UseWinget -or $Channel -eq 'winget') {
     Write-Log "Installing via winget..."
     Install-ViaWinget -Version $Version -Preview $Preview -Force $Force
-    exit 0
+    # `return`, never `exit`: under `irm ... | iex` an `exit` closes the user's
+    # whole PowerShell session and takes the install log with it.
+    return
 }
 
 # Resolve version
@@ -633,11 +712,16 @@ try {
     }
 
     # -------------------------------------------------------- install
+    if (-not $script:InstallDirWasExplicit) {
+        # One-line installs must never stop for a prompt. An auto-selected
+        # directory is ours to manage, so an existing one is an upgrade.
+        $InstallDir = Find-InstallDirectoryOnPath -Fallback $InstallDir
+    }
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
     Write-Log "Installing to $installDir"
 
     if (-not $Preview) {
-        if ((Test-Path $installDir) -and -not $Force) {
+        if ($script:InstallDirWasExplicit -and (Test-Path $installDir) -and -not $Force) {
             $confirm = Read-Host "Directory $installDir exists. Overwrite? [y/N]"
             if ($confirm -notin 'y', 'Y') { Fail "Installation cancelled" }
         }
@@ -692,21 +776,33 @@ try {
     }
 
     # -------------------------------------------------------- add to user PATH
-    if (-not $NoPath) {
+    # Two different PATHs matter and both must be handled:
+    #   * the registry's User value is what a NEW shell inherits, so it is the
+    #     one that fixes "mn is not recognized afterwards";
+    #   * $env:Path belongs to the current process. Under `irm ... | iex` that
+    #     process IS the user's live shell, so updating it here makes `mn`
+    #     work immediately as well. Updating only $env:Path was never enough.
+    $installDirNormalized = $installDir.TrimEnd('\')
+    if ($script:InstallDirAlreadyOnPath) {
+        Write-Log "$installDir is already on PATH; no PATH change or terminal restart needed."
+    } elseif (-not $NoPath) {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        $installDirNormalized = $installDir.TrimEnd('\')
-        if ($userPath -split ';' -contains $installDirNormalized) {
+        if (@($userPath -split ';') -contains $installDirNormalized) {
             Write-Log "$installDir already in user PATH"
+        } elseif (-not $Preview) {
+            $newPath = if ($userPath) { "$userPath;$installDirNormalized" } else { $installDirNormalized }
+            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+            Write-Log "Added $installDir to user PATH (persisted for new shells)"
         } else {
-            if (-not $Preview) {
-                $newPath = if ($userPath) { "$userPath;$installDirNormalized" } else { $installDirNormalized }
-                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-                Write-Log "Added $installDir to user PATH"
-                Write-Log "NOTE: Restart your shell or run 'refreshenv' for PATH changes to take effect"
-            } else {
-                Write-Log "[Preview] Would add $installDir to user PATH"
-            }
+            Write-Log "[Preview] Would add $installDir to user PATH"
         }
+    }
+    # Even when the directory is already inherited by new shells, an existing
+    # session can predate the registry value. Make `mn` work right now too.
+    if (-not $Preview -and -not (@($env:Path -split ';') -contains $installDirNormalized)) {
+        $env:Path = "$env:Path;$installDirNormalized"
+        $pathAddedToProcess = $true
+        Write-Log "Added $installDir to this session's PATH"
     }
 
     # -------------------------------------------------------- verify installation
@@ -750,7 +846,27 @@ try {
                 }
             }
 
-            Write-Log "Installation complete!" 'Info'
+            # No `exit` here: under `iex` it would close the host and erase the
+            # log. Every line below is written with a newline and stays put.
+            if ($script:InteractiveUi) {
+                Write-Host ''
+                Write-Host '  Installation complete!' -ForegroundColor Green
+                Write-Host '  Verify with: mn --version' -ForegroundColor Cyan
+            } else {
+                Write-Log "Installation complete!" 'Info'
+                Write-Log "Verify with: mn --version" 'Info'
+            }
+            if ($script:InstallDirAlreadyOnPath) {
+                Write-Log "$installDir is on PATH; mn works here and in new shells - no restart needed."
+            } elseif ($NoPath) {
+                Write-Log "$installDir was not added to PATH (-NoPath); add it yourself before running mn." 'Warn'
+            } elseif ($pathAddedToProcess) {
+                Write-Log "$installDir is on PATH now and in new shells."
+            } elseif (@($env:Path -split ';') -contains $installDirNormalized) {
+                Write-Log "$installDir is on PATH; mn is ready to use."
+            } else {
+                Write-Log "$installDir is on PATH for new shells. If 'mn' is not recognized here, open a new terminal." 'Warn'
+            }
 
             # -------------------------------------------------------- next steps
             # Copyable commands only, no marketing prose. The MCP line is shown
@@ -820,4 +936,6 @@ finally {
 # <Environment Id="PATH" Name="PATH" Value="[INSTALLDIR]" Action="set" Part="last" Permanent="yes" System="yes" />
 #>
 
-exit 0
+# No trailing `exit 0`. When this script is evaluated by `irm ... | iex`, `exit`
+# terminates the caller's PowerShell host and the whole install log vanishes.
+# Falling off the end returns to the prompt (and exits 0 when run as a file).

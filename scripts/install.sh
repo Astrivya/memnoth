@@ -20,6 +20,10 @@
 #                                 Off by default. A failed setup is reported as
 #                                 a warning with its last lines; the binaries
 #                                 stay installed and `mn setup` can be rerun.
+#   --no-path                     do not add the install directory to the shell
+#                                 profile. MEMNOTH_NO_PATH=1 is equivalent.
+#                                 MEMNOTH_SHELL_PROFILE=<file> overrides which
+#                                 profile is edited (used by the offline tests).
 #
 # If a release asset cannot be fetched from MEMNOTH_INSTALL_BASE, the same
 # release path is retried once against the canonical GitHub release base
@@ -52,14 +56,81 @@ BASE="${MEMNOTH_INSTALL_BASE:-https://github.com/astrivya/memnoth/releases/downl
 # so a staging/site mirror can be tried first and GitHub only as a fallback.
 CANONICAL_BASE="https://github.com/astrivya/memnoth/releases/download"
 VERSION="${MEMNOTH_VERSION:-latest}"
-if [ -n "${MEMNOTH_INSTALL_DIR:-}" ]; then
-    INSTALL_DIR="$MEMNOTH_INSTALL_DIR"
-elif [ -n "${HOME:-}" ]; then
-    INSTALL_DIR="$HOME/.local/bin"
-else
+
+# Zero-friction PATH: a child process cannot export PATH into the shell that
+# launched it, so writing a profile always costs a terminal restart. When a
+# writable directory is ALREADY on PATH, install there instead: `mn` then works
+# in this shell and every new one, with nothing for the user to do. The profile
+# write below is only the fallback for machines with no such directory.
+PATH_ALREADY_HAS_DIR=0
+# Actually try to create a file: `-w` lies on some mounted filesystems (Git
+# Bash reports /mingw64/bin as writable even though a normal user cannot write
+# there), and a false positive here fails the install after the download.
+writable_dir() {
+    wd_probe="$1/.memnoth-write-test-$$"
+    [ -d "$1" ] || return 1
+    if : > "$wd_probe" 2> /dev/null; then
+        rm -f "$wd_probe" 2> /dev/null || true
+        return 0
+    fi
+    return 1
+}
+
+select_install_dir() {
+    sid_home=${HOME:-}
+    if [ -n "${MEMNOTH_INSTALL_DIR:-}" ]; then
+        INSTALL_DIR=$MEMNOTH_INSTALL_DIR
+        return
+    fi
+    if [ "$NO_PATH" -eq 1 ]; then
+        # An explicit opt-out means no PATH management at all, including the
+        # choice of an existing PATH directory.
+        if [ -n "$sid_home" ]; then
+            INSTALL_DIR="$sid_home/.local/bin"
+            return
+        fi
+    else
+        if [ -n "$sid_home" ] && writable_dir "$sid_home/.local/bin"; then
+            case ":$PATH:" in
+                *":$sid_home/.local/bin:"*)
+                    INSTALL_DIR="$sid_home/.local/bin"
+                    PATH_ALREADY_HAS_DIR=1
+                    return
+                    ;;
+            esac
+        fi
+        sid_best=""
+        sid_old_ifs=$IFS
+        IFS=:
+        for sid_dir in $PATH; do
+            [ -n "$sid_dir" ] || continue
+            case "$sid_dir" in /*) ;; *) continue ;; esac
+            case "$sid_dir" in /bin | /sbin | /usr/bin | /usr/sbin) continue ;; esac
+            writable_dir "$sid_dir" || continue
+            if [ -n "$sid_home" ]; then
+                case "$sid_dir" in
+                    "$sid_home"/*)
+                        sid_best=$sid_dir
+                        break
+                        ;;
+                esac
+            fi
+            [ -n "$sid_best" ] || sid_best=$sid_dir
+        done
+        IFS=$sid_old_ifs
+        if [ -n "$sid_best" ]; then
+            INSTALL_DIR=$sid_best
+            PATH_ALREADY_HAS_DIR=1
+            return
+        fi
+    fi
+    if [ -n "$sid_home" ]; then
+        INSTALL_DIR="$sid_home/.local/bin"
+        return
+    fi
     printf 'memnoth: HOME is not set; set MEMNOTH_INSTALL_DIR to choose a destination\n' >&2
     exit 1
-fi
+}
 usage() {
     cat <<'USAGE'
 memnoth installer
@@ -78,11 +149,14 @@ Environment:
   MEMNOTH_TEMP_DIR      download staging directory (default: system temp)
   MEMNOTH_TARGET        one of the five published triples; overrides uname for
                         cross-platform testing. Not needed for normal installs.
+  MEMNOTH_NO_PATH=1     leave the shell profile alone (same as --no-path).
+  MEMNOTH_SHELL_PROFILE edit this file instead of the detected shell profile.
 
 Flags:
   --setup, --with-setup, -setup  after installing, run `mn setup --yes` once.
                          Off by default. A failed setup is a warning, not a
                          failed install; rerun it any time with `mn setup`.
+  --no-path              do not add the install directory to the shell profile.
 
 Source fallback:
   If an asset cannot be fetched from MEMNOTH_INSTALL_BASE, the same release path
@@ -135,18 +209,22 @@ human_size() {
     }'
 }
 
+# Progress is a series of plain lines, never a carriage-return bar. A bar that
+# redraws one line is wiped when the process exits; a line already written with
+# a newline survives in the terminal, the scrollback and a redirected log alike.
+# This is the same text in interactive and flat mode — only the colour differs.
+DP_LAST_MILESTONE=-1
 draw_progress() {
     dp_so_far=$1
     dp_total=$2
     if [ "$dp_total" -gt 0 ]; then
         dp_percent=$((dp_so_far * 100 / dp_total))
         [ "$dp_percent" -gt 100 ] && dp_percent=100
-        dp_filled=$((dp_percent * 24 / 100))
-        dp_empty=$((24 - dp_filled))
-        dp_bar=$(printf '%*s' "$dp_filled" '' | tr ' ' '\342\226\210')$(printf '%*s' "$dp_empty" '' | tr ' ' '\342\226\221')
-        printf '\r  %s▕%s%s%s▏ %3d%%  %s / %s' "$C_DIM" "$dp_bar" "$C_RESET" "$C_DIM" "$dp_percent" "$(human_size "$dp_so_far")" "$(human_size "$dp_total")"
-    else
-        printf '\r  %s▕%s▏ %s received' "$C_DIM" "$C_RESET" "$(human_size "$dp_so_far")"
+        dp_milestone=$((dp_percent / 25))
+        if [ "$dp_milestone" -gt "$DP_LAST_MILESTONE" ]; then
+            DP_LAST_MILESTONE=$dp_milestone
+            printf '  %sdownloaded%s %3d%%  %s / %s\n' "$C_DIM" "$C_RESET" "$dp_percent" "$(human_size "$dp_so_far")" "$(human_size "$dp_total")"
+        fi
     fi
 }
 
@@ -159,8 +237,10 @@ ui_ok() {
     printf '  %s✓%s %-10s %s\n' "$C_GREEN" "$C_RESET" "$1" "$2"
 }
 
+# Kept as a no-op so the error path stays a single exit point. There is no bar
+# to clear any more: the milestone lines above are already complete lines.
 ui_end_progress() {
-    if [ "$INTERACTIVE" -eq 1 ]; then printf '\r\033[K'; fi
+    :
 }
 
 # Curl writes the file while this polls its size, so the bar moves with the
@@ -176,6 +256,7 @@ download_http_progress() {
     esac
     curl -fsSL -o "$dh_dest" --write-out '%{http_code}' "$dh_url" > "$dh_dest.code" 2>/dev/null &
     dh_pid=$!
+    DP_LAST_MILESTONE=-1
     while kill -0 "$dh_pid" 2>/dev/null; do
         dh_bytes=$(wc -c < "$dh_dest" 2>/dev/null | tr -d ' ')
         case "$dh_bytes" in
@@ -189,8 +270,13 @@ download_http_progress() {
     dh_code=$(cat "$dh_dest.code" 2>/dev/null || true)
     if [ "$dh_status" -eq 0 ]; then
         dh_bytes=$(wc -c < "$dh_dest" | tr -d ' ')
+        # Always end with a 100% line, even when the download was too fast to
+        # cross a milestone, and even when the server sent no Content-Length.
+        DP_LAST_MILESTONE=-1
         draw_progress "$dh_bytes" "$dh_bytes"
-        printf '\n'
+        if [ "$dh_total" -eq 0 ]; then
+            printf '  %sdownloaded%s %s\n' "$C_DIM" "$C_RESET" "$(human_size "$dh_bytes")"
+        fi
         return 0
     fi
     ui_end_progress
@@ -236,6 +322,10 @@ fetch_with_fallback_progress() {
 # --setup is opt-in: without it the installer behaves exactly as before.
 SETUP=0
 SETUP_OK=0
+# PATH persistence is on by default. Opt out with --no-path or MEMNOTH_NO_PATH=1
+# when another tool already manages the user's PATH.
+NO_PATH=0
+[ "${MEMNOTH_NO_PATH:-0}" = "1" ] && NO_PATH=1
 for arg do
     case "$arg" in
         -h | --help)
@@ -245,8 +335,14 @@ for arg do
         --setup | --with-setup | -setup)
             SETUP=1
             ;;
+        --no-path)
+            NO_PATH=1
+            ;;
     esac
 done
+# The destination depends on the opt-out, so choose it after the flags are
+# known, not at the top of the script.
+select_install_dir
 
 # ---------------------------------------------------------------- platform
 # There are exactly five triples this product builds. Deriving the archive
@@ -620,6 +716,70 @@ fi
 "$MNN" --version || fail "the installed binary does not run"
 "$MNSHORT" --version > /dev/null || fail "the installed mn alias does not run"
 
+# ---------------------------------------------------------------- PATH
+# Printing "add this to PATH" and hoping is how a fresh shell ends up with no
+# `mn`. Write one export into the profile the user's shell actually reads, so a
+# NEW shell sees it. `SHELL` is inherited even when this script runs under
+# `curl ... | bash`, so a zsh user still gets ~/.zshrc rather than ~/.bashrc.
+# Tests point MEMNOTH_SHELL_PROFILE at a throwaway file; --no-path / NO_PATH
+# keeps the old print-only behaviour for people who manage PATH themselves.
+profile_for_shell() {
+    pf_shell=${SHELL:-}
+    pf_base=$(basename "$pf_shell" 2> /dev/null || true)
+    case "$pf_base" in
+        bash)
+            if [ -f "$HOME/.bashrc" ]; then
+                printf '%s' "$HOME/.bashrc"
+            elif [ -f "$HOME/.bash_profile" ]; then
+                printf '%s' "$HOME/.bash_profile"
+            else
+                printf '%s' "$HOME/.bashrc"
+            fi
+            ;;
+        zsh)  printf '%s' "$HOME/.zshrc" ;;
+        fish) printf '%s' "$HOME/.config/fish/config.fish" ;;
+        *)    printf '%s' "$HOME/.profile" ;;
+    esac
+}
+
+PATH_PROFILE=""
+PATH_WROTE=0
+if [ "$PATH_ALREADY_HAS_DIR" -eq 1 ]; then
+    printf 'memnoth: %s is already on PATH; no profile change and no terminal restart needed.\n' "$INSTALL_DIR"
+elif [ "$NO_PATH" -eq 0 ]; then
+    if [ -n "${MEMNOTH_SHELL_PROFILE:-}" ]; then
+        PATH_PROFILE=$MEMNOTH_SHELL_PROFILE
+    elif [ -n "${HOME:-}" ]; then
+        PATH_PROFILE=$(profile_for_shell)
+    fi
+    if [ -n "$PATH_PROFILE" ]; then
+        pf_base=$(basename "${SHELL:-}" 2> /dev/null || true)
+        if [ "$pf_base" = "fish" ]; then
+            PATH_LINE="set -gx PATH \"$INSTALL_DIR\" \$PATH"
+        else
+            PATH_LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
+        fi
+        PATH_MARKER="# memnoth: PATH for the CLI installed by scripts/install.sh"
+        if ! mkdir -p "$(dirname "$PATH_PROFILE")" 2> /dev/null; then
+            PATH_PROFILE=""
+        elif [ ! -f "$PATH_PROFILE" ] && ! : > "$PATH_PROFILE" 2> /dev/null; then
+            PATH_PROFILE=""
+        fi
+        if [ -n "$PATH_PROFILE" ] && [ -f "$PATH_PROFILE" ]; then
+            if grep -Fq "$PATH_LINE" "$PATH_PROFILE" 2> /dev/null; then
+                printf 'memnoth: %s already on PATH in %s\n' "$INSTALL_DIR" "$PATH_PROFILE"
+            else
+                {
+                    printf '\n%s\n' "$PATH_MARKER"
+                    printf '%s\n' "$PATH_LINE"
+                } >> "$PATH_PROFILE"
+                PATH_WROTE=1
+                printf 'memnoth: added %s to PATH in %s\n' "$INSTALL_DIR" "$PATH_PROFILE"
+            fi
+        fi
+    fi
+fi
+
 # ------------------------------------------------------------ optional setup
 # Opt-in only. The binaries are already installed by this point, so a failed
 # setup must never turn a successful install into a failed one: report it with
@@ -643,8 +803,33 @@ if [ "$SETUP" -eq 1 ]; then
 fi
 
 # ------------------------------------------------------------ next steps
-# Only copyable commands, no prose. The MCP line is printed only when the
-# installed binary actually advertises both flags it needs.
+# A single explicit success line, the exact verification command, and a clear
+# statement about PATH. Nothing here clears the screen or redraws a line: every
+# message is a complete line that stays in the terminal after the process ends.
+if [ "$INTERACTIVE" -eq 1 ]; then
+    printf '\n  %s%sInstallation complete.%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+    printf '  %sVerify with:%s mn --version\n' "$C_BOLD" "$C_RESET"
+else
+    printf '\nmemnoth: Installation complete.\n'
+    printf 'memnoth: Verify with: mn --version\n'
+fi
+
+PATH_HERE=0
+case ":${PATH:-}:" in
+    *":$INSTALL_DIR:"*) PATH_HERE=1 ;;
+esac
+if [ "$PATH_ALREADY_HAS_DIR" -eq 1 ] || [ "$PATH_HERE" -eq 1 ]; then
+    if [ "$PATH_ALREADY_HAS_DIR" -eq 1 ]; then
+        printf 'memnoth: %s is on PATH; mn works here and in new shells.\n' "$INSTALL_DIR"
+    else
+        printf 'memnoth: %s is on PATH in this shell; mn is ready to use.\n' "$INSTALL_DIR"
+    fi
+elif [ "$PATH_WROTE" -eq 1 ]; then
+    printf 'memnoth: %s was added to %s. This shell does not reload profiles: open a NEW terminal (or run: . %s) before using mn.\n' "$INSTALL_DIR" "$PATH_PROFILE" "$PATH_PROFILE"
+else
+    printf 'memnoth: %s is not on PATH. Add it yourself:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR" >&2
+fi
+
 if [ "$INTERACTIVE" -eq 1 ]; then
     printf '\n  %sNext%s\n' "$C_BOLD" "$C_RESET"
     printf '  %s$%s mn doctor\n' "$C_DIM" "$C_RESET"
@@ -668,12 +853,5 @@ case "$MCP_HELP" in
         case "$MCP_HELP" in
             *--clients*) printf '  mn mcp add --local --clients claude,cursor,codex,zed\n' ;;
         esac
-        ;;
-esac
-
-case ":${PATH:-}:" in
-    *":$INSTALL_DIR:"*) ;;
-    *)
-        printf '\nmemnoth: %s is not on PATH. Add it:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR" >&2
         ;;
 esac
