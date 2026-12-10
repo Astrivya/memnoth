@@ -111,6 +111,154 @@ pub enum Capability {
     Gateway,
 }
 
+/// How a preset bills the person who configured it.
+///
+/// This is a fact about the vendor, not about memnoth: we never resell model
+/// inference or touch the cloud credit ledger for a BYOK preset. `Payg` means
+/// per-token charges the vendor reports; `IncludedUsage` means an allowance
+/// with its own caps, where a per-token price would be a made-up number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Payg,
+    IncludedUsage,
+}
+
+impl Billing {
+    pub fn name(self) -> &'static str {
+        match self {
+            Billing::Payg => "payg",
+            Billing::IncludedUsage => "included_usage",
+        }
+    }
+}
+
+/// A plan sold under one preset. Plans are metadata, not presets: they share
+/// URL, key, wire and identity, and differ only in allowance and seats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanMetadata {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub allowance: &'static str,
+}
+
+/// A header a preset needs on a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequiredHeader {
+    pub name: &'static str,
+    /// Where the value comes from, shown in `doctor` and `/connect`.
+    pub description: &'static str,
+    /// `x-cmd-zdr` is an opt-in; the session header is mandatory on Go.
+    pub optional: bool,
+    /// Derived from the current session id rather than pasted into config.
+    pub from_session_id: bool,
+}
+
+/// Facts a preset carries that a wire shape cannot express.
+///
+/// Kept beside the catalogue rather than in `Provider` so a gateway alias,
+/// shared key slot or plan does not have to be repeated on every catalogue row.
+#[derive(Debug, Clone, Copy)]
+pub struct PresetExtras {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    /// Credential account (without the `provider_api_key_` prefix) used by
+    /// every preset that shares a key.
+    pub credential_slot: &'static str,
+    pub billing: Billing,
+    pub plans: &'static [PlanMetadata],
+    pub headers: &'static [RequiredHeader],
+    /// Usage endpoint for an included-allowance plan.
+    pub usage_endpoint: Option<&'static str>,
+}
+
+const OPENCODE_PLANS: &[PlanMetadata] = &[
+    PlanMetadata {
+        name: "go",
+        label: "Go",
+        allowance: "included monthly allowance with rolling 5-hour and weekly caps",
+    },
+    PlanMetadata {
+        name: "go-plus",
+        label: "Go Plus",
+        allowance: "larger included allowance and higher caps",
+    },
+    PlanMetadata {
+        name: "go-teams",
+        label: "Go Teams",
+        allowance: "team seats with a shared included allowance",
+    },
+];
+
+const OPENCODE_HEADERS: &[RequiredHeader] = &[RequiredHeader {
+    name: "x-opencode-session",
+    description: "derived from this session's id; required on every Go request",
+    optional: false,
+    from_session_id: true,
+}];
+
+const COMMAND_CODE_HEADERS: &[RequiredHeader] = &[RequiredHeader {
+    name: "x-cmd-zdr",
+    description: "opt in to zero-data-retention where the endpoint supports it",
+    optional: true,
+    from_session_id: false,
+}];
+
+const PRESET_EXTRAS: &[PresetExtras] = &[
+    PresetExtras {
+        name: "mistral",
+        aliases: &[],
+        credential_slot: "mistral",
+        billing: Billing::Payg,
+        plans: &[],
+        headers: &[],
+        usage_endpoint: None,
+    },
+    PresetExtras {
+        name: "opencode-console",
+        aliases: &["zen", "opencode-zen"],
+        credential_slot: "opencode",
+        billing: Billing::Payg,
+        plans: &[],
+        headers: &[],
+        usage_endpoint: None,
+    },
+    PresetExtras {
+        name: "opencode-go",
+        aliases: &[],
+        credential_slot: "opencode",
+        billing: Billing::IncludedUsage,
+        plans: OPENCODE_PLANS,
+        headers: OPENCODE_HEADERS,
+        usage_endpoint: Some("/inference/go/v1/usage"),
+    },
+    PresetExtras {
+        name: "command-code",
+        aliases: &[],
+        credential_slot: "command_code",
+        billing: Billing::Payg,
+        plans: &[],
+        headers: COMMAND_CODE_HEADERS,
+        usage_endpoint: None,
+    },
+];
+
+/// Old model ids that are still served by a stale catalogue but must not be
+/// offered as working routes. Matching is exact so `mistral-small-latest`
+/// (current) is never caught by an old `mistral-large-latest` rule.
+const DEPRECATED_MODELS: &[&str] = &[
+    "mistral-large-latest",
+    "mistral-medium-latest",
+    "mistral-tiny",
+    "mistral-small-2402",
+    "mistral-large-2402",
+    "mistral-large-2407",
+    "mistral-large-2411",
+    "open-mistral-7b",
+    "open-mixtral-8x7b",
+    "open-mixtral-8x22b",
+];
+
 /// Known model provider configuration.
 ///
 /// This struct is serialized for introspection but not deserialized —
@@ -233,8 +381,11 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
         is_local: false,
 
         display_name: "Anthropic",
-        base_url: "https://api.anthropic.com/v1",
-        models_endpoint: "/models",
+        // The runtime appends `/v1/messages`. A base ending in `/v1` produced
+        // `/v1/v1/messages`, so the base is the origin and the catalogue path is
+        // the explicit `/v1/models` override below.
+        base_url: "https://api.anthropic.com",
+        models_endpoint: "/v1/models",
         auth_header_format: AuthHeaderFormat::XApiKey,
         capabilities: &[
             Capability::Chat,
@@ -242,12 +393,15 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
             Capability::ToolCalling,
             Capability::Streaming,
         ],
+        // Keep this aligned with `Kind::default_model()` in the CLI: a preset
+        // that names a different first model makes `doctor` and `/models`
+        // disagree about what a fresh session will actually send.
         default_models: &[
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "claude-haiku-4-5",
             "claude-3-5-sonnet-20241022",
             "claude-3-5-haiku-20241022",
-            "claude-3-opus-20240229",
-            "claude-3-sonnet-20240229",
-            "claude-3-haiku-20240307",
         ],
         pricing_url: "https://www.anthropic.com/pricing",
         requires_api_key: true,
@@ -384,17 +538,97 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
             Capability::Streaming,
             Capability::FineTuning,
         ],
+        // Current first-party ids. The retired aliases live in
+        // `DEPRECATED_MODELS` so a stale id in a catalogue or a hand-edit is
+        // filtered instead of offered as a working route.
         default_models: &[
-            "mistral-large-latest",
+            "mistral-large-4-0",
             "mistral-small-latest",
-            "mistral-embed",
-            "pixtral-12b",
+            "ministral-8b-latest",
+            "ministral-3b-latest",
             "codestral-latest",
         ],
         pricing_url: "https://mistral.ai/pricing",
         requires_api_key: true,
         api_key_env_var: "MISTRAL_API_KEY",
         context_window: 128_000,
+    },
+    Provider {
+        name: "opencode-console",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
+        display_name: "OpenCode Console (pay as you go)",
+        base_url: "https://opencode.ai/inference",
+        models_endpoint: "/v1/models",
+        auth_header_format: AuthHeaderFormat::Bearer,
+        capabilities: &[
+            Capability::Chat,
+            Capability::Vision,
+            Capability::ToolCalling,
+            Capability::Streaming,
+            Capability::Gateway,
+            Capability::OpenAICompatible,
+        ],
+        // Curated ids live under the gateway's `opencode/` namespace. The live
+        // catalogue is authoritative; these only give `/models` something
+        // honest to show before the first request completes.
+        default_models: &["opencode/gpt-4.1", "opencode/gpt-4.1-mini", "opencode/o3"],
+        pricing_url: "https://opencode.ai/docs/zen",
+        requires_api_key: true,
+        // Shared with `opencode-go`: one key, two lanes. The credential is
+        // stored under `provider_api_key_opencode`, not once per preset.
+        api_key_env_var: "OPENCODE_API_KEY",
+        context_window: 200_000,
+    },
+    Provider {
+        name: "opencode-go",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: None,
+        is_local: false,
+
+        display_name: "OpenCode Go (included usage)",
+        base_url: "https://opencode.ai/inference/go",
+        models_endpoint: "/v1/models",
+        auth_header_format: AuthHeaderFormat::Bearer,
+        capabilities: &[
+            Capability::Chat,
+            Capability::Vision,
+            Capability::ToolCalling,
+            Capability::Streaming,
+            Capability::Gateway,
+            Capability::OpenAICompatible,
+        ],
+        default_models: &["opencode-go/gpt-4.1", "opencode-go/gpt-4.1-mini"],
+        pricing_url: "https://opencode.ai/docs/go",
+        requires_api_key: true,
+        api_key_env_var: "OPENCODE_API_KEY",
+        context_window: 200_000,
+    },
+    Provider {
+        name: "command-code",
+        wire_format: WireFormat::OpenAi,
+        alt_key_env_var: Some("COMMAND_CODE_API_KEY"),
+        is_local: false,
+
+        display_name: "Command Code Provider",
+        base_url: "https://api.commandcode.ai/provider/v1",
+        models_endpoint: "/models",
+        auth_header_format: AuthHeaderFormat::Bearer,
+        capabilities: &[
+            Capability::Chat,
+            Capability::Vision,
+            Capability::ToolCalling,
+            Capability::Streaming,
+            Capability::Gateway,
+            Capability::OpenAICompatible,
+        ],
+        default_models: &["gpt-4.1", "gpt-4.1-mini", "o3"],
+        pricing_url: "https://api.commandcode.ai/pricing",
+        requires_api_key: true,
+        api_key_env_var: "CMD_API_KEY",
+        context_window: 200_000,
     },
     Provider {
         name: "groq",
@@ -732,8 +966,87 @@ pub const KNOWN_PROVIDERS: &[Provider] = &[
 pub fn provider_by_name(name: &str) -> Option<&'static Provider> {
     KNOWN_PROVIDERS
         .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
 }
+
+/// Resolve a preset by its canonical name or one of its aliases.
+///
+/// `zen` and `opencode-zen` are the old spellings of `opencode-console`. They
+/// are accepted at config and CLI boundaries, but the canonical name is always
+/// written back so a receipt has one identity per preset.
+pub fn resolve_alias(name: &str) -> Option<&'static Provider> {
+    let name = name.trim();
+    if let Some(provider) = provider_by_name(name) {
+        return Some(provider);
+    }
+    PRESET_EXTRAS
+        .iter()
+        .find(|extra| {
+            extra
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(name))
+        })
+        .and_then(|extra| provider_by_name(extra.name))
+}
+
+/// The extra facts a preset carries, when it carries any.
+///
+/// Aliases resolve to their canonical preset, so `extras_for("ZEN")` is the
+/// Console row, not `None`.
+pub fn extras_for(name: &str) -> Option<&'static PresetExtras> {
+    let canonical = resolve_alias(name).map(|provider| provider.name);
+    PRESET_EXTRAS
+        .iter()
+        .find(|extra| extra.name.eq_ignore_ascii_case(name.trim()) || canonical == Some(extra.name))
+}
+
+/// The keyring account a preset's credential is stored under.
+///
+/// The two OpenCode lanes share one slot on purpose: two slots would let a
+/// person store different keys and have them swap lanes silently.
+pub fn credential_slot(name: &str) -> &str {
+    extras_for(name)
+        .map(|extra| extra.credential_slot)
+        .unwrap_or_else(|| {
+            resolve_alias(name)
+                .map(|provider| provider.name)
+                .unwrap_or(name)
+        })
+}
+
+/// How this preset bills. Unknown names are pay-as-you-go by default: that is
+/// the ordinary shape of a first-party API key.
+pub fn billing_for(name: &str) -> Billing {
+    extras_for(name)
+        .map(|extra| extra.billing)
+        .unwrap_or(Billing::Payg)
+}
+
+/// Plans and their allowances for a preset, empty when it has no plan ladder.
+pub fn plans_for(name: &str) -> &'static [PlanMetadata] {
+    extras_for(name).map(|extra| extra.plans).unwrap_or(&[])
+}
+
+/// Headers a preset needs beyond the credential.
+pub fn required_headers(name: &str) -> &'static [RequiredHeader] {
+    extras_for(name).map(|extra| extra.headers).unwrap_or(&[])
+}
+
+/// A usage-check endpoint for an included-allowance plan, when one exists.
+pub fn usage_endpoint(name: &str) -> Option<&'static str> {
+    extras_for(name).and_then(|extra| extra.usage_endpoint)
+}
+
+/// Whether a model id is a deprecated spelling that must not be offered.
+pub fn is_deprecated_model(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    let tail = id.rsplit('/').next().unwrap_or(&id);
+    DEPRECATED_MODELS.iter().any(|deprecated| {
+        id == *deprecated || tail == *deprecated || tail.starts_with(&format!("{deprecated}:"))
+    })
+}
+
 /// Returns the default context window for a model, if it is listed in any
 /// provider's default model list.
 pub fn context_window_for(model: &str) -> Option<u32> {
@@ -915,7 +1228,134 @@ mod tests {
     fn test_expected_provider_count() {
         // The standard catalogue: hosted providers plus the local routers people
         // actually run. Adding a preset is a deliberate change to this number.
-        assert_eq!(KNOWN_PROVIDERS.len(), 20);
+        assert_eq!(KNOWN_PROVIDERS.len(), 23);
+    }
+
+    #[test]
+    fn anthropic_base_url_does_not_duplicate_the_api_version() {
+        let anthropic = provider_by_name("anthropic").unwrap();
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+        assert_eq!(anthropic.models_endpoint, "/v1/models");
+        assert_eq!(
+            anthropic.models_url(),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            anthropic.default_models.first().copied(),
+            Some("claude-sonnet-4-5")
+        );
+    }
+
+    #[test]
+    fn opencode_and_command_code_presets_have_the_documented_shapes() {
+        for name in ["opencode-console", "opencode-go", "command-code"] {
+            let preset = provider_by_name(name).unwrap();
+            assert_eq!(preset.wire_format, WireFormat::OpenAi);
+            assert_eq!(preset.auth_header_format, AuthHeaderFormat::Bearer);
+            assert!(preset.has_capability(Capability::Gateway));
+            assert!(preset.has_capability(Capability::OpenAICompatible));
+        }
+        let console = provider_by_name("opencode-console").unwrap();
+        assert_eq!(console.base_url, "https://opencode.ai/inference");
+        assert_eq!(console.models_endpoint, "/v1/models");
+        assert_eq!(
+            console.models_url(),
+            "https://opencode.ai/inference/v1/models"
+        );
+        assert_eq!(console.api_key_env_var, "OPENCODE_API_KEY");
+        let go = provider_by_name("opencode-go").unwrap();
+        assert_eq!(go.base_url, "https://opencode.ai/inference/go");
+        assert_eq!(go.models_endpoint, "/v1/models");
+        assert_eq!(go.api_key_env_var, "OPENCODE_API_KEY");
+        let command_code = provider_by_name("command-code").unwrap();
+        assert_eq!(
+            command_code.base_url,
+            "https://api.commandcode.ai/provider/v1"
+        );
+        assert_eq!(command_code.models_endpoint, "/models");
+        assert_eq!(command_code.api_key_env_var, "CMD_API_KEY");
+        assert_eq!(command_code.alt_key_env_var, Some("COMMAND_CODE_API_KEY"));
+    }
+
+    #[test]
+    fn aliases_point_at_the_console_preset_only() {
+        for alias in ["zen", "opencode-zen", "OPENCODE-CONSOLE"] {
+            assert_eq!(
+                resolve_alias(alias).map(|preset| preset.name),
+                Some("opencode-console"),
+                "{alias} must resolve to the Console lane"
+            );
+        }
+        assert!(resolve_alias("opencode-go").is_some());
+        assert!(resolve_alias("nope").is_none());
+    }
+
+    #[test]
+    fn shared_credential_slot_and_plan_metadata_are_explicit() {
+        assert_eq!(credential_slot("opencode-console"), "opencode");
+        assert_eq!(credential_slot("opencode-go"), "opencode");
+        assert_eq!(credential_slot("command-code"), "command_code");
+        assert_eq!(credential_slot("ZEN"), "opencode");
+        assert_eq!(credential_slot(" OpenCode-Zen "), "opencode");
+        assert_eq!(credential_slot("OPENAI"), "openai");
+        assert_eq!(billing_for("opencode-console"), Billing::Payg);
+        assert_eq!(billing_for("opencode-go"), Billing::IncludedUsage);
+        assert_eq!(billing_for("command-code"), Billing::Payg);
+        assert_eq!(billing_for("mistral"), Billing::Payg);
+        assert_eq!(billing_for("zen"), Billing::Payg);
+        assert_eq!(
+            extras_for("mistral").map(|extra| extra.billing),
+            Some(Billing::Payg)
+        );
+        assert_eq!(
+            extras_for("OPENCODE-ZEN").map(|extra| extra.name),
+            Some("opencode-console")
+        );
+        assert_eq!(plans_for("opencode-go").len(), 3);
+        let names: Vec<_> = plans_for("opencode-go")
+            .iter()
+            .map(|plan| plan.name)
+            .collect();
+        assert_eq!(names, ["go", "go-plus", "go-teams"]);
+        assert_eq!(
+            usage_endpoint("opencode-go"),
+            Some("/inference/go/v1/usage")
+        );
+        assert!(usage_endpoint("opencode-console").is_none());
+    }
+
+    #[test]
+    fn required_headers_distinguish_session_and_zdr() {
+        let go = required_headers("opencode-go");
+        assert_eq!(go.len(), 1);
+        assert_eq!(go[0].name, "x-opencode-session");
+        assert!(go[0].from_session_id);
+        assert!(!go[0].optional);
+        assert!(required_headers("opencode-console").is_empty());
+        let zdr = required_headers("command-code");
+        assert_eq!(zdr[0].name, "x-cmd-zdr");
+        assert!(zdr[0].optional);
+        assert!(!zdr[0].from_session_id);
+    }
+
+    #[test]
+    fn deprecated_mistral_ids_are_filtered_but_current_ones_are_not() {
+        let mistral = provider_by_name("mistral").unwrap();
+        for id in mistral.default_models {
+            assert!(!is_deprecated_model(id), "{id} is in the current catalogue");
+        }
+        for id in [
+            "mistral-large-latest",
+            "mistral-medium-latest",
+            "MISTRAL-TINY",
+            "openrouter/mistral-large-latest",
+            "open-mixtral-8x7b",
+        ] {
+            assert!(is_deprecated_model(id), "{id} should be filtered");
+        }
+        assert!(!is_deprecated_model("mistral-large-4-0"));
+        assert!(!is_deprecated_model("mistral-small-latest"));
+        assert!(!is_deprecated_model("ministral-8b-latest"));
     }
 
     #[test]
