@@ -791,6 +791,7 @@ fn empty_dirs_to_remove(install_dir: &Path) -> Vec<PathBuf> {
 /// can hold an `.old` copy. `rd /Q` removes the directory only once it is
 /// empty, so a file that is still locked leaves the directory in place rather
 /// than taking anything else with it.
+#[cfg(any(windows, test))]
 fn deferred_removal_script(files: &[&Path], dirs: &[PathBuf]) -> String {
     let mut script = String::from("ping -n 2 127.0.0.1 >NUL");
     for file in files {
