@@ -1082,6 +1082,29 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         gate: "the uninstall confirmation; it fails open so an offline uninstall continues",
         fields: &["nothing but the request itself (the manifest is public)"],
     },
+    OutboundPath {
+        name: "local MCP call counts",
+        endpoint: "POST /api/v1/sessions",
+        when: "TUI session lifecycle, with the session row",
+        gate: "same gate as the session report; these counts are sent in every privacy mode",
+        fields: &[
+            "call count for this workspace",
+            "error count",
+            "ranked tool names",
+            "no arguments, results, paths or client identities",
+        ],
+    },
+    OutboundPath {
+        name: "web research",
+        endpoint: "POST https://api.exa.ai/search, GET https://html.duckduckgo.com/html/, GET https://r.jina.ai/<url> or the fetched URL",
+        when: "only when the model calls web_search or web_fetch",
+        gate: "MEMNOTH_WEB_RESEARCH=1; Ask asks first and Auto may allow; private and loopback targets are refused",
+        fields: &[
+            "search query or fetched URL",
+            "bounded result titles, URLs and snippets, or page text",
+            "never local vault content, tokens or file paths",
+        ],
+    },
     // Informational rows. Neither is a Cloud sender: they are listed so this
     // command enumerates every path `docs/cli/privacy.md` describes. Privacy
     // mode governs field detail below, never whether a sender exists.
@@ -1289,6 +1312,8 @@ mod tests {
             "project graph sync",
             "hosted MCP request",
             "update check",
+            "local MCP call counts",
+            "web research",
             "model provider",
             "MCP registration",
         ] {

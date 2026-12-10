@@ -1906,6 +1906,26 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     detail_rows.push((inner.y + offset as u16, *entry));
                 }
                 let mut drawn = Line::from(spans);
+                // Your messages sit on an ash-toned band. It is one semantic
+                // token (the same surface cards and rails use), applied to
+                // every visual line of a user turn, including its wrapped
+                // continuation rows. The band is padded to the text width so
+                // it reads as a surface rather than a coloured underline.
+                // Other roles keep the ink-only treatment: a background fill
+                // is spent only where it means "you said this".
+                if *role == EntryRole::User {
+                    let used = drawn.width();
+                    let width = text_width as usize;
+                    if used < width {
+                        drawn.spans.push(Span::styled(
+                            " ".repeat(width - used),
+                            Style::default().bg(t.surface),
+                        ));
+                    }
+                    for span in &mut drawn.spans {
+                        span.style.bg = Some(t.surface);
+                    }
+                }
                 if clickable
                     && hovered == Some(start + offset)
                     && let Some(text) = drawn.spans.get_mut(1)
@@ -3527,6 +3547,46 @@ mod tests {
                 "a colour outside the token set reached the frame: {cell:?}"
             );
         }
+    }
+
+    #[test]
+    fn user_turns_carry_an_ash_band_and_answers_stay_ink_only() {
+        let t = tokens();
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "a question from you");
+        app.push(EntryRole::Answer, "an answer from memnoth");
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 80, 14), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let row_with = |needle: &str| -> Option<u16> {
+            for y in 0..buffer.area.height {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                if row.contains(needle) {
+                    return Some(y);
+                }
+            }
+            None
+        };
+        let user_row = row_with("a question from you").expect("user row was drawn");
+        let answer_row = row_with("an answer from memnoth").expect("answer row was drawn");
+        // Column 79 is the reserved scrollbar track; the band fills the text
+        // area (x=2..=78), exactly as the wrapped rows do.
+        let bg_at = |y: u16| buffer[(buffer.area.width - 2, y)].bg;
+        assert_eq!(
+            bg_at(user_row),
+            t.surface,
+            "the user band reaches the right edge of the row"
+        );
+        assert_ne!(
+            bg_at(answer_row),
+            t.surface,
+            "only the user's words get a surface band"
+        );
     }
 
     fn sample_mentions() -> Vec<MentionRow> {
