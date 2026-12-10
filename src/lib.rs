@@ -113,7 +113,7 @@ pub mod watch;
 pub mod web_research;
 pub mod worktree;
 use anyhow::Context;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, Verb};
 use memnoth_command::build_p0_registry;
 use memnoth_harness_api::{ApiEvent, ApiRequest, ClientFrame, ServerFrame};
@@ -137,52 +137,68 @@ pub fn run() -> ExitCode {
     // `env_file::load()` used to run here. It now runs after the workspace
     // trust decision below: a cloned repository must not be able to set a
     // variable for this process merely by being the working directory.
-    // Harness API wire: open the socket, say hello, and handle the reply.
-    // The harness socket is optional: an editor or a driver may have one open,
-    // and a plain `mn ask` has none. A refused connection is the normal case,
-    // not a reason to stop before the verb runs.
-    let _harness = tokio::runtime::Runtime::new()
-        .context("harness runtime")
-        .and_then(|rt| {
-            rt.block_on(async {
-                let stream = Stream::connect(memnoth_harness_api::api_socket_path())
-                    .await
-                    .context("connect harness socket")?;
-                let (mut reader, mut writer) = stream.into_split();
-                let frame = ClientFrame::new(
-                    1,
-                    ApiRequest::Hello {
-                        min_version: memnoth_harness_api::API_VERSION_MAJOR,
-                        max_version: memnoth_harness_api::API_VERSION_MAJOR,
-                        client: "memnoth-cli".to_string(),
-                    },
-                );
-                let payload = serde_json::to_string(&frame)?;
-                writer.write_all(payload.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
-                let mut line = String::new();
-                reader.read_line(&mut line).await?;
-                let reply: ServerFrame = serde_json::from_str(&line)?;
-                match reply.event {
-                    ApiEvent::HelloOk { .. } | ApiEvent::Ok => Ok(()),
-                    ApiEvent::Error { code, message } => {
-                        anyhow::bail!("harness hello failed: {code:?} {message}")
-                    }
-                    other => anyhow::bail!("unexpected reply to hello: {:?}", other),
-                }
-            })
-        })
-        .ok();
 
-    let cli = Cli::parse();
+    // Parse before doing anything else that costs time. `Command::get_matches`
+    // handles clap's built-in `--version` / `--help` (and bad arguments) by
+    // printing and exiting inside the parser, so `mn --version` never pays for
+    // a tokio runtime, a socket probe, registry validation or an AppContext.
+    // Building the clap tree once and reusing it for the parity check also
+    // removes a second full tree build on every launch.
+    let cmd = Cli::command();
+    let matches = cmd.clone().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Registry validation: every `Verb` variant clap parses must exist as a
     // row in the command registry, and every registry row must name a verb
     // clap parses. A mismatch exits non-zero before any command runs.
-    let code = validate_registry(&cli);
+    let code = validate_registry(&cmd, &cli);
     if code != ExitCode::SUCCESS {
         return code;
     }
+
+    // Harness API wire: open the socket, say hello, and handle the reply.
+    // This used to run *before* parsing, so even `mn --version` created a tokio
+    // runtime and tried the socket. It is now after the parse and is skipped
+    // entirely for verbs that never run a model/tool turn. The harness socket
+    // is optional: an editor or a driver may have one open, and a plain `mn
+    // ask` has none. A refused connection is the normal case, not a reason to
+    // stop before the verb runs.
+    let _harness = if needs_harness(cli.verb.as_ref()) {
+        tokio::runtime::Runtime::new()
+            .context("harness runtime")
+            .and_then(|rt| {
+                rt.block_on(async {
+                    let stream = Stream::connect(memnoth_harness_api::api_socket_path())
+                        .await
+                        .context("connect harness socket")?;
+                    let (mut reader, mut writer) = stream.into_split();
+                    let frame = ClientFrame::new(
+                        1,
+                        ApiRequest::Hello {
+                            min_version: memnoth_harness_api::API_VERSION_MAJOR,
+                            max_version: memnoth_harness_api::API_VERSION_MAJOR,
+                            client: "memnoth-cli".to_string(),
+                        },
+                    );
+                    let payload = serde_json::to_string(&frame)?;
+                    writer.write_all(payload.as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await?;
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await?;
+                    let reply: ServerFrame = serde_json::from_str(&line)?;
+                    match reply.event {
+                        ApiEvent::HelloOk { .. } | ApiEvent::Ok => Ok(()),
+                        ApiEvent::Error { code, message } => {
+                            anyhow::bail!("harness hello failed: {code:?} {message}")
+                        }
+                        other => anyhow::bail!("unexpected reply to hello: {:?}", other),
+                    }
+                })
+            })
+            .ok()
+    } else {
+        None
+    };
 
     // Workspace trust comes before `.env`, the graph, `AGENTS.md`, the sandbox
     // policy, hooks or MCP configuration. `--trust-folder` allows this run and
@@ -300,6 +316,16 @@ fn run_session(ctx: &AppContext, cli: &Cli, json: bool) -> ExitCode {
     }
 }
 
+/// Whether this invocation can emit harness API events and therefore needs the
+/// optional socket handshake. Pure-output verbs never do, so they must not pay
+/// for a tokio runtime and a connection attempt on every launch.
+fn needs_harness(verb: Option<&Verb>) -> bool {
+    !matches!(
+        verb,
+        Some(Verb::Version(_) | Verb::Help(_) | Verb::Completion(_) | Verb::Schema(_))
+    )
+}
+
 /// Whether this invocation reads the project before it can answer.
 ///
 /// The rest — `doctor`, `trust`, `auth`, `version`, `completion`, `update`,
@@ -349,8 +375,8 @@ fn fail(json: bool, error: &ErrorOutcome) -> ExitCode {
 /// Validate that every `Verb` variant clap parses has a row in the command
 /// registry, and every registry row names a verb clap parses. Exit non-zero
 /// on mismatch.
-fn validate_registry(_cli: &Cli) -> ExitCode {
-    let parsed: HashSet<String> = Cli::command()
+fn validate_registry(cmd: &clap::Command, _cli: &Cli) -> ExitCode {
+    let parsed: HashSet<String> = cmd
         .get_subcommands()
         .map(|verb| verb.get_name().to_string())
         .collect();
@@ -384,3 +410,51 @@ fn validate_registry(_cli: &Cli) -> ExitCode {
 }
 
 pub mod lsp_diag;
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    /// `mn --version` is clap's built-in flag. It must be answered inside the
+    /// parser, which is what lets it skip the harness runtime, the registry
+    /// check and AppContext entirely. `mn version` is a real verb and goes
+    /// through the dispatcher.
+    #[test]
+    fn version_flag_is_answered_by_the_parser_before_any_startup_work() {
+        let error = Cli::try_parse_from(["mn", "--version"]).expect_err("clap prints and exits");
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+
+        let parsed = Cli::try_parse_from(["mn", "version"]).expect("the verb still parses");
+        assert!(matches!(parsed.verb, Some(Verb::Version(_))));
+    }
+
+    /// The clap tree is built once in `run` and reused for the parity check.
+    /// `get_matches` on a clone must still yield the same verb surface.
+    #[test]
+    fn one_clap_tree_answers_both_parse_and_registry_validation() {
+        let cmd = Cli::command();
+        let matches = cmd.clone().get_matches_from(["mn", "doctor"]);
+        let cli = Cli::from_arg_matches(&matches).expect("doctor parses");
+        assert!(matches!(cli.verb, Some(Verb::Doctor(_))));
+        assert_eq!(validate_registry(&cmd, &cli), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn pure_output_verbs_skip_the_harness_handshake() {
+        for args in [
+            vec!["mn", "version"],
+            vec!["mn", "help"],
+            vec!["mn", "completion", "show"],
+            vec!["mn", "schema"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("verb parses");
+            assert!(!needs_harness(cli.verb.as_ref()));
+        }
+        for args in [vec!["mn"], vec!["mn", "ask", "hi"], vec!["mn", "doctor"]] {
+            let cli = Cli::try_parse_from(args).expect("verb parses");
+            assert!(needs_harness(cli.verb.as_ref()));
+        }
+    }
+}

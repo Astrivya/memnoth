@@ -376,40 +376,197 @@ pub fn run_tour(ctx: &AppContext, name: &str) -> Result<()> {
     run_inner(ctx, name, true)
 }
 
+/// Which work may run at each point of a launch.
+///
+/// The plan is the single place that says what the first frame may wait for.
+/// Everything marked `false` in `first_frame` is scheduled by [`finish_launch`]
+/// once the screen has been drawn, so a slow vault, graph, keyring, provider
+/// catalog, team plane or update host can never hold the frame open. The same
+/// struct is what the startup-ordering tests assert on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaunchPlan {
+    pub first_frame_done: bool,
+    pub vault: bool,
+    pub graph: bool,
+    pub onboarding: bool,
+    pub session_usage: bool,
+    pub team_updates: bool,
+    pub home: bool,
+    pub graph_index: bool,
+    pub context: bool,
+    pub provider: bool,
+    pub account: bool,
+    pub project: bool,
+    pub report: bool,
+    pub update_check: bool,
+}
+
+impl LaunchPlan {
+    /// The budget for the first frame: only the session file and the theme.
+    const fn first_frame() -> Self {
+        Self {
+            first_frame_done: false,
+            vault: false,
+            graph: false,
+            onboarding: false,
+            session_usage: false,
+            team_updates: false,
+            home: false,
+            graph_index: false,
+            context: false,
+            provider: false,
+            account: false,
+            project: false,
+            report: false,
+            update_check: false,
+        }
+    }
+
+    /// Everything non-essential, enabled only after the first draw.
+    const fn after_frame() -> Self {
+        Self {
+            first_frame_done: true,
+            vault: true,
+            graph: true,
+            onboarding: true,
+            session_usage: true,
+            team_updates: true,
+            home: true,
+            graph_index: true,
+            context: true,
+            provider: true,
+            account: true,
+            project: true,
+            report: true,
+            update_check: true,
+        }
+    }
+}
+
+/// Inputs the deferred launch needs that are not the app or the machine.
+struct LaunchInputs<'a> {
+    store: &'a SessionStore,
+    first_run: bool,
+    tour: bool,
+    plan: LaunchPlan,
+    update_tx: &'a mpsc::Sender<Option<crate::update_cmd::UpdateNotice>>,
+}
+
+/// Run everything the first frame did not need. Called once, immediately after
+/// the first draw; every item can fail or be slow without corrupting a frame.
+fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: LaunchInputs<'_>) {
+    let LaunchInputs {
+        store,
+        first_run,
+        tour,
+        plan,
+        update_tx,
+    } = inputs;
+    if plan.vault {
+        // The vault is derived local state: opening it creates the file when
+        // missing and applies the engine's migrations when it is old. A
+        // failure must not stop a screen that is already on the user's
+        // terminal, so it becomes a notification instead of an error.
+        if let Some(error) = crate::vault::ensure(ctx).err() {
+            app.notify(
+                format!("Vault could not be prepared: {error:#}"),
+                Duration::from_secs(5),
+            );
+        }
+    }
+
+    // One graph read for the whole refresh, not one per fact row and one more
+    // in the onboarding overlay.
+    let graph = if plan.graph {
+        graph_state(ctx)
+    } else {
+        GraphStatus::default()
+    };
+
+    if plan.onboarding {
+        if first_run {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::OnboardingOverlay::first_run()),
+            );
+        } else if tour {
+            crate::tui::overlays::present(
+                app,
+                Box::new(crate::tui::overlays::OnboardingOverlay::replay()),
+            );
+        }
+    }
+    if plan.session_usage {
+        app.slash
+            .adopt(crate::tui::slash::load_usage(&store.usage_path()));
+    }
+    if plan.team_updates {
+        fetch_team_updates(ctx, app);
+    }
+    // One settings resolution for both the brief's model row and the composer
+    // label. Each used to call `Settings::load` (and walk the credential store)
+    // on its own.
+    let settings = (plan.home || plan.provider)
+        .then(|| provider::Settings::load(&app.config).map_err(|error| error.to_string()));
+    if plan.home {
+        let name = app.name.clone();
+        app.home = Some(home(
+            ctx,
+            &name,
+            &graph,
+            session,
+            first_run,
+            &app.remote_team,
+            settings.as_ref().expect("settings resolved with the brief"),
+        ));
+        app.graph_attention = graph.attention.clone();
+    }
+    // The graph is derived, so launch decides when it is rebuilt: a graph that
+    // is missing or behind indexes itself off the UI thread and the home row
+    // reports the stages. First paint never waits for it.
+    if plan.graph_index && (!graph.indexed || graph.stale > 0) {
+        app.graph_index.start(ctx);
+    }
+    if plan.context {
+        app.context = context_pane(ctx, session);
+    }
+    if plan.provider {
+        refresh_provider_status(app, session, settings.as_ref());
+    }
+    if plan.account {
+        app.account = crate::auth::signed_in_account();
+    }
+    if plan.project {
+        app.project = crate::projects::filed_under(ctx);
+    }
+    if plan.report {
+        // Fire-and-forget: a plane that cannot be reached costs a log line,
+        // never a frame or a launch.
+        crate::report::started(ctx, &app.name, session);
+    }
+    if plan.update_check {
+        let tx = update_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update_cmd::passive_notice(
+                memnoth_update::Channel::Stable,
+            ));
+        });
+    }
+}
+
 fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
 
-    // The startup screen's facts are read before the terminal changes state:
-    // a store that fails to open is a message here, not a half-drawn frame
-    // after raw mode has already been entered.
-    //
-    // The vault is derived local state like the code graph: opening a session
-    // creates it when missing and applies the engine's migrations when it is
-    // old. A failure does not stop the launch; the home row still says the
-    // vault is missing, and the first vault command reports the real error.
-    let vault_startup_error = crate::vault::ensure(ctx).err();
-    let graph = graph_state(ctx);
+    // Only what the first frame actually draws is done here: the session file,
+    // a fresh App, the persisted UI preferences and the theme. The vault, the
+    // graph, provider discovery, session counts, the account, the report queue
+    // and the update check all move to `finish_launch`, which runs immediately
+    // after the first draw. Each of them can read a file, a keyring or a host;
+    // none of them may decide how fast `mn` opens.
     let mut app = App::new(name, resumed);
-    if let Some(error) = vault_startup_error {
-        app.notify(
-            format!("Vault could not be prepared: {error:#}"),
-            Duration::from_secs(5),
-        );
-    }
     app.config = ctx.config.clone();
     app.config_path = ctx.config_path.clone();
-    // The tour is shown once. Showing it is not leaving it: the flag and the
-    // `[onboarding]` record are written by the overlay on the way out, so a
-    // crash before that brings the tour back. `/onboarding` replays it without
-    // writing.
-    let onboarded = app
-        .config
-        .ui
-        .as_ref()
-        .and_then(|ui| ui.onboarded)
-        .unwrap_or(false);
-    let first_run = !onboarded;
     // Overlays that talk to the cloud (`/teams members`, `/keys create`,
     // `/org invite`) need the invocation's paths and credentials, and the
     // overlay trait only ever sees the app.
@@ -417,25 +574,19 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     // The Deck and the Trace read this tree; child logs live beside the
     // session files, under the same home.
     app.delegator = Some(memnoth_agent::Delegator::new(ctx.home.join("agents")));
-    // First run: the capability card sits above the brief. `present` calls
-    // `on_open`, which reads this machine's real state for the four rows.
-    if first_run {
-        crate::tui::overlays::present(
-            &mut app,
-            Box::new(crate::tui::overlays::OnboardingOverlay::first_run()),
-        );
-    } else if tour {
-        crate::tui::overlays::present(
-            &mut app,
-            Box::new(crate::tui::overlays::OnboardingOverlay::replay()),
-        );
-    }
-    // The ranking and the run counts are what this machine actually does, so
-    // they outlive the terminal: `/` after a restart already leads with the
-    // commands the person uses. A missing or unreadable file reads as no
-    // history, never as a failure to start.
-    app.slash
-        .adopt(crate::tui::slash::load_usage(&store.usage_path()));
+
+    // The tour is shown once. Showing it is not leaving it: the flag and the
+    // `[onboarding]` record are written by the overlay on the way out, so a
+    // crash before that brings the tour back. `/onboarding` replays it without
+    // writing. Presenting it is deferred with the rest of the non-essential
+    // work: `on_open` reads the credential store, host configs and the graph.
+    let onboarded = app
+        .config
+        .ui
+        .as_ref()
+        .and_then(|ui| ui.onboarded)
+        .unwrap_or(false);
+    let first_run = !onboarded;
 
     // A preference written by `mn set-theme` or `mn set-screen-reader` shapes
     // the next session; `/theme` still overrides it live.
@@ -483,50 +634,24 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
     // same way on a fresh machine and on the fortieth day of a session, while
     // still leaving `esc` with something to show.
     app.home_visible = true;
-    app.home = Some(home(
-        ctx,
-        name,
-        resumed,
-        &graph,
-        &session,
-        first_run,
-        &app.remote_team,
-    ));
-    fetch_team_updates(ctx, &mut app);
-    app.graph_attention = graph.attention.clone();
-    // The graph is derived, so launch decides when it is rebuilt: a graph that
-    // is missing or behind indexes itself off the UI thread and the home row
-    // reports the stages. First paint does not wait for it.
-    if !graph.indexed || graph.stale > 0 {
-        app.graph_index.start(ctx);
-    }
-    app.context = context_pane(ctx, &session);
-    // Initialize the composer model and start metadata discovery before the
-    // first frame. The regular refresh path runs after a turn, which used to
-    // leave the home composer without a context limit until then.
-    refresh_provider_status(&mut app, &session);
-    // Read before the first frame: the account line is part of what the screen
-    // opened with, not something that appears a redraw later.
-    app.account = crate::auth::signed_in_account();
-    // Where sessions are filed, named on the context rail. Resolved once here: it
-    // is a setting, and a network call per frame to spell it out would be absurd.
-    app.project = crate::projects::filed_under(ctx);
-    // The dashboard's row for this conversation exists from the moment the screen
-    // opens, not only after the first turn: a session a person is about to work
-    // in is a session their console should show. Fire-and-forget, so a plane that
-    // cannot be reached costs a log line and never a launch.
-    crate::report::started(ctx, name, &session);
-
-    // A newer release is worth knowing about and never worth waiting for: the
-    // check runs on its own thread behind a day-long cache, and its answer
-    // arrives through a channel this loop already polls. Nothing here can stop
-    // a launch — an unreachable host is one silent `None`.
-    let (update_tx, update_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = update_tx.send(crate::update_cmd::passive_notice(
-            memnoth_update::Channel::Stable,
-        ));
+    app.home = Some(Home {
+        identity: identity_line(None, name, resumed),
+        // One fact, resolved from the context we already hold: the first
+        // frame says where it opened. The rest arrive with `finish_launch`.
+        facts: vec![Fact {
+            label: "workspace",
+            value: display_path(&ctx.root),
+            state: HomeState::Ready,
+        }],
+        hidden_turns: session.turns().len(),
+        ..Home::default()
     });
+
+    // The answer to the release check arrives through a channel this loop
+    // already polls. The thread that does the work is started after the first
+    // frame, not here.
+    let (update_tx, update_rx) = mpsc::channel::<Option<crate::update_cmd::UpdateNotice>>();
+    let mut plan = LaunchPlan::first_frame();
 
     enable_raw_mode().context("cannot put the terminal in raw mode")?;
     let mut stdout = io::stdout();
@@ -859,6 +984,27 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
                 }
             })
             .context("cannot draw the session")?;
+
+        // The screen is up. Only now may the machine be asked about its vault,
+        // graph, keys, teams and releases. This is the one transition the
+        // startup-ordering tests pin: none of that work is allowed before this
+        // point, and all of it is visible to the very next frame.
+        if !plan.first_frame_done {
+            plan = LaunchPlan::after_frame();
+            finish_launch(
+                ctx,
+                &mut app,
+                &session,
+                LaunchInputs {
+                    store: &store,
+                    first_run,
+                    tour,
+                    plan,
+                    update_tx: &update_tx,
+                },
+            );
+        }
+
         // Animation gets the frame cadence; an idle screen keeps the cheaper
         // poll. Sampling an 80 ms spinner every 150 ms skipped every other
         // frame, which reads as a stutter rather than as rotation.
@@ -1270,24 +1416,31 @@ fn run_inner(ctx: &AppContext, name: &str, tour: bool) -> Result<()> {
 /// shown, not only in the header.
 fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     let graph = graph_state(ctx);
+    refresh_with_graph(ctx, app, session, &graph);
+}
+
+/// The same refresh with the graph status already resolved. `finish_launch`
+/// uses the one graph read it took for the first real brief, so an interactive
+/// launch never opens the graph database twice before it is interactive.
+fn refresh_with_graph(ctx: &AppContext, app: &mut App, session: &Session, graph: &GraphStatus) {
     // Read from the app, not from parameters captured when the screen opened:
     // `/new` and the sessions picker change which conversation this is, and a
     // brief that kept naming the old one would be describing a file nobody is
     // recording any more.
     let name = app.name.clone();
-    let resumed = app.resumed;
     let update_available = app
         .home
         .as_ref()
         .and_then(|home| home.update_available.clone());
+    let settings = provider::Settings::load(&app.config).map_err(|error| error.to_string());
     app.home = Some(home(
         ctx,
         &name,
-        resumed,
-        &graph,
+        graph,
         session,
         false,
         &app.remote_team,
+        &settings,
     ));
     if let Some(latest) = update_available
         && let Some(home) = &mut app.home
@@ -1300,7 +1453,7 @@ fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
     fetch_team_updates(ctx, app);
     app.home_reset_cursor();
     app.context = context_pane(ctx, session);
-    refresh_provider_status(app, session);
+    refresh_provider_status(app, session, Some(&settings));
 }
 
 /// A failed background index must not look like a fresh graph.
@@ -1330,24 +1483,36 @@ fn graph_index_failed(app: &mut App, _error: &str) {
 
 /// Load the model the next turn will use and initialize its context meter.
 /// Called at startup and after state-changing actions, before the next draw.
-fn refresh_provider_status(app: &mut App, session: &Session) {
+fn refresh_provider_status(
+    app: &mut App,
+    session: &Session,
+    settings: Option<&Result<provider::Settings, String>>,
+) {
     app.context_window_used = None;
     // The label beside the prompt: the model the next turn will actually use,
     // including the case where it cannot run because no key is configured.
     // `app.config`, not `ctx.config`: the /models and /connect screens write the
     // app's copy and save it. Reading the startup snapshot here made the header
     // keep naming the old model after a successful switch.
-    app.model = match provider::Settings::load(&app.config) {
+    // A snapshot from the caller is used as-is so the brief and the composer
+    // never walk the credential store twice on one refresh.
+    let owned = settings
+        .is_none()
+        .then(|| provider::Settings::load(&app.config).map_err(|error| error.to_string()));
+    let settings = settings.or(owned.as_ref()).expect("provider settings");
+    app.model = match settings {
         Ok(settings) if settings.ready() => {
-            schedule_context_discovery(app, &settings);
+            schedule_context_discovery(app, settings, true);
             app.reasoning_effort = settings.reasoning_effort.clone();
-            restore_context_usage(app, session, &settings);
-            settings.model
+            restore_context_usage(app, session, settings);
+            settings.model.clone()
         }
         Ok(settings) => {
-            schedule_context_discovery(app, &settings);
-            restore_context_usage(app, session, &settings);
-            app.reasoning_effort = settings.reasoning_effort;
+            // Local catalogue metadata is still useful, but a machine with no
+            // key must not make a provider request just to draw the composer.
+            schedule_context_discovery(app, settings, false);
+            restore_context_usage(app, session, settings);
+            app.reasoning_effort = settings.reasoning_effort.clone();
             format!("{} · no key", settings.model)
         }
         Err(_) => {
@@ -1402,7 +1567,7 @@ fn restore_context_usage(app: &mut App, session: &Session, settings: &provider::
 /// Discover live model metadata without delaying the first TUI frame. A
 /// provider list may publish an exact context limit that the compiled model
 /// catalogue does not know.
-fn schedule_context_discovery(app: &mut App, settings: &provider::Settings) {
+fn schedule_context_discovery(app: &mut App, settings: &provider::Settings, allow_network: bool) {
     app.context_model = settings.model.clone();
     app.context_provider = settings
         .provider_name
@@ -1428,6 +1593,9 @@ fn schedule_context_discovery(app: &mut App, settings: &provider::Settings) {
         && let Some(window) = app.context_window_cache.get(&cache_key)
     {
         app.context_window_size = Some(*window);
+    }
+    if !allow_network {
+        return;
     }
     let discovery_key = format!(
         "{}|{}",
@@ -2009,9 +2177,11 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         KeyCode::Enter => {
             if !app.input.trim().is_empty() {
                 app.pending_submit = true;
-                // Alt+Enter is the deliberate version of typing while busy:
-                // stop the current turn and run this line now. Plain Enter
-                // keeps the quieter queue-and-wait behaviour.
+                // There is no queue: a line typed while busy steers whether
+                // it arrives by Enter or Alt+Enter. The modifier is accepted
+                // for muscle memory and terminal parity, not because it does
+                // something different - `handle_submit` discards the running
+                // turn on either path.
                 if app.busy && alt {
                     app.steer_next = true;
                 }
@@ -3952,14 +4122,14 @@ fn persist(app: &mut App, store: &SessionStore, session: &mut Session, prompt: &
 fn home(
     ctx: &AppContext,
     name: &str,
-    resumed: bool,
     graph: &GraphStatus,
     session: &Session,
     first_run: bool,
     remote: &[TeamUpdate],
+    settings: &Result<provider::Settings, String>,
 ) -> Home {
     let turns = session.turns().len();
-    let (model, model_ready) = model_state(ctx);
+    let (model, model_ready) = model_state_from(settings);
     let identity = crate::auth::signed_in_identity();
 
     let mut facts = vec![Fact {
@@ -4082,7 +4252,7 @@ fn home(
     }
 
     Home {
-        identity: identity_line(identity.as_ref(), name, resumed),
+        identity: identity_line(identity.as_ref(), name, false),
         facts,
         steps,
         // The board reports itself on every rebuild: a local read, no network,
@@ -4563,8 +4733,10 @@ fn thousands(value: u64) -> String {
 ///
 /// The value is the whole sentence — model, then `ready` or the key that is
 /// missing — because a fact row may not carry its own fix (§2.1).
-pub(crate) fn model_state(ctx: &AppContext) -> (String, bool) {
-    match provider::Settings::load(&ctx.config) {
+/// The model row from an already-resolved settings snapshot, so a refresh does
+/// not read the credential store once for the brief and again for the composer.
+fn model_state_from(settings: &Result<provider::Settings, String>) -> (String, bool) {
+    match settings {
         Ok(settings) if settings.ready() => (format!("{} · ready", settings.label()), true),
         Ok(settings) => (
             format!(
@@ -5078,6 +5250,80 @@ mod tests {
     use super::*;
     use crate::context::Config;
 
+    /// The launch budget is the contract for "immediately": nothing that can
+    /// touch SQLite, the keyring, a host config or a network host is allowed
+    /// before the first frame. `finish_launch` flips every one of these on
+    /// only after the screen has been drawn.
+    #[test]
+    fn the_first_frame_defers_every_non_essential_read() {
+        let first = LaunchPlan::first_frame();
+        assert!(!first.first_frame_done);
+        assert!(
+            !first.vault
+                && !first.graph
+                && !first.onboarding
+                && !first.session_usage
+                && !first.team_updates
+                && !first.home
+                && !first.graph_index
+                && !first.context
+                && !first.provider
+                && !first.account
+                && !first.project
+                && !first.report
+                && !first.update_check,
+            "a first frame must not wait on machine state: {first:?}"
+        );
+
+        let after = LaunchPlan::after_frame();
+        assert!(after.first_frame_done);
+        assert!(
+            after.vault
+                && after.graph
+                && after.onboarding
+                && after.session_usage
+                && after.team_updates
+                && after.home
+                && after.graph_index
+                && after.context
+                && after.provider
+                && after.account
+                && after.project
+                && after.report
+                && after.update_check,
+            "everything deferred must actually run after the frame: {after:?}"
+        );
+    }
+
+    /// A machine with no configured key must not make a provider request just
+    /// to draw the composer. The local catalogue metadata is still resolved.
+    #[test]
+    fn a_no_key_provider_does_not_start_model_discovery() {
+        let mut app = App::new("s", false);
+        let session = Session::new("model");
+        app.config.provider = Some(crate::provider::ProviderConfig {
+            kind: Some("kilo".to_string()),
+            model: Some("anthropic/claude-sonnet-4.5".to_string()),
+            ..Default::default()
+        });
+        // The snapshot is passed in rather than read from the ambient
+        // keyring/env, so the assertion does not depend on this machine.
+        let mut settings = provider::Settings::load(&app.config).expect("settings load");
+        settings.api_key = None;
+        settings.keyless = false;
+        let settings = Ok(settings);
+        refresh_provider_status(&mut app, &session, Some(&settings));
+        assert!(
+            app.context_discovery_key.is_none(),
+            "no key means no model-list request on launch"
+        );
+        assert!(
+            app.model.contains("no key"),
+            "the composer still names the model and why it cannot run: {:?}",
+            app.model
+        );
+    }
+
     fn receipt(input: u64, output: u64, cost_micros: Option<u64>) -> TurnReceipt {
         TurnReceipt {
             at_ms: 1,
@@ -5123,7 +5369,7 @@ mod tests {
             base_url: Some("https://ai-gateway.kilo.ai/api/v1".to_string()),
             ..Default::default()
         });
-        refresh_provider_status(&mut app, &session);
+        refresh_provider_status(&mut app, &session, None);
         assert!(
             app.model.contains("anthropic/claude-sonnet-4.5"),
             "composer label must name the switched model, got {:?}",
@@ -5830,7 +6076,8 @@ mod tests {
         let ctx = context(dir.path());
         let graph = graph_state(&ctx);
         let session = Session::new(crate::session::SESSION_MODEL);
-        let home = home(&ctx, "payments", false, &graph, &session, false, &[]);
+        let settings = provider::Settings::load(&ctx.config).map_err(|e| e.to_string());
+        let home = home(&ctx, "payments", &graph, &session, false, &[], &settings);
 
         // Not the `solo` prefix: whether this machine is signed in is the
         // machine's business, and a test that fails on the developer's account
@@ -5867,7 +6114,8 @@ mod tests {
         let ctx = context(dir.path());
         let graph = graph_state(&ctx);
         let session = Session::new(crate::session::SESSION_MODEL);
-        let fresh = home(&ctx, "first", false, &graph, &session, true, &[]);
+        let settings = provider::Settings::load(&ctx.config).map_err(|e| e.to_string());
+        let fresh = home(&ctx, "first", &graph, &session, true, &[], &settings);
         assert!(fresh.steps.len() <= 4, "{:?}", fresh.steps);
         assert!(
             fresh

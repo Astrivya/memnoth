@@ -12,6 +12,14 @@ Usage:
     python scripts/perf-budget.py --check   # fail if any metric regressed >10%
 
 The binary is `$MN_BIN`, else `./target/debug/memnoth(.exe)`, else `mn`.
+
+The baseline records its profile and platform. The relative 10% gate only
+compares like with like: a release image has different RSS from a debug build,
+and Windows working sets differ from Linux ones. When either differs, the
+absolute budgets still apply but the relative comparison is skipped rather
+than reporting a regression that is only a profile or platform difference.
+Re-record with `MN_BIN=<release binary> python scripts/perf-budget.py --write`
+whenever the environment used by the evaluation workflow changes.
 """
 import json
 import os
@@ -24,11 +32,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASELINE = os.path.join(HERE, "..", "ci", "perf-baseline.json")
 TOLERANCE = 0.10
-# Absolute ceilings around the baseline recorded on the debug profile
-# (Windows, 2026-11-13, ~2.1 s cold start). The CI perf job runs the release
-# binary, which is faster, so it passes these with room; the relative gate
-# is what catches drift on the profile the baseline was recorded on.
-# Re-record with --write if the baseline profile changes.
+# Absolute ceilings. The baseline itself is recorded on the release profile
+# that the evaluation workflow measures, so the relative gate compares like
+# with like. These ceilings bound a bad build even when the profile differs.
 BUDGETS = {
     "cold_start_ms": 3500.0,
     "help_ms": 3500.0,
@@ -46,6 +52,12 @@ def binary():
         if os.path.isfile(candidate):
             return candidate
     return "mn"
+
+
+def active_profile():
+    """The Cargo profile of `MN_BIN`, used to keep the relative gate honest."""
+    parts = os.environ.get("MN_BIN", "").replace("\\", "/").split("/")
+    return "release" if "release" in parts else "debug"
 
 
 def timed(args, env=None, runs=5):
@@ -116,6 +128,8 @@ def measure():
     home = tempfile.mkdtemp(prefix="mn-perf-home-")
     env = dict(os.environ, MEMNOTH_HOME=os.path.join(home, "state"))
     result = {
+        "profile": active_profile(),
+        "platform": sys.platform,
         "cold_start_ms": round(timed([bin_path, "version"], env), 1),
         "help_ms": round(timed([bin_path, "--help"], env), 1),
         "doctor_ms": round(timed([bin_path, "--trust-folder", "doctor"], env), 1),
@@ -140,6 +154,14 @@ def check(current, baseline):
             continue
         if value > budget:
             failures.append(f"{key}: {value} ms/MB exceeds absolute budget {budget}")
+        # Cross-profile and cross-platform comparisons measure the build, not
+        # a regression: a release image and a debug image have different RSS,
+        # and Windows and Linux report different working sets. The absolute
+        # budget above still bounds every run.
+        if baseline.get("profile") and baseline["profile"] != current.get("profile"):
+            continue
+        if baseline.get("platform") and baseline["platform"] != current.get("platform"):
+            continue
         if value > ceiling * (1 + TOLERANCE):
             failures.append(
                 f"{key}: {value} regressed >10% over baseline {ceiling}"

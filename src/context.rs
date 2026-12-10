@@ -1033,4 +1033,75 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// Every launch resolves an AppContext before the first frame. That must
+    /// never spawn `memnoth-mcp --version`: the probe belongs to `doctor` and
+    /// `version --components`, neither of which is on the launch path. The
+    /// stub below records any spawn so the guard is observable, not assumed.
+    #[test]
+    fn resolving_context_never_probes_the_mcp_binary() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-no-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let marker = tmp.join("probed");
+        let stub = tmp.join(format!(
+            "memnoth-mcp-stub{}",
+            if cfg!(windows) { ".cmd" } else { "" }
+        ));
+        if cfg!(windows) {
+            std::fs::write(
+                &stub,
+                format!(
+                    "@echo probed > \"{}\"\r\n@echo memnoth 0.0.0\r\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho probed > \"{}\"\necho memnoth 0.0.0\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let prior_bin = std::env::var_os("MEMNOTH_MCP_BIN");
+        let prior_home = std::env::var_os("MEMNOTH_HOME");
+        unsafe {
+            std::env::set_var("MEMNOTH_MCP_BIN", &stub);
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let ctx = AppContext::resolve(&cli(Some(tmp.clone()), None, "default")).unwrap();
+        assert!(
+            !marker.exists(),
+            "resolving the context must not spawn the MCP binary"
+        );
+
+        // The stub is a real, answering binary, so the guard above is
+        // meaningful: an explicit server probe *does* spawn it.
+        let server = ctx.mcp_server().expect("the explicit server resolves");
+        assert_eq!(server.source, McpSource::Env);
+        assert!(marker.exists(), "an explicit probe must spawn the binary");
+
+        unsafe {
+            match prior_bin {
+                Some(value) => std::env::set_var("MEMNOTH_MCP_BIN", value),
+                None => std::env::remove_var("MEMNOTH_MCP_BIN"),
+            }
+            match prior_home {
+                Some(value) => std::env::set_var("MEMNOTH_HOME", value),
+                None => std::env::remove_var("MEMNOTH_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
