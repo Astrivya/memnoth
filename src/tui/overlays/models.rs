@@ -102,6 +102,35 @@ impl ModelRow {
             self.label.to_ascii_lowercase(),
             self.provider.to_ascii_lowercase(),
         ];
+        // Preset projection: display name, key env var(s), aliases (`zen`)
+        // and the billing lane are all words a person may type instead of
+        // the canonical id. These only extend the field list; scoring is
+        // unchanged.
+        if let Some(info) = memnoth_provider_registry::provider_by_name(&self.provider) {
+            fields.push(info.display_name.to_ascii_lowercase());
+            if !info.api_key_env_var.is_empty() {
+                fields.push(info.api_key_env_var.to_ascii_lowercase());
+            }
+            if let Some(alt) = info.alt_key_env_var {
+                fields.push(alt.to_ascii_lowercase());
+            }
+            match memnoth_provider_registry::billing_for(&self.provider) {
+                memnoth_provider_registry::Billing::IncludedUsage => {
+                    fields.push("included usage".to_string());
+                    fields.push("included".to_string());
+                }
+                memnoth_provider_registry::Billing::Payg if !info.is_local => {
+                    fields.push("payg".to_string());
+                    fields.push("pay as you go".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(extra) = memnoth_provider_registry::extras_for(&self.provider) {
+            for alias in extra.aliases {
+                fields.push((*alias).to_ascii_lowercase());
+            }
+        }
         // The tail of `anthropic/claude-sonnet-4.5` is what people say out
         // loud; the compact form lets `gpt4o` hit `gpt-4o` as a verbatim
         // substring instead of only as a scattered subsequence.
@@ -335,7 +364,7 @@ fn within_one_edit(left: &str, right: &str) -> bool {
 /// wrong within a release. Prices come from the same table the cost estimator
 /// uses, so the number on screen is the number in `session status`.
 pub(crate) fn catalogue() -> Vec<ModelRow> {
-    let specs: [CatalogueRow; 13] = [
+    let specs: [CatalogueRow; 26] = [
         // id, label, provider, context, max output, tools, vision, json
         (
             "claude-sonnet-4-5",
@@ -430,13 +459,156 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
             true,
             false,
         ),
+        // Curated offline fallbacks for the new presets. Only OpenAI-wire
+        // ids are listed: an Anthropic `/messages`-only id or a Google
+        // `generateContent` model would be a broken route from this screen.
+        // The live `GET /models` list remains authoritative and replaces these
+        // rows as soon as it arrives.
+        (
+            "mistral-large-4-0",
+            "Mistral Large 4",
+            "mistral",
+            256_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "mistral-small-latest",
+            "Mistral Small",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "ministral-8b-latest",
+            "Ministral 8B",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "ministral-3b-latest",
+            "Ministral 3B",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "codestral-latest",
+            "Codestral",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "opencode/gpt-4.1",
+            "GPT-4.1 (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode/gpt-4.1-mini",
+            "GPT-4.1 mini (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode/o3",
+            "o3 (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            100_000,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode-go/gpt-4.1",
+            "GPT-4.1 (included in Go plan)",
+            "opencode-go",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode-go/gpt-4.1-mini",
+            "GPT-4.1 mini (included in Go plan)",
+            "opencode-go",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "gpt-4.1",
+            "GPT-4.1 (Command Code)",
+            "command-code",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "gpt-4.1-mini",
+            "GPT-4.1 mini (Command Code)",
+            "command-code",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "o3",
+            "o3 (Command Code)",
+            "command-code",
+            200_000,
+            100_000,
+            true,
+            true,
+            true,
+        ),
     ];
 
     specs
         .into_iter()
         .map(
             |(id, label, provider, context, max_output, tools, vision, json)| {
-                let pricing = builtin_price(id);
+                // Included-usage lanes have no per-token rate to print, even
+                // when a same-named model is priced on a pay-as-you-go lane.
+                let pricing = if memnoth_provider_registry::billing_for(provider)
+                    == memnoth_provider_registry::Billing::IncludedUsage
+                {
+                    None
+                } else {
+                    builtin_price(id)
+                };
                 let mut row = ModelRow {
                     id: id.to_string(),
                     label: label.to_string(),
@@ -865,6 +1037,15 @@ impl ModelsOverlay {
                         })
                 })
             });
+            // Same rule as the catalogue: an included allowance is not a
+            // per-token price, whatever a live id's family would cost elsewhere.
+            let pricing = if memnoth_provider_registry::billing_for(provider)
+                == memnoth_provider_registry::Billing::IncludedUsage
+            {
+                None
+            } else {
+                pricing
+            };
             let mut row = ModelRow {
                 id: model.id.clone(),
                 // The catalogue's label is prettier; the id is still what the
@@ -2486,6 +2667,11 @@ impl ModelsOverlay {
         ]);
         let price = match (row.input_per_mtok, row.output_per_mtok) {
             (Some(input), Some(output)) => format!("${input:.2} in / ${output:.2} out per Mtok"),
+            _ if memnoth_provider_registry::billing_for(&row.provider)
+                == memnoth_provider_registry::Billing::IncludedUsage =>
+            {
+                "included in plan · no per-token price".to_string()
+            }
             _ => "price unknown".to_string(),
         };
         let caps = [
@@ -2781,12 +2967,19 @@ mod tests {
         overlay.search = "openai".into();
         overlay.apply_filters();
         assert!(!overlay.filtered.is_empty(), "the provider is searchable");
+        // Gateways also host OpenAI models, so those rows may appear below
+        // the native provider's exact match; the native provider ranks first.
         assert!(
             overlay
                 .filtered
+                .first()
+                .is_some_and(|index| overlay.rows[*index].provider == "openai"),
+            "the named provider's rows rank first: {:?}",
+            overlay
+                .filtered
                 .iter()
-                .all(|index| overlay.rows[*index].provider == "openai"),
-            "only that provider's rows survive"
+                .map(|index| overlay.rows[*index].provider.as_str())
+                .collect::<Vec<_>>()
         );
 
         overlay.search = "anthropic".into();
@@ -3410,6 +3603,151 @@ mod tests {
         assert!(
             !selected_ink().add_modifier.contains(Modifier::UNDERLINED),
             "the selected model is not underlined"
+        );
+    }
+
+    #[test]
+    fn the_offline_catalogue_covers_the_new_presets_honestly() {
+        let rows = catalogue();
+        for provider in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                rows.iter().any(|row| row.provider == provider),
+                "{provider} needs an offline fallback row"
+            );
+        }
+        for id in [
+            "mistral-large-4-0",
+            "mistral-small-latest",
+            "ministral-8b-latest",
+            "codestral-latest",
+            "opencode/gpt-4.1",
+            "opencode/o3",
+            "opencode-go/gpt-4.1",
+            "gpt-4.1",
+            "o3",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.id == id),
+                "{id} should be in the curated fallback"
+            );
+        }
+        // Every registry default for the new presets is offered offline, on
+        // its own lane — no Anthropic/Google-native-only gateway ids.
+        for provider in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            let preset = memnoth_provider_registry::provider_by_name(provider).unwrap();
+            for id in preset.default_models {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.provider == provider && row.id == *id),
+                    "{provider} default {id} missing from the offline fallback"
+                );
+            }
+        }
+        // Go spends an included allowance: a per-token price would be a number
+        // nobody charges. Pay-as-you-go gateways keep their list prices.
+        let go: Vec<_> = rows
+            .iter()
+            .filter(|row| row.provider == "opencode-go")
+            .collect();
+        assert!(!go.is_empty());
+        for row in go {
+            assert_eq!(row.input_per_mtok, None, "{} must stay unpriced", row.id);
+            assert_eq!(row.output_per_mtok, None);
+            assert_eq!(
+                memnoth_provider_registry::billing_for(&row.provider),
+                memnoth_provider_registry::Billing::IncludedUsage
+            );
+        }
+        let console = rows
+            .iter()
+            .find(|row| row.id == "opencode/gpt-4.1")
+            .unwrap();
+        assert!(console.input_per_mtok.is_some());
+        for row in &rows {
+            assert!(
+                !memnoth_provider_registry::is_deprecated_model(&row.id),
+                "{} is a retired id",
+                row.id
+            );
+        }
+    }
+
+    #[test]
+    fn the_rail_lists_gateways_and_their_aliases_are_searchable() {
+        let mut overlay = opened_overlay();
+        let rows = catalogue();
+        overlay.rows = rows;
+        overlay.rebuild_rail(&std::collections::BTreeMap::new(), None);
+        let names: Vec<String> = overlay
+            .rail
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} missing from the /models rail"
+            );
+        }
+        overlay.provider_filter = Some("opencode-go".to_string());
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].provider == "opencode-go"),
+            "the rail filter must isolate one lane"
+        );
+        // `zen` is an alias for Console, not a separate rail entry.
+        assert!(!names.iter().any(|n| n == "zen"));
+        assert_eq!(
+            memnoth_provider_registry::resolve_alias("opencode-zen")
+                .unwrap()
+                .name,
+            "opencode-console"
+        );
+        assert_eq!(
+            crate::tui::app::MODEL_LIST_TTL,
+            std::time::Duration::from_secs(300),
+            "catalogues are live with a TTL, never fetched on every frame"
+        );
+        // Alias, billing and env-var words find the right lane only.
+        for (query, expected) in [("zen", "opencode-console"), ("included", "opencode-go")] {
+            overlay.provider_filter = None;
+            overlay.search = query.into();
+            overlay.apply_filters();
+            assert!(!overlay.filtered.is_empty(), "{query} finds nothing");
+            assert!(
+                overlay
+                    .filtered
+                    .iter()
+                    .all(|index| overlay.rows[*index].provider == expected),
+                "search {query:?} must stay on {expected}"
+            );
+        }
+        // Both OpenCode lanes share one env var, so it finds both — and no other.
+        overlay.search = "opencode_api_key".into();
+        overlay.apply_filters();
+        assert!(!overlay.filtered.is_empty());
+        assert!(overlay.filtered.iter().all(|index| matches!(
+            overlay.rows[*index].provider.as_str(),
+            "opencode-console" | "opencode-go"
+        )));
+        overlay.search = "payg".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].provider != "opencode-go"),
+            "payg must not offer the included-usage lane"
+        );
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .any(|index| overlay.rows[*index].provider == "opencode-console"),
+            "payg must offer Console"
         );
     }
 }

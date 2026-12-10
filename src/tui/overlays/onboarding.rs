@@ -581,6 +581,7 @@ impl OnboardingOverlay {
                 preset.default_base_url,
                 preset.default_model,
                 &key,
+                Some(preset.name),
             ) {
                 Ok(probe) => (
                     true,
@@ -2327,5 +2328,30 @@ mod tests {
         let tour = OnboardingOverlay::first_run();
         let lines = tour.host_lines();
         assert_eq!(lines.len(), 2);
+    }
+
+    /// The tour offers the whole registry catalogue (via `known_providers`),
+    /// so the new presets appear without a second hard-coded list here.
+    #[test]
+    fn the_ladder_and_paste_list_offer_the_new_presets() {
+        let mut tour = OnboardingOverlay::first_run();
+        tour.rebuild_ladder();
+        let offered: Vec<&str> = tour
+            .ladder
+            .iter()
+            .filter_map(|row| match row {
+                LadderRow::Env { provider, .. }
+                | LadderRow::Stored { provider }
+                | LadderRow::Preset { provider } => Some(*provider),
+                LadderRow::Paste | LadderRow::Skip => None,
+            })
+            .collect();
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(offered.contains(&name), "{name} missing from the ladder");
+        }
+        let paste: Vec<&str> = providers_for_paste().iter().map(|info| info.name).collect();
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(paste.contains(&name), "{name} missing from paste-a-key");
+        }
     }
 }

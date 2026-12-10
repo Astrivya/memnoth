@@ -299,6 +299,32 @@ impl ConnectOverlay {
         known_providers().into_iter().find(|info| info.name == name)
     }
 
+    /// Billing lane for hosted presets, from the registry projection:
+    /// `included usage` only for the included-allowance lane, `payg` for a
+    /// hosted key, nothing for a local/keyless row.
+    fn billing_label(name: &str) -> Option<&'static str> {
+        let info = memnoth_provider_registry::provider_by_name(name)?;
+        if info.is_local {
+            return None;
+        }
+        Some(match memnoth_provider_registry::billing_for(name) {
+            memnoth_provider_registry::Billing::IncludedUsage => "included usage",
+            memnoth_provider_registry::Billing::Payg => "payg",
+        })
+    }
+
+    /// Primary env var plus its alias spelling, e.g.
+    /// `CMD_API_KEY (or COMMAND_CODE_API_KEY)`.
+    fn env_label(name: &str) -> String {
+        match Self::preset(name) {
+            Some(info) if !info.env_var.is_empty() && !info.alt_env_var.is_empty() => {
+                format!("{} (or {})", info.env_var, info.alt_env_var)
+            }
+            Some(info) if !info.env_var.is_empty() => info.env_var.to_string(),
+            _ => "—".to_string(),
+        }
+    }
+
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
         self.note = Some((tone, text.into()));
     }
@@ -474,7 +500,7 @@ impl ConnectOverlay {
         let display = row.display;
         let tx = app.provider_test_tx.clone();
         std::thread::spawn(move || {
-            let result = probe_provider(kind, &base_url, &model, &key);
+            let result = probe_provider(kind, &base_url, &model, &key, Some(provider));
             let (success, message, model_count) = match result {
                 Ok(probe) => (
                     true,
@@ -933,7 +959,7 @@ impl ConnectOverlay {
             Some((false, message)) => format!("failed · {message}"),
             None => "never tested".to_string(),
         };
-        let lines = vec![
+        let mut lines = vec![
             format!("preset        {}", row.name),
             format!("wire shape    {}", row.kind.name()),
             format!("endpoint      {}", row.base_url),
@@ -942,15 +968,16 @@ impl ConnectOverlay {
             format!("last test     {last}"),
             format!("active        {}", if row.active { "yes" } else { "no" }),
             String::new(),
-            format!(
-                "env var       {}",
-                Self::preset(row.name)
-                    .map(|info| info.env_var)
-                    .unwrap_or("—")
-            ),
+            format!("env var       {}", Self::env_label(row.name)),
             "keys live in the credential store (keyring, then file),".to_string(),
             "never in config.toml; the same store `mn connect` uses.".to_string(),
         ];
+        if let Some(billing) = Self::billing_label(row.name) {
+            lines.insert(8, format!("billing       {billing}"));
+        }
+        if let Some(billing) = Self::billing_label(row.name) {
+            lines.insert(3, format!("billing       {billing}"));
+        }
         let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
         frame.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(
@@ -1316,5 +1343,59 @@ mod tests {
             !text.contains("no key"),
             "a keyed provider is never called keyless: {text}"
         );
+    }
+
+    #[test]
+    fn the_new_presets_have_distinct_rows_env_vars_and_billing() {
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                ConnectOverlay::preset(name).is_some(),
+                "{name} must be a /connect row"
+            );
+        }
+        let console = ConnectOverlay::preset("opencode-console").unwrap();
+        let go = ConnectOverlay::preset("opencode-go").unwrap();
+        assert_ne!(console.display_name, go.display_name);
+        assert!(console.display_name.contains("pay as you go"));
+        assert!(go.display_name.contains("included usage"));
+        // Both OpenCode lanes share one key; the other two name their own.
+        assert_eq!(
+            ConnectOverlay::env_label("opencode-console"),
+            "OPENCODE_API_KEY"
+        );
+        assert_eq!(ConnectOverlay::env_label("opencode-go"), "OPENCODE_API_KEY");
+        assert_eq!(ConnectOverlay::env_label("mistral"), "MISTRAL_API_KEY");
+        let command_code = ConnectOverlay::env_label("command-code");
+        assert!(command_code.contains("CMD_API_KEY"), "{command_code}");
+        assert!(
+            command_code.contains("COMMAND_CODE_API_KEY"),
+            "{command_code}"
+        );
+        // Included allowance is not a per-token price; the rest are payg.
+        assert_eq!(
+            ConnectOverlay::billing_label("opencode-go"),
+            Some("included usage")
+        );
+        for name in ["opencode-console", "command-code", "mistral"] {
+            assert_eq!(ConnectOverlay::billing_label(name), Some("payg"), "{name}");
+        }
+        assert_eq!(ConnectOverlay::billing_label("custom"), None);
+    }
+
+    #[test]
+    fn info_shows_the_billing_lane_for_the_included_usage_preset() {
+        let app = App::new("t", false);
+        let mut overlay = sample();
+        overlay.rows[0].name = "opencode-go";
+        overlay.rows[0].display = "OpenCode Go (included usage)";
+        overlay.info = Some("opencode-go");
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("billing       included usage"), "{text}");
+        assert!(text.contains("OPENCODE_API_KEY"), "{text}");
     }
 }

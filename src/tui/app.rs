@@ -3121,6 +3121,7 @@ impl App {
                 key.as_deref(),
                 None,
                 false,
+                Some(&provider),
             );
             let (models, error) = match result {
                 Ok(models) => (crate::provider::deduplicate_provider_models(models), None),

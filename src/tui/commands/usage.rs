@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use memnoth_session::{Role, Session, TurnReceipt};
 use serde::Serialize;
 
-/// Adapter kinds the client actually speaks. These mirror the request/usage
-/// adapters: a receipt carrying any other `provider_id` was served by something
-/// we cannot identify, so its identity is reported as unknown rather than
-/// presented as a supported provider.
+/// Wire kinds the client actually speaks. A preset name is also a valid receipt
+/// identity now — otherwise two OpenAI-compatible gateways would collapse into
+/// one telemetry row — so the catalogue is consulted as well. A receipt
+/// carrying neither is served by something we cannot identify and is reported
+/// as unknown rather than presented as a supported provider.
 const RECOGNIZED_PROVIDERS: &[&str] = &["anthropic", "openai", "memnoth", "kilo"];
 
 fn provider_recognition(provider: Option<&str>) -> &'static str {
@@ -22,6 +23,11 @@ fn provider_recognition(provider: Option<&str>) -> &'static str {
 fn is_recognized(raw: &str) -> bool {
     let normalized = raw.trim().to_ascii_lowercase();
     RECOGNIZED_PROVIDERS.contains(&normalized.as_str())
+        || normalized == "custom"
+        // `resolve_alias` (not `provider_by_name`) so a legacy receipt stamped
+        // `zen`/`opencode-zen` is recognized as the Console preset it named,
+        // instead of collapsing to `unknown/other`.
+        || memnoth_provider_registry::resolve_alias(&normalized).is_some()
 }
 
 /// The identity shown in text and JSON. Unrecognized adapters are collapsed to
@@ -1725,5 +1731,38 @@ mod tests {
         check_fixture(include_str!(
             "../../../tests/fixtures/usage_boundary_10_cost_coverage.json"
         ));
+    }
+
+    #[test]
+    fn preset_receipt_identities_are_recognized_and_stay_distinct() {
+        for preset in [
+            "opencode-console",
+            "opencode-go",
+            "command-code",
+            "mistral",
+            "kilo",
+        ] {
+            assert!(is_recognized(preset), "{preset} must be recognized");
+            assert_eq!(provider_label(Some(preset)).as_deref(), Some(preset));
+            assert_eq!(provider_recognition(Some(preset)), "recognized");
+        }
+        assert_ne!(
+            provider_label(Some("opencode-console")),
+            provider_label(Some("opencode-go"))
+        );
+        assert_eq!(
+            provider_recognition(Some("unknown-gateway")),
+            "unrecognized"
+        );
+        assert_eq!(
+            provider_label(Some("unknown-gateway")).as_deref(),
+            Some("unknown/other")
+        );
+        // Legacy Console spellings on old receipts resolve to the preset.
+        for alias in ["zen", "opencode-zen", "ZEN"] {
+            assert!(is_recognized(alias), "{alias} must be recognized");
+            assert_eq!(provider_recognition(Some(alias)), "recognized");
+            assert_eq!(provider_label(Some(alias)).as_deref(), Some(alias));
+        }
     }
 }

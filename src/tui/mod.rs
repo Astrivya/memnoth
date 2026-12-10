@@ -3974,6 +3974,18 @@ fn ask(
     }
 }
 
+/// The identity written into a turn's receipt.
+///
+/// `Kind` is the wire shape, so using it alone would merge every
+/// OpenAI-compatible gateway into one row. The preset name is stable across
+/// endpoints and is what the credential is stored under.
+fn receipt_provider_id(settings: &provider::Settings) -> String {
+    settings
+        .provider_name
+        .clone()
+        .unwrap_or_else(|| settings.kind.name().to_string())
+}
+
 /// Start a model turn on a worker thread.
 ///
 /// The worker owns a clone of the context (paths only), the settings and the
@@ -4020,7 +4032,10 @@ fn start_turn(
     history.reverse();
 
     let model = settings.model.clone();
-    let provider_id = settings.kind.name().to_string();
+    // The preset name is the telemetry identity: `opencode-console` and
+    // `opencode-go` both speak the `openai` wire, but collapsing them here
+    // would merge two different lanes into one usage row.
+    let provider_id = receipt_provider_id(&settings);
     let reasoning_effort = settings.reasoning_effort.clone();
     let context_provider = settings
         .provider_name
@@ -6980,6 +6995,40 @@ mod tests {
             !app.login_cancel.load(std::sync::atomic::Ordering::Relaxed),
             "a line in the prompt means the wait keeps going"
         );
+    }
+
+    #[test]
+    fn receipts_name_the_preset_not_the_wire_shape() {
+        let mut settings = provider::Settings {
+            kind: provider::Kind::OpenAi,
+            model: "test".to_string(),
+            base_url: "https://example.test".to_string(),
+            max_tokens: 32,
+            api_key: None,
+            auth_style: provider::AuthStyle::Bearer,
+            keyless: false,
+            headers: std::collections::BTreeMap::new(),
+            models_endpoint: None,
+            allow_local_network: false,
+            pricing: None,
+            provider_name: Some("opencode-console".to_string()),
+            temperature: None,
+            top_p: None,
+            reasoning_effort: None,
+            reasoning_efforts: Vec::new(),
+            context_window_override: None,
+            key_source: None,
+        };
+        assert_eq!(receipt_provider_id(&settings), "opencode-console");
+        settings.provider_name = Some("opencode-go".to_string());
+        assert_eq!(receipt_provider_id(&settings), "opencode-go");
+        assert_ne!(
+            receipt_provider_id(&settings),
+            settings.kind.name(),
+            "the wire shape cannot identify a gateway lane"
+        );
+        settings.provider_name = None;
+        assert_eq!(receipt_provider_id(&settings), "openai");
     }
 
     #[test]
