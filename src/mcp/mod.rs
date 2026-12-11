@@ -331,6 +331,18 @@ pub struct RestartReport {
 /// spawned the CLI is the host that talks to the server, and a proxy in between
 /// would add a second framing implementation to a protocol whose framing is the
 /// thing that breaks.
+/// A spawned server killed when its wrapper goes away for any reason other
+/// than the server exiting on its own. Killing an already-exited child is a
+/// harmless error, so the normal path (wait, then drop) needs no special case.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 pub fn serve(
     ctx: &AppContext,
     http: bool,
@@ -363,18 +375,28 @@ pub fn serve(
     // `web/`.
     command.current_dir(&ctx.root);
     command.env("MEMNOTH_MCP_WORKSPACE", ctx.root.display().to_string());
+    // The child resolves state under the same home this invocation did, even
+    // when the host launched us with a bare environment.
+    command.env("MEMNOTH_HOME", ctx.home.display().to_string());
     if let Some(profile) = profile {
         command.env("MEMNOTH_MCP_PROFILE", profile.name());
     }
-    let mut child = command
+    let child = command
         .spawn()
         .with_context(|| format!("cannot start the MCP server at {}", binary.display()))?;
+    // Orphan guard: if this wrapper exits early (error return, panic unwind)
+    // the server child must not outlive it holding the host's stdio pipes.
+    // There is no Windows job-object pattern in this tree to inherit, so the
+    // kill is explicit in `Drop`. SIGKILL of the wrapper itself cannot be
+    // caught by any in-process guard; hosts reap the pipe group in that case.
+    let mut child = KillOnDrop(child);
     // Record this exact child so `mcp restart` can stop *this* server instead
     // of every process whose command line happens to mention memnoth-mcp.
     let pid_file = pid_path(ctx, SERVER_NAME);
-    let pid = child.id();
+    let pid = child.0.id();
     let _ = record_pid(&pid_file, pid);
     let status = child
+        .0
         .wait()
         .with_context(|| format!("cannot wait for {}", binary.display()))?;
     clear_pid(&pid_file, pid);
