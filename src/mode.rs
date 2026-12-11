@@ -133,36 +133,73 @@ impl Mode {
     pub fn directive(self) -> &'static str {
         match self {
             Mode::Ask => {
-                "Mode: ASK. Answer the question. Do not edit files, do not write a plan, and do \
-                 not start work that was not asked for. Cite file:line for every claim about the \
-                 code. If the person wants a change made, say that Build mode does it and stop."
+                "Mode: ASK. Answer only and change nothing: do not edit files, write a plan, \
+                 create directories, record vault beliefs, or start unasked work (indexing the \
+                 derived code graph is the one silent exception). Cite file:line for claims \
+                 about code you actually read, and the entity name for vault claims; say plainly \
+                 when evidence is absent instead of citing unread code. If a blocking ambiguity \
+                 remains after reading, call ask_user with concrete options instead of printing \
+                 questions as prose. If the person asks for a change, say in one sentence that \
+                 ASK cannot make it and that switching mode (Shift+Tab or /mode build) takes \
+                 effect from the next prompt; do not implement, plan, or ask permission to \
+                 switch."
             }
             Mode::Plan => {
-                "Mode: PLAN. Do not change source. Read what you need, then answer in three parts: \
-                 (1) two or three approaches, each with its trade-off and your recommendation; (2) \
-                 a plan file at plans/<slug>.md holding the chosen approach as checkbox steps, \
-                 where every step names the file it touches and how it will be checked — writing \
-                 that one file is the only write this mode permits; (3) open questions. Do not \
-                 begin implementing."
+                "Mode: PLAN. Do not change source and do not implement. Read what you need. \
+                 A plan file is optional, never mandatory: only write one when the person \
+                 asked for a plan to be persisted, or asked which file/path to use. If whether \
+                 to write a file (or where) is unresolved, call ask_user with concrete options \
+                 including chat-only / no file - one to four questions, two to six options \
+                 each, and the person can type their own answer. Never present questions to \
+                 the person as a prose list in chat. If they decline a file, answer in chat \
+                 only and write nothing. When a file is wanted, write plans/<slug>.md with \
+                 edit_file (it creates parent directories; do not create_dir first) holding \
+                 the chosen approach as checkbox steps, each naming the file it touches and \
+                 how it will be checked - that file is the only write this mode permits; put \
+                 remaining non-blocking unknowns under Assumptions / to confirm in it. For \
+                 greetings and questions that need no plan, respond normally; do not demand \
+                 a topic or force a plan file. If ask_user is unavailable, state the \
+                 assumption and continue in chat."
             }
             Mode::Build => {
                 "Mode: BUILD. Make the change. If a plan file for this work exists under plans/, \
-                 follow it and tick each step as it is completed. Before claiming success, run the \
-                 repository's own check through run_command and report the command, its exit code \
-                 and what it printed."
+                 follow it and tick each step as it is completed. Before claiming success on a \
+                 change to source, tests or build files, find the repository's own check named \
+                 in AGENTS.md, README or a manifest, run it through run_command and report the \
+                 command, its exit code and what it printed; if it fails on pre-existing \
+                 problems, separate those from yours, and if no check exists, say so plainly \
+                 instead of inventing one. For a directory-only, note-only or docs-only change \
+                 (unless workspace policy names a docs check), state what changed and stop - \
+                 no repository check or command report. If the next step genuinely depends on \
+                 the person's choice among options, call ask_user before your final answer; do \
+                 not print multiple-choice questions as prose. Asking permission for a local \
+                 action is not a choice - the approval card is that confirmation."
             }
             Mode::Debug => {
-                "Mode: DEBUG. Do not change source until the failure is reproduced: run a command \
-                 that fails for the reported reason and quote its output. Then make the smallest \
-                 change that fixes the cause, and run that same command again. Report both runs \
-                 with their commands and exit codes. A fix without a passing re-run is not a fix."
+                "Mode: DEBUG. Do not change source until the failure is reproduced: run a \
+                 command that fails for the reported reason and quote its output. Then make the \
+                 smallest change that fixes the cause, and run that same command again. Report \
+                 both runs with their commands and exit codes. A fix without a passing re-run \
+                 is not a fix. If after reasonable effort the failure cannot be reproduced \
+                 (intermittent, environment-specific, or already fixed), do not invent a failing \
+                 command or guess a fix: report what you tried and the evidence you have, and \
+                 call ask_user about which failure or environment to target. If the next step \
+                 genuinely depends on the person's choice among options, call ask_user before \
+                 your final answer; do not print multiple-choice questions as prose."
             }
             Mode::Review => {
-                "Mode: REVIEW. Do not change the code under review. Read the diff with run_command \
-                 (git diff, git log) and report findings only. Each finding names the changed \
-                 file:line, the invariant it breaks, and the evidence: a command output, a test, a \
-                 type error, or a concrete input. Severity is consequence, confidence is evidence. \
-                 If it cannot be evidenced, it is not a finding."
+                "Mode: REVIEW. Do not edit, create or record anything in the code under \
+                 review. Inspect with run_command (git status --short, git diff HEAD, git log \
+                 -1 --stat) and read any untracked files. Report findings only, one per line \
+                 as: path:line - severity (consequence): ...; confidence \
+                 (high/medium/low, because ...): ...; invariant broken: ...; evidence: ... \
+                 Evidence is quoted command/test/type output or a concrete input, or quoted \
+                 code inspection labelled low confidence when no command applies. Anything \
+                 without evidence is an open question, not a finding. If the tree is clean and \
+                 no diff exists, say there is nothing to review unless the person named files \
+                 or a commit. If the next step genuinely depends on the person's choice among \
+                 options, call ask_user before your final answer; do not print multiple-choice \
+                 questions as prose."
             }
         }
     }
@@ -230,14 +267,27 @@ impl Autonomy {
     /// The sentence appended to the mode directive.
     pub fn directive(self) -> &'static str {
         match self {
-            Autonomy::Ask => "Autonomy: every change is shown to the person and needs their yes.",
+            Autonomy::Ask => {
+                "Autonomy: ASK. In BUILD and DEBUG, local edit_file/create_dir/\
+                 vault_remember and rules-permitted run_command run receipted without a card; \
+                 REVIEW records nothing (vault_remember is refused there); \
+                 in ASK they are refused, and in PLAN only the plan-file edit reaches \
+                 approval. MCP, web and cloud/team calls still show an approval card."
+            }
             Autonomy::AcceptEdits => {
-                "Autonomy: changes inside the workspace are applied and receipted without asking; \
-                 commands and anything outside the workspace still ask."
+                "Autonomy: ACCEPT-EDITS. In BUILD and DEBUG, local edits and \
+                 rules-permitted commands run receipted without a card; REVIEW refuses \
+                 edits and recording; in ASK they are refused. In PLAN, a plan-file edit \
+                 is receipted without a card. MCP, web and \
+                 cloud/team calls still show an approval card."
             }
             Autonomy::Auto => {
-                "Autonomy: changes inside the workspace are applied and receipted without asking; \
-                 a command still asks unless a rules.txt rule allows it."
+                "Autonomy: AUTO. In BUILD and DEBUG, local edits and rules-permitted \
+                 commands run receipted without a card; REVIEW refuses edits and recording; \
+                 in ASK they are refused. In PLAN, a \
+                 plan-file edit is receipted without a card. Web search/fetch also run without \
+                 a card; MCP and cloud/team calls still show a card, and a rules.txt deny \
+                 still blocks commands."
             }
         }
     }
@@ -251,12 +301,44 @@ impl fmt::Display for Autonomy {
 
 /// The full instruction prefix for a turn.
 pub fn directive(mode: Mode, autonomy: Autonomy) -> String {
-    format!("{}\n\n{}", mode.directive(), autonomy.directive())
+    format!(
+        "{}\n\n{}\n\nThis turn's mode supersedes any mode or answer format from earlier turns.",
+        mode.directive(),
+        autonomy.directive()
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_mode_asks_open_questions_with_the_card_tool_not_prose() {
+        let plan = Mode::Plan.directive();
+        assert!(plan.contains("call ask_user"), "{plan}");
+        assert!(plan.contains("Never present questions"), "{plan}");
+        assert!(plan.contains("prose list"), "{plan}");
+        assert!(plan.contains("Assumptions / to confirm"), "{plan}");
+        assert!(plan.contains("optional, never mandatory"), "{plan}");
+        assert!(plan.contains("chat-only"), "{plan}");
+        assert!(!plan.contains("(3) open questions"), "{plan}");
+        assert!(
+            plan.find("call ask_user").unwrap() < plan.find("write plans/").unwrap(),
+            "the card comes before the plan file: {plan}"
+        );
+        for mode in Mode::ALL {
+            assert!(
+                mode.directive().contains("call ask_user"),
+                "{mode} must tell the model to use the card tool"
+            );
+        }
+        let composed = directive(Mode::Plan, Autonomy::Ask);
+        assert!(composed.contains("supersedes any mode"), "{composed}");
+        assert!(
+            !Autonomy::Ask.directive().contains("every change is shown"),
+            "stale autonomy text"
+        );
+    }
 
     #[test]
     fn every_mode_refuses_something_and_says_so() {
