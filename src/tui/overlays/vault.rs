@@ -306,6 +306,14 @@ impl Overlay for VaultOverlay {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.height < 4 || inner.width < 20 {
+            // Below the floor: a resize note inside the frame, never a
+            // blank bordered box that reads as an empty vault.
+            frame.render_widget(
+                Paragraph::new("resize to at least 24×8 to browse the vault")
+                    .style(Style::default().fg(t.muted))
+                    .wrap(Wrap { trim: true }),
+                inner,
+            );
             return;
         }
 
@@ -566,6 +574,29 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    /// D13: below the pane floor the vault draws a resize note, not a
+    /// blank bordered box.
+    #[test]
+    fn below_the_floor_the_vault_draws_a_resize_note() {
+        let mut overlay = VaultOverlay::new();
+        overlay.show();
+        let app = App::new("s", false);
+        let backend = ratatui::backend::TestBackend::new(20, 6);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("resize"), "{text}");
     }
 
     #[test]
