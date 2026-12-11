@@ -535,15 +535,33 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 let profile_opt = mcp_profile(profile)?;
                 mcp::serve(ctx, *http, db.clone(), profile_opt)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))
-                    .map(|()| Outcome::inline("mcp.serve", "MCP server stopped."))
+                    .map(|()| {
+                        if *http {
+                            Outcome::inline("mcp.serve", "MCP server stopped.")
+                        } else {
+                            // Protocol purity: on stdio, stdout is the
+                            // JSON-RPC wire — a parting prose line there
+                            // corrupts framing for every host. The stopped
+                            // note goes to stderr and the outcome text is
+                            // empty (the emitter prints one blank line;
+                            // suppressing even that needs the lib.rs emit
+                            // hook reported with this change).
+                            eprintln!("MCP server stopped.");
+                            Outcome::new("mcp.serve", "", serde_json::json!({}))
+                        }
+                    })
             }
             McpCommand::Doctor => {
                 let report = mcp::doctor(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new(
+                let mut outcome = Outcome::new(
                     "mcp.doctor",
                     mcp::render_doctor(&report),
                     serde_json::to_value(&report).unwrap_or_default(),
-                ))
+                );
+                if !report.ok {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::Manifest { compact } => {
                 // Kept behind a local helper so this is the only place that
@@ -595,15 +613,32 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp add report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new("mcp.add", mcp::render_add(&report), data))
+                let mut outcome = Outcome::new("mcp.add", mcp::render_add(&report), data);
+                // An attempted verification that failed gates the script:
+                // the config may be written, but `add` must not exit 0 over
+                // a probe that could not initialize.
+                if report
+                    .verification
+                    .as_ref()
+                    .is_some_and(|verification| verification.attempted && !verification.ok)
+                {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::Call {
                 tool,
                 args: args_json,
                 profile,
+                allow_writes,
             } => {
-                let profile_opt = mcp_profile(profile)?.unwrap_or(Profile::Full);
-                let value = mcp::call(ctx, tool, args_json, profile_opt)
+                let profile_opt = match mcp_profile(profile)? {
+                    Some(profile) => profile,
+                    None => {
+                        parse_profile(&ctx.profile()).map_err(|e| ErrorOutcome::from_anyhow(&e))?
+                    }
+                };
+                let value = mcp::call(ctx, tool, args_json, profile_opt, *allow_writes)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new(
                     "mcp.call",
@@ -686,10 +721,11 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             McpCommand::Test {
                 tool,
                 profile,
+                allow_writes,
                 upload,
             } => {
                 let profile_opt = mcp_profile(profile)?;
-                let report = mcp::test(ctx, tool.as_deref(), profile_opt)
+                let report = mcp::test(ctx, tool.as_deref(), profile_opt, *allow_writes)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 let mut text = mcp::render_test(&report);
                 let mut data = serde_json::to_value(&report)
