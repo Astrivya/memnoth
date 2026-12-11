@@ -2619,13 +2619,25 @@ impl<'a> Toolbox<'a> {
             }
         }
 
-        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+        let mut command_process =
+            std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        command_process
             .arg(if cfg!(windows) { "/C" } else { "-c" })
             .arg(&command)
             .current_dir(&self.ctx.root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Own process group on unix: the watchdog kills the group, so a
+        // shell that forks `sleep`/a compiler cannot leave a grandchild
+        // holding the stdout pipe open — that inheritance, not the shell,
+        // is what made a cancelled command hang until it finished itself.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command_process.process_group(0);
+        }
+        let child = command_process
             .spawn()
             .with_context(|| format!("cannot start `{command}`"))?;
         // A check that hangs must not take the session with it. The watchdog
@@ -3575,6 +3587,14 @@ fn kill_tree(pid: u32) {
     }
     #[cfg(unix)]
     {
+        // The child was spawned as its own process-group leader, so the
+        // negative pid targets the whole group. The plain-pid kill is the
+        // fallback for a child that somehow kept our group.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         let _ = std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
             .stdout(std::process::Stdio::null())
