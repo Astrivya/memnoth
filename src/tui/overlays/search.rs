@@ -432,11 +432,11 @@ impl Overlay for SearchOverlay {
                         SearchSource::Graph => "🔗",
                     };
                     let selected = i == self.selected;
-                    let style = if selected {
-                        Style::default()
-                            .bg(t.selected_bg)
-                            .fg(t.selected_fg)
-                            .add_modifier(Modifier::BOLD)
+                    // Selection is the leading `›` marker plus BOLD heading
+                    // text — never a selected_bg fill. The snippet and the
+                    // path stay muted in both states.
+                    let heading_style = if selected {
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
                     };
@@ -450,14 +450,19 @@ impl Overlay for SearchOverlay {
                     if let Some(score) = r.score {
                         heading.push_str(&format!("  ({:.0}%)", score * 100.0));
                     }
+                    let marker = if selected { "› " } else { "  " };
                     let mut lines: Vec<Line> = crate::tui::app::wrap_text(&heading, room)
                         .into_iter()
-                        .map(|chunk| Line::from(Span::styled(format!("  {chunk}"), style)))
+                        .enumerate()
+                        .map(|(at, chunk)| {
+                            let prefix = if at == 0 { marker } else { "  " };
+                            Line::from(Span::styled(format!("{prefix}{chunk}"), heading_style))
+                        })
                         .collect();
                     for chunk in crate::tui::app::wrap_text(&r.snippet, room) {
                         lines.push(Line::from(vec![
                             Span::styled("    ", Style::default()),
-                            Span::styled(chunk, style.fg(t.muted)),
+                            Span::styled(chunk, Style::default().fg(t.muted)),
                         ]));
                     }
                     if let Some(path) = &r.path {
@@ -466,18 +471,20 @@ impl Overlay for SearchOverlay {
                                 Span::styled("    ", Style::default()),
                                 Span::styled(
                                     chunk,
-                                    style.fg(t.muted).add_modifier(Modifier::ITALIC),
+                                    Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
                                 ),
                             ]));
                         }
                     }
-                    ListItem::new(lines).style(style)
+                    ListItem::new(lines)
                 })
                 .collect();
 
             let list = List::new(items)
                 .block(Block::default().borders(Borders::ALL).title(" Results "))
-                .highlight_style(Style::default().bg(t.selected_bg).fg(t.selected_fg));
+                // BOLD only: a fill here would repaint the whole row band
+                // over the muted snippet the row style just set.
+                .highlight_style(Style::default().add_modifier(Modifier::BOLD));
             frame.render_stateful_widget(list, chunks[1], &mut self.list_state);
         }
 
@@ -532,6 +539,53 @@ mod tests {
         assert!(!keys.contains(&"Ctrl+C"), "{keys:?}");
         assert!(!keys.contains(&"P"), "{keys:?}");
         assert!(keys.contains(&"R"), "{keys:?}");
+    }
+
+    /// D11: the selected result row is `›` + BOLD heading, never a fill, and
+    /// its snippet stays muted.
+    #[test]
+    fn the_selected_result_is_a_marker_and_bold_never_a_fill() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let t = tokens();
+        let mut overlay = SearchOverlay::new();
+        overlay.show();
+        overlay.results = vec![SearchResult {
+            source: SearchSource::Vault,
+            title: "belief one".to_string(),
+            snippet: "a dated fact".to_string(),
+            score: None,
+            path: None,
+            action: Some("/vault explain one".to_string()),
+        }];
+        overlay.selected = 0;
+        overlay.mode = SearchMode::Results;
+        let app = App::new("s", false);
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .expect("draw must not fail");
+        let buffer = terminal.backend().buffer();
+        let mut saw_marker = false;
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                assert_ne!(cell.bg, t.selected_bg, "no fill at ({x},{y})");
+                if cell.symbol() == "›" {
+                    saw_marker = true;
+                }
+            }
+        }
+        let text: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| buffer[(x, y)].symbol().to_string()))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(saw_marker, "the › marker names the selected row:\n{text}");
+        assert!(
+            text.contains("a dated fact"),
+            "the snippet is drawn:\n{text}"
+        );
     }
 
     #[test]
