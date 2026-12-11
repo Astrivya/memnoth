@@ -531,7 +531,7 @@ mod tests {
             "cat | grep -q detail-value",
         );
         let outcomes = run_hooks_with_detail(
-            &[hook.clone()],
+            std::slice::from_ref(&hook),
             HookPoint::PreToolUse,
             "edit_file",
             Some("detail-value"),
