@@ -348,18 +348,30 @@ fn attention_summary(home: &Home) -> Option<(String, Style)> {
     // Silence is the healthy state. A right-aligned `● ready` spends the most
     // valuable row on saying nothing is wrong, every launch, forever.
     if attention == 0 {
-        None
-    } else if attention == 1 {
-        Some((
-            "! 1 needs attention".to_string(),
-            Style::default().fg(t.warning),
-        ))
-    } else {
-        Some((
-            format!("! {attention} need attention"),
-            Style::default().fg(t.warning),
-        ))
+        return None;
     }
+    // The count alone was dead noise — a warning with no door. Name the
+    // first fix instead: the suggested steps below carry one runnable step
+    // per missing fact, numbered, and Enter (or its number) runs the
+    // highlighted one. The masthead points at that step by its command.
+    let fix = home
+        .steps
+        .iter()
+        .find(|step| {
+            step.runnable
+                && matches!(
+                    step.command.as_str(),
+                    "/vault init" | "/kg index" | "/model" | "/doctor"
+                )
+        })
+        .map(|step| step.command.clone());
+    let text = match (attention, fix) {
+        (1, Some(fix)) => format!("! 1 needs attention · {fix}"),
+        (1, None) => "! 1 needs attention".to_string(),
+        (n, Some(fix)) => format!("! {n} need attention · enter runs {fix}"),
+        (n, None) => format!("! {n} need attention"),
+    };
+    Some((text, Style::default().fg(t.warning)))
 }
 
 /// The identity is a caption, so it may be cut at the frame edge — but the

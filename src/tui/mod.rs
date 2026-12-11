@@ -4873,22 +4873,25 @@ fn home(
         });
     };
     if !model_ready {
-        setup("/model", "configure a model for chat");
+        setup("/model", "no model ready — configure a model for chat");
     }
     if should_index_for(graph) {
         setup(
             "/kg index",
             if graph.wrong_root {
-                "index this workspace from its own root"
+                "graph built from another root — index this workspace from its own root"
             } else if graph.indexed {
-                "refresh stale files"
+                "graph stale — refresh stale files"
             } else {
-                "index this workspace"
+                "graph not indexed — index this workspace"
             },
         );
     }
     if !ctx.vault_path.exists() {
-        setup("/vault init", "start a local memory vault");
+        setup(
+            "/vault init",
+            "vault not initialized — start a local memory vault",
+        );
     }
     steps.push(Step {
         command: "/search".to_string(),
