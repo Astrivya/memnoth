@@ -47,10 +47,12 @@ fn config_for(channel: Channel) -> UpdateConfig {
     UpdateConfig {
         channel,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
-        minisign_pubkey: std::env::var("MEMNOTH_MINISIGN_PUBKEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .or_else(memnoth_update::compiled_in_pubkey),
+        // The compiled-in key only. A runtime `MEMNOTH_MINISIGN_PUBKEY` env
+        // override would let whoever sets the environment (a folder `.env`,
+        // a wrapper script, a CI step) choose the key that "verifies" the
+        // release it also serves — verification against a supplied key
+        // proves nothing. `option_env!` at compile time is the only door.
+        minisign_pubkey: memnoth_update::compiled_in_pubkey(),
         ..Default::default()
     }
 }
@@ -653,7 +655,9 @@ const COMPLETION_SHELLS: [Shell; 5] = [
 /// file is `memnoth.exe`, and looking for `memnoth` removed nothing and then
 /// reported success. `memnoth-mcp` is installed beside the CLI by both
 /// installers; `.old` is the copy `memnoth_update::backup_path` keeps for
-/// `update --rollback`; `mn.ps1` is the Windows alias.
+/// `update --rollback`; `mn.ps1` and `mn.cmd` are the Windows aliases
+/// (`install.ps1` emits both: a `.ps1` is invisible to cmd, so `mn.cmd`
+/// carries the short name there).
 fn installed_files(install_dir: &Path) -> Vec<PathBuf> {
     let suffix = env::consts::EXE_SUFFIX;
     let mut names: Vec<String> = Vec::new();
@@ -662,6 +666,7 @@ fn installed_files(install_dir: &Path) -> Vec<PathBuf> {
         names.push(format!("{name}{suffix}.old"));
     }
     names.push("mn.ps1".to_string());
+    names.push("mn.cmd".to_string());
     names
         .into_iter()
         .map(|name| install_dir.join(name))
@@ -951,6 +956,15 @@ fn apply(
     // A cache failure is not an update failure: the binaries are already in
     // place. The only cost is that the next launch may repeat the notice.
     let _ = memnoth_update::record_installed_version(&applied.version);
+    // The swap already refreshes the sibling alias; do it once more from the
+    // canonical running path so a symlinked `mn` invocation cannot leave its
+    // copy-alias (`mn.exe` on Windows) on the previous build. Best-effort:
+    // the update has landed either way.
+    if let Ok(running) = env::current_exe()
+        && let Ok(canonical) = fs::canonicalize(&running)
+    {
+        let _ = memnoth_update::refresh_sibling_alias(&canonical);
+    }
     let components = applied.components();
     let installed = components.join(", ");
 
@@ -1312,6 +1326,7 @@ mod tests {
             fs::write(dir.join(format!("{name}{suffix}.old")), b"ours").unwrap();
         }
         fs::write(dir.join("mn.ps1"), b"ours").unwrap();
+        fs::write(dir.join("mn.cmd"), b"ours").unwrap();
         fs::write(dir.join("someone-elses-tool.exe"), b"theirs").unwrap();
 
         let found: Vec<String> = installed_files(dir)
@@ -1324,6 +1339,7 @@ mod tests {
             format!("memnoth-mcp{suffix}"),
             format!("memnoth{suffix}.old"),
             "mn.ps1".to_string(),
+            "mn.cmd".to_string(),
         ] {
             assert!(
                 found.contains(&expected),
