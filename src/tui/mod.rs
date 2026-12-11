@@ -688,7 +688,7 @@ fn pending_cd_action(key: &KeyEvent) -> PendingCdAction {
 /// Kept as one predicate so `/cd` and startup cannot disagree about when to
 /// rebuild, and so the decision is testable without a terminal.
 pub(crate) fn should_index_for(graph: &GraphStatus) -> bool {
-    !graph.indexed || graph.stale > 0 || graph.wrong_root
+    !graph.indexed || !graph.built || graph.stale > 0 || graph.wrong_root
 }
 
 /// Whether a model turn is still in flight. Kept as a helper so the `/cd`
@@ -4789,11 +4789,13 @@ fn home(
     let vault = vault_fact(ctx);
     let vault_unreadable = vault.state == HomeState::Missing && ctx.vault_path.exists();
     facts.push(vault);
-    // An indexed-but-empty graph is no graph: it answered "up to date" for
-    // a tree it holds nothing about, which read as all-good while every
-    // graph question answered empty. Counts always show when there is a
-    // graph; staleness rides along instead of replacing them.
-    let graph_empty = graph.indexed && graph.files == 0;
+    // An indexed-but-never-built graph is no graph: it answered "up to
+    // date" for a tree it holds nothing about, which read as all-good
+    // while every graph question answered empty. A graph that was built
+    // while the tree was empty is honestly empty (0 files, Ready) and
+    // must not re-index on every landing. Counts always show once built;
+    // staleness rides along instead of replacing them.
+    let graph_empty = graph.indexed && !graph.built;
     facts.push(Fact {
         label: "graph",
         value: if !graph.indexed || graph_empty {
@@ -5483,6 +5485,10 @@ pub(crate) struct GraphStatus {
     indexed: bool,
     /// Files changed since the last index.
     stale: u64,
+    /// An index run has completed (built_at_ms > 0). Distinguishes a
+    /// never-indexed workspace from one indexed while empty: the first
+    /// must auto-index, the second must not re-index on every landing.
+    built: bool,
     /// Files in the graph after the last index.
     files: u64,
     /// Declarations in the graph after the last index.
@@ -5527,6 +5533,7 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
             GraphStatus {
                 indexed: true,
                 stale,
+                built: outcome.data["built_at_ms"].as_i64().unwrap_or(0) > 0,
                 files: outcome.data["files"].as_u64().unwrap_or(0),
                 symbols: outcome.data["symbols"].as_u64().unwrap_or(0),
                 truncated,
@@ -5537,6 +5544,7 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
         Ok(_) => GraphStatus {
             indexed: false,
             stale: 0,
+            built: false,
             files: 0,
             symbols: 0,
             truncated: false,
@@ -5549,6 +5557,7 @@ pub(crate) fn graph_state(ctx: &AppContext) -> GraphStatus {
         Err(_) => GraphStatus {
             indexed: false,
             stale: 0,
+            built: false,
             files: 0,
             symbols: 0,
             truncated: false,
@@ -6011,6 +6020,7 @@ mod tests {
         let fresh = GraphStatus {
             indexed: true,
             stale: 0,
+            built: true,
             files: 10,
             symbols: 20,
             truncated: false,
@@ -6032,6 +6042,19 @@ mod tests {
         }));
         assert!(should_index_for(&GraphStatus {
             indexed: false,
+            ..fresh.clone()
+        }));
+        // Indexed-but-never-built (an empty database file is not a graph):
+        // must index once. Built-while-empty must not loop forever.
+        assert!(should_index_for(&GraphStatus {
+            built: false,
+            files: 0,
+            symbols: 0,
+            ..fresh.clone()
+        }));
+        assert!(!should_index_for(&GraphStatus {
+            files: 0,
+            symbols: 0,
             ..fresh
         }));
     }
