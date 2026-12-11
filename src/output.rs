@@ -558,7 +558,13 @@ pub fn emit(json: bool, outcome: &Outcome) {
                 .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unserializable answer\"}".into())
         );
     } else {
-        println!("{}", outcome.text.trim_end());
+        // An empty text prints nothing at all: `mcp serve` returns an empty
+        // outcome on clean exit, and even one blank line on its stdout would
+        // corrupt the JSON-RPC stream the host is parsing.
+        let text = outcome.text.trim_end();
+        if !text.is_empty() {
+            println!("{text}");
+        }
         let next = next_commands(&outcome.data);
         if !next.is_empty() {
             println!();
