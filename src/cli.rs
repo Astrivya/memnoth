@@ -1161,6 +1161,18 @@ pub enum TeamsCommand {
     /// Show one team: its people and the projects it reaches.
     #[command(name = "members")]
     Members(TeamsMembersArgs),
+    /// Rename a team you manage.
+    #[command(name = "rename")]
+    Rename(TeamsRenameArgs),
+    /// Delete a team you manage. Its projects are untouched.
+    #[command(name = "delete")]
+    Delete(TeamsDeleteArgs),
+    /// Add an org member to a team by email.
+    #[command(name = "add-member")]
+    AddMember(TeamsAddMemberArgs),
+    /// Remove a member from a team, or leave it yourself.
+    #[command(name = "remove-member")]
+    RemoveMember(TeamsRemoveMemberArgs),
     /// Claim a task from the shared board.
     Claim(TeamClaimArgs),
     /// Release a claimed task.
@@ -1299,6 +1311,74 @@ pub struct TeamsMembersArgs {
     /// Team id, as `mn teams list` reports it.
     #[arg(value_name = "ID")]
     pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams rename`.
+#[derive(Debug, Args)]
+pub struct TeamsRenameArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// The new name.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams delete`.
+#[derive(Debug, Args)]
+pub struct TeamsDeleteArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Delete without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Report what would be deleted; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams add-member`.
+#[derive(Debug, Args)]
+pub struct TeamsAddMemberArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Email of an account that is already a member of the org.
+    #[arg(value_name = "EMAIL")]
+    pub email: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams remove-member`.
+#[derive(Debug, Args)]
+pub struct TeamsRemoveMemberArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// User id of the member to remove, as `mn teams members` reports it.
+    #[arg(value_name = "USER_ID")]
+    pub user_id: String,
 
     /// Output as JSON.
     #[arg(long, global = true)]
