@@ -32,15 +32,14 @@ const MAX_ROWS: usize = 5;
 /// in the buffer model. The caveat is the terminal, not the buffer: `❯`
 /// (U+276F) has no width-1 guarantee in every font — a fallback font can
 /// advance it as a wide glyph, and the crossterm backend writes buffer cells
-/// sequentially assuming each advances one column, so the header row's text
-/// drifts one column right while continuation rows (no glyph) stay put.
-/// `draw_transcript` closes that hole by marking the space cell after a
-/// `❯`/`◆` header glyph as skipped, which forces the backend to emit an
-/// absolute cursor move before the text cell — the text lands in its buffer
-/// column on wide-advance and narrow-advance terminals alike. The cost is
-/// that one band cell on the header row is not repainted (invisible where
-/// the glyph itself is wide, a one-cell notch in the ash band where it is
-/// not); misaligned text was the worse defect.
+/// sequentially assuming each advances one column, so on such a terminal
+/// the header row's text drifts one column right while continuation rows
+/// stay put. That drift was previously "fixed" by marking the glyph's space
+/// cell skipped, which forces an absolute cursor move before the text — but
+/// a skipped cell is never repainted, so on narrow-advance terminals (the
+/// common case) it sat on screen as a permanent black notch in the ash band
+/// after every `❯`/`◆`. A rare one-column drift on exotic fonts is the
+/// lesser defect; the space cell is written and banded like every other.
 const GLYPH_GUTTER: usize = 2;
 
 /// The narrowest window that can carry the context pane. Below this its share
@@ -1902,9 +1901,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     });
     let t = tokens();
     let mut detail_rows = Vec::new();
-    // Screen rows whose first cell is a `❯`/`◆` header glyph: their space
-    // cell is marked skipped after the paragraph draws (see GLYPH_GUTTER).
-    let mut resync_rows: Vec<u16> = Vec::new();
     let lines: Vec<Line> = visual[start..end]
         .iter()
         .enumerate()
@@ -2073,9 +2069,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     spans.push(Span::styled(span.content.clone(), patched));
                 }
-                if *header && !blank_user && matches!(*role, EntryRole::User | EntryRole::Answer) {
-                    resync_rows.push(inner.y + offset as u16);
-                }
                 let clickable = *header
                     && entry_index.is_some()
                     && matches!(
@@ -2157,21 +2150,6 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     // than the wrapper did took a second row, and those extra rows pushed the
     // newest line out of the view exactly when following it.
     frame.render_widget(Paragraph::new(lines), inner);
-    // Force the backend to re-sync its cursor before the text of every
-    // `❯`/`◆` header row: marking the glyph's space cell skipped leaves a
-    // one-cell gap in the buffer diff, and a gap is exactly what makes the
-    // crossterm backend emit an absolute MoveTo. A terminal that advances
-    // `❯` as a wide glyph therefore cannot push the row's text out of the
-    // column its continuation rows use. See GLYPH_GUTTER.
-    for y in resync_rows {
-        if inner.width > GLYPH_GUTTER as u16
-            && let Some(cell) = frame.buffer_mut().cell_mut((inner.x + 1, y))
-        {
-            cell.set_symbol("");
-            cell.set_skip(true);
-        }
-    }
-
     // A quiet thumb marks position without drawing a permanent rail beside the
     // transcript. When the content fits, the whole viewport is the thumb and
     // there is nothing to indicate, so no track is drawn.
@@ -3340,8 +3318,9 @@ mod tests {
     /// same buffer column as its continuation rows and the answer text, in a
     /// fresh app whose FIRST entry is the user turn, at several widths.
     /// (`❯` is width-1 under unicode-width; this pins the gutter arithmetic
-    /// and the anti-drift skip cell so a future glyph/gutter change cannot
-    /// reintroduce the one-column shift silently.)
+    /// so a future glyph/gutter change cannot reintroduce the one-column
+    /// shift silently, and pins that the space cell after the glyph is a
+    /// real banded cell — never skipped, which left a black notch.)
     #[test]
     fn the_first_user_rows_text_aligns_with_continuation_and_answer() {
         for width in [60u16, 80, 100] {
@@ -3354,26 +3333,9 @@ mod tests {
             app.push(EntryRole::Answer, "the answer starts here");
             let backend = TestBackend::new(width, 24);
             let mut terminal = Terminal::new(backend).expect("test terminal");
-            // The skip cell exists only in the frame buffer: the diff never
-            // yields it, so the backend buffer cannot show it. Capture it
-            // inside the draw, next to the ❯ cell.
-            let mut saw_skip_after_glyph = false;
             terminal
                 .draw(|frame| {
                     draw_transcript(frame, Rect::new(0, 0, width, 24), &mut app);
-                    let area = frame.area();
-                    for y in area.y..area.y.saturating_add(area.height) {
-                        for x in area.x..area.x.saturating_add(area.width) {
-                            if frame.buffer_mut()[(x, y)].symbol() == "❯"
-                                && frame
-                                    .buffer_mut()
-                                    .cell((x + 1, y))
-                                    .is_some_and(|cell| cell.skip)
-                            {
-                                saw_skip_after_glyph = true;
-                            }
-                        }
-                    }
                 })
                 .expect("transcript must draw");
             let buffer = terminal.backend().buffer();
@@ -3416,9 +3378,23 @@ mod tests {
                 answer_y,
                 row_text(answer_y)
             );
+            // The space cell after ❯ is a real, banded cell: never skipped
+            // (a skipped cell is never repainted and showed as a black
+            // rectangle in the ash band on narrow-advance terminals).
+            let glyph_x = (0..buffer.area.width)
+                .find(|&x| buffer[(x, user_y)].symbol() == "❯")
+                .expect("the ❯ marker cell");
+            let space = &buffer[(glyph_x + 1, user_y)];
             assert!(
-                saw_skip_after_glyph,
-                "the space cell after ❯ is skipped (anti-drift resync) at width {width}"
+                !space.skip && space.symbol() == " ",
+                "the cell after ❯ must be a written space, got skip={} symbol={:?}",
+                space.skip,
+                space.symbol()
+            );
+            assert_eq!(
+                space.bg,
+                tokens().surface,
+                "the cell after ❯ carries the user band surface at width {width}"
             );
         }
     }
@@ -4018,9 +3994,9 @@ mod tests {
             .expect("the wrapped user row was drawn");
         assert!(continuation > first, "the message really wrapped");
         // The transcript inset is two columns; the gutter starts after it.
-        // The cell after `❯` is a skipped (anti-drift) cell with an empty
-        // symbol, so the joined row reads `❯can…`: assert the marker cell,
-        // and let the dedicated alignment test pin the text column by x.
+        // The cell after `❯` is a written, banded space, so the joined row
+        // reads `❯ can…`: assert the marker cell, and let the dedicated
+        // alignment test pin the text column by x and the banded space.
         assert!(
             rows[first][2..].starts_with("❯"),
             "one white marker in the gutter, then the message: {:?}",
