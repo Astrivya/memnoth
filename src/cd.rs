@@ -15,12 +15,20 @@
 //! single field changes, and the target is canonicalized again immediately
 //! before the commit so a swap between check and use is refused.
 //!
+//! The interactive preview carries its resolution into the confirmation
+//! ([`decide`]): committing re-checks one canonicalization and the symlink-hop
+//! list against what was previewed, then reuses the previewed canonical target
+//! and its trust answer instead of resolving (and re-reading the trust store)
+//! a second time. The trust grant is written only after that re-check, so a
+//! target deleted or swapped while the person decides leaves no grant behind.
+//!
 //! There is no OS sandbox on this build. The boundary is the primary root plus
 //! any explicitly added roots; `/cd` *replaces* the primary root and grants
 //! nothing to the old one. An untrusted destination needs an explicit decision:
 //! `Move & trust` persists a trust grant, while `Move restricted` enters the
 //! folder without activating its config, hooks, MCP, skills or `.env`.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
@@ -186,6 +194,16 @@ impl Preview {
         );
         if !self.trusted {
             text.push_str("Untrusted folder: its files are not listed until you grant trust.\n");
+        }
+        // The detour is part of the decision: a hop that leaves the current
+        // workspace (and the folder it lands in) is named before `y` is asked
+        // for, not discovered after it. The hops were already collected during
+        // resolution, so showing them costs no filesystem work.
+        if !self.resolved.hops.is_empty() {
+            text.push_str("Via symlinks:\n");
+            for hop in &self.resolved.hops {
+                text.push_str(&format!("  {}\n", display(hop)));
+            }
         }
         if self.activated.is_empty() {
             text.push_str("No config, hooks, MCP entries, skills or .env files were found.\n");
@@ -472,36 +490,125 @@ fn symlink_hops(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(hops)
 }
 
-/// Resolve `raw` against `ctx` without changing any state.
-pub fn resolve(ctx: &AppContext, raw: &str) -> Result<Resolved> {
-    let requested = raw.trim().to_string();
-    let lexical = expand(ctx, &requested)?;
+/// Whether `canonical` is the session's current root, compared canonically.
+///
+/// A launch root can be a non-canonical `--root` (a symlinked spelling), so a
+/// raw path comparison would call the folder the session is already in a
+/// *different* folder and prompt to move there.
+pub fn is_at_root(ctx: &AppContext, canonical: &Path) -> bool {
+    canonical == canonical_of(&ctx.root)
+}
 
-    // Existence and kind first, so the three common mistakes get their own
-    // answer instead of all reading as "could not resolve".
-    let meta = match fs::metadata(&lexical) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            bail!("Directory does not exist: {}", display(&lexical))
-        }
-        Err(_) => bail!("Path could not be resolved: {}", display(&lexical)),
-    };
+/// The one cheap re-check a previewed destination gets at commit time.
+///
+/// One canonicalization of the typed path, compared with the canonical form
+/// captured at preview, plus one metadata call on it. That is the whole
+/// TOCTOU answer — no second resolution, no hop-by-hop canonicalization, no
+/// trust-store reads — and it turns a destination deleted, renamed, or
+/// repointed while the person was deciding into an error that leaves the
+/// session (and the trust store) untouched.
+fn recheck_target(resolved: &Resolved) -> Result<()> {
+    let now = fs::canonicalize(&resolved.lexical).map_err(|error| {
+        anyhow::anyhow!(
+            "Directory changed or disappeared during the move: {} ({error}) — it may have been moved or deleted; run /cd again to check the new path",
+            display(&resolved.lexical)
+        )
+    })?;
+    if now != resolved.canonical {
+        bail!(
+            "Directory changed during the move: {} now resolves to {} — run /cd again to review the new destination",
+            display(&resolved.lexical),
+            display(&now)
+        );
+    }
+    let meta = fs::metadata(&resolved.canonical).map_err(|error| {
+        anyhow::anyhow!(
+            "Directory changed or disappeared during the move: {} ({error}) — run /cd again to check the new path",
+            display(&resolved.canonical)
+        )
+    })?;
     if !meta.is_dir() {
-        bail!("Not a directory: {}", display(&lexical));
+        bail!(
+            "Not a directory: {} — /cd needs a folder; try its parent with /cd ..",
+            display(&resolved.canonical)
+        );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
         if mode & 0o444 == 0 || mode & 0o111 == 0 {
-            bail!("Cannot read directory: {}", display(&lexical));
+            bail!(
+                "Cannot read directory: {} — check its permissions, or pick another directory with /cd ..",
+                display(&resolved.canonical)
+            );
         }
     }
+    Ok(())
+}
 
-    let canonical = fs::canonicalize(&lexical)
-        .map_err(|_| anyhow::anyhow!("Path could not be resolved: {}", display(&lexical)))?;
+/// Resolve `raw` against `ctx` without changing any state.
+///
+/// One canonicalization does the existence, symlink and kind work that used to
+/// cost a `metadata` on the lexical path *and* a canonicalize: canonicalizing
+/// a missing path or a dangling link fails, canonicalizing a file succeeds and
+/// is then refused by kind. The metadata fallback on the failure path exists
+/// only so `some-file/` still reads "Not a directory", not "cannot resolve".
+pub fn resolve(ctx: &AppContext, raw: &str) -> Result<Resolved> {
+    let requested = raw.trim().to_string();
+    let lexical = expand(ctx, &requested)?;
+
+    let canonical = match fs::canonicalize(&lexical) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            if let Ok(meta) = fs::metadata(&lexical)
+                && !meta.is_dir()
+            {
+                bail!(
+                    "Not a directory: {} — /cd needs a folder; try its parent with /cd ..",
+                    display(&lexical)
+                );
+            }
+            if error.kind() == io::ErrorKind::NotFound {
+                bail!(
+                    "Directory does not exist: {} — check the spelling, or /cd .. to its parent and look from there",
+                    display(&lexical)
+                );
+            }
+            bail!(
+                "Path could not be resolved: {} ({error}) — a symlink loop, a missing target or permissions are the usual cause; pick another directory with /cd ..",
+                display(&lexical)
+            );
+        }
+    };
+    let meta = fs::metadata(&canonical).map_err(|error| {
+        anyhow::anyhow!(
+            "Path could not be resolved: {} ({error}) — run /cd again to check the new path",
+            display(&lexical)
+        )
+    })?;
+    if !meta.is_dir() {
+        bail!(
+            "Not a directory: {} — /cd needs a folder; try its parent with /cd ..",
+            display(&lexical)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o444 == 0 || mode & 0o111 == 0 {
+            bail!(
+                "Cannot read directory: {} — check its permissions, or pick another directory with /cd ..",
+                display(&lexical)
+            );
+        }
+    }
     if fs::read_dir(&canonical).is_err() {
-        bail!("Cannot read directory: {}", display(&canonical));
+        bail!(
+            "Cannot read directory: {} — check its permissions, or pick another directory with /cd ..",
+            display(&canonical)
+        );
     }
     let hops = symlink_hops(&lexical)?;
 
@@ -514,25 +621,38 @@ pub fn resolve(ctx: &AppContext, raw: &str) -> Result<Resolved> {
     })
 }
 
-/// Check every candidate against the session boundary.
+/// Check every candidate against the session boundary, and answer whether the
+/// canonical destination is trusted (asked once, reused by the grant step).
 ///
 /// A path inside the primary root or an explicitly added root needs no grant.
 /// A symlink hop that is outside the boundary and untrusted is refused even in
 /// restricted mode: that is how `..` and a link would otherwise escape
 /// silently. The canonical target itself is allowed in restricted mode (the
-/// caller will read nothing there), but must be trusted in trusted mode.
+/// caller will read nothing there).
+///
+/// `boundary` is the caller's canonical root list, computed once per move.
+/// The typed path's canonical form is the resolution's own — it is not
+/// canonicalized again — and each distinct hop canonical form is checked (and
+/// trust-asked) once, however many spellings reach it. When a grant is
+/// possible (trusted mode with a terminal or `--trust-folder`) every detour
+/// is covered by that consent, so the hop walk is skipped outright: canonicalizing
+/// each hop to reach an answer that was already decided was pure cost.
 fn check_policy(
-    ctx: &AppContext,
     resolved: &Resolved,
+    boundary: &[PathBuf],
     mode: MoveMode,
     trust_folder: bool,
-) -> Result<()> {
-    let primary = canonical_of(&ctx.root);
-    let added: Vec<PathBuf> = ctx.added_roots.iter().map(|p| canonical_of(p)).collect();
-    let boundary = std::iter::once(&primary).chain(added.iter());
+) -> Result<bool> {
     // In trusted mode an interactive consent (or `--trust-folder` headless)
     // covers the detour; without one there is nobody to grant it.
     let grant_possible = mode == MoveMode::Trusted && (trust_folder || io::stdin().is_terminal());
+    let destination_trusted = trust::is_trusted(&resolved.canonical);
+    if grant_possible {
+        return Ok(destination_trusted);
+    }
+    let mut trusted_cache: HashMap<PathBuf, bool> =
+        HashMap::from([(resolved.canonical.clone(), destination_trusted)]);
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     // The typed path and every symlink hop are checked, not only the final
     // canonical path: a link may leave a trusted root and come back, and that
     // detour must not be invisible to policy.
@@ -545,39 +665,33 @@ fn check_policy(
         if mode == MoveMode::Restricted && position == 0 {
             continue;
         }
-        let candidate = canonical_of(candidate);
+        let candidate = if position == 0 {
+            resolved.canonical.clone()
+        } else {
+            canonical_of(candidate)
+        };
+        if !seen.insert(candidate.clone()) {
+            continue;
+        }
         // A parent of the workspace is part of reaching it, not an escape:
         // macOS `/var` resolves to `/private/var`, so a hop at `/var` would
         // otherwise be refused while the final target is still checked below.
-        if grant_possible
-            || boundary
-                .clone()
-                .any(|root| is_under(&candidate, root) || is_under(root, &candidate))
-            || trust::is_trusted(&candidate)
+        let trusted = *trusted_cache
+            .entry(candidate.clone())
+            .or_insert_with(|| trust::is_trusted(&candidate));
+        if boundary
+            .iter()
+            .any(|root| is_under(&candidate, root) || is_under(root, &candidate))
+            || trusted
         {
             continue;
         }
         bail!(
-            "Directory is outside your workspace: {}; trust it first",
+            "Directory is outside your workspace: {} — trust it first (at the /cd prompt press y, or pass --trust-folder for this run)",
             display(&candidate)
         );
     }
-    let inside = boundary
-        .clone()
-        .any(|root| is_under(&resolved.canonical, root));
-    let trusted = trust::is_trusted(&resolved.canonical);
-    if !inside && !trusted && mode == MoveMode::Trusted {
-        // The caller must grant this explicitly. `check` below writes the grant
-        // only after the interactive/headless rule has been satisfied.
-        return Ok(());
-    }
-    if !inside && !trusted && mode == MoveMode::Restricted {
-        // Restricted mode reads nothing in the destination, so no grant is
-        // needed — but the move itself stays inside the boundary the person
-        // already accepted.
-        return Ok(());
-    }
-    Ok(())
+    Ok(destination_trusted)
 }
 
 /// Build the pre-move preview for a destination.
@@ -598,53 +712,59 @@ pub fn preview(ctx: &AppContext, raw: &str) -> Result<Preview> {
     })
 }
 
-/// Resolve, gate on trust, recheck, and only then commit the new root.
+/// Commit an already-resolved destination: re-check, gate on trust, retarget.
 ///
-/// `trust_folder` is the non-interactive escape hatch; it never persists. On a
-/// failure nothing in `ctx` has changed.
-pub fn change(
+/// Order is the contract. The TOCTOU re-check runs *before* any trust grant is
+/// written, so a folder swapped or deleted between resolution and commit
+/// leaves no grant behind; policy and the destination's trust answer are each
+/// computed once (the boundary list and the trusted flag are shared by both
+/// steps); and `retarget` is the only mutation, reached only when every check
+/// has passed. `rechecked` says the caller already ran [`recheck_target`]
+/// against this exact resolution (the [`decide`] path), so it is not repeated.
+fn commit(
     ctx: &mut AppContext,
-    raw: &str,
+    resolved: &Resolved,
     mode: MoveMode,
     trust_folder: bool,
+    rechecked: bool,
 ) -> Result<Change> {
-    let resolved = resolve(ctx, raw)?;
-    check_policy(ctx, &resolved, mode, trust_folder)?;
+    if !rechecked {
+        recheck_target(resolved)?;
+    }
+    let boundary = ctx.boundary_roots();
+    let destination_trusted = check_policy(resolved, &boundary, mode, trust_folder)?;
 
     let from = ctx.root.clone();
+    let inside = boundary
+        .iter()
+        .any(|root| resolved.canonical == *root || is_under(&resolved.canonical, root));
     let mut trusted_now = false;
-    if mode == MoveMode::Trusted {
-        let from_canonical = canonical_of(&from);
-        let inside = from_canonical == resolved.canonical
-            || is_under(&resolved.canonical, &from_canonical)
-            || ctx
-                .added_roots
-                .iter()
-                .any(|root| is_under(&resolved.canonical, &canonical_of(root)));
-        if !inside && !trust::is_trusted(&resolved.canonical) && !trust_folder {
-            if io::stdin().is_terminal() {
-                // Interactive consent: opening this root in a terminal is the
-                // same statement a first interactive launch makes.
-                trust::check(&resolved.canonical, false)?;
-                trusted_now = true;
-            } else {
-                bail!("Directory is outside your workspace: trust it first");
-            }
-        } else if !trust::is_trusted(&resolved.canonical) {
-            trust::check(&resolved.canonical, true)?;
+    if mode == MoveMode::Trusted && !destination_trusted && !trust_folder {
+        if io::stdin().is_terminal() {
+            // Interactive consent: the `y` at the preview prompt, or opening
+            // this root in a terminal — the same statement a first interactive
+            // launch makes. It covers destinations inside the boundary too:
+            // the person was shown an "Untrusted folder" preview and said yes,
+            // and a grant that was never written would lose this folder again
+            // on the next resume. It also upgrades a restricted stay-put move
+            // (`/cd .` → `y`) to a trusted one without moving.
+            trust::check(&resolved.canonical, false)?;
+            trusted_now = true;
+        } else if !inside {
+            bail!(
+                "Directory is outside your workspace: {} — trust it first: run in a terminal and press y at the /cd prompt, or pass --trust-folder for this run",
+                display(&resolved.canonical)
+            );
         }
+        // Headless and inside the boundary: allowed, and no grant is written
+        // (there is nobody here to consent — same rule as a launch root).
     }
 
-    // TOCTOU: the target could have been swapped between resolution and here.
-    let rechecked = fs::canonicalize(&resolved.lexical)
-        .map_err(|_| anyhow::anyhow!("Target changed during the move"))?;
-    if rechecked != resolved.canonical {
-        bail!("Target changed during the move");
-    }
-
-    let changed = rechecked != canonical_of(&from);
+    // The boundary list's head is the primary root's canonical form, computed
+    // once above; a no-op move keeps `previous_root` exactly as it was.
+    let changed = resolved.canonical != boundary[0];
     if changed {
-        ctx.retarget(rechecked);
+        ctx.retarget(resolved.canonical.clone());
     }
     Ok(Change {
         from,
@@ -655,17 +775,48 @@ pub fn change(
     })
 }
 
-/// Commit the choice made from a [`Preview`].
+/// Resolve, gate on trust, recheck, and only then commit the new root.
+///
+/// `trust_folder` is the non-interactive escape hatch; it never persists. On a
+/// failure nothing in `ctx` has changed, and no trust grant has been written.
+pub fn change(
+    ctx: &mut AppContext,
+    raw: &str,
+    mode: MoveMode,
+    trust_folder: bool,
+) -> Result<Change> {
+    let resolved = resolve(ctx, raw)?;
+    commit(ctx, &resolved, mode, trust_folder, false)
+}
+
+/// Commit the choice made from a [`Preview`], reusing its resolution.
 ///
 /// The confirmation surface calls this with `Move & trust` or `Move restricted`;
-/// it does not re-implement resolution or the trust gate.
+/// it does not re-implement resolution or the trust gate. What runs here is
+/// the cheap re-check only: one canonicalization of the typed path against
+/// the previewed canonical form, one metadata call, and a re-walk of the
+/// symlink hops (metadata only, no canonicalization per hop) compared with
+/// the previewed list — a hop repointed to a different detour that happens to
+/// land on the same folder is still a changed destination, and is refused.
+/// Everything else (boundary, trust, retarget) reads the policy decision from
+/// the previewed resolution, against the context as it stands *now*, so a
+/// root moved between preview and answer becomes the `previous_root` a later
+/// `/cd -` returns to.
 pub fn decide(
     ctx: &mut AppContext,
     preview: &Preview,
     mode: MoveMode,
     trust_folder: bool,
 ) -> Result<Change> {
-    change(ctx, &preview.resolved.requested, mode, trust_folder)
+    let resolved = &preview.resolved;
+    recheck_target(resolved)?;
+    let hops_now = symlink_hops(&resolved.lexical)?;
+    if hops_now != resolved.hops {
+        bail!(
+            "Directory changed during the move: its symlink hops changed — run /cd again to review the new destination"
+        );
+    }
+    commit(ctx, resolved, mode, trust_folder, true)
 }
 
 /// `cd` from the CLI. The process cwd is not changed: an `mn cd` run answers
@@ -676,8 +827,19 @@ pub fn run(ctx: &AppContext, args: &CdArgs) -> Result<Outcome> {
         None => Ok(pwd(ctx)),
         Some(raw) => {
             let resolved = resolve(ctx, raw)?;
-            if !trust::is_trusted(&resolved.canonical) && !ctx.trust_folder {
-                bail!("Directory is outside your workspace: trust it first");
+            // This verb applies nothing — it only answers — so a destination
+            // inside the boundary needs no grant to be *named*. Outside it, a
+            // headless run still needs the explicit one-run escape.
+            let inside = ctx
+                .boundary_roots()
+                .iter()
+                .any(|root| resolved.canonical == *root || is_under(&resolved.canonical, root));
+            if !inside && !trust::is_trusted(&resolved.canonical) && !ctx.trust_folder {
+                bail!(
+                    "Directory is outside your workspace: {} — trust it first: in a session run /cd {} and press y, or pass --trust-folder for this run",
+                    display(&resolved.canonical),
+                    resolved.requested
+                );
             }
             Ok(Outcome::new(
                 "cd",
@@ -697,12 +859,175 @@ pub fn run(ctx: &AppContext, args: &CdArgs) -> Result<Outcome> {
 }
 
 /// `pwd` — the session working directory, the same root the graph reads.
+///
+/// The root stays the first line (scripts scrape it); the trust grant and the
+/// previous directory follow, because "where am I" in a session that can move
+/// is only half answered by a path. The trust line is the *grant* state: no
+/// grant on this machine means a restricted entry (or a headless launch)
+/// activated nothing by trust, and `/cd .` then `y` is the way to grant it
+/// once the person is looking at it.
 pub fn pwd(ctx: &AppContext) -> Outcome {
+    let trusted = trust::is_trusted(&canonical_of(&ctx.root));
+    let mut text = format!("{}\n", display(&ctx.root));
+    text.push_str(if trusted {
+        "trust: granted on this machine\n"
+    } else {
+        "trust: no grant on this machine — a restricted entry activates no project config; /cd . then y grants trust here\n"
+    });
+    if let Some(previous) = &ctx.previous_root {
+        text.push_str(&format!("previous: {} (/cd -)\n", display(previous)));
+    }
     Outcome::new(
         "pwd",
-        format!("{}\n", display(&ctx.root)),
-        json!({ "root": display(&ctx.root) }),
+        text,
+        json!({
+            "root": display(&ctx.root),
+            "trusted": trusted,
+            "previous": ctx.previous_root.as_ref().map(|p| display(p)),
+        }),
     )
+}
+
+/// What a resumed session's saved working directory should become.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedRoot {
+    /// The saved folder *is* the launch root: nothing to restore, no warning,
+    /// and `previous_root` stays empty for a later `/cd -` to mean something.
+    Current,
+    /// Restore this canonical folder as the root.
+    Restore(PathBuf),
+    /// The saved folder cannot be used; the reason names the next action.
+    Unavailable(String),
+}
+
+/// Decide a saved working directory against the launch context.
+///
+/// The saved path is compared canonically: a session that `/cd`'d home to its
+/// launch root saved the canonical spelling, and a raw comparison against a
+/// non-canonical `--root` would warn "no longer available" about the folder
+/// the session is already in. Deleted folders and folders whose trust was
+/// forgotten fall back to the launch root with the reason attached.
+pub fn saved_root(ctx: &AppContext, saved: &Path) -> SavedRoot {
+    match resolve(ctx, &saved.to_string_lossy()) {
+        Ok(resolved) if resolved.canonical == canonical_of(&ctx.root) => SavedRoot::Current,
+        Ok(resolved) if trust::is_trusted(&resolved.canonical) => {
+            SavedRoot::Restore(resolved.canonical)
+        }
+        Ok(resolved) => SavedRoot::Unavailable(format!(
+            "{} is not trusted on this machine — /cd {} then y trusts it, or launch from it in a terminal",
+            display(&resolved.canonical),
+            display(&resolved.canonical)
+        )),
+        Err(error) => SavedRoot::Unavailable(format!("{error:#}")),
+    }
+}
+
+/// Directory names under the fragment's parent that start with its last
+/// component — the candidate list for completing a `/cd` argument.
+///
+/// Pure listing, no resolution policy: the fragment expands lexically against
+/// the session root (`~` and a leading env var included, `-` offered whole),
+/// only its parent directory is read, names are prefix-filtered (case
+/// insensitively) before any `is_dir` stat, and the result is capped so a
+/// huge parent cannot turn a Tab press into a scan. Symlinked directories
+/// count: following them is `resolve`'s decision at move time, and *policy*
+/// still gates the hop then.
+pub fn directory_candidates(ctx: &AppContext, fragment: &str) -> Vec<PathBuf> {
+    let fragment = fragment.trim();
+    if fragment == "-" {
+        return ctx.previous_root.iter().cloned().collect();
+    }
+    if fragment.is_empty() {
+        return list_subdirectories(ctx, &ctx.root, "");
+    }
+    if fragment == "~" {
+        // Completing bare `~` means listing home's folders, not home's
+        // siblings that share its name.
+        return match expand(ctx, fragment) {
+            Ok(home) => list_subdirectories(ctx, &home, ""),
+            Err(_) => Vec::new(),
+        };
+    }
+    let Ok(lexical) = expand(ctx, fragment) else {
+        return Vec::new();
+    };
+    let ends_with_sep = fragment.ends_with('/') || fragment.ends_with('\\');
+    let (parent, prefix) = if ends_with_sep {
+        (lexical.clone(), String::new())
+    } else {
+        match (lexical.parent(), lexical.file_name()) {
+            (Some(parent), Some(name)) => {
+                (parent.to_path_buf(), name.to_string_lossy().into_owned())
+            }
+            _ => (lexical.clone(), String::new()),
+        }
+    };
+    list_subdirectories(ctx, &parent, &prefix)
+}
+
+fn list_subdirectories(_ctx: &AppContext, parent: &Path, prefix: &str) -> Vec<PathBuf> {
+    const MAX_CANDIDATES: usize = 50;
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let prefix_lower = prefix.to_lowercase();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !prefix_lower.is_empty() && !name.to_lowercase().starts_with(&prefix_lower) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            out.push(path);
+            if out.len() >= MAX_CANDIDATES {
+                break;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Complete a `/cd` argument fragment: the sole candidate in full (with a
+/// trailing separator, ready for the next component), or the longest common
+/// prefix of several — the same contract a shell's Tab completion offers.
+/// Returns `None` when nothing under the fragment's parent matches.
+pub fn complete_directory_fragment(ctx: &AppContext, fragment: &str) -> Option<String> {
+    let candidates = directory_candidates(ctx, fragment);
+    let [only] = candidates.as_slice() else {
+        if candidates.is_empty() {
+            return None;
+        }
+        // Longest common (case-insensitive) prefix of the candidate names.
+        let mut common = display(&candidates[0]).to_lowercase();
+        for candidate in &candidates[1..] {
+            let name = display(candidate).to_lowercase();
+            let keep = common
+                .chars()
+                .zip(name.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            common.truncate(
+                common
+                    .char_indices()
+                    .nth(keep)
+                    .map(|(i, _)| i)
+                    .unwrap_or(common.len()),
+            );
+            if common.is_empty() {
+                break;
+            }
+        }
+        // A common prefix that is only the parent path completes nothing.
+        let parent = display(candidates[0].parent().unwrap_or(Path::new("")));
+        return if common.len() > parent.len() {
+            Some(common)
+        } else {
+            None
+        };
+    };
+    Some(format!("{}/", display(only)))
 }
 
 #[cfg(test)]
@@ -802,11 +1127,13 @@ mod tests {
     fn network_paths_are_refused() {
         let (_tmp, root, _) = dirs();
         let ctx = ctx_with_root(&root);
-        for raw in [r"\\server\share", "//server/share"] {
-            assert_eq!(
-                err(resolve(&ctx, raw).unwrap_err()),
-                "Network (UNC) paths are not supported"
+        for raw in [r"\\server\share", "//server/share", r"\\?\UNC\server\share"] {
+            let message = err(resolve(&ctx, raw).unwrap_err());
+            assert!(
+                message.starts_with("Network (UNC) paths are not supported"),
+                "{message}"
             );
+            assert!(message.contains("/cd ~/repo"), "{message}");
         }
     }
 
@@ -898,5 +1225,337 @@ mod tests {
         assert!(preview.text().contains("Move & trust"));
         assert!(preview.text().contains("Move restricted"));
         assert!(preview.text().contains("Cancel"));
+    }
+
+    #[test]
+    fn duplicate_and_trailing_separators_resolve_to_the_same_directory() {
+        let (_tmp, root, _) = dirs();
+        let ctx = ctx_with_root(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        for raw in ["a//b", "a/b/", "a///b//", "./a/./b"] {
+            let resolved = resolve(&ctx, raw).unwrap();
+            assert_eq!(
+                resolved.canonical,
+                fs::canonicalize(root.join("a/b")).unwrap(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_users_home_is_refused_by_name() {
+        let (_tmp, root, _) = dirs();
+        let ctx = ctx_with_root(&root);
+        for raw in ["~someone", "~someone/repo", "~+"] {
+            let message = err(resolve(&ctx, raw).unwrap_err());
+            assert!(message.contains("not supported"), "{raw}: {message}");
+            assert!(message.contains("~/"), "{raw}: {message}");
+        }
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_leading_env_var_expands_and_an_unset_one_names_itself() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_tmp, root, other) = dirs();
+        let ctx = ctx_with_root(&root);
+        // SAFETY: the lock is held and the variable is unique to this test.
+        unsafe { std::env::set_var("MN_CD_TEST_ROOT_X7", &other) };
+        let r = resolve(&ctx, "%MN_CD_TEST_ROOT_X7%").unwrap();
+        assert_eq!(r.canonical, fs::canonicalize(&other).unwrap());
+        let r = resolve(&ctx, "$MN_CD_TEST_ROOT_X7").unwrap();
+        assert_eq!(r.canonical, fs::canonicalize(&other).unwrap());
+        let r = resolve(&ctx, "${MN_CD_TEST_ROOT_X7}").unwrap();
+        assert_eq!(r.canonical, fs::canonicalize(&other).unwrap());
+        // Only the leading component expands: a literal `%…%` deeper in the
+        // path is a folder name, so this stays a missing relative directory.
+        let literal = err(resolve(&ctx, "sub/%MN_CD_TEST_ROOT_X7%").unwrap_err());
+        assert!(literal.starts_with("Directory does not exist"), "{literal}");
+        unsafe {
+            std::env::set_var("MN_CD_TEST_UNSET_X7", "");
+            std::env::remove_var("MN_CD_TEST_UNSET_X7");
+        }
+        for raw in ["%MN_CD_TEST_UNSET_X7%/repo", "$MN_CD_TEST_UNSET_X7/repo"] {
+            let message = err(resolve(&ctx, raw).unwrap_err());
+            assert!(message.contains("MN_CD_TEST_UNSET_X7"), "{raw}: {message}");
+            assert!(message.contains("not set"), "{raw}: {message}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn drive_of(path: &Path) -> u8 {
+        let text = path.to_string_lossy();
+        let at = if text.starts_with("\\\\?\\") { 4 } else { 0 };
+        text.as_bytes()[at].to_ascii_uppercase()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_on_the_session_drive_resolves_against_the_session_root() {
+        let (_tmp, root, _) = dirs();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let ctx = ctx_with_root(&root);
+        let drive = drive_of(&root) as char;
+        // `E:sub` used to discard the session root and resolve against the
+        // process cwd on drive E: — a directory nobody named.
+        let r = resolve(&ctx, &format!("{drive}:sub")).unwrap();
+        assert_eq!(r.canonical, fs::canonicalize(root.join("sub")).unwrap());
+        // Bare `E:` is the session root itself on that drive.
+        let r = resolve(&ctx, &format!("{drive}:")).unwrap();
+        assert_eq!(r.canonical, fs::canonicalize(&root).unwrap());
+        // Rooted without a drive borrows the session root's drive.
+        let r = resolve(&ctx, "\\").unwrap();
+        assert_eq!(
+            r.canonical,
+            fs::canonicalize(format!("{drive}:\\")).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_on_another_drive_is_refused_with_the_full_form() {
+        let (_tmp, root, _) = dirs();
+        let ctx = ctx_with_root(&root);
+        let mine = drive_of(&root);
+        let other_drive = if mine == b'C' { 'D' } else { 'C' };
+        let message = err(resolve(&ctx, &format!("{other_drive}:repo")).unwrap_err());
+        assert!(message.contains("Drive-relative"), "{message}");
+        assert!(
+            message.contains(&format!("type the full path, e.g. {other_drive}:")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_destination_deleted_between_preview_and_commit_leaves_everything_intact() {
+        let (_tmp, root, other) = dirs();
+        let mut ctx = ctx_with_root(&root);
+        let previewed = preview(&ctx, other.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        let message = err(decide(&mut ctx, &previewed, MoveMode::Trusted, true).unwrap_err());
+        assert!(message.contains("changed or disappeared"), "{message}");
+        assert!(message.contains("run /cd again"), "{message}");
+        assert_eq!(ctx.root, root, "a refused commit must not move the root");
+        assert!(ctx.previous_root.is_none());
+    }
+
+    /// Symlink fixtures need a helper per platform; `None` means "cannot
+    /// create one here" and the caller skips rather than fails.
+    fn link_dir(target: &Path, link: &Path) -> Option<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).ok()?;
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).ok()?;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            return None;
+        }
+        Some(())
+    }
+
+    #[test]
+    fn a_symlink_repointed_between_preview_and_commit_is_refused() {
+        let (tmp, root, other) = dirs();
+        let third = tmp.path().join("third");
+        std::fs::create_dir_all(&third).unwrap();
+        let link = root.join("via-link");
+        if link_dir(&other, &link).is_none() {
+            return;
+        }
+        let mut ctx = ctx_with_root(&root);
+        let previewed = preview(&ctx, link.to_str().unwrap()).unwrap();
+        // Repoint the link at a different folder: same typed path, new target.
+        std::fs::remove_file(&link)
+            .or_else(|_| std::fs::remove_dir(&link))
+            .unwrap();
+        link_dir(&third, &link).unwrap();
+        let message = err(decide(&mut ctx, &previewed, MoveMode::Restricted, false).unwrap_err());
+        assert!(message.contains("changed during the move"), "{message}");
+        assert_eq!(ctx.root, root);
+        assert!(ctx.previous_root.is_none());
+    }
+
+    #[test]
+    fn preview_names_the_symlink_detour_it_would_take() {
+        let (_tmp, root, outside) = dirs();
+        let link = root.join("escape");
+        if link_dir(&outside, &link).is_none() {
+            return;
+        }
+        let ctx = ctx_with_root(&root);
+        let previewed = preview(&ctx, link.to_str().unwrap()).unwrap();
+        let text = previewed.text();
+        assert!(text.contains("Via symlinks:"), "{text}");
+        assert!(text.contains(&display(&link)), "{text}");
+    }
+
+    #[test]
+    fn a_symlink_to_a_regular_file_is_not_a_directory() {
+        let (_tmp, root, _) = dirs();
+        let file = root.join("real-file");
+        std::fs::write(&file, "x").unwrap();
+        let link = root.join("file-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&file, &link).is_err() {
+            return;
+        }
+        #[cfg(not(any(unix, windows)))]
+        return;
+        let ctx = ctx_with_root(&root);
+        let message = err(resolve(&ctx, "file-link").unwrap_err());
+        assert!(message.starts_with("Not a directory"), "{message}");
+    }
+
+    #[test]
+    fn previous_root_toggles_across_a_chain_and_noop_decide_preserves_it() {
+        let (tmp, root, other) = dirs();
+        let third = tmp.path().join("third");
+        std::fs::create_dir_all(&third).unwrap();
+        let mut ctx = ctx_with_root(&root);
+        change(&mut ctx, other.to_str().unwrap(), MoveMode::Trusted, true).unwrap();
+        change(&mut ctx, third.to_str().unwrap(), MoveMode::Trusted, true).unwrap();
+        assert_eq!(ctx.previous_root, Some(fs::canonicalize(&other).unwrap()));
+        // `/cd -` twice toggles back and forth.
+        let back = change(&mut ctx, "-", MoveMode::Trusted, true).unwrap();
+        assert_eq!(back.to, fs::canonicalize(&other).unwrap());
+        assert_eq!(ctx.previous_root, Some(fs::canonicalize(&third).unwrap()));
+        // A no-op decide (already here) must not clobber the toggle target.
+        let previewed = preview(&ctx, other.to_str().unwrap()).unwrap();
+        let noop = decide(&mut ctx, &previewed, MoveMode::Trusted, true).unwrap();
+        assert!(!noop.changed);
+        assert_eq!(ctx.previous_root, Some(fs::canonicalize(&third).unwrap()));
+    }
+
+    #[test]
+    fn decide_after_an_intervening_move_makes_that_root_the_previous_one() {
+        let (_tmp, root, other) = dirs();
+        let mut ctx = ctx_with_root(&root);
+        let previewed = preview(&ctx, other.to_str().unwrap()).unwrap();
+        // Another move lands first (A -> other is the preview; go A -> root/sub
+        // via a real change so `previous_root` semantics are the commit's own).
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        change(&mut ctx, "sub", MoveMode::Trusted, true).unwrap();
+        let applied = decide(&mut ctx, &previewed, MoveMode::Trusted, true).unwrap();
+        assert_eq!(applied.to, fs::canonicalize(&other).unwrap());
+        assert_eq!(
+            ctx.previous_root,
+            Some(fs::canonicalize(root.join("sub")).unwrap()),
+            "the root at commit time, not the root at preview time"
+        );
+    }
+
+    #[test]
+    fn an_added_root_policy_admits_a_hop_into_it_in_restricted_mode() {
+        let (_tmp, root, outside) = dirs();
+        let inner = outside.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let link = root.join("to-added");
+        if link_dir(&inner, &link).is_none() {
+            return;
+        }
+        let mut ctx = ctx_with_root(&root);
+        // Without the added root the same hop is an escape and is refused.
+        assert!(
+            change(
+                &mut ctx,
+                link.to_str().unwrap(),
+                MoveMode::Restricted,
+                false
+            )
+            .is_err()
+        );
+        ctx.added_roots.push(outside.clone());
+        let moved = change(
+            &mut ctx,
+            link.to_str().unwrap(),
+            MoveMode::Restricted,
+            false,
+        )
+        .unwrap();
+        assert_eq!(moved.to, fs::canonicalize(&inner).unwrap());
+    }
+
+    #[test]
+    fn pwd_reports_the_root_its_trust_state_and_the_previous_directory() {
+        let (_tmp, root, other) = dirs();
+        let mut ctx = ctx_with_root(&root);
+        change(&mut ctx, other.to_str().unwrap(), MoveMode::Trusted, true).unwrap();
+        let outcome = pwd(&ctx);
+        let first = outcome.text.lines().next().unwrap_or_default();
+        assert_eq!(first, display(&fs::canonicalize(&other).unwrap()));
+        assert!(outcome.text.contains("trust: no grant"), "{}", outcome.text);
+        assert!(outcome.text.contains("previous:"), "{}", outcome.text);
+        assert!(outcome.text.contains("/cd -"), "{}", outcome.text);
+        assert_eq!(outcome.data["trusted"], serde_json::json!(false));
+        assert_eq!(outcome.data["previous"], serde_json::json!(display(&root)));
+    }
+
+    #[test]
+    fn saved_root_distinguishes_current_deleted_and_untrusted() {
+        let (_tmp, root, other) = dirs();
+        let ctx = ctx_with_root(&root);
+        // Saved == launch root (canonical comparison): a quiet no-op, which
+        // the old raw comparison warned about as "no longer available".
+        assert_eq!(saved_root(&ctx, &root), SavedRoot::Current);
+        assert_eq!(
+            saved_root(&ctx, &fs::canonicalize(&root).unwrap()),
+            SavedRoot::Current
+        );
+        // Deleted since it was saved.
+        let gone = other.join("gone");
+        match saved_root(&ctx, &gone) {
+            SavedRoot::Unavailable(reason) => {
+                assert!(reason.starts_with("Directory does not exist"), "{reason}")
+            }
+            other_outcome => panic!("deleted folder must be Unavailable, got {other_outcome:?}"),
+        }
+        // Present but never trusted on this machine.
+        match saved_root(&ctx, &other) {
+            SavedRoot::Unavailable(reason) => {
+                assert!(reason.contains("not trusted"), "{reason}")
+            }
+            other_outcome => panic!("untrusted folder must be Unavailable, got {other_outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn directory_candidates_and_fragment_completion_come_from_one_listing() {
+        let (_tmp, root, _) = dirs();
+        for name in ["sub-a", "sub-b", "other-dir"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("sub-file"), "x").unwrap();
+        let ctx = ctx_with_root(&root);
+        let candidates = directory_candidates(&ctx, "sub");
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["sub-a", "sub-b"],
+            "files never complete a directory"
+        );
+        // Several matches complete to their common prefix only.
+        let completed = complete_directory_fragment(&ctx, "sub").unwrap();
+        assert!(completed.ends_with("sub-"), "{completed}");
+        // One match completes in full, ready for the next component.
+        let completed = complete_directory_fragment(&ctx, "sub-a").unwrap();
+        assert!(completed.ends_with("sub-a/"), "{completed}");
+        // Nothing under a missing parent completes to nothing — no panic, no guess.
+        assert!(directory_candidates(&ctx, "missing/child").is_empty());
+        assert_eq!(complete_directory_fragment(&ctx, "missing/child"), None);
+        // `-` offers the previous directory whole.
+        let mut ctx = ctx_with_root(&root);
+        ctx.previous_root = Some(root.clone());
+        assert_eq!(directory_candidates(&ctx, "-"), vec![root]);
     }
 }
