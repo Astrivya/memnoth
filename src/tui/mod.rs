@@ -141,6 +141,11 @@ struct Busy {
     /// running under; switching modes while it runs only affects the next
     /// prompt, so the follow-ups at settle must read this, not `app.mode`.
     mode: crate::mode::Mode,
+    /// Shared cancellation flag for this turn: the worker's toolbox and
+    /// request loop hold clones, and `discard_turn` cancels through this
+    /// handle so a discarded turn stops at its next boundary instead of
+    /// merely being unheard from.
+    cancel: provider::CancelToken,
 }
 
 /// A confirmation the person has not answered yet.
@@ -236,10 +241,12 @@ impl provider::Approver for PolicyApprover {
                 return true;
             }
             // The tool has already checked that a Plan-mode edit is the plan
-            // document, so this is that one exception. Autonomy still decides
-            // whether the person sees it.
+            // document, so this is that one exception. AcceptEdits/Auto receipt
+            // it without a card; Ask autonomy must still show the screen —
+            // returning false here would tell the model the user declined a
+            // question nobody ever asked.
             if self.mode == crate::mode::Mode::Plan && request.tool == "edit_file" {
-                return autonomy_approves(self.autonomy, request);
+                return autonomy_approves(self.autonomy, request) || self.screen.approve(request);
             }
             self.mode_decided = true;
             self.mode_refusal = Some(format!(
@@ -295,9 +302,12 @@ fn discard_turn(
     approval: &mut Option<Pending>,
     note: &str,
 ) -> bool {
-    if busy.take().is_none() {
+    let Some(discarded) = busy.take() else {
         return false;
-    }
+    };
+    // Tell the worker, not just the channel: dropping `rx` detaches it, but
+    // the token is what stops the next tool call / streamed chunk.
+    discarded.cancel.cancel();
     app.interrupt_tool_calls();
     // No answer will follow, but the thinking row must stop being live: a
     // finished stream keeps the work auditable without a ticking spinner.
@@ -309,28 +319,14 @@ fn discard_turn(
     true
 }
 
-/// The mode contract as the model receives it, with the check requirement
-/// scoped to work that actually has a repository check.
+/// The mode contract as the model receives it.
 ///
-/// `mode::directive` is shared with the confirmation row and must stay the
-/// same words there. Only the BUILD sentence is narrowed at this boundary:
-/// "before claiming success" used to demand a repository check for *every*
-/// action, including a bare directory creation, which sent the model to read
-/// `Cargo.toml` before it could make a folder. Source, tests, build files and
-/// docs still require the check and the command/exit-code/output report.
+/// The BUILD check requirement is scoped inside `Mode::Build::directive`
+/// itself (source/test/build changes only), so this boundary is a pass-through:
+/// string surgery here used to append a second, contradictory check demand
+/// whenever the shared wording drifted.
 pub(crate) fn scoped_directive(mode: crate::mode::Mode, autonomy: crate::mode::Autonomy) -> String {
-    const UNSCOPED: &str = "Before claiming success, run the repository's own check through run_command and report the command, its exit code and what it printed.";
-    const SCOPED: &str = "Before claiming success on a change to source, tests, build files or docs, run the repository's own check through run_command and report the command, its exit code and what it printed. For a directory-only or note-only action, state what was created and stop — no repository check or command report.";
-    let directive = crate::mode::directive(mode, autonomy);
-    if directive.contains(UNSCOPED) {
-        directive.replace(UNSCOPED, SCOPED)
-    } else if mode == crate::mode::Mode::Build {
-        // A future edit to the shared directive must not silently restore the
-        // unscoped demand: append the scope instead of losing it.
-        format!("{directive}\n{SCOPED}")
-    } else {
-        directive
-    }
+    crate::mode::directive(mode, autonomy)
 }
 
 /// Run the line the composer just submitted.
@@ -375,6 +371,14 @@ fn handle_submit(
             } else {
                 inline_cd(app, ctx, store, session, &line, &args);
             }
+            // The line was consumed above and restored only so the worker
+            // path could echo it. A directory verb is fully answered inline
+            // (or left standing as a pending decision card, which carries
+            // the path itself), so the composer must go back to empty:
+            // leaving `/cd ..` sitting there made a submitted move look
+            // stuck, and a second Enter would have moved again.
+            app.input.clear();
+            app.cursor = 0;
             app.sync_slash();
             return;
         }
@@ -424,16 +428,18 @@ fn inline_cd(
     if busy_running(app) || live_job || app.steer_next || app.pending_submit {
         app.push(
             EntryRole::Info,
-            "Cannot change directory while a task or background job is running",
+            "Cannot change directory while a task or background job is running — wait for it to finish, then run /cd again",
         );
         return;
     }
     let Some(raw) = args.path.as_deref() else {
+        // Bare `/cd` is the report form: where this session is, whether this
+        // machine trusts it, where `/cd -` would go, and the forms that move.
         app.push(
             EntryRole::Info,
             format!(
-                "{}\nusage: /cd [directory] · /cd - returns to the previous directory · /pwd prints the current one",
-                crate::cd::display(&ctx.root)
+                "{}usage: /cd <directory> · /cd - previous · /cd .. parent · /pwd prints the current directory",
+                crate::cd::pwd(ctx).text
             ),
         );
         return;
@@ -445,7 +451,11 @@ fn inline_cd(
             return;
         }
     };
-    if preview.resolved.canonical == ctx.root {
+    // Compared canonically: a launch root spelled through a symlink is still
+    // the folder the session is in. An *untrusted* current folder does not
+    // stop here — it falls through to the prompt below, so `/cd .` then `y`
+    // upgrades a restricted entry to a trusted one in place.
+    if preview.trusted && crate::cd::is_at_root(ctx, &preview.resolved.canonical) {
         app.push(
             EntryRole::Info,
             format!("Already in {}", crate::cd::display(&ctx.root)),
@@ -455,22 +465,80 @@ fn inline_cd(
     if !preview.trusted {
         // An untrusted destination must not be silently accepted. Show what
         // would activate and wait for an explicit key: y = move & trust,
-        // r = restricted (no project config/hooks/MCP), esc = stay put.
+        // r = restricted (no project config/hooks/MCP), esc = stay put. The
+        // preview itself is stashed beside the pending raw path, so the
+        // answer commits the resolution already shown instead of resolving
+        // the destination (again) from scratch.
         app.push(EntryRole::Info, preview.text());
         app.push(
             EntryRole::Info,
-            "y move & trust · r move restricted · esc cancel",
+            "y move & trust · r move restricted · n/3/esc/ctrl-c cancel",
         );
+        stash_pending_preview(preview);
         app.pending_cd = Some(crate::tui::app::PendingCd {
             raw: raw.to_string(),
         });
         return;
     }
-    finish_cd(app, ctx, store, session, raw, crate::cd::MoveMode::Trusted);
+    finish_cd_decided(
+        app,
+        ctx,
+        store,
+        session,
+        &preview,
+        crate::cd::MoveMode::Trusted,
+    );
+}
+
+/// The preview behind the pending `/cd` decision.
+///
+/// `PendingCd` in `app` carries only the typed path (the pure state layer
+/// must not depend on resolution), so until that struct gains the preview
+/// itself, the loop keeps the one outstanding preview here, keyed by the raw
+/// path it came from. There is at most one pending decision at a time — the
+/// key handler intercepts every key until it is answered — so one slot is
+/// the whole state, and a mismatch discards rather than guesses.
+static PENDING_CD_PREVIEW: std::sync::OnceLock<std::sync::Mutex<Option<crate::cd::Preview>>> =
+    std::sync::OnceLock::new();
+
+fn pending_preview_slot() -> &'static std::sync::Mutex<Option<crate::cd::Preview>> {
+    PENDING_CD_PREVIEW.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn stash_pending_preview(preview: crate::cd::Preview) {
+    let mut slot = pending_preview_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(preview);
+}
+
+/// Take the stashed preview when it is the one `raw` was previewed from.
+fn take_pending_preview(raw: &str) -> Option<crate::cd::Preview> {
+    let mut slot = pending_preview_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.take().filter(|preview| preview_matches(preview, raw))
+}
+
+fn clear_pending_preview() {
+    let mut slot = pending_preview_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = None;
+}
+
+/// Whether a stashed preview belongs to the pending raw path.
+fn preview_matches(preview: &crate::cd::Preview, raw: &str) -> bool {
+    preview.resolved.requested == raw.trim()
 }
 
 /// Apply a confirmed `/cd` and report the result in one place, so the inline
 /// path and the trust decision cannot drift.
+///
+/// A stashed preview for this path commits through [`crate::cd::decide`]
+/// (one cheap re-check of the resolution the person already approved);
+/// without one — a decision with no preview behind it — the raw path takes
+/// the full resolve path.
 fn finish_cd(
     app: &mut App,
     ctx: &mut AppContext,
@@ -769,96 +837,100 @@ fn present_launch_onboarding(app: &mut App, first_run: bool, tour: bool) {
 
 /// Run everything the first frame did not need. Called once, immediately after
 /// the first draw; every item can fail or be slow without corrupting a frame.
+/// What the deferred-launch compute produced off-thread. Every field is
+/// optional by plan flag; the loop drain applies them in `run_inner`.
+pub(crate) struct LaunchCompute {
+    vault_error: Option<String>,
+    settings: Option<Result<provider::Settings, String>>,
+    home: Option<crate::tui::app::Home>,
+    context: Option<String>,
+    account: Option<String>,
+    project: Option<String>,
+    usage: Option<crate::tui::slash::Usage>,
+}
+
 fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: LaunchInputs<'_>) {
     let LaunchInputs {
         store,
         first_run,
-        tour,
+        tour: _,
         plan,
-        update_tx,
+        update_tx: _,
     } = inputs;
-    if plan.vault {
-        // The vault is derived local state: opening it creates the file when
-        // missing and applies the engine's migrations when it is old. A
-        // failure must not stop a screen that is already on the user's
-        // terminal, so it becomes a notification instead of an error.
-        if let Some(error) = crate::vault::ensure(ctx).err() {
-            app.notify(
-                format!("Vault could not be prepared: {error:#}"),
-                Duration::from_secs(5),
-            );
-        }
+    // The graph read is off-thread like the post-`/cd` one: `kg status`
+    // walks the workspace comparing mtimes, which on a large root takes
+    // seconds. The brief starts from a neutral row and the drain in the
+    // loop refreshes it when the real status lands; indexing starts from
+    // the real status in that same drain.
+    if plan.graph {
+        spawn_graph_status(ctx, app);
     }
 
-    // One graph read for the whole refresh, not one per fact row and one more
-    // in the onboarding overlay.
-    let graph = if plan.graph {
-        graph_state(ctx)
-    } else {
-        GraphStatus::default()
-    };
-
-    if plan.onboarding {
-        present_launch_onboarding(app, first_run, tour);
-    }
-    if plan.session_usage {
-        app.slash
-            .adopt(crate::tui::slash::load_usage(&store.usage_path()));
-    }
-    if plan.team_updates {
-        fetch_team_updates(ctx, app);
-    }
-    // One settings resolution for both the brief's model row and the composer
-    // label. Each used to call `Settings::load` (and walk the credential store)
-    // on its own.
-    let settings = (plan.home || plan.provider)
-        .then(|| provider::Settings::load(&app.config).map_err(|error| error.to_string()));
-    if plan.home {
-        let name = app.name.clone();
-        app.home = Some(home(
-            ctx,
-            &name,
-            &graph,
-            session,
-            first_run,
-            &app.remote_team,
-            settings.as_ref().expect("settings resolved with the brief"),
-        ));
-        app.graph_attention = graph.attention.clone();
-    }
-    // The graph is derived, so launch decides when it is rebuilt: a graph that
-    // is missing or behind indexes itself off the UI thread and the home row
-    // reports the stages. First paint never waits for it.
-    if plan.graph_index && should_index_for(&graph) {
-        app.graph_index.start(ctx);
-    }
-    if plan.context {
-        app.context = context_pane(ctx, session);
-    }
-    if plan.provider {
-        refresh_provider_status(app, session, settings.as_ref());
-    }
-    if plan.account {
-        app.account = crate::auth::signed_in_account();
-    }
-    if plan.project {
-        app.project = crate::projects::filed_under(ctx);
-    }
-    if plan.report {
-        // Fire-and-forget: a plane that cannot be reached costs a log line,
-        // never a frame or a launch.
-        crate::report::started(ctx, &app.name, session);
-    }
-    if plan.update_check {
-        let tx = update_tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::update_cmd::passive_notice(
-                memnoth_update::Channel::Stable,
-            ));
-        });
-    }
+    // Everything else deferred launch used to do inline — vault prepare,
+    // settings/keyring resolution, the brief's vault facts, account and
+    // project reads — also runs off-thread now. Inline, the whole set
+    // blocked the loop before its first key poll: the first frame drew,
+    // then the screen froze with input (Ctrl-C included) queued unread
+    // for as long as every read took together. The compute lands through
+    // `launch_rx` and the loop drain applies it; the app stays fully
+    // interactive meanwhile.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.launch_rx = Some(rx);
+    let ctx = ctx.clone();
+    let session = session.clone();
+    let name = app.name.clone();
+    let config = app.config.clone();
+    let usage_path = store.usage_path();
+    std::thread::spawn(move || {
+        let vault_error = if plan.vault {
+            // The vault is derived local state: opening it creates the file
+            // when missing and applies the engine's migrations when it is
+            // old. A failure must not stop a screen that is already on the
+            // user's terminal, so it travels back as a notification.
+            crate::vault::ensure(&ctx)
+                .err()
+                .map(|error| format!("{error:#}"))
+        } else {
+            None
+        };
+        // One settings resolution for both the brief's model row and the
+        // composer label. Each used to call `Settings::load` (and walk the
+        // credential store) on its own.
+        let settings = (plan.home || plan.provider)
+            .then(|| provider::Settings::load(&config).map_err(|error| error.to_string()));
+        let home = if plan.home {
+            Some(home(
+                &ctx,
+                &name,
+                &GraphStatus::default(),
+                &session,
+                first_run,
+                &[],
+                settings.as_ref().expect("settings resolved with the brief"),
+            ))
+        } else {
+            None
+        };
+        let compute = LaunchCompute {
+            vault_error,
+            settings,
+            home,
+            context: plan.context.then(|| context_pane(&ctx, &session)),
+            account: plan
+                .account
+                .then(|| crate::auth::signed_in_account())
+                .flatten(),
+            project: plan
+                .project
+                .then(|| crate::projects::filed_under(&ctx))
+                .flatten(),
+            usage: plan
+                .session_usage
+                .then(|| crate::tui::slash::load_usage(&usage_path)),
+        };
+        let _ = tx.send(compute);
+    });
 }
-
 fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
@@ -876,6 +948,9 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // `/org invite`) need the invocation's paths and credentials, and the
     // overlay trait only ever sees the app.
     app.ctx = Some(ctx.clone());
+    // The keymap file is a UI preference like the ones below: a saved
+    // `/keymap` table replaces the built-in one before the first keypress.
+    reload_keymap(&mut app);
     // The Deck and the Trace read this tree; child logs live beside the
     // session files, under the same home.
     app.delegator = Some(memnoth_agent::Delegator::new(ctx.home.join("agents")));
@@ -940,20 +1015,22 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // or deleted falls back to the launch root with a visible warning rather
     // than starting in a path that no longer exists.
     if resumed && let Some(saved) = store.load_cwd(name) {
-        match crate::cd::resolve(ctx, &saved.to_string_lossy()) {
-            Ok(resolved)
-                if crate::trust::is_trusted(&resolved.canonical)
-                    && resolved.canonical != ctx.root =>
-            {
-                ctx.retarget(resolved.canonical);
+        match crate::cd::saved_root(ctx, &saved) {
+            // Already at the launch root (compared canonically, so a saved
+            // canonical spelling of a symlinked `--root` counts): no warning,
+            // and no `previous_root` invented for a move that never happened.
+            crate::cd::SavedRoot::Current => {}
+            crate::cd::SavedRoot::Restore(restored) => {
+                ctx.retarget(restored);
                 app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
             }
-            _ => {
+            crate::cd::SavedRoot::Unavailable(reason) => {
                 app.push(
                     EntryRole::Info,
                     format!(
-                        "Saved workspace {} is no longer available; using {}",
+                        "Saved workspace {} is no longer available ({}); using {} — /cd <path> to pick another directory",
                         crate::cd::display(&saved),
+                        reason,
                         display_path(&ctx.root)
                     ),
                 );
@@ -1287,6 +1364,77 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             }
             None => {}
         }
+        // A post-`/cd` graph status computed off-thread lands here: refresh
+        // the brief with the real facts and index the new root in the
+        // background when its graph is missing or behind.
+        if let Some(rx) = &app.graph_status_rx
+            && let Ok(graph) = rx.try_recv()
+        {
+            app.graph_status_rx = None;
+            refresh_with_graph(ctx, &mut app, &session, &graph);
+            if should_index_for(&graph) {
+                app.graph_index.start(ctx);
+            }
+        }
+        // Deferred-launch compute lands the same way: the brief, settings,
+        // account and project facts computed off-thread are applied here,
+        // and only here does the tour present — after the first frame the
+        // person could already act on, never before it.
+        let landed = match app.launch_rx.take() {
+            None => None,
+            Some(rx) => match rx.try_recv() {
+                Ok(compute) => Some(compute),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    app.launch_rx = Some(rx);
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            },
+        };
+        if let Some(compute) = landed {
+            if let Some(error) = &compute.vault_error {
+                app.notify(
+                    format!("Vault could not be prepared: {error}"),
+                    Duration::from_secs(5),
+                );
+            }
+            if plan.onboarding {
+                present_launch_onboarding(&mut app, first_run, tour);
+            }
+            if let Some(usage) = &compute.usage {
+                app.slash.adopt(usage.clone());
+            }
+            if plan.team_updates {
+                fetch_team_updates(ctx, &mut app);
+            }
+            if let Some(home) = compute.home {
+                app.home = Some(home);
+                app.graph_attention = None;
+            }
+            if let Some(context) = compute.context {
+                app.context = context;
+            }
+            if plan.provider {
+                refresh_provider_status(&mut app, &session, compute.settings.as_ref());
+            }
+            if plan.account {
+                app.account = compute.account;
+            }
+            if plan.project {
+                app.project = compute.project;
+            }
+            if plan.report {
+                crate::report::started(ctx, &app.name, &session);
+            }
+            if plan.update_check {
+                let tx = update_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::update_cmd::passive_notice(
+                        memnoth_update::Channel::Stable,
+                    ));
+                });
+            }
+        }
         // The release check answers once, on the first frame after it lands.
         // One entry, filed as information: it is not an error, and it must not
         // look like the answer to anything the person asked.
@@ -1561,8 +1709,8 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                         // An untrusted `/cd` waits for one explicit key. Any
                         // other key leaves the decision standing, so a stray
                         // character can never move the session.
-                        match key.code {
-                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => finish_cd(
+                        match pending_cd_action(&key) {
+                            PendingCdAction::Trust => finish_cd(
                                 &mut app,
                                 ctx,
                                 &store,
@@ -1570,7 +1718,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 &pending.raw,
                                 crate::cd::MoveMode::Trusted,
                             ),
-                            KeyCode::Char('r' | 'R') => finish_cd(
+                            PendingCdAction::Restricted => finish_cd(
                                 &mut app,
                                 ctx,
                                 &store,
@@ -1770,8 +1918,48 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
 /// `/vault init` must be visible on the startup screen the next time it is
 /// shown, not only in the header.
 fn refresh(ctx: &AppContext, app: &mut App, session: &Session) {
-    let graph = graph_state(ctx);
+    // A fresh graph read walks the workspace; doing it on every refresh put
+    // that walk on the frame after every submit. Reuse the last landed
+    // status for the brief now and keep one read in flight off-thread —
+    // its landing refreshes the row (and starts an index when due).
+    if app.graph_status_rx.is_none() {
+        spawn_graph_status(ctx, app);
+    }
+    let graph = app.graph_status.clone().unwrap_or_default();
     refresh_with_graph(ctx, app, session, &graph);
+}
+
+/// Provider settings resolved once per distinct config. Resolution walks
+/// the credential store (keyring first), and the brief rebuild after every
+/// command used to pay that walk per rebuild.
+fn cached_settings(app: &mut App) -> Result<provider::Settings, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", app.config).hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some((cached_key, settings)) = &app.settings_cache
+        && *cached_key == key
+    {
+        return settings.clone();
+    }
+    let settings = provider::Settings::load(&app.config).map_err(|error| error.to_string());
+    app.settings_cache = Some((key, settings.clone()));
+    settings
+}
+
+/// Read the graph status for a freshly entered root on a worker thread.
+///
+/// The caller has already retargeted the brief with a neutral row; when the
+/// answer lands, the loop drain refreshes with the real graph facts and
+/// starts a background index when the new root's graph is missing or
+/// behind — the same split launch uses after its first frame.
+fn spawn_graph_status(ctx: &AppContext, app: &mut App) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.graph_status_rx = Some(rx);
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(graph_state(&ctx));
+    });
 }
 
 /// The same refresh with the graph status already resolved. `finish_launch`
@@ -1787,7 +1975,8 @@ fn refresh_with_graph(ctx: &AppContext, app: &mut App, session: &Session, graph:
         .home
         .as_ref()
         .and_then(|home| home.update_available.clone());
-    let settings = provider::Settings::load(&app.config).map_err(|error| error.to_string());
+    let settings = cached_settings(app);
+    app.graph_status = Some(graph.clone());
     app.home = Some(home(
         ctx,
         &name,
@@ -2100,9 +2289,84 @@ fn restore_console_output_code_page(previous: Option<u32>) {
 #[cfg(not(windows))]
 fn restore_console_output_code_page(_: Option<u32>) {}
 
+/// Switch the shell surface and name its focus owner in one place, so the
+/// hardcoded-looking ctrl+digit path and a `/keymap`-bound chord cannot
+/// disagree about what a switch does.
+fn activate_surface(app: &mut App, surface: crate::tui::surface::Surface) {
+    app.surface = surface;
+    app.surface_focus = match surface {
+        crate::tui::surface::Surface::Chat => crate::tui::surface::FocusOwner::Chat,
+        crate::tui::surface::Surface::Review => crate::tui::surface::FocusOwner::Review,
+        crate::tui::surface::Surface::Agents => crate::tui::surface::FocusOwner::Agents,
+        crate::tui::surface::Surface::Memory => crate::tui::surface::FocusOwner::Memory,
+        crate::tui::surface::Surface::Context => crate::tui::surface::FocusOwner::Context,
+        crate::tui::surface::Surface::Tasks => crate::tui::surface::FocusOwner::Tasks,
+        crate::tui::surface::Surface::Sessions => crate::tui::surface::FocusOwner::Sessions,
+        crate::tui::surface::Surface::Brief => crate::tui::surface::FocusOwner::Chat,
+    };
+    app.focus_owner = app.surface_focus.label().to_string();
+}
+
+/// The keymap table's turn at a key, before any hardcoded arm.
+///
+/// Only `surface:` and `open:` actions are claimed here — the table's other
+/// rows (`enter`, `x`, …) name vocabulary owned by the arms below, and a
+/// lookup that misses them must fall through untouched. This is what makes
+/// `/keymap set alt+d=surface: review` do something instead of persisting a
+/// no-op: the bound chord switches the surface on the next press. Ctrl+4's
+/// one meaning lives here too (Memory surface + the vault browser), with no
+/// busy/idle split.
+fn handle_keymap_action(app: &mut App, key: &KeyEvent) -> bool {
+    let Some(binding) = app.surface_keymap.lookup_event(key) else {
+        return false;
+    };
+    let action = binding.action.clone();
+    if let Some(surface) = crate::tui::keymap::surface_for_action(&action) {
+        let memory = surface == crate::tui::surface::Surface::Memory;
+        activate_surface(app, surface);
+        if memory {
+            open_overlay(app, crate::tui::overlays::OverlayKind::Vault);
+        }
+        return true;
+    }
+    if let Some(kind) = crate::tui::keymap::open_kind_for_action(&action) {
+        open_overlay(app, kind);
+        return true;
+    }
+    false
+}
+
+/// (Re)load `app.surface_keymap` from `$MEMNOTH_HOME/keymap.toml`: the file
+/// when one was saved, the built-in table when none exists (after a reset).
+/// A file that does not parse leaves the current table alone rather than
+/// failing a launch over a keybinding.
+fn reload_keymap(app: &mut App) {
+    let Some(home) = app.ctx.as_ref().map(|ctx| ctx.home.clone()) else {
+        return;
+    };
+    let path = home.join("keymap.toml");
+    if !path.is_file() {
+        app.surface_keymap = crate::tui::keymap::Keymap::new();
+        return;
+    }
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(table) = crate::tui::keymap::persist::from_string(&text)
+    {
+        app.surface_keymap = table;
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // The table first: a `/keymap` binding for a surface or an overlay must
+    // win over the arms below, which no longer hardcode ctrl+1..8 or
+    // alt+a/alt+t — the built-in rows in `keymap.rs` are those bindings now,
+    // and unsetting one in the file really unbinds it.
+    if handle_keymap_action(app, &key) {
+        return;
+    }
 
     // One key, one list. `Shift+Tab` walks every mode — ask, plan, build,
     // debug, review — on the chord Claude Code and Cursor already put in
@@ -2122,13 +2386,9 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         }
         return;
     }
-    // Ctrl+4 is the Memory surface. The browser is what that key was always
-    // promising: a place to look at beliefs, not a title with a slash-command
-    // hint under it.
-    if ctrl && key.code == KeyCode::Char('4') && !app.busy && !app.overlay_stack.has_overlay() {
-        open_overlay(app, crate::tui::overlays::OverlayKind::Vault);
-        return;
-    }
+    // Ctrl+4 needs no arm here: its built-in row (`surface: memory`) is
+    // claimed by `handle_keymap_action` above, which switches to the Memory
+    // surface and opens the vault browser — busy or idle, one meaning.
     // Autonomy is a trust setting, not a per-message decision, so it does not
     // get to share the famous key. It keeps a quiet chord, and is otherwise
     // learned where it matters: the approval dialog's "always allow".
@@ -2289,45 +2549,12 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         // "insert a g" on one screen and "run the header's fix" on the next.
         return;
     }
-    // Ctrl+1..8 switch surfaces: chat, review, agents, memory, context,
-    // tasks, sessions, brief. Global keys: work whether a prompt is being
-    // typed or not.
-    if ctrl && matches!(key.code, KeyCode::Char('1'..='8')) {
-        let index = match key.code {
-            KeyCode::Char(d) => d.to_digit(10).unwrap_or(0) as u8,
-            _ => 0,
-        };
-        app.surface.switch(index);
-        app.surface_focus = match app.surface {
-            crate::tui::surface::Surface::Chat => crate::tui::surface::FocusOwner::Chat,
-            crate::tui::surface::Surface::Review => crate::tui::surface::FocusOwner::Review,
-            crate::tui::surface::Surface::Agents => crate::tui::surface::FocusOwner::Agents,
-            crate::tui::surface::Surface::Memory => crate::tui::surface::FocusOwner::Memory,
-            crate::tui::surface::Surface::Context => crate::tui::surface::FocusOwner::Context,
-            crate::tui::surface::Surface::Tasks => crate::tui::surface::FocusOwner::Tasks,
-            crate::tui::surface::Surface::Sessions => crate::tui::surface::FocusOwner::Sessions,
-            crate::tui::surface::Surface::Brief => crate::tui::surface::FocusOwner::Chat,
-        };
-        app.focus_owner = app.surface_focus.label().to_string();
-        return;
-    }
-
-    // Alt+A opens the live Agent Deck and Alt+T the trace tree. Global keys,
-    // consumed even when there is nothing running: a key that sometimes opens
-    // a roster and sometimes inserts a letter is two meanings for one press.
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        match key.code {
-            KeyCode::Char('a' | 'A') => {
-                open_overlay(app, crate::tui::overlays::OverlayKind::Deck);
-                return;
-            }
-            KeyCode::Char('t' | 'T') => {
-                open_overlay(app, crate::tui::overlays::OverlayKind::Trace);
-                return;
-            }
-            _ => {}
-        }
-    }
+    // Ctrl+1..8 (surfaces) and Alt+A/Alt+T (Deck/Trace) have no arms here any
+    // more: their built-in rows are claimed by `handle_keymap_action` at the
+    // top of this function, next to any chord the person bound themselves.
+    // They stay global keys — consumed even when there is nothing running,
+    // busy or not — because a key that sometimes opens a screen and sometimes
+    // inserts a letter is two meanings for one press.
 
     let is_ctrl_c = ctrl && matches!(key.code, KeyCode::Char('c'));
     // The second ctrl-c only quits when it follows the first without another
@@ -2498,9 +2725,8 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             open_overlay(app, crate::tui::overlays::OverlayKind::Models);
         }
         KeyCode::Char('t') if ctrl => app.toggle_tasks(),
-        KeyCode::Char(ch) if ctrl && ('1'..='4').contains(&ch) => {
-            app.focus_pane(ch as u8 - b'1');
-        }
+        // Ctrl+1..4 focus_pane used to live here; it was unreachable behind
+        // the surface switch and is gone. Pane focus is Tab's grammar now.
         // Ctrl+K is deliberately unbound: it is a chord in VS Code and other
         // terminal hosts, so it must reach the IDE rather than open a palette
         // here. The palette stays reachable through `/palette`, and `/` lists
@@ -2521,9 +2747,26 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             ));
         }
         KeyCode::Tab => {
-            // @file fuzzy completion wins while it is active; otherwise Tab is
-            // pane navigation, never a silent no-op.
-            if app.input.contains('@') && !app.busy {
+            // `/cd <fragment>` completes directories against the session
+            // root (sole candidate in full, else longest common prefix) —
+            // the path version of the @file completion below.
+            let cd_completed = if !app.busy
+                && let Some(fragment) = app.input.trim_start().strip_prefix("/cd ")
+                && let Some(ctx) = app.ctx.clone()
+                && let Some(completed) = crate::cd::complete_directory_fragment(&ctx, fragment)
+            {
+                app.input = format!("/cd {completed}");
+                app.cursor = app.input.chars().count();
+                app.sync_slash();
+                true
+            } else {
+                false
+            };
+            if cd_completed {
+                // Directory completion handled it.
+            } else if app.input.contains('@') && !app.busy {
+                // @file fuzzy completion wins while it is active; otherwise
+                // Tab is pane navigation, never a silent no-op.
                 app.complete_path(workspace_root);
             } else {
                 app.cycle_pane(true);
@@ -3913,6 +4156,11 @@ fn finish_verb(app: &mut App, store: &SessionStore, session: &mut Session, done:
             {
                 home.update_available = None;
             }
+            // A `/keymap` change lands in the file on its thread; reload it
+            // here so the very next press uses it, in this session.
+            if outcome.command == "keymap" {
+                reload_keymap(app);
+            }
 
             // A list-shaped answer opens a window rather than flattening a table
             // into prose. It renders the same `data` the pipe gets, so the two
@@ -4180,6 +4428,10 @@ fn start_turn(
     let worker_ctx = ctx.clone();
     let (tx, rx) = mpsc::channel();
     let asker = tx.clone();
+    // One token per turn: a clone rides the worker (toolbox + request loop),
+    // the original stays on `Busy` for `discard_turn` to cancel.
+    let cancel = provider::CancelToken::new();
+    let worker_cancel = cancel.clone();
 
     // Counted before the worker starts: the transcript is read on this thread.
     // The id travels with the events so a socket consumer can file them under
@@ -4206,6 +4458,7 @@ fn start_turn(
             .with_approver(approver)
             .with_questioner(Box::new(ScreenQuestions { tx: tx.clone() }))
             .with_mode(mode, autonomy)
+            .with_cancel_token(worker_cancel.clone())
             .with_turn_id(turn_id)
             .with_subagent_observer(Box::new(move |event| {
                 let _ = sub_tx.send(TurnEvent::Subagent(event));
@@ -4217,7 +4470,7 @@ fn start_turn(
         // The transcript is driven by correlated ApiEvents. The old note
         // channel has no call identity and could reorder against results.
         let mut on_note = |_line: &str| {};
-        let result = provider::run_turn_attached(
+        let result = provider::run_turn_attached_with_cancel(
             &settings,
             &root,
             &history,
@@ -4228,6 +4481,7 @@ fn start_turn(
             &mut on_note,
             &session_id,
             &mut emit,
+            worker_cancel,
         );
         // The screen needs the answer and what was written, not the toolbox:
         // the toolbox borrows this worker's context and cannot outlive it.
@@ -4248,6 +4502,7 @@ fn start_turn(
         reasoning_effort,
         pricing,
         mode,
+        cancel,
     })
 }
 
@@ -4862,16 +5117,19 @@ fn team_update_from_remote(item: memnoth_cloud_client::UpdateItem, now: i64) -> 
 /// a feed into a poll. A signed-out or teamless machine asks for nothing, and
 /// an unreachable plane yields an empty feed rather than a launch failure.
 fn fetch_team_updates(ctx: &AppContext, app: &mut App) {
-    let Some(identity) = crate::auth::signed_in_identity() else {
-        return;
-    };
-    if !identity.in_team() {
-        return;
-    }
+    // Rate-limit first: the identity read walks the credential store, and
+    // the brief rebuilds after every command — 59 of those 60 checks must
+    // cost one Instant comparison, not a keyring round-trip.
     if app
         .team_fetch_at
         .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
     {
+        return;
+    }
+    let Some(identity) = crate::auth::signed_in_identity() else {
+        return;
+    };
+    if !identity.in_team() {
         return;
     }
     app.team_fetch_at = Some(std::time::Instant::now());
@@ -4927,6 +5185,62 @@ fn vault_fact(ctx: &AppContext) -> Fact {
             state: HomeState::Missing,
         };
     }
+    // One entry cache keyed by the vault file's identity: opening the
+    // engine replays migrations and verifies the audit chain, and the
+    // brief rebuild after every command paid that per rebuild. The file's
+    // (mtime, length) changes on every write, which is exactly when the
+    // counts can have changed — an unchanged file serves the last fact.
+    {
+        use std::sync::Mutex;
+        static CACHE: std::sync::OnceLock<Mutex<Option<((u64, u128, std::path::PathBuf), Fact)>>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        let stamp = std::fs::metadata(&ctx.vault_path).ok().map(|meta| {
+            (
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .map(|(secs, nanos)| {
+                        secs.wrapping_mul(1_000_000_000).wrapping_add(nanos as u64)
+                    })
+                    .unwrap_or(0),
+                meta.len() as u128,
+                ctx.vault_path.clone(),
+            )
+        });
+        if let (Some(stamp), Ok(cache)) = (stamp, cache.lock()) {
+            if let Some(((cached_stamp, cached_len, cached_path), fact)) = &*cache
+                && *cached_stamp == stamp.0
+                && *cached_len == stamp.1
+                && *cached_path == stamp.2
+            {
+                return fact.clone();
+            }
+        }
+        let fact = vault_fact_uncached(ctx);
+        if let Some(stamp) = std::fs::metadata(&ctx.vault_path).ok().map(|meta| {
+            (
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                    .map(|(secs, nanos)| {
+                        secs.wrapping_mul(1_000_000_000).wrapping_add(nanos as u64)
+                    })
+                    .unwrap_or(0),
+                meta.len() as u128,
+                ctx.vault_path.clone(),
+            )
+        }) && let Ok(mut cache) = cache.lock()
+        {
+            *cache = Some((stamp, fact.clone()));
+        }
+        return fact;
+    }
+}
+
+fn vault_fact_uncached(ctx: &AppContext) -> Fact {
     let value = match crate::vault::open_existing(ctx) {
         Ok(engine) => match engine.stats() {
             Ok(stats) => {
@@ -5722,10 +6036,12 @@ mod tests {
     #[test]
     fn the_injected_build_directive_scopes_the_check_to_code_changes() {
         let build = scoped_directive(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
-        assert!(build.contains("change to source, tests, build files or docs"));
-        assert!(build.contains("directory-only or note-only action"));
+        assert!(build.contains("change to source, tests or build files"));
+        assert!(build.contains("directory-only, note-only or docs-only change"));
         assert!(build.contains("no repository check or command report"));
-        assert!(!build.contains("Before claiming success, run the repository's own check"));
+        assert!(!build.contains(
+            "Before claiming success, run the repository's own check through run_command"
+        ));
 
         // Other modes never carried the check demand, and must not gain one.
         for mode in [
@@ -5736,11 +6052,11 @@ mod tests {
             let text = scoped_directive(mode, crate::mode::Autonomy::Ask);
             assert!(!text.contains("run the repository's own check"), "{text}");
         }
-        // The source-level contract is unchanged: this is a boundary fix only.
-        assert!(
-            crate::mode::Mode::Build
-                .directive()
-                .contains("Before claiming success, run the repository's own check")
+        // The scoping lives in the shared directive itself now: the boundary
+        // adds nothing, so headless and child turns see the same words.
+        assert_eq!(
+            build,
+            crate::mode::directive(crate::mode::Mode::Build, crate::mode::Autonomy::Ask)
         );
     }
 
@@ -6136,6 +6452,7 @@ mod tests {
             reasoning_effort: None,
             pricing: None,
             mode: app.mode,
+            cancel: provider::CancelToken::new(),
         };
         handle_key(
             &mut app,
@@ -6198,6 +6515,7 @@ mod tests {
             reasoning_effort: None,
             pricing: None,
             mode: crate::mode::Mode::Plan,
+            cancel: provider::CancelToken::new(),
         };
         // The person switched to Build while it was running, but the turn was
         // planned and read-only: it must not offer "run"/"commit" afterwards.
@@ -6242,6 +6560,7 @@ mod tests {
         app.approval = Some("a waiting approval".into());
         let (_tx, rx) = mpsc::channel();
         let (reply, _answer) = mpsc::channel();
+        let discarded_token = provider::CancelToken::new();
         let mut busy = Some(Busy {
             rx,
             turn_id: 1,
@@ -6252,6 +6571,7 @@ mod tests {
             reasoning_effort: None,
             pricing: None,
             mode: crate::mode::Mode::Build,
+            cancel: discarded_token.clone(),
         });
         let mut approval = Some(Pending {
             reply,
@@ -6266,6 +6586,10 @@ mod tests {
             &mut approval,
         );
         assert!(approval.is_none(), "the old turn's approval goes with it");
+        assert!(
+            discarded_token.is_cancelled(),
+            "discarding a turn cancels its token, not just its receiver"
+        );
         assert!(
             app.entries.iter().any(|entry| {
                 entry.role == EntryRole::Info
@@ -6366,6 +6690,38 @@ mod tests {
             body: String::new(),
         }));
         assert_eq!(approver.decision_rule(), None, "autonomy decided this one");
+    }
+
+    #[test]
+    fn plan_mode_ask_autonomy_screens_the_plan_document_write() {
+        let (tx, rx) = mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            if let Ok(TurnEvent::Ask { reply, .. }) = rx.recv() {
+                let _ = reply.send(true);
+            }
+        });
+        let mut approver = PolicyApprover {
+            screen: AskOnScreen { tx },
+            autonomy: crate::mode::Autonomy::Ask,
+            mode: crate::mode::Mode::Plan,
+            mode_decided: false,
+            mode_refusal: None,
+        };
+        use provider::Approver as _;
+        assert!(
+            approver.approve(&provider::ApprovalRequest {
+                tool: "edit_file",
+                title: "create plans/01-work.md".into(),
+                body: String::new(),
+            }),
+            "Ask autonomy screens the plan write instead of silently refusing it"
+        );
+        assert_eq!(
+            approver.decision_rule(),
+            None,
+            "the screen decided this one"
+        );
+        responder.join().unwrap();
     }
 
     #[test]
