@@ -667,11 +667,13 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp remove report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new(
-                    "mcp.remove",
-                    mcp::render_remove(&report),
-                    data,
-                ))
+                let mut outcome = Outcome::new("mcp.remove", mcp::render_remove(&report), data);
+                // A removal that could not remove (still registered, manual
+                // step required) is a failure a script must see.
+                if report.results.iter().any(|row| !row.ok) {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::List => {
                 let report = mcp::list(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -844,6 +846,18 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             TeamsCommand::Members(args) => {
                 teams::members(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
+            TeamsCommand::Rename(args) => {
+                teams::rename(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::Delete(args) => {
+                teams::delete(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::AddMember(args) => {
+                teams::add_member(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::RemoveMember(args) => {
+                teams::remove_member(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
             TeamsCommand::Claim(args) => {
                 team::claim(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
@@ -883,18 +897,27 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 team::enforce(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
             TeamsCommand::ImportExport(args) => {
-                let output = if let Some(path) = args.from_claude.as_deref() {
-                    format!("Importing Claude session from {path}")
-                } else if let Some(path) = args.from_codex.as_deref() {
-                    format!("Importing Codex session from {path}")
-                } else if let Some(path) = args.from_omp.as_deref() {
-                    format!("Importing OMP session from {path}")
-                } else if let Some(path) = args.export.as_deref() {
-                    format!("Exporting session to {path} as {}", args.format)
-                } else {
-                    "Specify --from-claude, --from-codex, --from-omp, or --export".to_string()
-                };
-                Ok(Outcome::new("team.import_export", output, json!({})))
+                // Honest stub: this verb never imported or exported anything —
+                // it printed the requested path back as if work had happened.
+                // Say so plainly and point at the console instead.
+                let output = format!(
+                    "mn teams import-export is not available in this build: session \
+                     transcript import/export is not implemented. Export via the \
+                     console: {}\n",
+                    crate::context::console_url("teams")
+                );
+                Ok(Outcome::new(
+                    "team.import_export",
+                    output,
+                    json!({
+                        "available": false,
+                        "from_claude": args.from_claude.clone(),
+                        "from_codex": args.from_codex.clone(),
+                        "from_omp": args.from_omp.clone(),
+                        "export": args.export.clone(),
+                        "format": args.format.clone(),
+                    }),
+                ))
             }
         },
         // D28: the singular `team` verb is a local-only surface. It never
