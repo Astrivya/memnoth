@@ -86,6 +86,8 @@ jobs:
     name: signing preflight (fail closed)
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       # KI-01: without the minisign key there is no manifest signature and
       # `mn update` refuses the release. The key content is never echoed.
       - name: require minisign signing key
@@ -100,6 +102,56 @@ jobs:
             exit 1
           fi
           echo "minisign signing key: configured"
+
+      # Pinned 0.12 tarball, same as the dist job. Its digest is not recorded
+      # in this repository, so verification is guarded by the repository
+      # variable MINISIGN_0_12_LINUX_TARBALL_SHA256: set it to the SHA-256 of
+      # minisign-0.12-linux.tar.gz from the upstream 0.12 release and every
+      # install is checksum-verified; until then the install warns loudly
+      # rather than inventing a digest here (R-11).
+      - name: install minisign (pinned 0.12 tarball)
+        env:
+          MINISIGN_TARBALL_SHA256: ${{ vars.MINISIGN_0_12_LINUX_TARBALL_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --connect-timeout 15 --max-time 300 \
+            https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+            -o "$RUNNER_TEMP/minisign.tar.gz"
+          if [ -n "${MINISIGN_TARBALL_SHA256:-}" ]; then
+            printf '%s  %s\n' "$MINISIGN_TARBALL_SHA256" "$RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          else
+            echo "::warning::MINISIGN_0_12_LINUX_TARBALL_SHA256 is not set; installing the minisign 0.12 tarball WITHOUT checksum verification. Set the repository variable to the upstream 0.12 tarball SHA-256 (R-11)."
+          fi
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/minisign-linux/x86_64/minisign"
+          sudo install -m 755 "$RUNNER_TEMP/minisign-linux/x86_64/minisign" /usr/local/bin/minisign
+          minisign -v
+
+      # R-01: a present-but-wrong signing key (rotated locally, copied from
+      # another project) used to sail through preflight and only fail when
+      # `mn update` refused the release. Prove the secret half matches the
+      # committed minisign.pub here, before any build exists. The secret is
+      # written to a 0600 temp file, used by path only, and removed after.
+      - name: verify signing key matches minisign.pub
+        env:
+          MEMNOTH_MINISIGN_KEY_CONTENT: ${{ secrets.MEMNOTH_MINISIGN_SECRET_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${MEMNOTH_MINISIGN_KEY_CONTENT:-}" ]; then
+            echo "no signing key present; nothing to match against minisign.pub (the require step above already failed this job)"
+            exit 0
+          fi
+          key_file="$RUNNER_TEMP/memnoth-minisign-preflight.key"
+          printf '%s\n' "$MEMNOTH_MINISIGN_KEY_CONTENT" > "$key_file"
+          chmod 600 "$key_file"
+          bash scripts/check-signing-key.sh "$key_file" minisign.pub
+
+      - name: remove preflight signing key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/memnoth-minisign-preflight.key"
 
       # KI-09: Apple notarization is OS-level signing, which D4 and
       # known-issues §9 treat as CONDITIONAL on credentials being present —
@@ -218,7 +270,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       - name: Build the workspace test archive
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -231,7 +283,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # nextest does not run doctests, and a cached archive cannot run them
       # either. One compile covers the whole workspace.
@@ -321,7 +373,8 @@ jobs:
           cargo run --quiet --locked -- schema --output contract/commands.json --check
           cargo run --quiet --locked -- completion show --shell bash --output completions/memnoth.bash --check
           python scripts/check_surface.py
-          bash scripts/smoke-surfaces.sh target/debug/memnoth
+          cargo build --quiet --locked -p memnoth-mcp
+          MEMNOTH_MCP_BIN="$GITHUB_WORKSPACE/target/debug/memnoth-mcp" bash scripts/smoke-surfaces.sh target/debug/memnoth --strict
           node scripts/npm-dist-tag.mjs --self-test
 
       - name: CI matrix coverage
@@ -345,7 +398,55 @@ jobs:
     needs: [verify-fmt-clippy, verify-archive, verify-test, verify-surfaces]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # R-12: reading the CI runs for this SHA (actions/runs API below).
+      actions: read
     steps:
+      # R-12: this workflow's own verify jobs prove THIS run, but a tag push
+      # does not trigger ci.yml (push.branches only), so nothing proved the
+      # branch CI run for the tagged commit. Require a completed successful
+      # CI run for this exact SHA, and no CI run still in progress, before
+      # `build` may proceed. Fail closed: no run found is a failure, not a
+      # skip — a release of an untested commit is worse than a delayed one.
+      - name: require green CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${{ github.sha }}"
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100" --paginate --jq '.workflow_runs[] | select(.name == "CI") | [.status, (.conclusion // "-")] | @tsv')"
+          if [ -z "$runs" ]; then
+            echo "::error::no CI workflow run found for $sha; refusing to release a commit branch CI never ran" >&2
+            exit 1
+          fi
+          echo "CI runs for $sha (status, conclusion):"
+          printf '%s\n' "$runs"
+          successes=0
+          pending=0
+          while IFS=$'\t' read -r status conclusion; do
+            case "$status" in
+              completed)
+                if [ "$conclusion" = "success" ]; then
+                  successes=$((successes + 1))
+                fi
+                ;;
+              *)
+                pending=$((pending + 1))
+                ;;
+            esac
+          done <<< "$runs"
+          if [ "$pending" -ne 0 ]; then
+            echo "::error::$pending CI run(s) for $sha have not completed; refusing to release ahead of CI" >&2
+            exit 1
+          fi
+          if [ "$successes" -lt 1 ]; then
+            echo "::error::no successful CI run for $sha; refusing to release" >&2
+            exit 1
+          fi
+          echo "a completed successful CI run exists for $sha"
+
       - name: Every release gate passed
         shell: bash
         run: |
@@ -455,7 +556,17 @@ jobs:
             echo "no binary at $binary" >&2
             exit 1
           fi
-          "$binary" --version        # The server gets the same treatment for the same reason: it is shipped in
+          # The binary must name the Cargo.toml version: a stale or mismatched
+          # build that merely runs would publish an archive nobody can identify.
+          expected_version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          [ -n "$expected_version" ] || { echo "cannot read [package] version from Cargo.toml" >&2; exit 1; }
+          reported=$("$binary" --version)
+          case "$reported" in
+            *"$expected_version"*) ;;
+            *) echo "binary --version '$reported' does not name Cargo.toml version $expected_version" >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$reported"
+        # The server gets the same treatment for the same reason: it is shipped in
       # the archive now, so a server that builds and cannot serve must fail on
       # the runner. `--selftest` runs initialize, tools/list, resources/list and
       # prompts/list through the real handler; an empty temp database keeps it
@@ -475,6 +586,14 @@ jobs:
             exit 1
           fi
           server="$(pwd)/$server"
+          # Same version identity check as the CLI smoke above.
+          expected_version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          [ -n "$expected_version" ] || { echo "cannot read [package] version from Cargo.toml" >&2; exit 1; }
+          reported=$("$server" --version)
+          case "$reported" in
+            *"$expected_version"*) ;;
+            *) echo "server --version '$reported' does not name Cargo.toml version $expected_version" >&2; exit 1 ;;
+          esac
           work="$(mktemp -d)"
           cd "$work"
           # An explicit database file, not the default `./.memnoth/vault.db`: the
@@ -806,14 +925,26 @@ jobs:
       # the key's CONTENT, so write it to a 0600 file here and export only that
       # path. The content is never echoed or passed as the variable's value.
       - name: install minisign
+        env:
+          # Guarded checksum (R-11): when this repository variable holds the
+          # upstream 0.12 tarball SHA-256, the install below verifies it and
+          # fails on mismatch; when unset it warns and proceeds (signing-
+          # preflight already proved the key matches the committed public
+          # key). No digest is invented or recorded in this repository.
+          MINISIGN_TARBALL_SHA256: ${{ vars.MINISIGN_0_12_LINUX_TARBALL_SHA256 }}
         shell: bash
         run: |
           set -euo pipefail
           # Ubuntu's apt index no longer carries minisign on every runner image.
           # The upstream 0.12 Linux tarball is a static x86_64 binary; install
           # that instead so a release never fails before it can be signed.
-          curl -fsSL https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
+          curl -fsSL --connect-timeout 15 --max-time 300 https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz \
             -o "$RUNNER_TEMP/minisign.tar.gz"
+          if [ -n "${MINISIGN_TARBALL_SHA256:-}" ]; then
+            printf '%s  %s\n' "$MINISIGN_TARBALL_SHA256" "$RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          else
+            echo "::warning::MINISIGN_0_12_LINUX_TARBALL_SHA256 is not set; installing the minisign 0.12 tarball WITHOUT checksum verification. Set the repository variable to the upstream 0.12 tarball SHA-256 (R-11)."
+          fi
           tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP"
           test -x "$RUNNER_TEMP/minisign-linux/x86_64/minisign"
           sudo install -m 755 "$RUNNER_TEMP/minisign-linux/x86_64/minisign" /usr/local/bin/minisign
@@ -836,6 +967,15 @@ jobs:
           printf '%s\n' "$MEMNOTH_MINISIGN_KEY_CONTENT" > "$key_file"
           chmod 600 "$key_file"
           echo "MEMNOTH_MINISIGN_SECRET_KEY=$key_file" >> "$GITHUB_ENV"
+
+      # Defence in depth beside signing-preflight: prove the key file this
+      # job is about to sign with is the secret half of the committed
+      # minisign.pub (R-01), in the job that holds both minisign and the key.
+      - name: verify signing key matches minisign.pub
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-signing-key.sh "$MEMNOTH_MINISIGN_SECRET_KEY" minisign.pub
 
       - name: assemble dist
         id: layout
@@ -913,6 +1053,25 @@ jobs:
         shell: bash
         run: rm -f "$RUNNER_TEMP/memnoth-minisign.key"
 
+      # R-01: verify the assembled bundle cryptographically before it is
+      # uploaded anywhere: SHA256SUMS against the committed public key, the
+      # embedded manifest signature, and every artifact digest recomputed.
+      # dist.sh checks digests as it copies; this proves the SIGNATURE over
+      # the result, which is what `mn update` will check.
+      - name: verify assembled dist signature
+        shell: bash
+        run: bash scripts/verify-release-signature.sh dist
+
+      # R-02 (local half): the local integrity surface — manifest vs
+      # Cargo.toml, the five archives, sidecars, SHA256SUMS, both installers,
+      # signature present — with NO registry access. This step is in the
+      # `dist` job, so a failure stops the draft upload AND gates
+      # `npm-publish` (which needs dist). The npm registry tag check stays
+      # post-publish in the install-surface job below.
+      - name: verify local install surface (no registry)
+        shell: bash
+        run: python3 scripts/check-install-surface.py --local dist --cargo Cargo.toml --require-signature --npm-package ''
+
       # The checked-in winget manifest is a template: its digest and version
       # cannot be known until a release is built. Fill it from the Windows zip
       # this run actually produced and attach the result as one *new* asset
@@ -968,14 +1127,47 @@ jobs:
       # describes the exact bytes shipped. CycloneDX and SPDX are produced side
       # by side and land in dist/<tag>/ alongside the archives, so the release
       # step below attaches them as assets.
+      # R-11: syft used to be `curl .../main/install.sh | sh` — a moving
+      # branch piped into a shell on the release runner. Replace with the
+      # pinned release tarball + SHA-256 check. Neither value is recorded in
+      # this repository, so both are required repository variables and the
+      # step FAILS CLOSED until they are set from the upstream release:
+      #   SYFT_VERSION             e.g. vX.Y.Z (the release tag)
+      #   SYFT_LINUX_AMD64_SHA256  SHA-256 of syft_<version>_linux_amd64.tar.gz
+      - name: install syft (pinned tarball, checksum-verified)
+        env:
+          SYFT_VERSION: ${{ vars.SYFT_VERSION }}
+          SYFT_SHA256: ${{ vars.SYFT_LINUX_AMD64_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SYFT_VERSION:-}" ] || [ -z "${SYFT_SHA256:-}" ]; then
+            echo "::error::SYFT_VERSION and SYFT_LINUX_AMD64_SHA256 repository variables are required (R-11, fail closed): set SYFT_VERSION to a syft release tag (vX.Y.Z) and SYFT_LINUX_AMD64_SHA256 to that release's syft_<version>_linux_amd64.tar.gz SHA-256 from the upstream release. Refusing the old curl|sh install from a moving main branch."
+            exit 1
+          fi
+          case "$SYFT_VERSION" in
+            v[0-9]*) ;;
+            *) echo "::error::SYFT_VERSION must be a v-prefixed release tag (vX.Y.Z), got '$SYFT_VERSION'" >&2; exit 1 ;;
+          esac
+          syft_version="${SYFT_VERSION#v}"
+          asset="syft_${syft_version}_linux_amd64.tar.gz"
+          curl -fsSL --connect-timeout 15 --max-time 300 \
+            "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/${asset}" \
+            -o "$RUNNER_TEMP/$asset"
+          printf '%s  %s\n' "$SYFT_SHA256" "$RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft-pkg"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/syft-pkg"
+          syft_bin="$(find "$RUNNER_TEMP/syft-pkg" -name syft -type f | head -n 1)"
+          [ -n "$syft_bin" ] && [ -x "$syft_bin" ] || { echo "syft binary not found in $asset" >&2; exit 1; }
+          sudo install -m 755 "$syft_bin" /usr/local/bin/syft
+          syft --version
+
       - name: generate SBOMs
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ steps.layout.outputs.tag }}"
-          if ! command -v syft > /dev/null 2>&1; then
-            curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
-          fi
+          command -v syft > /dev/null 2>&1 || { echo "::error::syft is not installed; the pinned install step above must provide it" >&2; exit 1; }
           shopt -s nullglob
           for artifact in dist/$tag/memnoth-*; do
             [ -f "$artifact" ] || continue
@@ -1067,6 +1259,36 @@ jobs:
             }
           done
           echo "release installers byte-for-byte match the freshly built dist bundle"
+
+      # R-13: the installer compare above proves two files. Re-download the
+      # WHOLE draft asset set and run the install-surface check on what users
+      # will actually fetch — manifest, five archives, sidecars, SHA256SUMS,
+      # both installers — so a truncated or misnamed upload fails here, in
+      # the dist job, instead of at a user's install. Registry checks stay
+      # out (--npm-package ''): this is the uploaded bytes, not npm.
+      - name: re-verify published draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.layout.outputs.tag }}"
+          verify="$(mktemp -d)"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$verify/assets"
+          for asset in \
+            memnoth-x86_64-unknown-linux-gnu.tar.gz \
+            memnoth-aarch64-unknown-linux-gnu.tar.gz \
+            memnoth-x86_64-apple-darwin.tar.gz \
+            memnoth-aarch64-apple-darwin.tar.gz \
+            memnoth-x86_64-pc-windows-msvc.zip \
+            SHA256SUMS install.sh install.ps1 manifest.json; do
+            test -f "$verify/assets/$asset" || {
+              echo "::error::draft release $tag is missing asset $asset" >&2
+              exit 1
+            }
+          done
+          python3 scripts/check-install-surface.py --local "$verify/assets" --cargo Cargo.toml --require-signature --npm-package ''
+          echo "published draft assets re-verified against the install surface"
 
       # npm publication (and the slow registry poll) lives in the `npm-publish`
       # job below. This job still assembles the .tgz and ships it inside the
@@ -1201,6 +1423,35 @@ jobs:
           else
             echo "already=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # R-02: already=true must mean THIS run's tarball is the one on the
+      # registry, not merely that some version with this number exists. npm
+      # records the tarball's SHA-1 as dist.shasum; compare it against the
+      # local tarball and fail on any divergence (a re-run publishing
+      # different bytes under an existing version must never read green).
+      - name: verify already-published tarball matches local bytes
+        if: ${{ steps.npm-existing.outputs.already == 'true' }}
+        env:
+          PACKAGE_NAME: ${{ matrix.package }}
+          PACKAGE_VERSION: ${{ needs.dist.outputs.tag }}
+          LOCAL_TARBALL: ${{ steps.npm-package.outputs.package }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${PACKAGE_VERSION#v}"
+          registry_shasum="$(npm view "${PACKAGE_NAME}@${version}" dist.shasum)"
+          registry_shasum="$(printf '%s' "$registry_shasum" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')"
+          if command -v sha1sum > /dev/null 2>&1; then
+            local_shasum=$(sha1sum "$LOCAL_TARBALL" | awk '{print $1}')
+          else
+            local_shasum=$(shasum -a 1 "$LOCAL_TARBALL" | awk '{print $1}')
+          fi
+          local_shasum="$(printf '%s' "$local_shasum" | tr 'A-Z' 'a-z')"
+          if [ -z "$registry_shasum" ] || [ "$registry_shasum" != "$local_shasum" ]; then
+            echo "::error::${PACKAGE_NAME}@${version} is already on npm but its dist.shasum ($registry_shasum) does not match this run's tarball ($local_shasum); refusing to treat different bytes as this release" >&2
+            exit 1
+          fi
+          echo "${PACKAGE_NAME}@${version} already on npm with identical bytes (shasum $local_shasum); publish stays skipped"
 
       - name: choose non-regressing npm channel tag
         id: npm-publish-tag
@@ -1355,6 +1606,12 @@ jobs:
   # the manifest, the version in Cargo.toml, the five archives and their
   # sidecars, the two installers, and npm's `latest` dist-tag. It runs the same
   # check a human can run locally — it does not keep a second target list here.
+  #
+  # Split (R-02): the LOCAL integrity half of this check (manifest/SHA/sidecars/
+  # installers/signature, no registry) also runs inside `dist` before upload,
+  # which is what gates `npm-publish`. This job is the post-publish half: its
+  # npm registry dist-tag assertions can only pass after npm-publish, so they
+  # live here and nowhere upstream.
   #
   # The check is stdlib-only Python, so there is nothing to install here. It
   # exits non-zero only on a FAIL. The signing key is now provisioned for this
