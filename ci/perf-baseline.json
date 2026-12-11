@@ -10,9 +10,9 @@
   "recall_10k": "cargo bench -p memnoth-engine --bench recall",
   "tolerance": 0.1,
   "budgets": {
-    "cold_start_ms": 3500.0,
-    "help_ms": 3500.0,
-    "doctor_ms": 4000.0,
-    "idle_rss_mb": 250.0
+    "cold_start_ms": 250.0,
+    "help_ms": 250.0,
+    "doctor_ms": 3500.0,
+    "idle_rss_mb": 64.0
   }
 }
