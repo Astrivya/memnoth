@@ -100,8 +100,11 @@ sign_probe || fail \
 
 # Key-number comparison on the decoded blobs. Signature blob:
 # alg(2) || keynum(8, little-endian) || signature(64). Public-key blob:
-# alg(2) || keynum(8) || pubkey(32). Raw byte equality of bytes 2..10 is the
-# ID comparison; the displayed ID is the little-endian value in hex.
+# alg(2) || keynum(8) || pubkey(32). The algorithm bytes legitimately
+# differ: a public key is tagged `Ed` while a signature over data is
+# tagged `ED` (prehashed, minisign's default) or `Ed` (pure). What must
+# match is the key number (bytes 2..10); step 3's verification is the
+# cryptographic gate. The displayed ID is the little-endian value in hex.
 KEY_ID=$("$PY" - "$SIG_FILE" "$PUBKEY_FILE" <<'PY' || fail \
     "probe signature key number does not match $PUBKEY_FILE (wrong signing key, or a malformed public key file)"
 import base64
@@ -120,7 +123,7 @@ try:
     pub = blob(sys.argv[2])
     if len(sig) < 74 or len(pub) < 42:
         raise ValueError("decoded key blob is truncated")
-    if sig[0:2] != pub[0:2]:
+    if pub[0:2] != b"Ed" or sig[0:2] not in (b"Ed", b"ED"):
         raise ValueError("signature algorithm does not match the public key algorithm")
     if sig[2:10] != pub[2:10]:
         raise ValueError("key numbers differ")
