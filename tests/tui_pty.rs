@@ -186,14 +186,28 @@ impl Session {
     fn dismiss_onboarding(&mut self) {
         let esc = char::from(27).to_string();
         let deadline = Instant::now() + Duration::from_secs(60);
+        // A fresh HOME always shows the tour, but the first frame drawn is the
+        // chat screen — `Ask Memnoth` is already on it while the tour has not
+        // been painted yet. Returning on that frame sends the next command to
+        // the tour, which swallows it (2026-12-11: `/org` on macos-3). Require
+        // that the tour was actually seen, then that the prompt is stable for
+        // two polls after the last Esc so a half-redrawn frame cannot pass.
+        let mut saw_tour = false;
+        let mut clear_polls = 0;
         loop {
             let text = self.text();
             let tour = text.contains("esc exit tour");
+            saw_tour |= tour;
             let prompt = text.contains("Ask Memnoth")
                 || text.contains("type message")
                 || text.contains("enter run");
-            if !tour && prompt {
-                return;
+            if tour {
+                clear_polls = 0;
+            } else if saw_tour && prompt {
+                clear_polls += 1;
+                if clear_polls >= 2 {
+                    return;
+                }
             }
             assert!(
                 Instant::now() < deadline,
