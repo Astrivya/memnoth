@@ -152,6 +152,8 @@ pub struct ConnectOverlay {
     /// Delete is two presses: the first arms, the second acts.
     delete_armed: Option<&'static str>,
     info: Option<&'static str>,
+    /// First visible info-popup line; arrows scroll it while it is up.
+    info_scroll: usize,
     note: Option<(Tone, String)>,
 }
 
@@ -165,6 +167,7 @@ impl ConnectOverlay {
             key: None,
             delete_armed: None,
             info: None,
+            info_scroll: 0,
             note: None,
         }
     }
@@ -726,7 +729,30 @@ impl Overlay for ConnectOverlay {
             return OverlayAction::None;
         }
 
-        if self.info.take().is_some() {
+        // The info popup owns the keyboard while it is up: Esc/i/q dismiss
+        // only the popup, arrows scroll it, and no other key reaches the
+        // table behind it (Enter must not save a provider from under a
+        // popup that is supposedly just showing details).
+        if self.info.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('i' | 'q') => {
+                    self.info = None;
+                    self.info_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('K') => {
+                    self.info_scroll = self.info_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('J') => {
+                    self.info_scroll = self.info_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.info_scroll = self.info_scroll.saturating_sub(5);
+                }
+                KeyCode::PageDown => {
+                    self.info_scroll = self.info_scroll.saturating_add(5);
+                }
+                _ => {}
+            }
             return OverlayAction::None;
         }
         if let Some(mut form) = self.key.take() {
@@ -780,7 +806,10 @@ impl Overlay for ConnectOverlay {
             KeyCode::Char('x') => self.delete_key(app),
             KeyCode::Char('t') => self.start_test(app),
             KeyCode::Char('d') => self.disconnect(app),
-            KeyCode::Char('i') => self.info = self.row().map(|row| row.name),
+            KeyCode::Char('i') => {
+                self.info = self.row().map(|row| row.name);
+                self.info_scroll = 0;
+            }
             KeyCode::Char('r') => {
                 self.reload(app);
                 self.ok("reloaded from the config and the credential store");
@@ -889,7 +918,7 @@ impl Overlay for ConnectOverlay {
         // Reset; BOLD survives colour stripping. The `★` in the name column
         // marks the *active* provider, which is not always the selected row.
         .row_highlight_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
-        .highlight_symbol("›");
+        .highlight_symbol("› ");
 
         let mut state = self.table.clone();
         state.select(if self.rows.is_empty() {
@@ -917,7 +946,7 @@ impl Overlay for ConnectOverlay {
         if let Some(name) = self.info
             && let Some(row) = self.rows.iter().find(|row| row.name == name)
         {
-            self.render_info(frame, area, row);
+            Self::render_info(frame, area, row, &mut self.info_scroll);
         }
     }
 
@@ -942,10 +971,12 @@ impl Overlay for ConnectOverlay {
 }
 
 impl ConnectOverlay {
-    fn render_info(&self, frame: &mut Frame, area: Rect, row: &ProviderRow) {
+    fn render_info(frame: &mut Frame, area: Rect, row: &ProviderRow, info_scroll: &mut usize) {
         let t = tokens();
         let width = ((area.width as u32 * 2 / 3) as u16).clamp(52, area.width);
-        let height = 15.min(area.height);
+        // One row taller than the body: the pinned key row (scroll · esc/i/q)
+        // gets its own line instead of squeezing the last body line out.
+        let height = 16.min(area.height);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -978,7 +1009,22 @@ impl ConnectOverlay {
         if let Some(billing) = Self::billing_label(row.name) {
             lines.insert(3, format!("billing       {billing}"));
         }
-        let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
+        // Arrows scroll the body; the key row stays pinned at the bottom.
+        let footer = "↑↓ scroll · esc/i/q close".to_string();
+        let visible = popup.height.saturating_sub(2) as usize;
+        let body_room = visible.saturating_sub(1).max(1);
+        *info_scroll = (*info_scroll).min(lines.len().saturating_sub(body_room));
+        let start = *info_scroll;
+        let end = (start + body_room).min(lines.len());
+        let mut shown: Vec<Line> = lines[start..end]
+            .iter()
+            .map(|line| Line::from(line.clone()))
+            .collect();
+        shown.push(Line::from(Span::styled(
+            footer,
+            Style::default().fg(t.muted),
+        )));
+        let text: Vec<Line> = shown;
         frame.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(
                 Block::default()
@@ -1320,6 +1366,29 @@ mod tests {
         assert_eq!(fg, t.accent, "selection uses accent ink");
         assert_ne!(fg, t.selected_fg, "near-black ink would vanish");
         assert!(modifier.contains(Modifier::BOLD), "BOLD survives NO_COLOR");
+    }
+
+    /// D16: the info popup dismisses only on Esc/i/q; arrows scroll it and
+    /// no key acts on the table behind it.
+    #[test]
+    fn the_info_popup_dismisses_only_on_esc_i_q_and_arrows_scroll() {
+        let mut app = App::new("t", false);
+        let mut overlay = sample();
+        overlay.info = Some("kilo");
+        let selected_before = overlay.selected;
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Down), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert!(
+            overlay.info.is_some(),
+            "an arrow scrolls, it does not dismiss"
+        );
+        assert_eq!(overlay.info_scroll, 1);
+        assert_eq!(overlay.selected, selected_before, "the table does not move");
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        assert!(overlay.info.is_some(), "enter does not dismiss or act");
+        overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
+        assert!(overlay.info.is_none(), "esc dismisses only the popup");
+        assert!(overlay.visible, "the connect screen itself stays open");
     }
 
     #[test]
