@@ -4786,27 +4786,36 @@ fn home(
         value: display_path(&ctx.root),
         state: HomeState::Ready,
     }];
-    facts.push(vault_fact(ctx));
+    let vault = vault_fact(ctx);
+    let vault_unreadable = vault.state == HomeState::Missing && ctx.vault_path.exists();
+    facts.push(vault);
+    // An indexed-but-empty graph is no graph: it answered "up to date" for
+    // a tree it holds nothing about, which read as all-good while every
+    // graph question answered empty. Counts always show when there is a
+    // graph; staleness rides along instead of replacing them.
+    let graph_empty = graph.indexed && graph.files == 0;
     facts.push(Fact {
         label: "graph",
-        value: if !graph.indexed {
+        value: if !graph.indexed || graph_empty {
             "not indexed".to_string()
         } else if graph.wrong_root {
-            "graph built from another root".to_string()
-        } else if graph.stale > 0 {
-            let age = file_age(&ctx.graph_path)
-                .map(|age| format!(" · {age}"))
-                .unwrap_or_default();
-            let bound = if graph.truncated { "+" } else { "" };
-            format!("{bound}{} stale files{age}", graph.stale)
-        } else if graph.files > 0 {
-            // The date is gone because it is no longer a decision: launch
-            // keeps the graph current. What it holds is the useful fact.
-            format!("{} files · {} symbols", graph.files, graph.symbols)
+            "built from another root".to_string()
         } else {
-            "up to date".to_string()
+            let mut value = format!(
+                "{} files · {} symbols",
+                thousands(graph.files),
+                thousands(graph.symbols)
+            );
+            if graph.stale > 0 {
+                let age = file_age(&ctx.graph_path)
+                    .map(|age| format!(" · {age}"))
+                    .unwrap_or_default();
+                let bound = if graph.truncated { "+" } else { "" };
+                value.push_str(&format!(" · {bound}{} stale{age}", graph.stale));
+            }
+            value
         },
-        state: if !graph.indexed || graph.wrong_root {
+        state: if !graph.indexed || graph_empty || graph.wrong_root {
             HomeState::Missing
         } else if graph.stale > 0 {
             HomeState::Stale
@@ -4825,6 +4834,7 @@ fn home(
     });
 
     let conversations = session_file_count(ctx);
+    let mut sandbox_refused = false;
     match memnoth_sandbox::profiles::load_sandbox_config(&ctx.root).and_then(|config| {
         memnoth_sandbox::backend::BackendPlan::build(
             memnoth_sandbox::backend::OsBackend::host(),
@@ -4842,23 +4852,36 @@ fn home(
             // sandbox read as broken and pointed at `/doctor` — a verb with no
             // fix to offer. The helper detail stays in `doctor`, where it can
             // be read beside everything else.
+            // Enforced reads green; policy-checked (Windows builds without
+            // the helper) is neutral, never a green `●`: claiming Ready for
+            // a boundary this machine does not apply was the confusing row
+            // users reported. Off is a deliberate config choice, also
+            // neutral here — `doctor` carries the detail either way.
+            let (value, state) = match status.report.mode {
+                "enforced" => (
+                    format!(
+                        "{} · net {}",
+                        status.report.filesystem, status.report.network
+                    ),
+                    HomeState::Ready,
+                ),
+                "off" => ("sandbox off (config)".to_string(), HomeState::Empty),
+                _ => (
+                    "policy only — not enforced here".to_string(),
+                    HomeState::Empty,
+                ),
+            };
             facts.push(Fact {
                 label: "sandbox",
-                value: format!(
-                    "{} · net {}",
-                    status.report.filesystem, status.report.network
-                ),
-                state: if status.report.mode == "off" {
-                    HomeState::Missing
-                } else {
-                    HomeState::Ready
-                },
+                value,
+                state,
             });
         }
         Err(_) => {
+            sandbox_refused = true;
             facts.push(Fact {
                 label: "sandbox",
-                value: "not enforced — policy refused".to_string(),
+                value: "not enforced — policy refused · /doctor".to_string(),
                 state: HomeState::Missing,
             });
         }
@@ -4875,12 +4898,12 @@ fn home(
     if !model_ready {
         setup("/model", "no model ready — configure a model for chat");
     }
-    if should_index_for(graph) {
+    if should_index_for(graph) || graph_empty {
         setup(
             "/kg index",
             if graph.wrong_root {
                 "graph built from another root — index this workspace from its own root"
-            } else if graph.indexed {
+            } else if graph.indexed && graph.stale > 0 {
                 "graph stale — refresh stale files"
             } else {
                 "graph not indexed — index this workspace"
@@ -4892,6 +4915,12 @@ fn home(
             "/vault init",
             "vault not initialized — start a local memory vault",
         );
+    }
+    if vault_unreadable {
+        setup("/doctor", "vault unreadable — doctor names the cause");
+    }
+    if sandbox_refused {
+        setup("/doctor", "sandbox policy refused — doctor names the cause");
     }
     steps.push(Step {
         command: "/search".to_string(),
