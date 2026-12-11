@@ -281,14 +281,46 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
     }
 
     // Tool state is not work in progress: an agent editing `.memnoth/graph.db`
-    // or `.git/` is damaging the tools that describe the code.
+    // or `.git/` is damaging the tools that describe the code. The one
+    // exemption is the plan artifact itself — `.memnoth/plans/*.md` — which
+    // Plan mode exists to write; everything else under `.memnoth/` stays
+    // refused here and is confined again by the caller.
     if let Ok(inside) = resolved.strip_prefix(&canonical_root)
         && let Some(Component::Normal(first)) = inside.components().next()
         && (first == ".git" || first == ".memnoth")
     {
-        bail!("{trimmed} is inside tool state; the agent does not edit it");
+        let mut components = inside.components();
+        let _ = components.next();
+        let plan_exempt = first == ".memnoth"
+            && matches!(components.next(), Some(Component::Normal(second)) if second == "plans")
+            && resolved.extension().is_some_and(|ext| ext == "md");
+        if !plan_exempt {
+            bail!("{trimmed} is inside tool state; the agent does not edit it");
+        }
     }
     Ok(resolved)
+}
+
+/// Whether `relative` resolves — canonically, symlinks included — to a plan
+/// document: a `.md` file under the workspace's `plans/` or
+/// `.memnoth/plans/`.
+///
+/// Judged on where the path *lands*, not how it is spelled: `plans/link`
+/// symlinked at `src` resolves to `src/…` and is not a plan document, and
+/// `plans/../src/x.md` never reaches here (resolution refuses `..`).
+/// Plan-mode confinement checks this before any edit is previewed, so a
+/// spelling that passes a string test cannot smuggle a source write past
+/// the mode gate.
+pub fn resolved_is_plan_doc(root: &Path, relative: &str) -> Result<bool> {
+    let resolved = resolve(root, relative)?;
+    if !resolved.extension().is_some_and(|ext| ext == "md") {
+        return Ok(false);
+    }
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("workspace {} is unreadable", root.display()))?;
+    Ok(resolved.starts_with(canonical_root.join("plans"))
+        || resolved.starts_with(canonical_root.join(".memnoth").join("plans")))
 }
 
 /// Read a file for the model, optionally a line range.
@@ -966,6 +998,41 @@ mod tests {
             "{error}"
         );
         assert!(resolve(&root, "link.txt").is_err());
+    }
+
+    #[test]
+    fn plan_documents_are_judged_by_where_they_resolve() {
+        let (root, _guard) = workspace();
+        std::fs::create_dir_all(root.join("plans")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("plans/01-x.md"), "# plan\n").unwrap();
+        std::fs::write(root.join("src/a.md"), "# not a plan\n").unwrap();
+
+        assert!(resolved_is_plan_doc(&root, "plans/01-x.md").unwrap());
+        assert!(resolved_is_plan_doc(&root, "plans/new-plan.md").unwrap());
+        assert!(!resolved_is_plan_doc(&root, "src/a.md").unwrap());
+        assert!(!resolved_is_plan_doc(&root, "plans/notes.txt").unwrap());
+        // The hidden plans directory is the second legal home, and the one
+        // place tool state may be edited.
+        assert!(resolved_is_plan_doc(&root, ".memnoth/plans/01-x.md").unwrap());
+        assert!(resolve(&root, ".memnoth/plans/01-x.md").is_ok());
+        // Everything else under .memnoth/ stays tool state.
+        let error = resolve(&root, ".memnoth/graph.db").unwrap_err().to_string();
+        assert!(error.contains("tool state"), "{error}");
+        // `..` spellings never resolve to a plan document.
+        assert!(resolved_is_plan_doc(&root, "plans/../src/a.md").is_err());
+        assert!(resolved_is_plan_doc(&root, "src/../src/a.md").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_path_symlinked_into_source_is_not_a_plan_document() {
+        let (root, _guard) = workspace();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("plans")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("plans/link")).unwrap();
+        assert!(!resolved_is_plan_doc(&root, "plans/link/evil.md").unwrap());
+        assert!(resolved_is_plan_doc(&root, "plans/real.md").unwrap());
     }
 
     #[test]
