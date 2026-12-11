@@ -579,9 +579,15 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     // local edit is merged additively, never overwritten without `restore --force`.
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, false)?;
     let pushed = crate::sync_engine::push(&paths, &client, &phrase, &org, &device)?;
-    let project_graph = crate::report::project_id(ctx)
+    // The bound project, named in the answer: graph sync follows the stored
+    // `mn projects use` choice (or `MEMNOTH_PROJECT_ID`), and a reader should
+    // not have to guess which project's graph this run touched. No bound
+    // project means no graph lane ran — said in the text, not implied.
+    let bound_project_id = crate::report::project_id(ctx);
+    let project_graph = bound_project_id
+        .as_deref()
         .map(|project| {
-            crate::project_graph_sync::sync_project(ctx, &client, &phrase, &org, &project)
+            crate::project_graph_sync::sync_project(ctx, &client, &phrase, &org, project)
         })
         .transpose()?;
 
@@ -595,10 +601,22 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
             pushed.generation,
             project_graph
                 .as_ref()
-                .map(|graph| format!("; graph {} v{}", graph.note, graph.version))
-                .unwrap_or_default()
+                .map(|graph| format!(
+                    "; graph for project {} {} v{}",
+                    bound_project_id.as_deref().unwrap_or("?"),
+                    graph.note,
+                    graph.version
+                ))
+                .unwrap_or_else(|| {
+                    if bound_project_id.is_some() {
+                        String::new()
+                    } else {
+                        "; no project bound (mn projects use <id>), graph sync skipped".to_string()
+                    }
+                })
         ),
         json!({
+            "project_id": bound_project_id,
             "pulled": pulled.changed,
             "merged_events": pulled.merged_events,
             "conflicts": pulled.conflicts,
@@ -622,9 +640,11 @@ fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<O
     let (client, org) = sync_identity(ctx)?;
     let paths = crate::sync_engine::SyncPaths::from_context(ctx);
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, force)?;
-    let project_graph = crate::report::project_id(ctx)
+    let bound_project_id = crate::report::project_id(ctx);
+    let project_graph = bound_project_id
+        .as_deref()
         .map(|project| {
-            crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, &project)
+            crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, project)
         })
         .transpose()?;
     Ok(Outcome::new(
@@ -635,6 +655,7 @@ fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<O
             "already at the newest generation".to_string()
         },
         json!({
+            "project_id": bound_project_id,
             "changed": pulled.changed,
             "generation": pulled.generation,
             "bytes_written": pulled.bytes_written,
