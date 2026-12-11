@@ -17,11 +17,17 @@
 //! (temporary file, then rename) and parsed fail-closed: a corrupt or
 //! future-version file means *no folder is trusted*, never "trust them all".
 //!
-//! Four locations are session-only by construction, because trusting them would
+//! Three locations are session-only by construction, because trusting them would
 //! mean trusting everything below them: the home directory, a filesystem root,
-//! a network share, and a removable volume. They are allowed for the run that
+//! and a network share. They are allowed for the run that
 //! opened them without a write. `--trust-folder` is the headless escape and also
 //! never persists; a script that needs one run says so per run.
+//!
+//! A removable volume is **not** detected as session-only: there is no portable
+//! std-only way to tell one from a fixed disk, and claiming otherwise would be
+//! a promise the check cannot keep. Trusting a folder on removable media
+//! persists like any other folder; unplug it and the entry simply matches
+//! nothing until the same path returns.
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -161,10 +167,30 @@ fn write_store_to(path: &Path, store: &Store) -> Result<()> {
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(store).context("cannot serialise the trust store")?;
-    let temporary = path.with_extension("json.tmp");
+    // Unique per process and run, so two launches cannot write through the
+    // same predictable `trust.json.tmp` (and a pre-planted symlink there has
+    // no fixed name to aim at). Created 0600 on Unix *at creation*, before a
+    // byte is written: chmod-after-write would leave a window in which the
+    // temp file carries the allowlist at the umask default.
+    let temporary = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), now_ms()));
     {
-        let mut file = fs::File::create(temporary.as_path())
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(temporary.as_path())
             .with_context(|| format!("cannot write {}", temporary.display()))?;
+        #[cfg(unix)]
+        {
+            // A leftover temp from an older build may pre-exist with looser
+            // mode (`mode()` only applies to creation): tighten before writing.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
@@ -500,6 +526,24 @@ mod trust_tests {
         )
         .unwrap();
         assert!(is_trusted_in(&link, &Some(path)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_written_store_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        write_store_to(
+            &path,
+            &Store {
+                version: STORE_VERSION,
+                folders: vec![entry(dir.path())],
+            },
+        )
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "trust store must be 0600, got {mode:o}");
     }
 
     #[test]
