@@ -249,6 +249,36 @@ impl CloudClient {
         let mut base_url =
             Url::parse(base_url).map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
 
+        // Base-URL validation (security hardening, kept minimal here — the
+        // shared helper is `memnoth::net_guard::validate_cloud_base`):
+        // embedded credentials are refused, and the scheme must be https,
+        // except http to a literal loopback host (the local-dev plane).
+        // `MEMNOTH_CLOUD_URL` arrives from the environment, which a folder
+        // `.env` must never be able to steer (see the CLI's denylist).
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(CloudError::InvalidUrl(
+                "URLs with embedded credentials are refused; send the token in a header"
+                    .to_string(),
+            ));
+        }
+        let loopback = base_url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        match base_url.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            other => {
+                return Err(CloudError::InvalidUrl(format!(
+                    "cloud base scheme {other:?} is refused; use https, or http to a loopback host"
+                )));
+            }
+        }
+
         // The API lives under `/api/v1`. Append it when the caller gave a root
         // or a wider prefix, keep it when they already named it.
         let path = base_url.path().trim_end_matches('/').to_string();
@@ -1247,6 +1277,18 @@ mod tests {
     }
 
     #[test]
+    fn cloud_base_must_be_https_or_loopback_without_credentials() {
+        assert!(CloudClient::with_base_url("https://plane.example").is_ok());
+        assert!(CloudClient::with_base_url("http://127.0.0.1:8790").is_ok());
+        assert!(CloudClient::with_base_url("http://localhost:8790").is_ok());
+        // Plain http to a remote host would send the account key in clear.
+        assert!(CloudClient::with_base_url("http://plane.example").is_err());
+        assert!(CloudClient::with_base_url("http://192.168.1.10:8790").is_err());
+        assert!(CloudClient::with_base_url("https://user:secret@plane.example").is_err());
+        assert!(CloudClient::with_base_url("ftp://plane.example").is_err());
+    }
+
+    #[test]
     fn test_usage_params_default() {
         let params = UsageParams::default();
         assert!(params.range.is_none());
@@ -1352,6 +1394,118 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, CloudError::ClientError { status: 409, .. }));
+        mock.assert();
+    }
+
+    #[test]
+    fn rename_team_patches_the_name_and_reads_the_detail_back() {
+        let mut server = mockito::Server::new();
+        let team = "4f2a9c10-0000-4000-8000-000000000003";
+        let mock = server
+            .mock("PATCH", format!("/api/v1/teams/{team}").as_str())
+            .match_header("authorization", "Bearer test-token")
+            .match_body(serde_json::json!({ "name": "platform-core" }).to_string().as_str())
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"team":{{"id":"{team}","name":"platform-core","project_count":0,"member_count":1,"is_member":true,"can_manage":true,"created_by":null,"created_by_email":null,"created_at":"2026-03-01T00:00:00Z"}},"members":[],"projects":[],"can_manage":true}}"#
+            ))
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let detail = client.rename_team(team, "platform-core").unwrap();
+
+        assert_eq!(detail.team.name, "platform-core");
+        assert!(detail.can_manage);
+        mock.assert();
+    }
+
+    #[test]
+    fn project_access_parses_grant_and_effective_levels() {
+        let mut server = mockito::Server::new();
+        let project = "c9e6b28b-7906-4321-b843-72f60db8aafd";
+        let mock = server
+            .mock("GET", format!("/api/v1/projects/{project}/access").as_str())
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"project_id":"{project}","visibility":"restricted","people":[{{"user_id":"u1","email":"dev@example.com","name":"Dev","org_role":"member","level":"viewer","effective":"developer"}}],"teams":[{{"team_id":"t1","name":"platform","member_count":3,"level":"developer","effective":"developer"}}]}}"#
+            ))
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let access = client.project_access(project).unwrap();
+
+        assert_eq!(access.visibility, "restricted");
+        assert_eq!(access.people[0].level.as_deref(), Some("viewer"));
+        assert_eq!(access.people[0].effective.as_deref(), Some("developer"));
+        assert_eq!(access.teams[0].effective, "developer");
+        mock.assert();
+    }
+
+    #[test]
+    fn grant_project_access_refuses_both_or_neither_subject_locally() {
+        let client = CloudClient::with_base_url("https://plane.example").unwrap();
+        assert!(
+            client
+                .grant_project_access("p1", Some("u1"), Some("t1"), "viewer")
+                .is_err()
+        );
+        assert!(
+            client
+                .grant_project_access("p1", None, None, "viewer")
+                .is_err()
+        );
+        assert!(client.revoke_project_access("p1", "people", "u1").is_err());
+    }
+
+    #[test]
+    fn org_audit_asks_with_limit_and_action_and_reads_entries() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/api/v1/org/audit?limit=5&action=project.created")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(
+                r#"{"entries":[{"id":"a1","actor_email":"owner@example.com","action":"project.created","entity":"project","entity_id":"p1","meta":{"name":"payments"},"at":"2026-12-01T09:00:00Z"}]}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let log = client.org_audit(Some(5), Some("project.created")).unwrap();
+
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].action, "project.created");
+        assert_eq!(log.entries[0].meta["name"], "payments");
+        mock.assert();
+    }
+
+    #[test]
+    fn service_account_token_mint_reads_the_one_time_secret() {
+        let mut server = mockito::Server::new();
+        let account = "6f1c2b7a-0000-4000-8000-000000000009";
+        let mock = server
+            .mock(
+                "POST",
+                format!("/api/v1/service-accounts/{account}/tokens").as_str(),
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(201)
+            .with_body(
+                r#"{"token":"mnn_svc_secret","scope":"read","prefix":"0123abcd","project_id":null,"note":"only time"}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let minted = client
+            .mint_service_account_token(account, None, None, None)
+            .unwrap();
+
+        assert_eq!(minted.token, "mnn_svc_secret");
+        assert_eq!(minted.scope, "read");
         mock.assert();
     }
 }
