@@ -283,6 +283,77 @@ function Find-InstallDirectoryOnPath {
     return $Fallback
 }
 
+# The user PATH lives in HKCU\Environment, usually as REG_EXPAND_SZ so entries
+# like %USERPROFILE%\bin expand in every new shell. [Environment]::SetEnvironmentVariable
+# rewrites that value as REG_SZ and flattens the %VAR% entries other tools
+# rely on, which is how an install quietly breaks someone else's PATH. Read
+# the raw (unexpanded) value and its kind, then write the new value back with
+# the SAME kind via RegistryKey so untouched entries survive byte-for-byte.
+function Get-UserPathRaw {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+    if (-not $key) { return @{ Value = $null; Kind = $null } }
+    try {
+        $kind = $null
+        $value = $null
+        try { $kind = $key.GetValueKind('Path') } catch { $kind = $null }
+        try {
+            $value = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } catch {
+            $value = $null
+        }
+        return @{ Value = $value; Kind = $kind }
+    } finally {
+        $key.Dispose()
+    }
+}
+
+function Set-UserPathPreservingKind {
+    param(
+        [AllowNull()][AllowEmptyString()][string]$NewPath,
+        $Kind
+    )
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $key) { throw 'HKCU\Environment is unavailable for writing' }
+    try {
+        $targetKind = [Microsoft.Win32.RegistryValueKind]::String
+        if ($Kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $targetKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        }
+        $key.SetValue('Path', $NewPath, $targetKind)
+    } finally {
+        $key.Dispose()
+    }
+    # Tell running shells the environment changed (the same broadcast
+    # SetEnvironmentVariable sends). New shells read the registry either way,
+    # and this session's $env:Path is updated separately, so a failed
+    # broadcast is a warning, never an install failure.
+    try {
+        if (-not ('Memnoth.EnvironmentBroadcast' -as [type])) {
+            $broadcastSource = @'
+using System;
+using System.Runtime.InteropServices;
+namespace Memnoth {
+    public static class EnvironmentBroadcast {
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd, uint msg, IntPtr wParam, string lParam,
+            uint flags, uint timeout, out IntPtr result);
+        public static void Notify() {
+            IntPtr result;
+            SendMessageTimeout(new IntPtr(0xffff), 0x001A, IntPtr.Zero,
+                "Environment", 0x0002, 5000, out result);
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition $broadcastSource -ErrorAction Stop
+        }
+        [Memnoth.EnvironmentBroadcast]::Notify()
+    } catch {
+        Write-Log "Could not broadcast the PATH change to running shells: $_" 'Debug'
+    }
+}
+
 # `exit` inside `iex` terminates the HOST shell, not just this script: the user's
 # terminal window closes and every log line scrolls away. That is the reported
 # "logs disappear" bug. `throw` ends the script with a terminating error while
@@ -352,7 +423,8 @@ function Invoke-Download {
 }
 
 # Stream the archive so the bar tracks bytes on disk, the same measure install.sh
-# polls. Returns the same codes as Invoke-Download: 0 ok, 2 not found.
+# polls. Returns the same codes as Invoke-Download: 0 ok, 1 transient failure
+# (fallback source should be tried), 2 not found.
 function Invoke-DownloadProgress {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -360,6 +432,10 @@ function Invoke-DownloadProgress {
         [string]$Proxy
     )
     Write-Log "Downloading $Url"
+    # Initialised so the catch block can dispose them under StrictMode even when
+    # creation itself is what failed.
+    $client = $null
+    $response = $null
     try {
         $handler = New-Object System.Net.Http.HttpClientHandler
         if ($Proxy) {
@@ -372,9 +448,16 @@ function Invoke-DownloadProgress {
         if (-not $response.IsSuccessStatusCode) {
             $code = [int]$response.StatusCode
             $response.Dispose()
+            $response = $null
             $client.Dispose()
+            $client = $null
             if ($code -eq 404) { return 2 }
-            Fail "Download failed for $Url : HTTP $code"
+            # Transient (5xx, throttling, a dropped mirror): return 1 so the
+            # caller's fallback source engages. Throwing here — the old
+            # behaviour — killed the progress path before the fallback was
+            # ever tried, so a mirror hiccup became a failed install.
+            Write-Log "Primary source failed for $Url : HTTP $code" 'Warn'
+            return 1
         }
         $total = $response.Content.Headers.ContentLength
         if ($null -eq $total) { $total = 0 }
@@ -412,7 +495,13 @@ function Invoke-DownloadProgress {
         $client.Dispose()
         return 0
     } catch {
-        Fail "Download failed for $Url : $_"
+        # Same contract as a non-404 HTTP status: 1 means "try the fallback",
+        # not "abort the install". A network exception (DNS, reset, timeout)
+        # is exactly the transient case the fallback exists for.
+        Write-Log "Primary source failed for $Url : $_" 'Warn'
+        if ($null -ne $response) { try { $response.Dispose() } catch { } }
+        if ($null -ne $client) { try { $client.Dispose() } catch { } }
+        return 1
     }
 }
 
@@ -668,6 +757,11 @@ try {
     if ($status -eq 2) {
         Fail "Release not found: $archiveUrl`nCheck version/channel: $resolvedVersion / $Channel"
     }
+    if ($status -ne 0) {
+        # Both sources failed transiently. Without this the checksum step
+        # would report a missing file as if it were a corrupt download.
+        Fail "Download failed from both sources: $archiveUrl`nCheck network access, or set -BaseUrl to a staging host."
+    }
 
     # -------------------------------------------------------- verify checksum
     if (-not $NoVerify) {
@@ -759,19 +853,28 @@ try {
             '#>',
             '$memnoth = Join-Path $PSScriptRoot ''memnoth.exe''',
             'if (-not (Test-Path $memnoth)) {',
-            '    Write-Error "memnoth.exe not found at $memnoth"',
-            '    exit 1',
+            # `throw`, never `exit`: this alias is routinely invoked from an
+            # interactive host (`& .\mn.ps1`, tab completion, a profile), and
+            # `exit` there terminates the user's whole PowerShell session.
+            '    throw "memnoth.exe not found at $memnoth"',
             '}',
             '& $memnoth @args',
             ''
         )
         $aliasContent = $aliasLines -join [Environment]::NewLine
+        # cmd.exe and other non-PowerShell shells resolve `mn` by PATHEXT, and
+        # a .ps1 is invisible to them: alongside mn.ps1, emit mn.cmd so the
+        # short name works from cmd.exe and tools that spawn through cmd.
+        $cmdAliasPath = Join-Path $installDir 'mn.cmd'
+        $cmdAliasContent = (@('@echo off', '"%~dp0memnoth.exe" %*', '') -join [Environment]::NewLine)
         if (-not $Preview) {
             Set-Content -Path $aliasPath -Value $aliasContent -Encoding UTF8
+            Set-Content -Path $cmdAliasPath -Value $cmdAliasContent -Encoding ASCII
             Write-UiOk 'alias' $aliasPath
-            Write-Log "Created mn.ps1 alias"
+            Write-Log "Created mn.ps1 and mn.cmd aliases"
         } else {
             Write-Log "[Preview] Would create mn.ps1 alias at $aliasPath"
+            Write-Log "[Preview] Would create mn.cmd alias at $cmdAliasPath"
         }
     }
 
@@ -786,13 +889,38 @@ try {
     if ($script:InstallDirAlreadyOnPath) {
         Write-Log "$installDir is already on PATH; no PATH change or terminal restart needed."
     } elseif (-not $NoPath) {
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (@($userPath -split ';') -contains $installDirNormalized) {
+        # Read the registry value raw (unexpanded) with its kind, so the write
+        # below can preserve REG_EXPAND_SZ and the %VAR% entries other tools
+        # stored in it. Expanding on read and writing back would flatten them.
+        $userPathInfo = Get-UserPathRaw
+        $userPath = ''
+        if ($null -ne $userPathInfo.Value) { $userPath = [string]$userPathInfo.Value }
+        $alreadyInUserPath = $false
+        foreach ($entry in @($userPath -split ';')) {
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            $entryTrimmed = $entry.Trim().TrimEnd('\')
+            $entryExpanded = $entryTrimmed
+            try { $entryExpanded = [Environment]::ExpandEnvironmentVariables($entryTrimmed).TrimEnd('\') } catch { }
+            if ($entryTrimmed -eq $installDirNormalized -or $entryExpanded -eq $installDirNormalized) {
+                $alreadyInUserPath = $true
+                break
+            }
+        }
+        if ($alreadyInUserPath) {
             Write-Log "$installDir already in user PATH"
         } elseif (-not $Preview) {
             $newPath = if ($userPath) { "$userPath;$installDirNormalized" } else { $installDirNormalized }
-            [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-            Write-Log "Added $installDir to user PATH (persisted for new shells)"
+            try {
+                Set-UserPathPreservingKind -NewPath $newPath -Kind $userPathInfo.Kind
+                Write-Log "Added $installDir to user PATH (persisted for new shells)"
+            } catch {
+                # The registry API is the kind-preserving path; fall back to
+                # the Environment API rather than failing the install. It may
+                # rewrite REG_EXPAND_SZ as REG_SZ, which is why it is second.
+                Write-Log "Registry PATH write failed ($($_)); retrying with the Environment API" 'Warn'
+                [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+                Write-Log "Added $installDir to user PATH (persisted for new shells)"
+            }
         } else {
             Write-Log "[Preview] Would add $installDir to user PATH"
         }
@@ -821,6 +949,14 @@ try {
                 if (Test-Path $aliasPath) {
                     & $aliasPath --version > $null
                     Write-Log "Alias 'mn' verified"
+                }
+                $cmdAliasPath = Join-Path $installDir 'mn.cmd'
+                if (Test-Path $cmdAliasPath) {
+                    & $cmdAliasPath --version > $null
+                    if ($LASTEXITCODE -ne 0) {
+                        Fail "mn.cmd alias verification failed with exit code $LASTEXITCODE"
+                    }
+                    Write-Log "Alias 'mn.cmd' verified"
                 }
             }
             # -------------------------------------------------------- optional setup
