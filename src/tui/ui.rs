@@ -278,6 +278,73 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         overlays.render(frame, area, app);
     }
     app.overlay_stack = overlays;
+
+    // A decision is waiting on the person, so it is drawn AFTER every overlay:
+    // a full-screen overlay (Help included) must never be able to hide the one
+    // question the turn is blocked on. The top banner names the state inside
+    // whatever overlay is up, and the pinned card at the bottom carries the
+    // detail — the same card shape for a write approval, a parked shell
+    // command, a consent verb and an untrusted `/cd`, so "waiting on you"
+    // looks the same whichever tool asked.
+    draw_decision_banner(frame, area, app);
+    if let Some(pending) = &app.pending_cd {
+        draw_approval(
+            frame,
+            area,
+            &cd_card_text(&pending.raw),
+            "DIRECTORY · awaiting your decision",
+        );
+    } else if let Some(text) = &app.approval {
+        draw_approval(frame, area, text, "APPROVAL · awaiting approval");
+    } else if let Some(pending) = &app.pending_shell {
+        draw_approval(
+            frame,
+            area,
+            &pending.prompt(),
+            "APPROVAL · awaiting approval",
+        );
+    } else if let Some(pending) = &app.pending_consent {
+        draw_approval(frame, area, &pending.body, "APPROVAL · awaiting approval");
+    }
+}
+
+/// The card text for a pending `/cd`: the destination as its title line, what
+/// trust would load below it, and the deciding keys last (the approval card
+/// pins that line under the body).
+fn cd_card_text(raw: &str) -> String {
+    format!(
+        "/cd {raw}\n\nThis folder is not trusted on this machine yet.\n\
+         Moving there can load its project config, hooks and MCP servers.\n\n\
+         y trust · r restricted · n or esc cancel"
+    )
+}
+
+/// One warning row across the top of the frame while a decision is pending.
+///
+/// Drawn after the overlays for the same reason the card is: on a short
+/// terminal, or under a full-screen overlay, the banner is the part that
+/// cannot be missed — it overwrites the overlay's first row rather than
+/// sitting under it.
+fn draw_decision_banner(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width < 20 || area.height == 0 {
+        return;
+    }
+    let text = if app.pending_cd.is_some() {
+        "⚠ needs you — y trust · r restricted · n/esc/ctrl-c cancel"
+    } else if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some()
+    {
+        "⚠ needs you — y approve · n/esc cancel · enter never decides"
+    } else {
+        return;
+    };
+    let t = tokens();
+    let line = Line::from(Span::styled(
+        ellipsize(text, area.width as usize),
+        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+    ));
+    let rect = Rect::new(area.x, area.y, area.width, 1);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(line), rect);
 }
 
 /// Most rows the composer takes before the text scrolls inside it.
