@@ -193,7 +193,14 @@ pub(crate) fn post_stream(
     let mut openai = OpenAiStream::default();
     let mut anthropic = AnthropicStream::default();
     let mut saw_chunk = false;
+    let mut saw_done = false;
     for line in reader.lines() {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(StreamError::Fatal(anyhow::anyhow!(
+                "cancelled while streaming from {}; the partial reply was discarded and nothing was changed",
+                endpoint_host(url)
+            )));
+        }
         let line = match line {
             Ok(line) => line,
             Err(error) => {
@@ -217,11 +224,19 @@ pub(crate) fn post_stream(
             None => continue,
         };
         if data == "[DONE]" {
+            saw_done = true;
             break;
         }
         match serde_json::from_str::<Value>(data) {
             Ok(payload) => {
                 saw_chunk = true;
+                if let Some(message) = stream_error_message(&payload) {
+                    return Err(StreamError::Fatal(anyhow::anyhow!(
+                        "{}: {}",
+                        endpoint_host(url),
+                        crate::provider::scrub_secrets(&message, secret.as_deref())
+                    )));
+                }
                 match kind {
                     Kind::Anthropic => anthropic.apply(&payload, on_delta),
                     Kind::OpenAi | Kind::Memnoth | Kind::Kilo => openai.apply(&payload, on_delta),
@@ -242,6 +257,27 @@ pub(crate) fn post_stream(
     if !saw_chunk {
         return Err(StreamError::Fallback(anyhow::anyhow!(
             "{} answered without a stream",
+            endpoint_host(url)
+        )));
+    }
+    // Termination is part of the answer. EOF after text but before a finish
+    // reason / `[DONE]` (OpenAI shape) or `message_stop` (Anthropic shape)
+    // means the reply was cut off mid-sentence; persisting it as final would
+    // present a fragment the model never finished. A whole-message reply
+    // from a gateway that ignored `stream` terminates on its stop reason.
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err(StreamError::Fatal(anyhow::anyhow!(
+            "cancelled while streaming from {}; the partial reply was discarded and nothing was changed",
+            endpoint_host(url)
+        )));
+    }
+    let terminated = match kind {
+        Kind::Anthropic => anthropic.terminated(),
+        Kind::OpenAi | Kind::Memnoth | Kind::Kilo => saw_done || openai.finish_reason.is_some(),
+    };
+    if !terminated {
+        return Err(StreamError::Fatal(anyhow::anyhow!(
+            "the stream from {} ended before it finished (no finish reason); the partial reply was discarded and nothing was changed. Retry the turn, or check the provider in /connect.",
             endpoint_host(url)
         )));
     }
@@ -464,6 +500,8 @@ struct AnthropicStream {
     cache_read_tokens: Option<u64>,
     cache_write_tokens: Option<u64>,
     stop_reason: Option<String>,
+    saw_message_stop: bool,
+    whole_message_terminated: bool,
 }
 
 #[derive(Debug)]
@@ -486,6 +524,8 @@ impl AnthropicStream {
             cache_read_tokens,
             cache_write_tokens,
             stop_reason,
+            saw_message_stop,
+            whole_message_terminated,
             ..
         } = self;
         // A gateway that ignored `stream` sent the whole message: read its
@@ -610,8 +650,21 @@ impl AnthropicStream {
                     *output_reported = true;
                 }
             }
+            "message_stop" => {
+                *saw_message_stop = true;
+            }
+            // A typed error event is handled before the reducer (its message
+            // is surfaced by `post_stream`), but never let one count as a
+            // finished message.
             _ => {}
         }
+    }
+
+    /// Whether the wire showed the message actually ending: a
+    /// `message_stop` event, or one whole-message payload carrying its stop
+    /// reason. EOF without either is a cut-off reply, not a finished one.
+    fn terminated(&self) -> bool {
+        self.saw_message_stop || self.whole_message_terminated
     }
 
     fn finish(self) -> StreamOutcome {
@@ -869,6 +922,277 @@ mod tests {
         ]"#,
         )
         .expect("fixture parses")
+    }
+
+    #[test]
+    fn a_truncated_openai_call_is_dropped_and_unparseable_args_are_flagged() {
+        let mut delta = |_| {};
+        let truncated = reduce_openai(
+            &[json!({
+                "choices": [{
+                    "delta": {
+                        "content": "half",
+                        "tool_calls": [{
+                            "index": 0, "id": "c1",
+                            "function": {"name": "run_command", "arguments": "{\"command\": \"git"}
+                        }]
+                    },
+                    "finish_reason": "length"
+                }]
+            })],
+            &mut delta,
+        );
+        assert!(truncated.truncated);
+        assert_eq!(truncated.text, "half");
+        assert!(
+            truncated.calls.is_empty(),
+            "a truncated call must never dispatch: {:?}",
+            truncated.calls
+        );
+
+        let malformed = reduce_openai(
+            &[json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0, "id": "c1",
+                            "function": {"name": "run_command", "arguments": "{not json"}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })],
+            &mut delta,
+        );
+        assert_eq!(malformed.calls.len(), 1);
+        assert!(malformed.calls[0].malformed);
+        assert_eq!(malformed.calls[0].input, json!({}));
+    }
+
+    #[test]
+    fn anthropic_unsigned_thinking_beside_a_tool_call_is_dropped_from_the_echo() {
+        let mut delta = |_| {};
+        let outcome = reduce_anthropic(
+            &[
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 3}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "plan"}}),
+                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "read_file"}}),
+                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a.rs\"}"}}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 2}}),
+                json!({"type": "message_stop"}),
+            ],
+            &mut delta,
+        );
+        assert_eq!(outcome.calls.len(), 1);
+        assert_eq!(outcome.reasoning, "plan", "the reasoning still displays");
+        let types: Vec<&str> = outcome
+            .raw_content
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            vec!["tool_use"],
+            "unsigned thinking is not echoed: {types:?}"
+        );
+    }
+
+    #[test]
+    fn mid_stream_error_payloads_surface_their_message() {
+        assert_eq!(
+            stream_error_message(&json!({"error": {"message": "boom from gateway"}})).as_deref(),
+            Some("boom from gateway")
+        );
+        assert_eq!(
+            stream_error_message(&json!({
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "overloaded"}
+            }))
+            .as_deref(),
+            Some("overloaded")
+        );
+        assert_eq!(stream_error_message(&json!({"choices": []})), None);
+    }
+
+    /// One loopback answer with a raw (already-framed) body, for streams:
+    /// the canned-JSON mock in tests/provider.rs cannot express EOF before
+    /// a finish reason, which is exactly what termination validation reads.
+    fn serve_once(raw_body: String) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                raw_body.len(),
+                raw_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn stream_client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn eof_before_an_openai_finish_reason_is_an_error_not_an_answer() {
+        let url =
+            serve_once("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".to_string());
+        let error = post_stream(
+            &stream_client(),
+            &url,
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::OpenAi,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .expect_err("EOF after text but before finish/[DONE] must fail");
+        let text = format!("{error}");
+        assert!(text.contains("ended before it finished"), "{text}");
+    }
+
+    #[test]
+    fn a_finish_reason_terminates_an_openai_stream_even_without_done() {
+        let url = serve_once(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .to_string(),
+        );
+        let outcome = post_stream(
+            &stream_client(),
+            &url,
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::OpenAi,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .expect("a finish reason terminates the stream");
+        assert_eq!(outcome.text, "hi");
+    }
+
+    #[test]
+    fn a_mid_stream_error_payload_is_fatal_with_its_message() {
+        let url = serve_once(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"boom from gateway\"}}\n\n",
+            )
+            .to_string(),
+        );
+        let error = post_stream(
+            &stream_client(),
+            &url,
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::OpenAi,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .expect_err("a mid-stream error must surface");
+        assert!(format!("{error}").contains("boom from gateway"), "{error}");
+    }
+
+    #[test]
+    fn anthropic_eof_before_message_stop_is_an_error() {
+        let url = serve_once(concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        )
+        .to_string());
+        let error = post_stream(
+            &stream_client(),
+            &url,
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::Anthropic,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .expect_err("no message_stop means no finished message");
+        assert!(
+            format!("{error}").contains("ended before it finished"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn anthropic_message_stop_terminates_the_stream() {
+        let url = serve_once(concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        )
+        .to_string());
+        let outcome = post_stream(
+            &stream_client(),
+            &url,
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::Anthropic,
+            None,
+            None,
+            &mut |_| {},
+        )
+        .expect("message_stop terminates the stream");
+        assert_eq!(outcome.text, "hi");
+    }
+
+    #[test]
+    fn a_precancelled_stream_is_refused_before_any_request() {
+        let token = crate::provider::CancelToken::new();
+        token.cancel();
+        let error = post_stream(
+            &stream_client(),
+            "http://127.0.0.1:1/v1/chat/completions",
+            vec![],
+            &json!({"model": "m", "stream": true}),
+            Kind::OpenAi,
+            None,
+            Some(&token),
+            &mut |_| {},
+        )
+        .expect_err("a cancelled token refuses the request");
+        assert!(format!("{error}").contains("cancelled"), "{error}");
     }
 
     #[test]
