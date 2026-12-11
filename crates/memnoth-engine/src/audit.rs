@@ -186,62 +186,192 @@ impl AuditEvent {
 
 /// Mask anything secret-shaped in `text`.
 ///
-/// Three rules, deliberately narrow so ordinary audit text survives:
+/// Rules, deliberately narrow so ordinary audit text survives:
 /// - the value of a `KEY=VALUE` pair whose key names a credential (`KEY`,
 ///   `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `DSN`)
-///   becomes `***`;
+///   becomes `***`, as does a JSON `"key": value` pair with a credential key
+///   (quoted key, so an ordinary `token: none` log line is untouched) and a
+///   `--token`/`--api-key`-style flag value in both `--flag value` and
+///   `--flag=value` form;
 /// - the userinfo half of a URL value (`scheme://user:pass@host`) becomes `***`
 ///   while the scheme and host are kept, so `DATABASE_URL` is auditable without
 ///   its password;
-/// - a `Bearer <token>` credential becomes `***`.
+/// - a `Bearer <token>` credential becomes `***`;
+/// - bare secret shapes anywhere — `sk-…`/`sk_live_…`, `mn_live_…`, and
+///   JWT-shaped `eyJ….…​.…` runs — become `***` even with no credential key
+///   nearby.
 ///
-/// Splitting is on whitespace, so a quoted value containing spaces is treated as
-/// several tokens — conservative in the direction that matters (a longer masked
-/// region, never a shorter one).
+/// Splitting is on *all* whitespace (separators are preserved verbatim), so a
+/// quoted value containing spaces is treated as several tokens — conservative
+/// in the direction that matters (a longer masked region, never a shorter).
 pub fn redact(text: &str) -> String {
-    let masked = text
-        .split(' ')
-        .map(redact_word)
-        .collect::<Vec<_>>()
-        .join(" ");
-    mask_bearer(&masked)
-}
-
-/// Drop the credential half of `Bearer <token>`, keeping the scheme so the line
-/// still says what kind of credential it was.
-fn mask_bearer(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("bearer ") {
-        let token_start = cursor + rel + "bearer ".len();
-        out.push_str(&text[cursor..token_start]);
-        let token_end = text[token_start..]
-            .find(char::is_whitespace)
-            .map(|i| token_start + i)
-            .unwrap_or(text.len());
-        if token_end > token_start {
-            out.push_str("***");
-        }
-        cursor = token_end;
-        if cursor >= text.len() {
+    let mut rest = text;
+    let mut mask_next = false;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        out.push_str(&rest[..rest.len() - trimmed.len()]);
+        if trimmed.is_empty() {
             break;
         }
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let (masked, next) = redact_token(&trimmed[..end], mask_next);
+        out.push_str(&masked);
+        mask_next = next;
+        rest = &trimmed[end..];
     }
-    out.push_str(&text[cursor..]);
     out
 }
 
-fn redact_word(word: &str) -> String {
-    match word.split_once('=') {
-        Some((key, value)) if !value.is_empty() && is_credential_key(key) => {
-            format!("{key}=***")
-        }
-        Some((key, value)) if !value.is_empty() => {
-            format!("{key}={}", mask_userinfo(value))
-        }
-        _ => word.to_string(),
+/// Redact one whitespace-delimited token; returns the token and whether the
+/// *following* token is a flag/Bearer/JSON-key value to mask.
+fn redact_token(token: &str, mask_next: bool) -> (String, bool) {
+    if mask_next {
+        return (mask_value_token(token), false);
     }
+    let core = token.trim_end_matches([',', ';']);
+    if core.eq_ignore_ascii_case("bearer") {
+        return (token.to_string(), true);
+    }
+    if let Some((flag, value)) = token.split_once('=')
+        && is_secret_flag(flag)
+    {
+        if value.is_empty() {
+            return (token.to_string(), true);
+        }
+        return (format!("{flag}={}", mask_value_token(value)), false);
+    }
+    if is_secret_flag(token) {
+        return (token.to_string(), true);
+    }
+    if let Some((key, value)) = token.split_once('=') {
+        if value.is_empty() {
+            return (token.to_string(), false);
+        }
+        if is_credential_key(key) {
+            return (format!("{key}=***"), false);
+        }
+        return (
+            format!("{key}={}", mask_secret_shapes(&mask_userinfo(value))),
+            false,
+        );
+    }
+    if let Some((key, value)) = token.split_once(':') {
+        let key_trim = key.trim_start_matches(['{', '[', ',']);
+        let quoted_key =
+            key_trim.starts_with('"') && key_trim.ends_with('"') && key_trim.len() >= 2;
+        if quoted_key && is_credential_key(key_trim) {
+            if value.is_empty() {
+                return (token.to_string(), true);
+            }
+            return (format!("{key}:{}", mask_value_token(value)), false);
+        }
+        if value.starts_with("//") {
+            return (mask_secret_shapes(&mask_userinfo(token)), false);
+        }
+        if !value.is_empty() && is_credential_key(key) {
+            return (format!("{key}:***"), false);
+        }
+    }
+    (mask_secret_shapes(&mask_userinfo(token)), false)
+}
+
+/// `--token`, `--api-key`, `--password`, … (space or `=` form follows).
+fn is_secret_flag(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("--") else {
+        return false;
+    };
+    let flag = rest.split('=').next().unwrap_or(rest);
+    !flag.is_empty() && is_credential_key(flag)
+}
+
+/// Mask a whole value token, preserving a surrounding quote pair and trailing
+/// `,;}]` punctuation so JSON-ish text keeps its shape: `"abc",` → `"***",`.
+fn mask_value_token(token: &str) -> String {
+    let suffix_len = token
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| matches!(c, ',' | ';' | '}' | ']'))
+        .last()
+        .map(|(at, _)| token.len() - at)
+        .unwrap_or(0);
+    let (core, suffix) = token.split_at(token.len() - suffix_len);
+    if core.len() >= 2 && core.starts_with('"') && core.ends_with('"') {
+        format!("\"***\"{suffix}")
+    } else if core.starts_with('"') {
+        format!("\"***{suffix}")
+    } else {
+        format!("***{suffix}")
+    }
+}
+
+/// Mask bare secret shapes (`sk-…`, `mn_live_…`, JWTs) wherever they start at
+/// a token boundary. A shape must be followed by enough secret characters
+/// that ordinary words (`task-list`, `risky-business`) are never matched.
+fn mask_secret_shapes(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut cursor = 0usize;
+    while let Some((start, end)) = find_secret_shape(token, cursor) {
+        out.push_str(&token[cursor..start]);
+        out.push_str("***");
+        cursor = end;
+    }
+    out.push_str(&token[cursor..]);
+    out
+}
+
+fn shape_boundary(token: &str, start: usize) -> bool {
+    token[..start]
+        .chars()
+        .last()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+}
+
+fn find_secret_shape(token: &str, from: usize) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut consider = |span: (usize, usize)| {
+        if best.is_none_or(|current| span.0 < current.0) {
+            best = Some(span);
+        }
+    };
+    for (prefix, min_secret) in [("sk-", 8usize), ("sk_live_", 8), ("mn_live_", 4)] {
+        let mut search = from;
+        while let Some(rel) = token[search..].find(prefix) {
+            let start = search + rel;
+            if !shape_boundary(token, start) {
+                search = start + prefix.len();
+                continue;
+            }
+            let secret_start = start + prefix.len();
+            let end = token[secret_start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map(|i| secret_start + i)
+                .unwrap_or(token.len());
+            if end - secret_start >= min_secret {
+                consider((start, end));
+            }
+            search = start + prefix.len();
+        }
+    }
+    // JWT: eyJ<header>.<payload>.<signature> in base64url.
+    let mut search = from;
+    while let Some(rel) = token[search..].find("eyJ") {
+        let start = search + rel;
+        if !shape_boundary(token, start) {
+            search = start + 3;
+            continue;
+        }
+        let end = token[start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .map(|i| start + i)
+            .unwrap_or(token.len());
+        let run = &token[start..end];
+        if run.len() >= 20 && run.matches('.').count() >= 2 {
+            consider((start, end));
+        }
+        search = start + 3;
+    }
+    best
 }
 
 /// Does this `KEY` name a credential? Matches on the last path/tag segment so
@@ -675,6 +805,15 @@ pub struct AuditVerification {
 /// Detects the three edits that matter: a changed field (hash no longer
 /// matches), a removed event (a gap in `seq`), and a reordered or spliced event
 /// (`prev` no longer points at its predecessor).
+///
+/// Limitation, recorded rather than papered over: deleting a *suffix* of the
+/// log (truncating the tail) yields a shorter chain that still verifies —
+/// nothing in the remaining lines records that more were written. Detecting
+/// that needs a tail marker or checkpoint sealed outside the file (a signed
+/// head published elsewhere); a sentinel line written on close cannot do it,
+/// because `JsonlFileSink` has no close and a truncated writer never writes
+/// one. Treat a verifying log as "these lines are intact", not "this is
+/// every line that was ever emitted".
 pub fn verify_log(path: &Path) -> Result<AuditVerification> {
     let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     let mut expected_prev = String::new();
@@ -891,6 +1030,54 @@ mod tests {
         assert!(!text.contains("xyz"), "{text}");
         assert!(text.contains("OPENAI_API_KEY=***"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_json_pairs_and_bare_secret_shapes_are_masked() {
+        // --flag value and --flag=value forms.
+        assert_eq!(redact("--token abc123 rest"), "--token *** rest");
+        assert_eq!(redact("--api-key=abc123 rest"), "--api-key=*** rest");
+        assert_eq!(redact("--password=hunter2"), "--password=***");
+        // JSON-colon pairs (value may be spaced or attached).
+        assert_eq!(
+            redact(r#"{"api_key": "plainvalue", "n": 1}"#),
+            r#"{"api_key": "***", "n": 1}"#
+        );
+        assert_eq!(redact(r#"{"token":"abc123"}"#), r#"{"token":"***"}"#);
+        // Bare shapes with no credential key nearby.
+        assert_eq!(redact("saw sk-live-12345678 today"), "saw *** today");
+        assert!(redact("key mn_live_abcd1234 end").eq("key *** end"));
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart";
+        assert_eq!(redact(&format!("auth {jwt} done")), "auth *** done");
+        // All-whitespace splitting: tabs and newlines separate tokens too,
+        // and are preserved.
+        assert_eq!(redact("API_KEY=abc123\tnext"), "API_KEY=***\tnext");
+        assert_eq!(
+            redact("--token abc123\nnext line"),
+            "--token ***\nnext line"
+        );
+        // Ordinary words that merely resemble a shape stay.
+        assert_eq!(
+            redact("task-list and risky-business"),
+            "task-list and risky-business"
+        );
+        assert_eq!(redact("token: none"), "token: none");
+        // redact_value masks a plain string under a strong credential key.
+        assert_eq!(
+            redact_value(&json!({"api_key": "plainvalue", "key": "OPENAI_API_KEY"})),
+            json!({"api_key": "***", "key": "OPENAI_API_KEY"})
+        );
+        // Segment match, not substring: `author` must not read as `auth`.
+        // Sealed belief detail carries an author binding column beside it;
+        // masking one and not the other makes an intact chain fail verify.
+        assert_eq!(
+            redact_value(&json!({"author": "agent-1", "approved_by": "priya"})),
+            json!({"author": "agent-1", "approved_by": "priya"})
+        );
+        assert_eq!(
+            redact_value(&json!({"access_token": "plainvalue"})),
+            json!({"access_token": "***"})
+        );
     }
 
     #[test]
