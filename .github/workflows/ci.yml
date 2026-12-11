@@ -98,8 +98,16 @@ jobs:
       # counts belong to the standalone server package, not to the CLI binary.
       - name: Standalone MCP package surface
         run: python3 scripts/check_surface.py
+      # The smoke script SKIPS the MCP surfaces when no memnoth-mcp binary
+      # exists, which read green in CI for as long as nobody built one here.
+      # Build it, point MEMNOTH_MCP_BIN at it, and pass --strict so a missing
+      # prerequisite (server binary or curl) fails instead of skipping.
       - name: Long-running surface smoke
-        run: bash scripts/smoke-surfaces.sh target/debug/memnoth
+        env:
+          MEMNOTH_MCP_BIN: ${{ github.workspace }}/target/debug/memnoth-mcp
+        run: |
+          cargo build --locked -p memnoth-mcp
+          bash scripts/smoke-surfaces.sh target/debug/memnoth --strict
       - name: npm stable-tag monotonicity
         run: node scripts/npm-dist-tag.mjs --self-test
 
@@ -162,7 +170,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       - name: Build the test archive once
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -175,7 +183,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-linux-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
@@ -230,7 +238,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       - name: Build the test archive once
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -243,7 +251,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-macos-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
@@ -296,7 +304,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       - name: Build the test archive once
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -309,7 +317,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: nextest-archive.tar.zst
-          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','**/*.rs','**/Cargo.toml') }}
+          key: nextest-windows-${{ hashFiles('Cargo.lock','rust-toolchain.toml','.config/nextest.toml','.github/workflows/ci.yml','.github/workflows/release.yml','**/*.rs','**/Cargo.toml','**/*.json','scripts/**','tests/fixtures/**','contract/**','minisign.pub') }}
 
       # tests/bench_mcp.rs spawns the real server, and the archive carries test
       # binaries rather than bins; ship the server beside it.
@@ -444,11 +452,13 @@ jobs:
           - os: macos-15-intel
             group: macos
             scope: macos-1
+            coverage_of: macos
             args: --workspace --partition slice:1/2
             run: "--partition slice:1/2"
           - os: macos-15-intel
             group: macos
             scope: macos-2
+            coverage_of: macos
             args: --workspace --partition slice:2/2
             run: "--partition slice:2/2"
 
@@ -650,10 +660,12 @@ jobs:
   #
   # The tree-sitter grammars are C/C++ sources compiled by each crate's
   # build.rs. The test matrix above compiles them with the host C compiler on
-  # Linux x86_64, macOS arm64 and Windows MSVC. The one release target whose C
-  # toolchain differs from every test host is aarch64 Linux, so that is what
-  # this gate owns; the remaining target (x86_64 macOS) is built natively in
-  # release.yml before anything is published. Eight crates, one cross image,
+  # Linux x86_64, macOS x86_64 (the macos-15-intel runner — there is no arm64
+  # macOS test host) and Windows MSVC. The release targets whose C toolchain
+  # no test host matches are aarch64 Linux and aarch64 macOS: this gate owns
+  # aarch64-unknown-linux-gnu here, and aarch64 macOS is cross-compiled from
+  # the Intel runner in release.yml, where its archive is checked
+  # structurally before anything is published. Eight crates, one cross image,
   # instead of five runners per push.
   tree-sitter:
     name: tree-sitter (aarch64-linux cross)
