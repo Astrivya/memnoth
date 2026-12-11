@@ -7115,7 +7115,27 @@ pub(crate) fn workspace_root_for_vault(vault: Option<&Path>) -> Option<PathBuf> 
     if dir.file_name()? != ".memnoth" {
         return None;
     }
-    Some(dir.parent()?.to_path_buf())
+    let root = dir.parent()?.to_path_buf();
+    // A personal vault at `~/.memnoth/vault.db` derives no workspace: the
+    // home directory is not a project, and pinning graph tools to it would
+    // silently answer `kg_*` questions about the wrong tree. Only a
+    // workspace-local vault (`<ws>/.memnoth/vault.db`, ws != home) counts.
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        let normalize = |path: &Path| {
+            path.display()
+                .to_string()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        if normalize(&root) == normalize(&home) {
+            return None;
+        }
+    }
+    Some(root)
 }
 
 fn db_parent_display(_args: &Value) -> String {
