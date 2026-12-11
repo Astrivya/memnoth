@@ -287,6 +287,23 @@ impl ActivityOverlay {
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
     }
 
+    /// The footer line, extracted so tests can hold it against `handle_key`:
+    /// every key named here does something on this surface, and no key that
+    /// does something is left unnamed at the width the band allows.
+    /// `↑` closes Work (it is the way back to the composer), so the footer
+    /// says `↓`/`k` move rather than pretending both arrows walk the list.
+    fn footer_text(&self) -> String {
+        if self.query.is_empty() {
+            "enter open · ↓/k move · shift-x stop · 1/2/3 filter · type to search".to_string()
+        } else {
+            format!(
+                "enter open · ↓/k move · shift-x stop · {} /{} · esc clears",
+                self.filter.label(),
+                self.query
+            )
+        }
+    }
+
     fn activate(&mut self, app: &mut App) -> OverlayAction {
         let Some(row) = self.rows(app).get(self.selected).cloned() else {
             return OverlayAction::None;
@@ -579,7 +596,7 @@ impl Overlay for ActivityOverlay {
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
-                "No live work yet. Press n to start one.",
+                "No live work matches.",
                 Style::default().fg(t.muted),
             )));
         }
@@ -619,19 +636,10 @@ impl Overlay for ActivityOverlay {
             });
         frame.render_widget(Paragraph::new(detail), body_chunks[1]);
 
-        // Contextual footer: the three actions that matter on this surface.
-        let filter_hint = if self.query.is_empty() {
-            self.filter.label().to_string()
-        } else {
-            format!("{} /{}", self.filter.label(), self.query)
-        };
-        // Short enough to fit the band at 80 columns: a key hint that is cut
-        // off is not a hint.
-        let help = if self.query.is_empty() {
-            "enter open · n new · 1/2/3 filter · / search · x stop · ? help".to_string()
-        } else {
-            format!("enter open · n new · {filter_hint} · / search · ? help")
-        };
+        // Contextual footer naming only keys this surface answers:
+        // shift-x stops a job (`x` alone types into the search), typing
+        // searches, 1/2/3 filter, and `n`/`?` do nothing here at all.
+        let help = self.footer_text();
         let footer = self
             .notice
             .as_deref()
@@ -880,6 +888,19 @@ mod tests {
         assert_eq!(JobStatus::Completed.label(), "done");
         assert_eq!(JobStatus::Failed.label(), "failed");
         assert_eq!(job_status(JobStatus::Cancelled), "stopped");
+    }
+
+    /// D7: the footer names the keys that exist (`shift-x` stops, typing
+    /// searches) and none that do not (`n` new, `x` stop, `?` help).
+    #[test]
+    fn the_footer_names_only_keys_that_do_something() {
+        let overlay = ActivityOverlay::new();
+        let footer = overlay.footer_text();
+        assert!(footer.contains("shift-x stop"), "{footer}");
+        assert!(footer.contains("enter open"), "{footer}");
+        assert!(!footer.contains("n new"), "{footer}");
+        assert!(!footer.contains("? help"), "{footer}");
+        assert!(!footer.contains("· x stop"), "{footer}");
     }
 
     #[test]
