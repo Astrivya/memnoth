@@ -1622,20 +1622,23 @@ impl McpsOverlay {
         workspace: &std::path::Path,
         kinds: &[ClientKind],
     ) -> (Vec<String>, Vec<String>) {
+        if let Some(entry) = CATALOG.iter().find(|entry| entry.name == name)
+            && let Some(blocker) = catalog_blocker(entry)
+        {
+            return (Vec::new(), vec![format!("{name}: {blocker}")]);
+        }
         let registration = install.entry();
         let mut written = Vec::new();
         let mut failed = Vec::new();
         for kind in kinds {
-            match crate::mcp::clients::write_named_for_workspace(
-                *kind,
-                home,
-                Some(workspace),
-                name,
-                &registration,
-                false,
-            ) {
-                Ok(status) => written.push(format!("{} ({})", kind.name(), status.path)),
-                Err(error) => failed.push(format!("{}: {error:#}", kind.name())),
+            // The shared dispatch `mcp add` uses: Claude/OpenCode host CLIs,
+            // Zed's JSONC writer, direct writers otherwise — with read-back
+            // verification inside `add_named`.
+            let status = crate::mcp::add_named(*kind, home, workspace, name, &registration, false);
+            if status.ok && status.registered {
+                written.push(format!("{} ({})", kind.name(), short_path(&status.path)));
+            } else {
+                failed.push(format!("{}: {}", kind.name(), status.detail));
             }
         }
         (written, failed)
@@ -1696,6 +1699,163 @@ impl McpsOverlay {
                         .unwrap_or_default(),
                     format!("Endpoint copied for {name}."),
                 ))
+            }
+        }
+    }
+
+    /// Enter on the Connect-host tab: actually register Memnoth with the
+    /// selected host through `mcp::add` (local stdio), not a clipboard copy
+    /// of the command. The outcome is set *after* the reload, which clears
+    /// notes — reporting before it made every success vanish.
+    fn connect_host_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to connect; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No workspace context, so no host can be connected.".into());
+            return;
+        };
+        self.register_host(&name, &ctx, None);
+    }
+
+    fn register_host(
+        &mut self,
+        name: &str,
+        ctx: &AppContext,
+        home_override: Option<std::path::PathBuf>,
+    ) {
+        let outcome = crate::mcp::add(
+            ctx,
+            crate::mcp::AddOptions {
+                client_names: &[name.to_string()],
+                profile: None,
+                url: None,
+                token: None,
+                token_env: None,
+                local: true,
+                db: None,
+                team: None,
+                allow_writes: false,
+                dry_run: false,
+                home: home_override,
+            },
+        );
+        self.reload();
+        self.reselect(name);
+        match outcome {
+            Ok(report) => {
+                let registered = report.results.iter().any(|row| row.registered);
+                let verified = report
+                    .verification
+                    .as_ref()
+                    .is_some_and(|verification| verification.ok);
+                let mut oc = if registered && verified {
+                    Outcome::done(format!("{name} connected locally"))
+                } else if registered {
+                    Outcome::warn(format!("{name} registered but verification did not pass"))
+                } else {
+                    Outcome::warn(format!("{name} was not connected"))
+                };
+                for row in &report.results {
+                    if row.ok && row.registered {
+                        oc = oc.wrote(format!("{} ({})", row.client, short_path(&row.path)));
+                    } else {
+                        oc = oc.failed(format!("{}: {}", row.client, row.detail));
+                    }
+                }
+                if let Some(verification) = &report.verification
+                    && !verification.ok
+                {
+                    oc = oc.failed(format!("verification: {}", verification.detail));
+                }
+                self.outcome = Some(oc);
+            }
+            Err(error) => {
+                self.note = Some(format!("Could not connect {name}: {error:#}"));
+            }
+        }
+    }
+
+    /// `X` on a Wired/Hosts row: unregister after reload-reporting, so a
+    /// partial or manual-only removal is shown instead of erased by reload.
+    fn remove_host_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to unregister; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note = Some("No session context: cannot unregister a host.".into());
+            return;
+        };
+        match crate::mcp::remove(&ctx, std::slice::from_ref(&name), false, false) {
+            Ok(report) => {
+                self.reload();
+                self.reselect(&name);
+                let all_clear = report.results.iter().all(|row| row.ok && !row.registered);
+                let mut oc = if all_clear && !report.results.is_empty() {
+                    Outcome::done(format!(
+                        "Unregistered {name}; restart the host to unload it"
+                    ))
+                } else if report.results.is_empty() {
+                    Outcome::done(format!("{name} was not registered anywhere"))
+                } else {
+                    Outcome::warn(format!(
+                        "{name} was not fully unregistered — manual removal still needed somewhere"
+                    ))
+                };
+                for row in &report.results {
+                    if row.ok && !row.registered {
+                        oc = oc.wrote(format!("{}: {}", row.client, row.detail));
+                    } else if row.ok {
+                        oc = oc.skipped(format!("{}: {}", row.client, row.detail));
+                    } else {
+                        oc = oc.failed(format!("{}: {}", row.client, row.detail));
+                    }
+                }
+                self.outcome = Some(oc);
+            }
+            Err(error) => {
+                self.reload();
+                self.reselect(&name);
+                self.note = Some(format!(
+                    "Could not unregister {name}: {error:#} — no removal is reported"
+                ));
+            }
+        }
+    }
+
+    /// `X` on the Agent tab: remove the selected server from the agent's
+    /// own list, case-insensitively, reported after the reload.
+    fn remove_agent_selected(&mut self) {
+        let Some(name) = self.rows().get(self.selected).cloned() else {
+            self.note = Some("Nothing here to remove; this section is empty.".into());
+            return;
+        };
+        let Some(ctx) = self.ctx.clone() else {
+            self.note =
+                Some("No workspace context, so the agent's MCP list cannot be edited.".into());
+            return;
+        };
+        let canonical = self
+            .agent_server(&name)
+            .map(|server| server.name.clone())
+            .unwrap_or_else(|| name.clone());
+        match crate::agent_mcp::remove_at(&crate::agent_mcp::path(&ctx), &canonical) {
+            Ok(true) => {
+                self.reload();
+                self.outcome = Some(
+                    Outcome::done(format!("{canonical} removed from the agent's list")).wrote(
+                        short_path(&crate::agent_mcp::path(&ctx).display().to_string()),
+                    ),
+                );
+            }
+            Ok(false) => {
+                self.reload();
+                self.note = Some(format!("{canonical} is not on the agent's list."));
+            }
+            Err(error) => {
+                self.note = Some(format!("{canonical}: could not remove it — {error:#}"));
             }
         }
     }
@@ -3155,15 +3315,70 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_host_row_copies_the_local_command() {
-        let overlay = McpsOverlay {
+    fn enter_on_a_host_row_registers_instead_of_copying() {
+        // Connect-host Enter runs the real registration against a temp home:
+        // the cursor config must exist afterwards, with the outcome reported
+        // (verification may fail in a unit-test process — the write is the
+        // behaviour under test, and the outcome must survive the reload).
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = agent_context(dir.path());
+        let mut overlay = McpsOverlay {
+            visible: true,
             tab: Tab::Hosts,
-            hosts: vec![host("cursor", false, true)],
+            ctx: Some(ctx),
             detected: Some(vec!["cursor".into()]),
             ..Default::default()
         };
-        let (text, _) = overlay.copy_target().expect("a copy target");
-        assert_eq!(text, "mn mcp add --local --clients cursor");
+        overlay.selected = overlay
+            .rows()
+            .iter()
+            .position(|row| row == "cursor")
+            .expect("cursor is a detected host row");
+        let register_ctx = overlay.ctx.clone().expect("overlay context");
+        overlay.register_host("cursor", &register_ctx, Some(home.clone()));
+        let config = home.join(".cursor").join("mcp.json");
+        let root: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&config).expect("enter must write the cursor config"),
+        )
+        .unwrap();
+        assert!(root["mcpServers"]["memnoth"].is_object(), "{root}");
+        assert!(
+            overlay.outcome.is_some(),
+            "the registration outcome must survive the reload"
+        );
+    }
+
+    #[test]
+    fn x_on_the_agent_tab_removes_the_server_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = agent_context(dir.path());
+        crate::agent_mcp::add(
+            &ctx,
+            "Context7",
+            Some("npx"),
+            vec!["-y".into()],
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        let mut overlay = McpsOverlay {
+            visible: true,
+            tab: Tab::Agent,
+            ctx: Some(ctx.clone()),
+            ..Default::default()
+        };
+        overlay.reload();
+        assert_eq!(overlay.rows().len(), 1);
+        overlay.remove_agent_selected();
+        assert!(crate::agent_mcp::all(&ctx).unwrap().is_empty());
+        assert!(
+            overlay.outcome.is_some()
+                && overlay.outcome.as_ref().unwrap().title.contains("removed"),
+            "removal must be reported after the reload: {:?}",
+            overlay.outcome
+        );
     }
 
     #[test]
