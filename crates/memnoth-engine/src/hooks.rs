@@ -546,12 +546,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hook_filling_its_stdout_pipe_does_not_deadlock() {
-        // 200_000 bytes is several pipe buffers: the pre-drain runner wedged
-        // here until the deadline. Now it is drained, bounded, and marked.
+        // 2_000_000 bytes is far past both the pipe buffer and the retained
+        // cap: the pre-drain runner wedged here until the deadline. Now it
+        // is drained (excess discarded), bounded, and marked truncated.
         let hook = HookCommand::with_default_timeout(
             HookPoint::PostToolUse,
             "*",
-            "head -c 200000 /dev/zero | tr '\\0' x",
+            "head -c 2000000 /dev/zero | tr '\\0' x",
         );
         let started = Instant::now();
         let outcomes = run_hooks(&[hook], HookPoint::PostToolUse, "big", &here()).unwrap();
@@ -564,7 +565,7 @@ mod tests {
             "{}",
             outcomes[0].stdout.len()
         );
-        assert!(outcomes[0].stdout.len() < 200_000);
+        assert!(outcomes[0].stdout.len() < 2_000_000);
     }
 
     #[cfg(unix)]
