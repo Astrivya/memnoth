@@ -1609,13 +1609,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 } else {
                                     app.toggle_detail(index);
                                 }
-                            } else if let Some(prompt) = app
+                            } else if let Some(button) = app
                                 .follow_up_rows
                                 .iter()
                                 .find(|(row, _)| *row == mouse.row)
-                                .map(|(_, prompt)| prompt.clone())
+                                .map(|(_, button)| *button)
                             {
-                                app.fill_follow_up(prompt);
+                                app.activate_follow_up(button);
                             } else {
                                 if let Some(row) =
                                     app.rail_selection_line_at(mouse.column, mouse.row)
@@ -2404,27 +2404,22 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     // every other state these keys mean what they always meant — typing 1 in
     // a draft is a character, and Tab still completes a path first.
     //
-    // Number keys 1–4 put the exact prompt in the composer as an editable
-    // draft. They never send it: the person presses Enter when ready. Up/Down
-    // walk the buttons when the transcript is focused, and Enter fills from
-    // the focused one. Tab is deliberately NOT used here — path completion
-    // and pane navigation keep it.
+    // Number keys 1–9 choose a button by position. A clarification option is a
+    // complete answer, so choosing it sends the line; a derived suggestion only
+    // fills an editable draft and waits for the person's Enter. Up/Down walk
+    // the buttons when the transcript is focused, and Enter activates the
+    // focused one. Tab is deliberately NOT used here — path completion and
+    // pane navigation keep it.
     if app.follow_ups_visible()
         && app.active_pane == 0
         && !key.modifiers.contains(KeyModifiers::ALT)
     {
         match key.code {
-            KeyCode::Char(ch @ '1'..='4') if !ctrl => {
+            KeyCode::Char(ch) if ('1'..='9').contains(&ch) && !ctrl => {
                 let index = ch.to_digit(10).unwrap_or(1) as usize - 1;
-                if let Some(prompt) = app
-                    .follow_ups
-                    .first()
-                    .and_then(|(_, items)| items.get(index))
-                    .map(|item| item.prompt.clone())
-                {
-                    app.fill_follow_up(prompt);
+                if app.activate_follow_up(index) {
+                    return;
                 }
-                return;
             }
             KeyCode::Down => {
                 app.focus_follow_up_relative(1);
@@ -2435,10 +2430,11 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                 return;
             }
             KeyCode::Enter => {
-                if let Some(prompt) = app.focused_follow_up() {
-                    app.fill_follow_up(prompt);
+                if let Some(index) = app.follow_up_focus
+                    && app.activate_follow_up(index)
+                {
+                    return;
                 }
-                return;
             }
             _ => {}
         }
@@ -4594,11 +4590,17 @@ fn settle(
             }
             app.touch_visual();
             app.finish_stream();
-            // Offer concrete next steps only for a successful, substantive
-            // answer. Ask, Plan and Review are read-only turns, so no
-            // "run"/"commit" offer belongs on them; a failed or empty answer
-            // gets none either.
-            if busy.mode.allows_writes()
+            // A clarification question's own options come first: they are the
+            // answer to the question on screen, so they are offered whatever
+            // the mode and however short the question is. Only when the answer
+            // offers no menu do the turn's mode and facts decide the
+            // suggestions: Ask, Plan and Review are read-only turns, so no
+            // "run"/"commit" offer belongs on them, and a failed or empty
+            // answer gets none either.
+            let choices = crate::tui::app::clarification_choices(&answer.text);
+            if !choices.is_empty() {
+                app.set_follow_ups(answer_index, choices);
+            } else if busy.mode.allows_writes()
                 && !answer.text.trim().is_empty()
                 && answer.text.trim().chars().count() >= 80
             {
@@ -6767,6 +6769,30 @@ mod tests {
         );
         assert_eq!(app.input, expected);
         assert!(!app.pending_submit, "selection alone never starts a task");
+    }
+
+    #[test]
+    fn a_number_key_answers_a_clarification_question_in_one_press() {
+        let mut app = App::new("s", false);
+        app.push(
+            EntryRole::Answer,
+            "What is the main purpose?\n\nA) Room bookings\nB) Billing",
+        );
+        app.set_follow_ups(
+            Some(0),
+            crate::tui::app::clarification_choices("A) Room bookings\nB) Billing"),
+        );
+        let root = tempfile::tempdir().unwrap();
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            root.path(),
+        );
+        assert_eq!(app.input, "B) Billing");
+        assert!(
+            app.pending_submit,
+            "choosing an option is the answer, not a draft"
+        );
     }
 
     #[test]

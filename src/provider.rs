@@ -4222,7 +4222,15 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          snippet.\n\n\
          {mcp}\n\n\
          Answer as terminal text: short paragraphs or dashed lists, no markdown headings, no \
-         preamble about what you are about to do. {ask_para}",
+         preamble about what you are about to do. {ask_para}\n\n\
+         When the person asks you to ask questions until you understand the requirement, ask \
+         one question per message and keep going until the requirement is clear, then restate \
+         it. In that interview, print each option on its own line, numbered `1) ...` through \
+         at most `5)`, and end the list with a write-your-own choice such as \
+         `5) describe your own`; the terminal turns those lines into selectable answers, so \
+         every option must be its own line and the question itself must not contain a comma \
+         list of answers like `Is it for A, B, or C?`. Keep the question open-ended only when \
+         the answer needs an explanation.",
         root.display()
     )
 }
@@ -4304,6 +4312,10 @@ fn child_prompt(
 /// authored layers, not retrieved context: the identity contract carries the
 /// approval rule, the consent clarification, the small-task rule and the
 /// workspace path. Dropping it whole would silently remove all four.
+///
+/// A slot that runs over its cap is dropped whole rather than clipped, so the
+/// cap has to clear the text it guards: at 800 the clarification clause pushed
+/// identity past the cap and the entire contract silently left the prompt.
 const PROMPT_SLOTS: [(&str, usize); 5] = [
     ("identity", 1400),
     ("policy", 800),
@@ -8337,6 +8349,33 @@ mod tests {
         assert!(
             prompt.contains("keep the vault durable"),
             "a prefix must survive"
+        );
+    }
+
+    #[test]
+    fn clarification_questions_offer_choices_and_still_allow_a_custom_answer() {
+        let assembly = assemble_system_prompt(Path::new("/work/thing"));
+        let prompt = &assembly.prefix;
+        assert!(
+            prompt.contains("`1) ...`") && prompt.contains("write-your-own"),
+            "a clarification question must offer numbered options and a custom answer"
+        );
+        assert!(
+            prompt.contains("Is it for A, B, or C?"),
+            "the comma-list shape must be named as wrong"
+        );
+        assert!(prompt.contains("until the requirement"));
+        assert!(
+            prompt.contains("open-ended"),
+            "questions that need detail stay open"
+        );
+        assert!(
+            assembly
+                .receipt
+                .pieces
+                .iter()
+                .any(|piece| piece.slot == "identity"),
+            "the identity slot must survive its budget whole, or this clause never ships"
         );
     }
 

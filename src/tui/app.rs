@@ -712,6 +712,10 @@ pub struct FollowUp {
     pub label: String,
     /// The exact text copied into the composer as an editable draft.
     pub prompt: String,
+    /// Whether choosing this item is itself the answer. A clarification
+    /// option is a whole reply, so picking it sends the line; a derived
+    /// suggestion is only a draft, so picking it waits for the person's Enter.
+    pub submit: bool,
 }
 
 /// The facts a finished turn actually produced, used only to derive follow-ups.
@@ -771,7 +775,436 @@ fn add_followup(
     if label.is_empty() || prompt.is_empty() || !seen.insert(label.clone()) {
         return;
     }
-    out.push(FollowUp { label, prompt });
+    out.push(FollowUp {
+        label,
+        prompt,
+        submit: false,
+    });
+}
+
+/// The options a clarification question offers, if it offers any.
+///
+/// The agent is asked to put each option of a multiple-choice question on its
+/// own line, ending with `Other`. Models label those lines either as `A) ...`
+/// or as `1) ...`; both are read, because the person wants to choose, not to
+/// police which list style the model picked. Those lines are the only thing
+/// that becomes a selectable answer: an ordinary answer is not a menu, so
+/// nothing is offered unless a contiguous run of markers starts at `A` or `1`
+/// and there are at least two of them. A closing line after the menu is
+/// allowed, because holding the options to the very last line is not worth
+/// losing the choice for; a mid-sentence "A) ..." is still not a line and
+/// never matches. A question that buried its examples inside a trailing
+/// `(e.g., ...)` aside is the one fallback, so an option the answer already
+/// printed never has to be retyped.
+pub fn clarification_choices(answer: &str) -> Vec<FollowUp> {
+    let options = line_choices(answer);
+    if options.len() >= 2 {
+        return menu(options);
+    }
+    inline_choices(answer)
+}
+
+/// The longest contiguous run of markers that opens a menu.
+///
+/// A blank row or a closing sentence ends a run but does not erase it: the
+/// last complete menu in the message is the one offered.
+fn line_choices(answer: &str) -> Vec<(Marker, String)> {
+    let mut best: Vec<(Marker, String)> = Vec::new();
+    let mut run: Vec<(Marker, String)> = Vec::new();
+    for line in answer.lines() {
+        let Some((marker, text)) = option_line(line) else {
+            if run.len() > best.len() {
+                best = std::mem::take(&mut run);
+            }
+            run.clear();
+            continue;
+        };
+        // A run continues only in order and only in one style: `A) ... 2) ...`
+        // is two half-lists, not a menu.
+        let continues = match run.last() {
+            Some((last, _)) => last.next() == marker,
+            None => marker.opens(),
+        };
+        if !continues {
+            if run.len() > best.len() {
+                best = std::mem::take(&mut run);
+            }
+            run.clear();
+        }
+        if continues || marker.opens() {
+            run.push((marker, text));
+        }
+    }
+    if run.len() > best.len() {
+        best = run;
+    }
+    best
+}
+
+/// Turn parsed options into rows, and only if there is a plausible menu.
+fn menu(options: Vec<(Marker, String)>) -> Vec<FollowUp> {
+    if options.len() < 2 || options.len() > 9 {
+        return Vec::new();
+    }
+    options
+        .into_iter()
+        .map(|(marker, text)| {
+            let label = clean_followup_text(&format!("{} {text}", marker.label()));
+            if is_custom_answer(&text) {
+                // "Other" is the escape hatch: the label stays a choice, but
+                // picking it opens an empty draft instead of sending the word.
+                FollowUp {
+                    label,
+                    prompt: "Other: ".to_string(),
+                    submit: false,
+                }
+            } else {
+                FollowUp {
+                    prompt: format!("{} {text}", marker.label()),
+                    label,
+                    submit: true,
+                }
+            }
+        })
+        .collect()
+}
+
+/// The choices an answer prints in prose rather than on their own lines.
+///
+/// A parenthetical example list is the more explicit shape, so it wins; a
+/// comma list inside the question itself is the more common one, so it is
+/// read second. Both exist because the person should never have to retype an
+/// option the answer already printed.
+fn inline_choices(answer: &str) -> Vec<FollowUp> {
+    let choices = parenthetical_choices(answer);
+    if choices.is_empty() {
+        comma_list_choices(answer)
+    } else {
+        choices
+    }
+}
+
+/// The options a question listed inside a trailing `(e.g., ...)` aside.
+///
+/// Not every model puts its menu on separate lines; some ask the question
+/// once and print the likely answers in parentheses. When that aside sits in
+/// the final line, ends the question, and names at least two items, offering
+/// them is strictly better than making the person retype what the answer
+/// already says. A single example (`(e.g., under 100ms)`) is just prose and
+/// is left alone.
+fn parenthetical_choices(answer: &str) -> Vec<FollowUp> {
+    let Some(last) = answer.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
+        return Vec::new();
+    };
+    if !last.ends_with('?') {
+        return Vec::new();
+    }
+    let Some(open) = last.rfind('(') else {
+        return Vec::new();
+    };
+    let Some(close) = last[open..].find(')').map(|offset| offset + open) else {
+        return Vec::new();
+    };
+    let aside = last[open + 1..close].trim();
+    let lower = aside.to_ascii_lowercase();
+    let mut list = None;
+    for prefix in [
+        "e.g.,",
+        "e.g.",
+        "for example,",
+        "for example",
+        "such as",
+        "i.e.,",
+        "i.e.",
+    ] {
+        if lower.starts_with(prefix) {
+            list = Some(
+                aside[prefix.len()..]
+                    .trim_start_matches([':', ',', ' '])
+                    .trim(),
+            );
+            break;
+        }
+    }
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut items: Vec<String> = Vec::new();
+    for part in list.split([',', ';']) {
+        let item = part.trim().trim_end_matches(['.', '…']);
+        let item = item
+            .strip_prefix("or ")
+            .or_else(|| item.strip_prefix("and "))
+            .unwrap_or(item)
+            .trim();
+        if item.is_empty() || item.chars().count() > 80 {
+            return Vec::new();
+        }
+        items.push(item.to_string());
+    }
+    if items.len() < 2 || items.len() > 9 {
+        return Vec::new();
+    }
+    numbered(items)
+}
+
+/// The options a question printed as a comma list in its own sentence.
+///
+/// Models often ask "Is it for A, B, or C?" — the alternatives are inside the
+/// question, not under it. The last question in the answer is the one the
+/// person has to answer now, so its closing comma run is read as a menu when
+/// it has the `..., or X?` shape and its first item follows a lead-in the
+/// question itself names (`for`, `about`, `handle`, `such as`, a colon, …).
+/// Without a lead-in the comma run is ordinary prose — "Why does the build
+/// fail because of A, B, and C?" is a question with a reason list, not a
+/// menu — and nothing is offered.
+fn comma_list_choices(answer: &str) -> Vec<FollowUp> {
+    let Some(end) = answer.rfind('?') else {
+        return Vec::new();
+    };
+    let before = &answer[..end];
+    let start = before
+        .rfind(['.', '!', '?'])
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    // The question may be wrapped across several lines; an option list is one
+    // sentence, so the line breaks are only wrapping and are collapsed.
+    let question = before[start..]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let parts: Vec<&str> = question.split(',').map(str::trim).collect();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    let last = parts[parts.len() - 1].to_ascii_lowercase();
+    if !(last.starts_with("or ") || last.starts_with("and ")) {
+        return Vec::new();
+    }
+    let Some(first) = strip_lead_in(parts[0]) else {
+        return Vec::new();
+    };
+    let mut items = vec![first.to_string()];
+    for part in &parts[1..] {
+        let item = strip_conjunction(part)
+            .trim()
+            .trim_end_matches(['.', ',', '…'])
+            .trim();
+        if item.is_empty() || item.chars().count() > 80 {
+            return Vec::new();
+        }
+        items.push(item.to_string());
+    }
+    numbered(items)
+}
+
+/// The framing words a question uses before its first option.
+///
+/// "Is it for managing room assignments" has to yield "room assignments", or
+/// the first button repeats the question. Only a known lead-in is cut: a
+/// question that names none is not a list, so it is left as prose.
+fn strip_lead_in(chunk: &str) -> Option<&str> {
+    const LEAD_INS: [&str; 26] = [
+        "for managing ",
+        "for handling ",
+        "for tracking ",
+        "for supporting ",
+        "focus on ",
+        "focused on ",
+        "for ",
+        "about ",
+        "among ",
+        "between ",
+        "such as ",
+        "including ",
+        "like ",
+        "handle ",
+        "handles ",
+        "support ",
+        "supports ",
+        "include ",
+        "includes ",
+        "cover ",
+        "covers ",
+        "want ",
+        "prefer ",
+        "choose ",
+        "use ",
+        "using ",
+    ];
+    let lower = chunk.to_ascii_lowercase();
+    let mut cut = 0;
+    for marker in LEAD_INS {
+        if let Some(position) = last_word(&lower, marker) {
+            cut = cut.max(position + marker.len());
+        }
+    }
+    // "The choices are: A, B, or C" names the list with a colon.
+    if let Some(colon) = lower.rfind(':') {
+        cut = cut.max(colon + 1);
+    }
+    if cut == 0 {
+        // Nothing framed the first item, so this is a sentence with commas in
+        // it, not a list of answers.
+        return None;
+    }
+    let item = chunk[cut..].trim().trim_end_matches(['.', ',', '…']).trim();
+    if item.is_empty() || item.chars().count() > 80 {
+        return None;
+    }
+    Some(item)
+}
+
+/// The last whole-word occurrence of `needle` in `haystack`.
+///
+/// The lead-in has to start a word: "because of" contains "use " but does not
+/// use anything, and cutting there would turn a reason list into a menu.
+fn last_word(haystack: &str, needle: &str) -> Option<usize> {
+    let mut from = 0;
+    let mut found = None;
+    while let Some(offset) = haystack[from..].find(needle) {
+        let position = from + offset;
+        let starts_word = position == 0
+            || !haystack[..position]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric());
+        if starts_word {
+            found = Some(position);
+        }
+        from = position + needle.len();
+    }
+    found
+}
+
+/// Drop the conjunction a list item may carry (`or all of the above`).
+fn strip_conjunction(text: &str) -> &str {
+    let lower = text.to_ascii_lowercase();
+    for prefix in ["or ", "and "] {
+        if lower.starts_with(prefix) {
+            return text[prefix.len()..].trim();
+        }
+    }
+    text.trim()
+}
+
+/// Number a list of option texts from one.
+fn numbered(items: Vec<String>) -> Vec<FollowUp> {
+    menu(
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| (Marker::Number(index as u32 + 1), text))
+            .collect(),
+    )
+}
+
+/// How a menu labels one option: `A)`/`B)` or `1)`/`2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Letter(char),
+    Number(u32),
+}
+
+impl Marker {
+    /// The marker the next option of this run must carry.
+    fn next(self) -> Marker {
+        match self {
+            Marker::Letter(letter) => Marker::Letter((letter as u8 + 1) as char),
+            Marker::Number(number) => Marker::Number(number + 1),
+        }
+    }
+
+    /// Whether this marker can open a menu.
+    fn opens(self) -> bool {
+        matches!(self, Marker::Letter('A') | Marker::Number(1))
+    }
+
+    /// How the marker prints in a row label and in the reply that is sent.
+    fn label(self) -> String {
+        match self {
+            Marker::Letter(letter) => format!("{letter})"),
+            Marker::Number(number) => format!("{number})"),
+        }
+    }
+}
+
+/// Whether an option exists only to let the person write their own answer.
+fn is_custom_answer(text: &str) -> bool {
+    let lower = text
+        .trim()
+        .trim_end_matches(['.', ':', '…'])
+        .to_ascii_lowercase();
+    if lower.contains("your own") {
+        return true;
+    }
+    [
+        "other",
+        "something else",
+        "custom",
+        "none of these",
+        "none of the above",
+    ]
+    .iter()
+    .any(|needle| {
+        lower == *needle
+            || lower.starts_with(&format!("{needle} "))
+            || lower.starts_with(&format!("{needle}:"))
+    })
+}
+
+/// Parse one `A) text` or `1) text` line, tolerating the list markers a model
+/// puts in front of it (`- `, `* `, `**`, `(1)`) without accepting a sentence
+/// that begins with a letter or a number and a bracket.
+fn option_line(raw: &str) -> Option<(Marker, String)> {
+    let mut line = raw.trim();
+    for marker in ["- ", "* ", "• ", "> "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            line = rest.trim_start();
+            break;
+        }
+    }
+    let line = line.trim_start_matches('*').trim_start();
+    let line = line.strip_prefix('(').map(str::trim_start).unwrap_or(line);
+    let mut chars = line.chars();
+    let first = chars.next()?;
+    let (marker, after) = if first.is_ascii_digit() {
+        let end = line
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(line.len());
+        let number: u32 = line[..end].parse().ok()?;
+        if number == 0 {
+            return None;
+        }
+        (Marker::Number(number), &line[end..])
+    } else {
+        let letter = first.to_ascii_uppercase();
+        if !letter.is_ascii_uppercase() {
+            return None;
+        }
+        (Marker::Letter(letter), chars.as_str())
+    };
+    let rest = after
+        .strip_prefix(')')
+        .or_else(|| after.strip_prefix('.'))
+        .or_else(|| after.strip_prefix(':'))?
+        .trim_start_matches('*');
+    // `A)` needs a space after the bracket; `A.` and `A:` are accepted the same
+    // way so the parser does not depend on one exact style.
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let text = rest
+        .trim()
+        .trim_end_matches('*')
+        .trim()
+        .trim_end_matches(['.', ','])
+        .trim()
+        .to_string();
+    if text.is_empty() || text.chars().count() > 160 {
+        return None;
+    }
+    Some((marker, text))
 }
 
 /// At most four follow-ups, derived deterministically from one finished turn.
@@ -1028,7 +1461,7 @@ pub struct App {
     pub follow_up_focus: Option<usize>,
     /// Screen row each visible follow-up button was drawn on, absolute. Filled
     /// by the drawer so a click can be mapped back to a concrete prompt.
-    pub follow_up_rows: Vec<(u16, String)>,
+    pub follow_up_rows: Vec<(u16, usize)>,
     /// Screen row of every visible detail header, paired with its entry index.
     /// Filled by the drawer so a click can open a historical reasoning or tool
     /// block, not only the newest one `ctrl-r` can reach.
@@ -2698,6 +3131,25 @@ impl App {
     /// by click or key never sends on their behalf. The draft is recorded in
     /// history so Up still walks exactly what was offered, and the buttons are
     /// dismissed because the question they answer is now on the line.
+    /// Choose a follow-up button. A suggestion fills an editable draft; a
+    /// clarification option is a complete answer, so it is sent the way a typed
+    /// line is sent and the person never has to type it out.
+    pub fn activate_follow_up(&mut self, index: usize) -> bool {
+        let Some(item) = self
+            .follow_ups
+            .first()
+            .and_then(|(_, items)| items.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        self.fill_follow_up(item.prompt.clone());
+        if item.submit {
+            self.pending_submit = true;
+        }
+        true
+    }
+
     pub fn fill_follow_up(&mut self, prompt: String) {
         self.input = prompt;
         self.cursor = self.input.chars().count();
@@ -7767,6 +8219,178 @@ mod tests {
             !app.pending_submit,
             "filling never submits on the person's behalf"
         );
+    }
+
+    #[test]
+    fn a_clarification_question_turns_its_lettered_options_into_choices() {
+        let answer = "What is the primary purpose of this hostel management system?\n\n\
+                      A) Room bookings\n\
+                      B) Resident records\n\
+                      C) Billing\n\
+                      E) Other";
+        // A gap ends the menu: the contiguous prefix is still usable, and the
+        // stray letter is not invented into a choice.
+        let prefix: Vec<String> = clarification_choices(answer)
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(
+            prefix,
+            ["A) Room bookings", "B) Resident records", "C) Billing"]
+        );
+
+        // A closing sentence after the menu must not cost the person the menu.
+        let answer = "What is the primary purpose of this hostel management system?\n\n\
+                      A) Room bookings\n\
+                      B) Resident records\n\
+                      C) Other\n\n\
+                      Pick the closest one.";
+        let items = clarification_choices(answer);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["A) Room bookings", "B) Resident records", "C) Other"]
+        );
+        assert!(items[0].submit, "a plain option is the whole answer");
+        assert!(
+            !items[2].submit,
+            "Other must open a draft, not send the word"
+        );
+        assert_eq!(items[2].prompt, "Other: ");
+    }
+
+    #[test]
+    fn ordinary_prose_never_becomes_a_menu() {
+        for answer in [
+            "How should attendance be tracked? Is it entry/exit monitoring or something else?",
+            "The build fails because A) the lockfile is stale.",
+            "A) only one option",
+            "0) first\n1) second",
+        ] {
+            assert!(
+                clarification_choices(answer).is_empty(),
+                "offered choices for prose: {answer:?}"
+            );
+        }
+        // Markdown list markers and bold letters still parse: models write all
+        // three shapes for the same menu.
+        let bold = "Which database?\n- **A)** SQLite\n- **B)** Postgres";
+        let items = clarification_choices(bold);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].prompt, "B) Postgres");
+    }
+
+    #[test]
+    fn a_numbered_menu_is_offered_like_a_lettered_one() {
+        // The model picks the list style; the person should not have to. This
+        // is the shape the hostel question actually came back in.
+        let answer = "How should I build the hostel management system?\n\n\
+                      1) Mern\n\
+                      2) python\n\
+                      3) html\n\
+                      4) describe on your own";
+        let items = clarification_choices(answer);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["1) Mern", "2) python", "3) html", "4) describe on your own"]
+        );
+        assert_eq!(items[0].prompt, "1) Mern");
+        assert!(items[0].submit, "a plain option is the whole answer");
+        assert!(
+            !items[3].submit,
+            "a write-your-own option must open a draft"
+        );
+        assert_eq!(items[3].prompt, "Other: ");
+    }
+
+    #[test]
+    fn a_question_that_prints_its_options_in_parentheses_still_offers_them() {
+        let answer = "What is the primary goal of the hostel management system \
+                      (e.g., streamline room bookings, automate billing, manage \
+                      resident records, or all of the above)?";
+        let items = clarification_choices(answer);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "1) streamline room bookings",
+                "2) automate billing",
+                "3) manage resident records",
+                "4) all of the above",
+            ]
+        );
+        assert!(items.iter().all(|item| item.submit));
+
+        // One example is prose, not a menu.
+        assert!(
+            clarification_choices("How fast should the redraw be (e.g., under 100ms)?").is_empty()
+        );
+        // A menu on its own lines always beats an aside.
+        let both = "Which stack (e.g., Rust, Go)?\nA) Rust\nB) Go";
+        assert_eq!(clarification_choices(both)[0].label, "A) Rust");
+    }
+
+    #[test]
+    fn a_question_that_lists_its_options_in_the_sentence_still_offers_them() {
+        // The shape the hostel question actually came back in: the options are
+        // inside the question, wrapped over several lines, and end with "or".
+        let answer = "What's the primary purpose of this hostel management system?\n\
+                      Is it for managing room assignments, resident records,\n\
+                      billing, maintenance, or all of the above?";
+        let items = clarification_choices(answer);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "1) room assignments",
+                "2) resident records",
+                "3) billing",
+                "4) maintenance",
+                "5) all of the above",
+            ]
+        );
+        assert!(items.iter().all(|item| item.submit));
+        assert_eq!(items[0].prompt, "1) room assignments");
+
+        // A custom answer stays a draft, exactly as on its own line.
+        let custom = clarification_choices(
+            "How should attendance be tracked? \
+             Is it for room entry/exit, daily class attendance, or something else?",
+        );
+        assert_eq!(custom.len(), 3);
+        assert_eq!(custom[2].prompt, "Other: ");
+        assert!(!custom[2].submit);
+
+        // A reason list is not a menu.
+        assert!(
+            clarification_choices(
+                "Why does the build fail because of the lockfile, the cache, and the network?"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn choosing_a_clarification_option_sends_it_without_typing() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "ask me until you understand");
+        app.push(
+            EntryRole::Answer,
+            "What is the main purpose?\n\nA) Room bookings\nB) Billing",
+        );
+        app.set_follow_ups(
+            Some(1),
+            clarification_choices("A) Room bookings\nB) Billing"),
+        );
+        assert!(app.follow_ups_visible());
+        assert!(app.activate_follow_up(0));
+        assert_eq!(app.input, "A) Room bookings");
+        assert!(
+            app.pending_submit,
+            "picking a choice is the answer, so it is sent"
+        );
+        assert!(app.follow_ups.is_empty(), "the menu is not offered twice");
     }
 
     #[test]
