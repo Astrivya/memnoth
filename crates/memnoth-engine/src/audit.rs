@@ -561,14 +561,60 @@ impl Default for AuditLedger {
     }
 }
 
+/// Whether a JSON object key names a credential strongly enough that its
+/// string value is masked even when it has no secret shape: `api_key`,
+/// `access_token`, `password`, … A bare `key` (whose value is often another
+/// key's *name*) stays on the ordinary [`redact`] path.
+fn is_strong_credential_key(key: &str) -> bool {
+    // Segment match, not substring: `AUTHOR` contains `AUTH` as a substring,
+    // and masking an author name in sealed detail while the binding column
+    // keeps it makes a verified chain read as tampered. Splitting on
+    // non-alphanumeric boundaries keeps `access_token`/`api_key` strong
+    // without catching ordinary words that merely contain a needle.
+    let upper = key.to_ascii_uppercase();
+    let segments: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let api_key_pair = segments
+        .windows(2)
+        .any(|pair| pair[0] == "API" && pair[1] == "KEY");
+    api_key_pair
+        || segments.iter().any(|segment| {
+            matches!(
+                *segment,
+                "APIKEY"
+                    | "TOKEN"
+                    | "SECRET"
+                    | "PASSWORD"
+                    | "PASSWD"
+                    | "CREDENTIAL"
+                    | "AUTH"
+                    | "DSN"
+            )
+        })
+}
+
 /// Redact every string inside a JSON value, recursively.
+///
+/// A string under a strongly credential-named key (`api_key`, `token`, …) is
+/// masked outright — `{"api_key":"plainvalue"}` carries a secret no shape
+/// rule can recognise. Other strings go through [`redact`].
 pub fn redact_value(value: &Value) -> Value {
     match value {
         Value::String(s) => Value::String(redact(s)),
         Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_value(v)))
+                .map(|(k, v)| {
+                    if is_strong_credential_key(k)
+                        && let Value::String(s) = v
+                        && !s.is_empty()
+                    {
+                        return (k.clone(), Value::String("***".to_string()));
+                    }
+                    (k.clone(), redact_value(v))
+                })
                 .collect(),
         ),
         other => other.clone(),
