@@ -760,6 +760,8 @@ pub struct ModelsOverlay {
     descending: bool,
     provider_filter: Option<String>,
     compare: Option<usize>,
+    /// First visible compare-popup line; arrows scroll it while it is up.
+    compare_scroll: usize,
     note: Option<(bool, String)>,
     /// Providers whose own list has replaced their catalogue rows.
     live_for: std::collections::BTreeSet<String>,
@@ -797,6 +799,7 @@ impl ModelsOverlay {
             descending: false,
             provider_filter: None,
             compare: None,
+            compare_scroll: 0,
             note: None,
             live_for: std::collections::BTreeSet::new(),
             loading: std::collections::BTreeSet::new(),
@@ -1667,8 +1670,34 @@ impl ModelsOverlay {
         self.table.select(Some(self.selected));
     }
 
-    fn close_popups(&mut self) -> bool {
-        self.compare.take().is_some()
+    /// The compare popup's key grammar, while it is up: Esc/`i`/`q` dismiss
+    /// it (and only the popup), arrows scroll its lines, and every other key
+    /// is consumed without acting on the table behind it. Returns true when
+    /// the popup owned the key.
+    fn handle_compare_key(&mut self, key: &KeyEvent) -> bool {
+        if self.compare.is_none() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('i' | 'q') => {
+                self.compare = None;
+                self.compare_scroll = 0;
+            }
+            KeyCode::Up => {
+                self.compare_scroll = self.compare_scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.compare_scroll = self.compare_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.compare_scroll = self.compare_scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown => {
+                self.compare_scroll = self.compare_scroll.saturating_add(5);
+            }
+            _ => {}
+        }
+        true
     }
 
     /// The status row. Drawn every frame so the table above it never moves.
@@ -1902,8 +1931,12 @@ struct Columns {
 fn column_plan(width: u16) -> Columns {
     // Two borders and the ▸ gutter are not available to cells.
     let available = width.saturating_sub(4);
-    let mark = 1;
-    let status = 9;
+    // The mark column carries two glyphs in their own sub-columns (saved
+    // star, in-use dot), so it is two cells wide.
+    let mark = 2;
+    // Under 44 columns the status column shrinks to its glyph: a nine-cell
+    // word column is what squeezed the name out at narrow widths.
+    let status = if width < 44 { 2 } else { 9 };
     let context = 6;
     let price = 12;
     let effort = 8;
@@ -1929,7 +1962,10 @@ fn column_plan(width: u16) -> Columns {
         plan.effort = Some(effort);
         fixed += effort;
     }
-    plan.name = available.saturating_sub(fixed).max(minimum_name);
+    // The plan never exceeds the pane: below the name minimum the name
+    // gives way (to zero on a degenerate width) rather than the total
+    // running past the cells the terminal actually has.
+    plan.name = available.saturating_sub(fixed);
     plan
 }
 
@@ -1994,8 +2030,8 @@ impl Overlay for ModelsOverlay {
         }
 
         // A popup owns its dismissal, so the key that closes it cannot also act
-        // on the row behind it.
-        if self.close_popups() {
+        // on the row behind it — and no other key dismisses it either.
+        if self.handle_compare_key(&key) {
             return OverlayAction::None;
         }
 
@@ -2156,7 +2192,10 @@ impl Overlay for ModelsOverlay {
             // the letters they used to take are the letters of the models.
             KeyCode::Char(ch) if alt => match ch.to_ascii_lowercase() {
                 'f' => self.toggle_favorite(app),
-                'c' => self.compare = Some(self.selected),
+                'c' => {
+                    self.compare = Some(self.selected);
+                    self.compare_scroll = 0;
+                }
                 's' => {
                     self.sort = self.sort.next();
                     self.apply_filters();
@@ -2166,13 +2205,19 @@ impl Overlay for ModelsOverlay {
                 // modifier away, like every other action here.
                 'p' => {
                     // A hidden rail cannot take the arrows; on a narrow screen
-                    // the key does nothing rather than focusing a ghost.
+                    // the key says so in the status row rather than focusing
+                    // a ghost or doing nothing invisibly.
                     if self.rail_area.width > 0 {
                         self.focus = if self.focus == FocusZone::Rail {
                             FocusZone::Table
                         } else {
                             FocusZone::Rail
                         };
+                    } else {
+                        self.note = Some((
+                            false,
+                            "provider rail hidden — widen the window to 76+ columns".to_string(),
+                        ));
                     }
                 }
                 '0' => {
@@ -2466,15 +2511,19 @@ impl Overlay for ModelsOverlay {
                 ("no key", t.warning)
             };
 
-            // One mark per row, and both facts stay visible when they differ:
-            // the star is what you saved, the dot is what a turn would use.
-            let mark = if favorite {
-                Span::styled("★ ", Style::default().fg(t.accent))
-            } else if is_default {
-                Span::styled("● ", Style::default().fg(t.success))
-            } else {
-                Span::raw("  ")
-            };
+            // Two glyphs, two sub-columns: the star is what you saved, the
+            // dot is what a turn would use. Both stay visible when both are
+            // true, instead of whichever branch happened to come first.
+            let mark = Line::from(vec![
+                Span::styled(
+                    if favorite { "★" } else { " " },
+                    Style::default().fg(t.accent),
+                ),
+                Span::styled(
+                    if is_default { "●" } else { " " },
+                    Style::default().fg(t.success),
+                ),
+            ]);
 
             // Selection is ink, not a fill: the ▸ gutter and BOLD carry it
             // when colour is stripped.
@@ -2486,7 +2535,7 @@ impl Overlay for ModelsOverlay {
                 Style::default().fg(t.text)
             };
 
-            let mut cells = vec![Cell::from(Line::from(mark)), Cell::from(row.label.clone())];
+            let mut cells = vec![Cell::from(mark), Cell::from(row.label.clone())];
             if columns.context.is_some() {
                 cells.push(Cell::from(format_context(row.context)));
             }
@@ -2504,8 +2553,19 @@ impl Overlay for ModelsOverlay {
                 };
                 cells.push(Cell::from(Line::from(effort_cell)));
             }
+            // Narrow panes get the status glyph, not a truncated word.
+            let status_text = if columns.status < 9 {
+                match status {
+                    "in use" => "●",
+                    "ready" => "✓",
+                    "deprecated" => "–",
+                    _ => "✗",
+                }
+            } else {
+                status
+            };
             cells.push(Cell::from(Line::from(Span::styled(
-                status,
+                status_text,
                 Style::default().fg(status_color),
             ))));
             rows.push(Row::new(cells).style(style));
@@ -2521,7 +2581,7 @@ impl Overlay for ModelsOverlay {
         if columns.effort.is_some() {
             header_cells.push(Cell::from("effort"));
         }
-        header_cells.push(Cell::from("status"));
+        header_cells.push(Cell::from(if columns.status < 9 { "·" } else { "status" }));
         let header =
             Row::new(header_cells).style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
 
@@ -2794,16 +2854,27 @@ impl ModelsOverlay {
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                "enter uses the selected model · esc closes",
+                "↑↓ scroll · esc/i/q closes",
                 Style::default().fg(t.muted),
             )),
         ];
+
+        // Arrows scroll the body; the key row stays pinned at the bottom.
+        let visible = popup.height.saturating_sub(2) as usize;
+        let (footer_line, body) = lines.split_last().expect("compare lines are non-empty");
+        let body_room = visible.saturating_sub(1).max(1);
+        let start = self
+            .compare_scroll
+            .min(body.len().saturating_sub(body_room));
+        let end = (start + body_room).min(body.len());
+        let mut shown: Vec<Line> = body[start..end].to_vec();
+        shown.push(footer_line.clone());
 
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" compare ")
             .border_style(Style::default().fg(t.border));
-        frame.render_widget(Paragraph::new(lines).block(block), popup);
+        frame.render_widget(Paragraph::new(shown).block(block), popup);
     }
 }
 
@@ -3564,6 +3635,72 @@ mod tests {
         assert!(total(wide) <= 86, "a wide plan fits its width");
         assert!(total(medium) <= 48, "a medium plan fits its width");
         assert!(total(narrow) <= 36, "a narrow plan fits its width");
+    }
+
+    /// D16: the compare popup dismisses only on Esc/i/q; arrows scroll it
+    /// and no key acts on the table behind it.
+    #[test]
+    fn the_compare_popup_dismisses_only_on_esc_i_q_and_arrows_scroll() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        overlay.compare = Some(0);
+        overlay.handle_key(key(KeyCode::Down), &mut app);
+        assert!(
+            overlay.compare.is_some(),
+            "an arrow scrolls, it does not dismiss"
+        );
+        assert_eq!(overlay.compare_scroll, 1);
+        assert_eq!(
+            overlay.selected, 0,
+            "the table behind the popup does not move"
+        );
+        overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert!(
+            overlay.compare.is_some(),
+            "enter does not dismiss it either"
+        );
+        overlay.handle_key(key(KeyCode::Esc), &mut app);
+        assert!(overlay.compare.is_none(), "esc dismisses only the popup");
+        assert!(
+            overlay.visible,
+            "esc on the popup is not esc on the browser"
+        );
+    }
+
+    /// D16: Alt+P with no rail drawn says so in the status row.
+    #[test]
+    fn alt_p_on_a_hidden_rail_leaves_a_status_note() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        assert_eq!(overlay.rail_area.width, 0);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            &mut app,
+        );
+        let note = overlay.note.clone().expect("a status note");
+        assert!(!note.0 && note.1.contains("rail hidden"), "{note:?}");
+        assert_ne!(overlay.focus, FocusZone::Rail);
+    }
+
+    /// D13: no plan exceeds its pane, at any width — the name gives way
+    /// last-but-one, after the status word collapses to its glyph.
+    #[test]
+    fn column_plans_never_exceed_their_pane() {
+        for width in [12u16, 20, 30, 43, 44, 52, 76, 90] {
+            let plan = column_plan(width);
+            let total = plan.mark
+                + plan.name
+                + plan.status
+                + plan.context.unwrap_or(0)
+                + plan.price.unwrap_or(0)
+                + plan.effort.unwrap_or(0);
+            assert!(
+                total <= width.saturating_sub(4),
+                "width {width}: plan total {total} exceeds the pane"
+            );
+        }
+        assert_eq!(column_plan(43).status, 2, "glyph-only status under 44");
+        assert_eq!(column_plan(44).status, 9);
     }
 
     /// The selected row is ink, not an orange band: the ▸ symbol and its
