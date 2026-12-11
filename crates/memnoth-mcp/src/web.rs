@@ -14,10 +14,10 @@
 //! is a *strict* check: https only, no embedded credentials, no loopback,
 //! private, link-local, metadata, multicast or documentation addresses. A
 //! hostname that resolves into one of those ranges is refused before any
-//! request is sent. Redirects are re-checked statically, but their DNS is not
-//! re-resolved in the redirect callback (blocking DNS there would stall the
-//! request), so a hostile host that rebinds between validation and connect is
-//! outside what this check can catch.
+//! request is sent. Redirects are followed by hand, and every hop goes
+//! through the same DNS-resolving validation before its socket opens. What
+//! remains outside any pre-request check is a host that rebinds between
+//! validation and connect within a single hop.
 
 use std::future::Future;
 use std::net::{IpAddr, ToSocketAddrs};
@@ -134,23 +134,36 @@ fn client() -> Result<Client> {
         // can be embedded in a host that does not.
         .no_proxy()
         .user_agent(USER_AGENT)
-        .redirect(redirect_policy())
+        // Redirects are followed by hand in `get_following_redirects`, where
+        // every hop gets the full DNS-resolving validation. A policy callback
+        // cannot resolve DNS without stalling the request, and a hostname
+        // that resolves public once can resolve private at connect time.
+        .redirect(Policy::none())
         .build()
         .context("building web research HTTP client")
 }
 
-/// A redirect is a new URL chosen by a remote server, so it gets the same
-/// static checks as the original. DNS is not re-resolved here (see module doc).
-fn redirect_policy() -> Policy {
-    Policy::custom(|attempt| {
-        if attempt.previous().len() >= 3 {
-            return attempt.stop();
+/// GET `url`, following at most five redirects by hand. Each hop is a new
+/// URL chosen by a remote server, so it goes through `validate_url` — the
+/// full check with fresh DNS resolution — before any socket is opened.
+async fn get_following_redirects(client: &Client, mut url: Url) -> Result<reqwest::Response> {
+    for _ in 0..=5 {
+        let response = client.get(url.clone()).send().await?;
+        if !response.status().is_redirection() {
+            return Ok(response);
         }
-        match validate_url_static(attempt.url().as_str()) {
-            Ok(_) => attempt.follow(),
-            Err(_) => attempt.stop(),
-        }
-    })
+        let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
+            return Ok(response);
+        };
+        let location = location
+            .to_str()
+            .context("redirect location was not text")?;
+        let next = url
+            .join(location)
+            .context("redirect location was not a URL")?;
+        url = validate_url(next.as_str())?;
+    }
+    bail!("too many redirects")
 }
 
 /// Ranges an ordinary web fetch must never reach. Mirrors `net_guard`, with
@@ -328,10 +341,9 @@ async fn search_async(query: String, limit: usize, key: Option<String>) -> Resul
             truncated,
         ));
     }
-    let response = client
-        .get(DDG_URL)
-        .query(&[("q", &query)])
-        .send()
+    let mut ddg_url = Url::parse(DDG_URL).context("DuckDuckGo endpoint was not a URL")?;
+    ddg_url.query_pairs_mut().append_pair("q", &query);
+    let response = get_following_redirects(&client, ddg_url)
         .await
         .context("DuckDuckGo search request failed")?;
     let response = response
@@ -552,9 +564,8 @@ pub(crate) fn web_fetch(args: &Value) -> Result<Value> {
 
 async fn fetch_async(target: String, requested: String, source: &'static str) -> Result<Value> {
     let client = client()?;
-    let response = client
-        .get(&target)
-        .send()
+    let target_url = Url::parse(&target).context("fetch target was not a URL")?;
+    let response = get_following_redirects(&client, target_url)
         .await
         .with_context(|| format!("web fetch via {source} failed"))?;
     let status = response.status();
