@@ -394,6 +394,9 @@ _memnoth() {
             memnoth__subcmd__org,add-member)
                 cmd="memnoth__subcmd__org__subcmd__add__subcmd__member"
                 ;;
+            memnoth__subcmd__org,audit)
+                cmd="memnoth__subcmd__org__subcmd__audit"
+                ;;
             memnoth__subcmd__org,invite)
                 cmd="memnoth__subcmd__org__subcmd__invite"
                 ;;
@@ -402,6 +405,9 @@ _memnoth() {
                 ;;
             memnoth__subcmd__org,members)
                 cmd="memnoth__subcmd__org__subcmd__members"
+                ;;
+            memnoth__subcmd__org,orgs)
+                cmd="memnoth__subcmd__org__subcmd__orgs"
                 ;;
             memnoth__subcmd__org,remove-member)
                 cmd="memnoth__subcmd__org__subcmd__remove__subcmd__member"
@@ -414,6 +420,9 @@ _memnoth() {
                 ;;
             memnoth__subcmd__org,show)
                 cmd="memnoth__subcmd__org__subcmd__show"
+                ;;
+            memnoth__subcmd__org,switch-org)
+                cmd="memnoth__subcmd__org__subcmd__switch__subcmd__org"
                 ;;
             memnoth__subcmd__org,withdraw)
                 cmd="memnoth__subcmd__org__subcmd__withdraw"
@@ -433,6 +442,9 @@ _memnoth() {
             memnoth__subcmd__privacy,status)
                 cmd="memnoth__subcmd__privacy__subcmd__status"
                 ;;
+            memnoth__subcmd__projects,access)
+                cmd="memnoth__subcmd__projects__subcmd__access"
+                ;;
             memnoth__subcmd__projects,create)
                 cmd="memnoth__subcmd__projects__subcmd__create"
                 ;;
@@ -448,11 +460,23 @@ _memnoth() {
             memnoth__subcmd__projects,rename)
                 cmd="memnoth__subcmd__projects__subcmd__rename"
                 ;;
+            memnoth__subcmd__projects,set-visibility)
+                cmd="memnoth__subcmd__projects__subcmd__set__subcmd__visibility"
+                ;;
             memnoth__subcmd__projects,unassigned)
                 cmd="memnoth__subcmd__projects__subcmd__unassigned"
                 ;;
             memnoth__subcmd__projects,use)
                 cmd="memnoth__subcmd__projects__subcmd__use"
+                ;;
+            memnoth__subcmd__projects__subcmd__access,grant)
+                cmd="memnoth__subcmd__projects__subcmd__access__subcmd__grant"
+                ;;
+            memnoth__subcmd__projects__subcmd__access,list)
+                cmd="memnoth__subcmd__projects__subcmd__access__subcmd__list"
+                ;;
+            memnoth__subcmd__projects__subcmd__access,revoke)
+                cmd="memnoth__subcmd__projects__subcmd__access__subcmd__revoke"
                 ;;
             memnoth__subcmd__receipt,show)
                 cmd="memnoth__subcmd__receipt__subcmd__show"
@@ -517,6 +541,9 @@ _memnoth() {
             memnoth__subcmd__team,namespace)
                 cmd="memnoth__subcmd__team__subcmd__namespace"
                 ;;
+            memnoth__subcmd__teams,add-member)
+                cmd="memnoth__subcmd__teams__subcmd__add__subcmd__member"
+                ;;
             memnoth__subcmd__teams,audit)
                 cmd="memnoth__subcmd__teams__subcmd__audit"
                 ;;
@@ -525,6 +552,9 @@ _memnoth() {
                 ;;
             memnoth__subcmd__teams,create)
                 cmd="memnoth__subcmd__teams__subcmd__create"
+                ;;
+            memnoth__subcmd__teams,delete)
+                cmd="memnoth__subcmd__teams__subcmd__delete"
                 ;;
             memnoth__subcmd__teams,handoff)
                 cmd="memnoth__subcmd__teams__subcmd__handoff"
@@ -549,6 +579,12 @@ _memnoth() {
                 ;;
             memnoth__subcmd__teams,release)
                 cmd="memnoth__subcmd__teams__subcmd__release"
+                ;;
+            memnoth__subcmd__teams,remove-member)
+                cmd="memnoth__subcmd__teams__subcmd__remove__subcmd__member"
+                ;;
+            memnoth__subcmd__teams,rename)
+                cmd="memnoth__subcmd__teams__subcmd__rename"
                 ;;
             memnoth__subcmd__teams,review)
                 cmd="memnoth__subcmd__teams__subcmd__review"
@@ -3704,7 +3740,7 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__org)
-            opts="-h --root --vault --namespace --json --quiet --resume --help show rename members add-member set-role remove-member invites invite withdraw"
+            opts="-h --root --vault --namespace --json --quiet --resume --help show rename members add-member set-role remove-member invites invite withdraw audit orgs switch-org"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3767,8 +3803,46 @@ _memnoth() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        memnoth__subcmd__org__subcmd__audit)
+            opts="-h --limit --action --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --limit)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --action)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         memnoth__subcmd__org__subcmd__invite)
-            opts="-h --role --root --vault --namespace --json --quiet --resume --help"
+            opts="-h --role --project --access-level --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -3776,6 +3850,14 @@ _memnoth() {
             case "${prev}" in
                 --role)
                     COMPREPLY=($(compgen -W "admin member" -- "${cur}"))
+                    return 0
+                    ;;
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --access-level)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 --root)
@@ -3832,6 +3914,36 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__org__subcmd__members)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__org__subcmd__orgs)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -3952,6 +4064,36 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__org__subcmd__show)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__org__subcmd__switch__subcmd__org)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -4272,12 +4414,152 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__projects)
-            opts="-h --root --vault --namespace --json --quiet --resume --help list create rename delete use unassigned file"
+            opts="-h --root --vault --namespace --json --quiet --resume --help list create rename delete use unassigned file access set-visibility"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__projects__subcmd__access)
+            opts="-h --root --vault --namespace --json --quiet --resume --help list grant revoke"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__projects__subcmd__access__subcmd__grant)
+            opts="-h --user --team --level --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --user)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --team)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --level)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__projects__subcmd__access__subcmd__list)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__projects__subcmd__access__subcmd__revoke)
+            opts="-h --user --team --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --user)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --team)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --root)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
@@ -4430,6 +4712,36 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__projects__subcmd__rename)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__projects__subcmd__set__subcmd__visibility)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -5734,8 +6046,38 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__teams)
-            opts="-h --root --vault --namespace --json --quiet --resume --help join list create members claim release tasks inbox presence lock handoff review audit"
+            opts="-h --root --vault --namespace --json --quiet --resume --help join list create members rename delete add-member remove-member claim release tasks inbox presence lock handoff review audit"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__teams__subcmd__add__subcmd__member)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -5833,6 +6175,36 @@ _memnoth() {
             ;;
         memnoth__subcmd__teams__subcmd__create)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__teams__subcmd__delete)
+            opts="-h --yes --dry-run --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -6080,6 +6452,66 @@ _memnoth() {
             return 0
             ;;
         memnoth__subcmd__teams__subcmd__release)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__teams__subcmd__remove__subcmd__member)
+            opts="-h --root --vault --namespace --json --quiet --resume --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --root)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --vault)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --namespace)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --resume)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        memnoth__subcmd__teams__subcmd__rename)
             opts="-h --root --vault --namespace --json --quiet --resume --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
