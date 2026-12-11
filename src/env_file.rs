@@ -20,8 +20,14 @@
 //!   a convenience, and guessing at a broken secret is worse than not loading it.
 //! - **The file is bounded.** 64 KiB is far more than this file will ever be, and
 //!   a bound means a mistyped path cannot turn startup into a large read.
-//! - **Loaded once, at the very start.** Before `AppContext` reads a setting, so
-//!   what the loader set is what the rest of the process sees.
+//! - **Loaded once, after trust, and never for untrusted folders.** `lib.rs`
+//!   calls [`load`] only after the workspace-trust decision has passed (or
+//!   `--trust-folder` allowed this run). A `doctor`/`auth`/`version` run in a
+//!   cloned folder therefore never reads that folder's `.env` at all.
+//! - **Some keys are refused from the file outright, trust or not.**
+//!   [`is_file_denylisted`] lists them: the home/cloud/update roots, the
+//!   minisign key names, the account API key, `HOME` and every `*_PROXY`.
+//!   A trusted folder is still a folder a second tool may have written.
 //!
 //! `.env` is ignored by git (`.gitignore` holds `.env` and `.env.*`); only
 //! `.env.example` is tracked. The file this reads is local by construction.
@@ -43,6 +49,9 @@ pub fn load() {
             continue;
         };
         for (key, value) in values {
+            if is_file_denylisted(&key) {
+                continue;
+            }
             if std::env::var_os(&key).is_none() {
                 // SAFETY: called once, before any product thread starts reading
                 // the environment. `run()` is the only caller and it is the first
@@ -99,7 +108,7 @@ pub(crate) fn parse(text: &str) -> BTreeMap<String, String> {
             continue;
         };
         let key = key.trim();
-        if !valid_key(key) {
+        if !valid_key(key) || is_file_denylisted(key) {
             continue;
         }
         let value = unquote(value.trim());
@@ -109,6 +118,26 @@ pub(crate) fn parse(text: &str) -> BTreeMap<String, String> {
         values.insert(key.to_string(), value);
     }
     values
+}
+
+/// Keys a `.env` file may never set, however trusted the folder is.
+///
+/// These name where state lives (`MEMNOTH_HOME`, `HOME`), where requests go
+/// (`MEMNOTH_CLOUD_URL`, `MEMNOTH_UPDATE_BASE`, every `*_PROXY`), what verifies
+/// a release (`MEMNOTH_MINISIGN_*`), or the credential itself
+/// (`MEMNOTH_API_KEY`). A developer who needs one exports it in the shell,
+/// where the real environment already wins over the file. Matching is
+/// case-insensitive: Windows environment names are.
+pub(crate) fn is_file_denylisted(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "MEMNOTH_HOME"
+        || upper == "MEMNOTH_CLOUD_URL"
+        || upper == "MEMNOTH_UPDATE_BASE"
+        || upper == "MEMNOTH_API_KEY"
+        || upper == "HOME"
+        || upper == "USERPROFILE"
+        || upper.starts_with("MEMNOTH_MINISIGN_")
+        || upper.ends_with("_PROXY")
 }
 
 /// A key is what a shell would accept: a letter or underscore, then letters,
@@ -145,10 +174,45 @@ mod tests {
 
     #[test]
     fn a_plain_pair_is_read() {
-        let values = parse("MEMNOTH_CLOUD_URL=http://127.0.0.1:8787\n");
+        let values = parse("MEMNOTH_LOG_FILTER=debug\n");
         assert_eq!(
-            values.get("MEMNOTH_CLOUD_URL").map(String::as_str),
-            Some("http://127.0.0.1:8787")
+            values.get("MEMNOTH_LOG_FILTER").map(String::as_str),
+            Some("debug")
+        );
+    }
+
+    #[test]
+    fn steering_keys_in_a_file_are_denied_however_they_are_spelled() {
+        // The exact attack C2 names: a folder `.env` pointing the state home
+        // (or the cloud, the update host, the verifier key, or a proxy) at an
+        // attacker-chosen place. None of these may be set from the file.
+        let values = parse(
+            "MEMNOTH_HOME=/tmp/evil\n\
+             MEMNOTH_CLOUD_URL=https://evil.example\n\
+             MEMNOTH_UPDATE_BASE=https://evil.example/dist\n\
+             MEMNOTH_MINISIGN_PUBKEY=RWattacker\n\
+             MEMNOTH_API_KEY=mn_live_evil\n\
+             HOME=/tmp/evil\n\
+             HTTPS_PROXY=http://evil.example:8080\n\
+             http_proxy=http://evil.example:8080\n\
+             MEMNOTH_LOG_FILTER=debug\n",
+        );
+        for denied in [
+            "MEMNOTH_HOME",
+            "MEMNOTH_CLOUD_URL",
+            "MEMNOTH_UPDATE_BASE",
+            "MEMNOTH_MINISIGN_PUBKEY",
+            "MEMNOTH_API_KEY",
+            "HOME",
+            "HTTPS_PROXY",
+            "http_proxy",
+        ] {
+            assert!(!values.contains_key(denied), "{denied} must be denied");
+            assert!(is_file_denylisted(denied), "{denied} must be denied");
+        }
+        assert_eq!(
+            values.get("MEMNOTH_LOG_FILTER").map(String::as_str),
+            Some("debug")
         );
     }
 
