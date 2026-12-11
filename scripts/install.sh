@@ -253,11 +253,11 @@ ui_end_progress() {
 download_http_progress() {
     dh_url=$1
     dh_dest=$2
-    dh_total=$(curl -sIL "$dh_url" 2>/dev/null | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); total = $2 } END { print total }')
+    dh_total=$(curl -sIL --connect-timeout 15 --max-time 30 "$dh_url" 2>/dev/null | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); total = $2 } END { print total }')
     case "$dh_total" in
         '' | *[!0-9]*) dh_total=0 ;;
     esac
-    curl -fsSL -o "$dh_dest" --write-out '%{http_code}' "$dh_url" > "$dh_dest.code" 2>/dev/null &
+    curl -fsSL --connect-timeout 15 --max-time 600 -o "$dh_dest" --write-out '%{http_code}' "$dh_url" > "$dh_dest.code" 2>/dev/null &
     dh_pid=$!
     DP_LAST_MILESTONE=-1
     while kill -0 "$dh_pid" 2>/dev/null; do
@@ -474,7 +474,19 @@ fi
 if [ -z "$WORK" ]; then WORK=$(try_work_dir /tmp) || WORK=""; fi
 if [ -z "$WORK" ] && [ -n "${HOME:-}" ]; then WORK=$(try_work_dir "$HOME/.cache/memnoth/tmp") || WORK=""; fi
 [ -n "$WORK" ] || fail "no writable temporary directory with at least 128 MiB free; set MEMNOTH_TEMP_DIR to a directory on a volume with enough space"
-trap 'rm -rf "$WORK"' 0 1 2 3 15
+# Cleanup, then EXIT: a bare `rm -rf` trap on a signal lets the shell resume
+# after the handler in some POSIX shells, continuing the install with the
+# staging tree deleted underneath it. Signals exit 128+signo explicitly;
+# the EXIT trap only cleans up and preserves the original status.
+cleanup_work() {
+    trap '' 1 2 3 15
+    rm -rf "$WORK"
+}
+trap 'cleanup_work; exit 129' 1
+trap 'cleanup_work; exit 130' 2
+trap 'cleanup_work; exit 131' 3
+trap 'cleanup_work; exit 143' 15
+trap 'cleanup_work' 0
 
 # 0 = downloaded, 2 = the source says the path does not exist, 1 = anything else.
 fetch() {
@@ -497,7 +509,7 @@ fetch() {
     fi
 
     if command -v curl >/dev/null 2>&1; then
-        http_code=$(curl -sSL --output "$url_dest" --write-out '%{http_code}' "$url_source") || return 1
+        http_code=$(curl -sSL --connect-timeout 15 --max-time 600 --output "$url_dest" --write-out '%{http_code}' "$url_source") || return 1
         case "$http_code" in
             200) return 0 ;;
             404) return 2 ;;
@@ -726,6 +738,14 @@ fi
 # `curl ... | bash`, so a zsh user still gets ~/.zshrc rather than ~/.bashrc.
 # Tests point MEMNOTH_SHELL_PROFILE at a throwaway file; --no-path / NO_PATH
 # keeps the old print-only behaviour for people who manage PATH themselves.
+# Render a value safe to embed in a shell profile as a single-quoted string:
+# a directory containing `$`, backticks, `"` or `\` must not be re-expanded or
+# executed when the profile is later sourced. Inside single quotes nothing
+# expands; the only character needing work is `'` itself, written as '\''.
+shell_single_quote() {
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
+
 profile_for_shell() {
     pf_shell=${SHELL:-}
     pf_base=$(basename "$pf_shell" 2> /dev/null || true)
@@ -760,12 +780,15 @@ elif [ "$NO_PATH" -eq 0 ]; then
         if [ "$pf_base" = "fish" ]; then
             PATH_LINE="set -gx PATH \"$INSTALL_DIR\" \$PATH"
         else
-            PATH_LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
+            PATH_LINE="export PATH='$(shell_single_quote "$INSTALL_DIR")':\$PATH"
         fi
         PATH_MARKER="# memnoth: PATH for the CLI installed by scripts/install.sh"
+        # `touch`, not `: >`: a failed redirection on the special builtin `:`
+        # exits a POSIX shell (dash) outright, taking the whole install with
+        # it; an external command just reports failure (see writable_dir).
         if ! mkdir -p "$(dirname "$PATH_PROFILE")" 2> /dev/null; then
             PATH_PROFILE=""
-        elif [ ! -f "$PATH_PROFILE" ] && ! : > "$PATH_PROFILE" 2> /dev/null; then
+        elif [ ! -f "$PATH_PROFILE" ] && ! touch "$PATH_PROFILE" 2> /dev/null; then
             PATH_PROFILE=""
         fi
         if [ -n "$PATH_PROFILE" ] && [ -f "$PATH_PROFILE" ]; then
@@ -830,7 +853,7 @@ if [ "$PATH_ALREADY_HAS_DIR" -eq 1 ] || [ "$PATH_HERE" -eq 1 ]; then
 elif [ "$PATH_WROTE" -eq 1 ]; then
     printf 'memnoth: %s was added to %s. This shell does not reload profiles: open a NEW terminal (or run: . %s) before using mn.\n' "$INSTALL_DIR" "$PATH_PROFILE" "$PATH_PROFILE"
 else
-    printf 'memnoth: %s is not on PATH. Add it yourself:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR" >&2
+    printf "memnoth: %s is not on PATH. Add it yourself:\n  export PATH='%s':\$PATH\n" "$INSTALL_DIR" "$(shell_single_quote "$INSTALL_DIR")" >&2
 fi
 
 if [ "$INTERACTIVE" -eq 1 ]; then

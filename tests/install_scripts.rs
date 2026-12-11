@@ -578,7 +578,7 @@ fn posix_installer_writes_a_path_export_to_the_detected_shell_profile() {
     let output = run_installer_isolated(&sh, &dist, Some(&bin), &tmp, &home, "/bin/bash", &[]);
     let (stdout, stderr) = assert_ok(&output, "posix PATH install");
     let text = fs::read_to_string(&profile).expect("read profile");
-    let expected = format!("export PATH=\"{}:$PATH\"", posix(&bin));
+    let expected = format!("export PATH='{}':$PATH", posix(&bin));
     assert!(
         text.contains(&expected),
         "profile did not get the PATH export\nexpected line: {expected}\nprofile:\n{text}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -638,7 +638,7 @@ fn posix_installer_path_write_is_idempotent_and_uses_a_zsh_override() {
     }
 
     let text = fs::read_to_string(&profile).expect("read overridden profile");
-    let expected = format!("export PATH=\"{}:$PATH\"", posix(&bin));
+    let expected = format!("export PATH='{}':$PATH", posix(&bin));
     assert_eq!(
         text.matches(&expected).count(),
         1,
