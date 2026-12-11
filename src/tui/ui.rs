@@ -24,10 +24,36 @@ use crate::tui::theme::tokens;
 /// is what the filter is for.
 const MAX_ROWS: usize = 5;
 
+/// Cells the transcript's glyph gutter occupies: the glyph cell plus one space.
+///
+/// Measured, not assumed: `Line::from("❯ ").width()` and
+/// `Line::from("◆ ").width()` are both 2 under unicode-width (ratatui's
+/// measure), so header text and continuation text start in the same column
+/// in the buffer model. The caveat is the terminal, not the buffer: `❯`
+/// (U+276F) has no width-1 guarantee in every font — a fallback font can
+/// advance it as a wide glyph, and the crossterm backend writes buffer cells
+/// sequentially assuming each advances one column, so the header row's text
+/// drifts one column right while continuation rows (no glyph) stay put.
+/// `draw_transcript` closes that hole by marking the space cell after a
+/// `❯`/`◆` header glyph as skipped, which forces the backend to emit an
+/// absolute cursor move before the text cell — the text lands in its buffer
+/// column on wide-advance and narrow-advance terminals alike. The cost is
+/// that one band cell on the header row is not repainted (invisible where
+/// the glyph itself is wide, a one-cell notch in the ash band where it is
+/// not); misaligned text was the worse defect.
+const GLYPH_GUTTER: usize = 2;
+
 /// The narrowest window that can carry the context pane. Below this its share
 /// of the width is a sliver that stacks one word per line, which reads worse
 /// than not having it: the transcript takes the whole frame instead.
 const CONTEXT_MIN_WIDTH: u16 = 88;
+
+/// Plain (screen-reader) mode: words carry what glyphs and rules carry
+/// elsewhere. The one helper every surface drawn here asks, so "plain" cannot
+/// mean one thing in the header and another in the brief.
+fn plain_mode(app: &App) -> bool {
+    app.screen_reader == crate::tui::app::ScreenReaderMode::Plain
+}
 
 /// The footer is state, not decoration: at most five keys, and only ones that
 /// do something in the state the screen is in.
@@ -46,7 +72,12 @@ fn footer_hint(app: &App) -> String {
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
         return "/evidence <subject> composes the five-page chain on this surface".to_string();
     }
-    if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some() {
+    if app.pending_cd.is_some() {
+        // The `/cd` card is pinned over whatever is on screen; the footer
+        // names its three answers (and ctrl-c, which also cancels) here too.
+        "y trust · r restricted · n/esc/ctrl-c cancel".to_string()
+    } else if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some()
+    {
         "y confirm · n / esc cancel · the box names exactly what changes".to_string()
     } else if let Some(needs) = app.slash.needs() {
         // The argument list says what the position is for as well as what is
@@ -103,6 +134,7 @@ fn footer_hint(app: &App) -> String {
             "esc chat".to_string()
         });
         parts.push("alt+m models".to_string());
+        parts.push("? help".to_string());
         parts.join(" · ")
     } else if app.busy {
         // The live turn owns the row above; the footer only names the two
@@ -136,7 +168,10 @@ fn footer_hint(app: &App) -> String {
     } else if !app.input.is_empty() {
         "enter send · shift-enter newline · alt+m models".to_string()
     } else {
-        "type message · ↓ activity · alt+m models".to_string()
+        // The idle row names the two discovery keys as well as the work keys:
+        // `/` lists every command and `?` opens help, and neither is
+        // discoverable from a footer that omits them. Five keys is the budget.
+        "type message · / commands · ↓ activity · ? help · alt+m".to_string()
     }
 }
 
@@ -179,9 +214,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // the composer is chrome and stays one row tall.
     let live_row = u16::from(app.busy && !splash && !work_docked);
     let band = if questions_docked {
-        // Question, answers, custom row, then the key row. Capped so the
-        // transcript above still shows what is being clarified.
-        (area.height.saturating_sub(3)).clamp(8, 15)
+        // Question, answers, custom row, then the key row. Sized from the
+        // card's own content when it can report a height, so a two-option
+        // question does not sit in a fifteen-row band of dead space above
+        // it; capped so the transcript above still shows the context.
+        let wanted = app
+            .overlay_stack
+            .top_desired_height(area.width)
+            .unwrap_or_else(|| (area.height.saturating_sub(3)).clamp(8, 15));
+        wanted
+            .clamp(8, 15)
+            .min(area.height.saturating_sub(3).max(8))
     } else if activity_docked {
         // The panel needs room for filters, the list, a detail block and a
         // footer. Cap it so the transcript above always keeps a few rows.
@@ -198,12 +241,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let rows = Layout::vertical([
         // A narrow terminal drops the row rather than truncating it: at 80
         // columns the masthead and its state cannot both survive, and half a
-        // header is worse than one more line of transcript.
-        Constraint::Length(if splash || area.width < HEADER_MIN_WIDTH {
-            0
-        } else {
-            1
-        }),
+        // header is worse than one more line of transcript. Between 80 and
+        // HEADER_MIN_WIDTH the row survives only when there is a state cell
+        // worth showing — the workspace cell alone is what goes.
+        Constraint::Length(
+            if splash
+                || area.width < HEADER_STATE_MIN_WIDTH
+                || (area.width < HEADER_MIN_WIDTH && header_state(app).is_none())
+            {
+                0
+            } else {
+                1
+            },
+        ),
         Constraint::Min(3),
         Constraint::Length(band),
     ])
@@ -252,21 +302,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // Progress is a transient, dismissible layer over the finished frame —
-    // never text written into the transcript. It is drawn last so no other
-    // widget can overwrite a stage row.
+    // never text written into the transcript. It is drawn before overlays so
+    // no other widget can overwrite a stage row.
     draw_progress(frame, area, rows[2], app);
-
-    // A write is waiting on the person. Drawn last, over everything, because a
-    // question about changing a file must not be mistaken for transcript text.
-    // A parked shell command asks in the same box, so "waiting on you" looks
-    // the same whichever tool asked.
-    if let Some(text) = &app.approval {
-        draw_approval(frame, area, text);
-    } else if let Some(pending) = &app.pending_shell {
-        draw_approval(frame, area, &pending.prompt());
-    } else if let Some(pending) = &app.pending_consent {
-        draw_approval(frame, area, &pending.body);
-    }
 
     // Render overlays on top. The stack is moved out for the call because an
     // overlay renders against the whole app: holding `&mut app.overlay_stack`
@@ -352,6 +390,9 @@ const MAX_COMPOSER_ROWS: u16 = 8;
 
 /// Below this width the header row is not drawn at all.
 const HEADER_MIN_WIDTH: u16 = 90;
+
+/// Below this width even the state cell alone is not drawn.
+const HEADER_STATE_MIN_WIDTH: u16 = 80;
 
 /// Characters inside the frame after its inset and prompt gutter.
 fn composer_width(width: u16) -> usize {
@@ -458,7 +499,7 @@ fn draw_signin(frame: &mut Frame, area: Rect, prompt: Rect, app: &App) {
 /// to is underneath it. The card sits at the bottom of the transcript, the
 /// width of the column, and the footer repeats the two keys because they are
 /// the whole interaction.
-fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
+fn draw_approval(frame: &mut Frame, area: Rect, text: &str, eyebrow: &str) {
     if area.width < 20 || area.height < 6 {
         return;
     }
@@ -478,10 +519,18 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
     };
 
     // Two borders, an eyebrow, the command band and the key row are fixed.
-    // Every reason line adds one. The card is anchored to the bottom of the
-    // transcript: it is the latest thing in the conversation, not a dialog
-    // floating in the middle of it.
-    let wanted = 5 + body.len();
+    // Every wrapped body row adds one: a long body line wraps inside the
+    // inset, so height is counted in visual rows (room = width - borders -
+    // inset), not logical lines - otherwise wrapped continuations clip
+    // silently past the card's bottom rule. The card is anchored to the
+    // bottom of the transcript: it is the latest thing in the conversation,
+    // not a dialog floating in the middle of it.
+    let room_est = (area.width as usize).saturating_sub(4).max(1);
+    let visual_body_rows: usize = body
+        .iter()
+        .map(|line| crate::tui::app::wrap_text(line, room_est).len().max(1))
+        .sum();
+    let wanted = 5 + visual_body_rows;
     let height = wanted
         .min(area.height as usize)
         .clamp(6, area.height as usize) as u16;
@@ -516,7 +565,7 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
     // The eyebrow says the state in words. Nothing here is carried by a colour
     // or a glyph alone, so it reads the same under NO_COLOR and a screen
     // reader.
-    let eyebrow = ellipsize("APPROVAL · awaiting approval", room);
+    let eyebrow = ellipsize(eyebrow, room);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             eyebrow,
@@ -543,15 +592,19 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
     // cut at the border. Wrapping is left to the widget: no per-frame
     // `Vec<String>` is built just to measure where a line would break.
     let body_rows = inset.height.saturating_sub(3) as usize;
-    let mut shown: Vec<Line> = body
-        .iter()
-        .take(body_rows)
-        .map(|line| approval_line(line, t))
-        .collect();
-    if body.len() > body_rows && body_rows > 0 {
-        shown.pop();
+    // Flatten to visual rows first (the same wrap the height was counted
+    // in), so truncation counts what the person would actually lose.
+    let mut shown: Vec<Line> = Vec::new();
+    for line in &body {
+        for chunk in crate::tui::app::wrap_text(line, room) {
+            shown.push(approval_line(&chunk, t));
+        }
+    }
+    let total_rows = shown.len();
+    if total_rows > body_rows && body_rows > 0 {
+        shown.truncate(body_rows - 1);
         shown.push(Line::from(Span::styled(
-            format!("  … {} more lines", body.len() - body_rows + 1),
+            format!("  ... {} more lines", total_rows - body_rows + 1),
             Style::default().fg(t.muted),
         )));
     }
@@ -626,25 +679,40 @@ fn approval_keys(hint: Option<&str>, t: crate::tui::theme::Tokens, room: usize) 
         .or_else(|| approval_word_after(hint, "esc"))
         .unwrap_or("reject");
     let cancel = approval_word_after(hint, "esc").unwrap_or("cancel");
+    // The `/cd` card has a third deciding key (`r` restricted). It counts only
+    // as its own `· r …` segment: the letter inside a word (`approve`,
+    // `reject`) is not a key.
+    let restricted = hint
+        .split('·')
+        .any(|segment| segment.trim_start().starts_with("r "))
+        .then(|| approval_word_after(hint, "r").unwrap_or("restricted"));
 
     let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let chip = Style::default().fg(t.muted);
     let label = Style::default().fg(t.text);
-    // Compact below the width the three bracketed chips need. The words stay;
+    // Compact below the width the bracketed chips need. The words stay;
     // only the decoration goes, so no meaning is lost on a narrow screen.
-    let compact = format!("y {verb} · n {reject} · esc {cancel}");
+    let compact = match restricted {
+        Some(word) => format!("y {verb} · r {word} · n {reject} · esc {cancel}"),
+        None => format!("y {verb} · n {reject} · esc {cancel}"),
+    };
     if room < compact.chars().count() + 4 {
         return Line::from(Span::styled(ellipsize(&compact, room), chip));
     }
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled("[", chip),
         Span::styled("y", key),
         Span::styled(format!(" {verb}]  "), chip),
-        Span::styled("[n", label),
-        Span::styled(format!(" {reject}]  "), chip),
-        Span::styled("[esc", label),
-        Span::styled(format!(" {cancel}]"), chip),
-    ])
+    ];
+    if let Some(word) = restricted {
+        spans.push(Span::styled("[r", label));
+        spans.push(Span::styled(format!(" {word}]  "), chip));
+    }
+    spans.push(Span::styled("[n", label));
+    spans.push(Span::styled(format!(" {reject}]  "), chip));
+    spans.push(Span::styled("[esc", label));
+    spans.push(Span::styled(format!(" {cancel}]"), chip));
+    Line::from(spans)
 }
 
 /// One line of a pending edit: additions and removals carry their sign *and* a
@@ -691,6 +759,23 @@ fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = tokens();
     let width = area.width as usize;
+    // 80–89 columns: the state cell alone. The workspace cell is what goes;
+    // a waiting decision or a warning is worth more than the row it rides on.
+    if area.width < HEADER_MIN_WIDTH {
+        if let Some((text, needs_you)) = header_state(app) {
+            let style = if needs_you {
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.accent)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(ellipsize(&text, width), style)))
+                    .alignment(Alignment::Right),
+                area,
+            );
+        }
+        return;
+    }
     let mut spans = vec![
         Span::styled("▌ ", Style::default().fg(t.accent)),
         Span::styled(
@@ -727,7 +812,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     // as designed, two anchors with a gap reads as scattered. It is dropped
     // before either anchor is.
     let room = width.saturating_sub(left_used + right_used + 2);
-    if room >= 4 {
+    if room >= 4 && !plain_mode(app) {
         spans.push(Span::styled(
             format!(" {}", "╌".repeat(room - 1)),
             Style::default().fg(t.border),
@@ -778,6 +863,9 @@ fn header_branch(root: &std::path::Path) -> Option<String> {
 /// then work is running, then a standing warning. Idle prints nothing — a row
 /// that says `IDLE` is a row that never changes.
 fn header_state(app: &App) -> Option<(String, bool)> {
+    if app.pending_cd.is_some() {
+        return Some(("⚠ needs you · y / r / n".to_string(), true));
+    }
     let asking =
         app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some();
     if asking {
@@ -1701,7 +1789,7 @@ fn row_lines(
 /// stacked facts. That module also owns the rule that a value wraps instead of
 /// being cut at the frame edge.
 fn draw_home(frame: &mut Frame, area: Rect, home: &Home, app: &mut App) {
-    crate::tui::home::draw(frame, area, home, app.home_cursor);
+    crate::tui::home::draw(frame, area, home, app.home_cursor, plain_mode(app));
     let x = area.x + 2.min(area.width);
     let width = area.width.saturating_sub(2);
     let rows = {
@@ -1749,10 +1837,13 @@ fn followup_line(line: &Line<'_>, active: bool, t: crate::tui::theme::Tokens) ->
     } else {
         Style::default().fg(t.muted)
     };
+    // Active state is patched over the chip's own spans, not painted instead
+    // of them: a span that arrived underlined, dimmed or carrying its own
+    // weight keeps that, and only the ink (and the active BOLD) changes.
     Line::from(
         line.spans
             .iter()
-            .map(|span| Span::styled(span.content.as_ref().to_string(), ink))
+            .map(|span| Span::styled(span.content.as_ref().to_string(), span.style.patch(ink)))
             .collect::<Vec<_>>(),
     )
 }
@@ -1811,6 +1902,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     });
     let t = tokens();
     let mut detail_rows = Vec::new();
+    // Screen rows whose first cell is a `❯`/`◆` header glyph: their space
+    // cell is marked skipped after the paragraph draws (see GLYPH_GUTTER).
+    let mut resync_rows: Vec<u16> = Vec::new();
     let lines: Vec<Line> = visual[start..end]
         .iter()
         .enumerate()
@@ -1908,7 +2002,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     ),
                     // Continuation rows keep a blank gutter the width of the
                     // marker, so the text lines up under the first row.
-                    (EntryRole::User, false) => ("  ".to_string(), Style::default()),
+                    (EntryRole::User, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
                     (EntryRole::Thinking, false) => {
                         ("┃   ".to_string(), Style::default().fg(t.muted))
                     }
@@ -1918,7 +2012,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         "◆ ".to_string(),
                         Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Answer, false) => ("  ".to_string(), Style::default()),
+                    (EntryRole::Answer, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
                     // A folded run is the same success a single call is: the
                     // glyph must not change because the row aggregates.
                     (EntryRole::ToolDone, true) if tool_summary => (
@@ -1979,6 +2073,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     }
                     spans.push(Span::styled(span.content.clone(), patched));
                 }
+                if *header && !blank_user && matches!(*role, EntryRole::User | EntryRole::Answer) {
+                    resync_rows.push(inner.y + offset as u16);
+                }
                 let clickable = *header
                     && entry_index.is_some()
                     && matches!(
@@ -2010,8 +2107,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                             Style::default().bg(t.surface),
                         ));
                     }
+                    // The band goes on BEFORE the mouse selection, or the
+                    // band paint would overwrite the selection fill on every
+                    // span of a user row and the drag would look like nothing
+                    // happened on exactly the rows being copied.
                     for span in &mut drawn.spans {
                         span.style.bg = Some(t.surface);
+                    }
+                    if selected {
+                        for span in &mut drawn.spans {
+                            span.style = mouse_selection_style(span.style, t);
+                        }
                     }
                 }
                 if clickable
@@ -2051,6 +2157,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     // than the wrapper did took a second row, and those extra rows pushed the
     // newest line out of the view exactly when following it.
     frame.render_widget(Paragraph::new(lines), inner);
+    // Force the backend to re-sync its cursor before the text of every
+    // `❯`/`◆` header row: marking the glyph's space cell skipped leaves a
+    // one-cell gap in the buffer diff, and a gap is exactly what makes the
+    // crossterm backend emit an absolute MoveTo. A terminal that advances
+    // `❯` as a wide glyph therefore cannot push the row's text out of the
+    // column its continuation rows use. See GLYPH_GUTTER.
+    for y in resync_rows {
+        if inner.width > GLYPH_GUTTER as u16
+            && let Some(cell) = frame.buffer_mut().cell_mut((inner.x + 1, y))
+        {
+            cell.set_symbol("");
+            cell.set_skip(true);
+        }
+    }
 
     // A quiet thumb marks position without drawing a permanent rail beside the
     // transcript. When the content fits, the whole viewport is the thumb and
@@ -2399,6 +2519,11 @@ fn mouse_selection_style(style: Style, t: crate::tui::theme::Tokens) -> Style {
 /// * `▌` a call is running (animated by the drawer), `✓` it finished, `✗` it
 ///   failed, `⊘` it was cut off with no result observed.
 /// * `↳` a delegated child, `·` information, `┃` the reasoning body rail.
+///
+/// `❯` stays one cell under unicode-width, but a terminal font fallback can
+/// advance it (or `◆`) as two; the header-row re-sync in `draw_transcript`
+/// exists for exactly that, and the regression test pins the text column in
+/// the buffer model so the gutter arithmetic cannot drift silently.
 fn style_for(role: EntryRole) -> (Style, &'static str) {
     let t = tokens();
     match role {
@@ -2609,8 +2734,8 @@ mod tests {
             "{last}"
         );
         assert!(
-            last.contains("type message · ↓ activity · alt+m models"),
-            "{last}"
+            last.contains("type message") && last.contains("/ commands"),
+            "the idle row names the discovery keys: {last}"
         );
         // Exactly one line carries the runtime: no second caption row anywhere.
         assert_eq!(
@@ -2814,15 +2939,15 @@ mod tests {
     }
 
     #[test]
-    fn home_and_chat_hints_never_exceed_four_actions() {
+    fn home_and_chat_hints_never_exceed_five_actions() {
         let mut app = App::new("s", false);
         let chat = footer_hint(&app);
-        assert!(chat.split(" · ").count() <= 4, "{chat}");
+        assert!(chat.split(" · ").count() <= 5, "{chat}");
         assert!(!chat.contains("Ctrl+Shift"), "{chat}");
 
         app.home_visible = true;
         let home = footer_hint(&app);
-        assert!(home.split(" · ").count() <= 4, "{home}");
+        assert!(home.split(" · ").count() <= 5, "{home}");
 
         app.home_visible = false;
         app.input = "draft".into();
@@ -3145,6 +3270,157 @@ mod tests {
         assert!(text.contains("y approve"), "{text}");
         assert!(text.contains("[n reject]"), "{text}");
         assert!(text.contains("[esc cancel]"), "{text}");
+    }
+
+    /// D1: a decision must survive the busiest overlay. Help is full-screen;
+    /// the card (drawn after overlays) and the top banner both have to be on
+    /// the frame over it, or the blocked turn looks like a hung screen.
+    #[test]
+    fn a_pending_approval_is_visible_over_the_help_overlay() {
+        let mut app = App::new("s", false);
+        app.approval = Some(
+            "edit src/lib.rs\n\nreplace the parser entry point\n\ny approve · n or esc reject"
+                .to_string(),
+        );
+        app.overlay_stack.push(crate::tui::overlays::create_overlay(
+            crate::tui::overlays::OverlayKind::Help,
+        ));
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("APPROVAL · awaiting approval"), "{text}");
+        assert!(text.contains("edit src/lib.rs"), "{text}");
+        assert!(text.contains("[y approve]"), "{text}");
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| line.contains("needs you")),
+            "the banner sits in the top overlay's first row: {text}"
+        );
+    }
+
+    /// D10: the `/cd` decision is a pinned card, not transcript lines — a
+    /// clear and a scroll-past must not be able to lose the question.
+    #[test]
+    fn a_pending_cd_is_a_pinned_card_that_survives_clear_and_scroll() {
+        let mut app = App::new("s", false);
+        for i in 0..40 {
+            app.push(EntryRole::Answer, format!("filler answer {i}"));
+        }
+        app.pending_cd = Some(crate::tui::app::PendingCd {
+            raw: "../elsewhere".to_string(),
+        });
+        app.clear();
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("/cd ../elsewhere"), "{text}");
+        assert!(
+            text.contains("DIRECTORY · awaiting your decision"),
+            "{text}"
+        );
+        assert!(text.contains("[y trust]"), "{text}");
+        assert!(text.contains("[r restricted]"), "{text}");
+        assert!(text.contains("y trust · r restricted"), "{text}");
+        assert_eq!(
+            footer_hint(&app),
+            "y trust · r restricted · n/esc/ctrl-c cancel"
+        );
+    }
+
+    /// D20: at 80–89 columns the workspace cell goes, but a state worth
+    /// seeing (here: a decision is pending) still gets the header row.
+    #[test]
+    fn the_header_state_cell_alone_survives_at_eighty_columns() {
+        let mut app = App::new("s", false);
+        app.approval = Some("edit src/lib.rs".to_string());
+        let text = screen(&mut app, 85, 24);
+        let first = text.lines().next().expect("a first row");
+        assert!(first.contains("needs you"), "{first}\n{text}");
+        assert!(!first.contains('▌'), "no workspace cell at 85: {first}");
+    }
+
+    /// The first-prompt defect: the `❯` header row's text must start in the
+    /// same buffer column as its continuation rows and the answer text, in a
+    /// fresh app whose FIRST entry is the user turn, at several widths.
+    /// (`❯` is width-1 under unicode-width; this pins the gutter arithmetic
+    /// and the anti-drift skip cell so a future glyph/gutter change cannot
+    /// reintroduce the one-column shift silently.)
+    #[test]
+    fn the_first_user_rows_text_aligns_with_continuation_and_answer() {
+        for width in [60u16, 80, 100] {
+            let mut app = App::new("s", false);
+            app.push(
+                EntryRole::User,
+                "hey there this is a fairly long first message that definitely \
+                 wraps onto at least one more visual row at every width here",
+            );
+            app.push(EntryRole::Answer, "the answer starts here");
+            let backend = TestBackend::new(width, 24);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            // The skip cell exists only in the frame buffer: the diff never
+            // yields it, so the backend buffer cannot show it. Capture it
+            // inside the draw, next to the ❯ cell.
+            let mut saw_skip_after_glyph = false;
+            terminal
+                .draw(|frame| {
+                    draw_transcript(frame, Rect::new(0, 0, width, 24), &mut app);
+                    let area = frame.area();
+                    for y in area.y..area.y.saturating_add(area.height) {
+                        for x in area.x..area.x.saturating_add(area.width) {
+                            if frame.buffer_mut()[(x, y)].symbol() == "❯"
+                                && frame
+                                    .buffer_mut()
+                                    .cell((x + 1, y))
+                                    .is_some_and(|cell| cell.skip)
+                            {
+                                saw_skip_after_glyph = true;
+                            }
+                        }
+                    }
+                })
+                .expect("transcript must draw");
+            let buffer = terminal.backend().buffer();
+            let row_text = |y: u16| -> String {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            };
+            let first_alpha_x = |y: u16| -> Option<u16> {
+                (0..buffer.area.width).find(|&x| {
+                    buffer[(x, y)]
+                        .symbol()
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_alphabetic())
+                })
+            };
+            let user_y = (0..24u16)
+                .find(|&y| row_text(y).contains("hey there"))
+                .unwrap_or_else(|| panic!("user row drawn at width {width}"));
+            let answer_y = (0..24u16)
+                .find(|&y| row_text(y).contains("the answer starts"))
+                .unwrap_or_else(|| panic!("answer row drawn at width {width}"));
+            // The wrapped continuation is the next text row below the header.
+            let continuation_y = (user_y + 1..answer_y)
+                .find(|&y| first_alpha_x(y).is_some())
+                .unwrap_or_else(|| panic!("user text wrapped at width {width}"));
+            let header_x = first_alpha_x(user_y).expect("header text");
+            let continuation_x = first_alpha_x(continuation_y).expect("continuation text");
+            let answer_x = first_alpha_x(answer_y).expect("answer text");
+            assert_eq!(
+                (header_x, continuation_x, answer_x),
+                (header_x, header_x, header_x),
+                "text columns diverge at width {width}: header row {} {:?}, \
+                 continuation {} {:?}, answer {} {:?}",
+                user_y,
+                row_text(user_y),
+                continuation_y,
+                row_text(continuation_y),
+                answer_y,
+                row_text(answer_y)
+            );
+            assert!(
+                saw_skip_after_glyph,
+                "the space cell after ❯ is skipped (anti-drift resync) at width {width}"
+            );
+        }
     }
 
     /// The card is a small document, not a paragraph in a box: the command owns
@@ -3742,8 +4018,11 @@ mod tests {
             .expect("the wrapped user row was drawn");
         assert!(continuation > first, "the message really wrapped");
         // The transcript inset is two columns; the gutter starts after it.
+        // The cell after `❯` is a skipped (anti-drift) cell with an empty
+        // symbol, so the joined row reads `❯can…`: assert the marker cell,
+        // and let the dedicated alignment test pin the text column by x.
         assert!(
-            rows[first][2..].starts_with("❯ "),
+            rows[first][2..].starts_with("❯"),
             "one white marker in the gutter, then the message: {:?}",
             rows[first]
         );
