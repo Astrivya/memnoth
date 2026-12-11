@@ -3381,12 +3381,16 @@ pub enum McpCommand {
         /// Profile that gates the call.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
+        /// Allow a mutating tool against a read-only registration. Without
+        /// this, a known-mutating tool is refused before it is called.
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Run the server's own server/discover/tools/list/resources/list probe.
     Selftest,
     /// Remove a client's MCP registration.
     Remove {
-        /// Clients to remove: claude, cursor, codex, zed, opencode. Comma-separated, or
+        /// Clients to remove: claude, cursor, codex, zed, opencode, vscode. Comma-separated, or
         /// repeat the flag. Omit to remove from every detected client.
         #[arg(long, value_delimiter = ',', value_name = "CLIENT")]
         clients: Vec<String>,
@@ -3408,9 +3412,14 @@ pub enum McpCommand {
     },
     /// Run tools/list and a real call to verify the server works.
     Test {
-        /// Tool to call for the real test (default: vault_status).
+        /// Tool to call for the real test (default: a no-argument read-only
+        /// status tool the profile advertises, such as `mem_stats`).
         #[arg(long, value_name = "TOOL")]
         tool: Option<String>,
+        /// Allow a mutating probe tool against a read-only registration.
+        /// Without this, a mutating probe is refused without being called.
+        #[arg(long)]
+        allow_writes: bool,
         /// Profile to use for the test.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
