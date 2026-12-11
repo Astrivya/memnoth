@@ -12,7 +12,7 @@ use memnoth_coord::Coord;
 use memnoth_engine::MemoryEngine;
 use memnoth_mcp_auth::config::AuthConfig;
 use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwks_cache_entries};
-use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE};
+use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE, team_vault_tenant_key};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -158,6 +158,20 @@ impl TenantVaults {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string)
+    }
+
+    /// The org+team-keyed vault a `mcp:team-vault` token routes to, instead
+    /// of the per-sub vault: teammates in one org share one hosted team vault.
+    ///
+    /// Requires tenancy on, a real principal, and an `org:` scope in the
+    /// token (see [`team_vault_tenant_key`]); the token carries no team id,
+    /// so routing is org-level until the mint adds one.
+    fn team_key_for(&self, principal: Option<&str>, scopes: &[String]) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        principal.map(str::trim).filter(|p| !p.is_empty())?;
+        team_vault_tenant_key(scopes)
     }
 
     /// Open (or create) one tenant's vault + coordination room.
@@ -532,7 +546,13 @@ async fn handle_connection(
     // its own vault *and* its own coordination room. Owned locally so the
     // borrow is for this request only, and opened per request so tenants never
     // contend for the shared store's lock.
-    let scoped = tenants.key_for(principal.as_deref());
+    //
+    // A token carrying `mcp:team-vault` routes to the org+team-keyed vault
+    // instead of the per-sub one, so hosted team tools read the shared vault
+    // the mint scoped them to — never the caller's personal tenant file.
+    let scoped = tenants
+        .team_key_for(principal.as_deref(), &scopes)
+        .or_else(|| tenants.key_for(principal.as_deref()));
     let mut tenant = match scoped.as_deref() {
         Some(key) => Some(tenants.open(key)?),
         None => None,
@@ -1394,6 +1414,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_team_vault_token_routes_to_the_org_team_key_not_the_sub() {
+        let root = std::env::temp_dir().join(format!(
+            "memnoth-mcp-teamkey-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0)
+        ));
+        let base = root.join("vault.db");
+        let tenants = TenantVaults::new(Some(&base), true);
+        let team_scopes = vec![
+            "org:acme".to_string(),
+            "mcp:read".to_string(),
+            TEAM_VAULT_SCOPE.to_string(),
+        ];
+        // Same org, two different subs: one shared team vault key.
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-alice"), &team_scopes)
+                .as_deref(),
+            Some("org:acme+team")
+        );
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-bob"), &team_scopes)
+                .as_deref(),
+            Some("org:acme+team"),
+            "teammates share the org team vault, not a per-sub file"
+        );
+        assert_ne!(
+            tenants.path_for("org:acme+team"),
+            tenants.path_for("user-alice"),
+            "the team vault is a different file from the personal tenant vault"
+        );
+        // Without the team scope there is no team routing, and tenancy off
+        // routes nowhere.
+        assert_eq!(
+            tenants.team_key_for(Some("user-alice"), &["org:acme".to_string()]),
+            None
+        );
+        assert_eq!(
+            TenantVaults::new(Some(&base), false).team_key_for(Some("user-alice"), &team_scopes),
+            None
+        );
+        assert_eq!(tenants.team_key_for(None, &team_scopes), None);
     }
 
     /// `Some(token)` builds a static-bearer authenticator (closed mode);
