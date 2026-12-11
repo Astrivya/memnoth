@@ -19,8 +19,8 @@ walkdir = "2"
 dirs = "6"
 thiserror = "1"
 
-memnoth-command = { version = "0.2.1", path = "../memnoth-command" }
-memnoth-capability = { version = "0.2.1", path = "../memnoth-capability" }
-memnoth-skills = { version = "0.2.1", path = "../memnoth-skills" }
+memnoth-command = { version = "0.2.7", path = "../memnoth-command" }
+memnoth-capability = { version = "0.2.7", path = "../memnoth-capability" }
+memnoth-skills = { version = "0.2.7", path = "../memnoth-skills" }
 [dev-dependencies]
 tempfile = "3"
