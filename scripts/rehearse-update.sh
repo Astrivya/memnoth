@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rehearse an update end to end without touching the installed binary.
 #
-#   scripts/rehearse-update.sh [path-to-mnemoth]
+#   scripts/rehearse-update.sh [path-to-memnoth]
 #
 # Stages a release tree under a temp directory, points MEMNOTH_UPDATE_BASE at
 # it, and runs `update --no-verify` on a *copy* of the binary. The checksum is
@@ -18,8 +18,8 @@ source_bin=${1:-}
 if [ -z "$source_bin" ]; then
     for candidate in "$here/../target/release/memnoth.exe" \
         "$here/../target/release/memnoth" \
-        "/d/memnoth-builds-cache/memnoth-target/release/mnemoth.exe" \
-        "/d/memnoth-builds-cache/memnoth-target/release/mnemoth"; do
+        "/d/memnoth-builds-cache/memnoth-target/release/memnoth.exe" \
+        "/d/memnoth-builds-cache/memnoth-target/release/memnoth"; do
         if [ -f "$candidate" ]; then
             source_bin=$candidate
             break
