@@ -455,13 +455,13 @@ fn session_actions() -> Vec<CommandRow> {
         // can call. Bare `/cd` reports the root; it never means "go home".
         (
             "/cd [directory]",
-            "Change the session working directory",
+            "Change the session working directory (bare /cd reports it)",
             "runs here",
             "writes",
         ),
         (
             "/pwd",
-            "Print the session working directory",
+            "Print the session working directory and its trust state",
             "runs here",
             "read-only",
         ),
