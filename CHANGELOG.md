@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Clarification questions are answered by choosing, not typing.** When a person asks the agent to keep asking questions until it understands a requirement, the agent writes the options on their own lines, numbered (`1) ...`) and ending with a write-your-own choice, never inside the question as a comma list. Both numbered and lettered (`A) ...`) menus are read. In the TUI those options become selectable rows under the question: a number key, arrow plus Enter, or a click sends the chosen answer, and `Other` opens an editable draft for a custom reply. A question that printed its alternatives in a trailing `(e.g., ...)` aside or in a `..., or X?` comma list inside the sentence is offered the same way. The agent keeps asking follow-ups until the requirement is clear; questions that genuinely need an explanation stay open-ended.
+
 ## [0.2.8] - 2026-12-11
 
 ### Fixed

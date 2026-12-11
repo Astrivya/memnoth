@@ -2160,14 +2160,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut follow_line_indices = Vec::new();
     for (offset, (_, _, _, follow_index, _)) in visual[start..end].iter().enumerate() {
         if let Some(button) = follow_index {
-            if let Some(prompt) = app
-                .follow_ups
-                .first()
-                .and_then(|(_, items)| items.get(*button))
-                .map(|item| item.prompt.clone())
-            {
-                follow_rows.push((inner.y + offset as u16, prompt));
-            }
+            follow_rows.push((inner.y + offset as u16, *button));
             follow_line_indices.push((start + offset, *button));
         }
     }
@@ -4234,10 +4227,12 @@ mod tests {
             crate::tui::app::FollowUp {
                 label: "verify: rerun cargo test".into(),
                 prompt: "Rerun cargo test and report the failing cases.".into(),
+                submit: false,
             },
             crate::tui::app::FollowUp {
                 label: "explain: why main.rs changed".into(),
                 prompt: "Explain what changed in /ws/src/main.rs and why.".into(),
+                submit: false,
             },
         ]
     }
