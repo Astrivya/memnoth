@@ -846,6 +846,19 @@ fn keyring_fix(_ctx: &AppContext) -> Result<Applied> {
             .with_context(|| format!("set permissions on {}", path.display()))?;
     }
 
+    // On Windows there is no std-only ACL tightening to apply, and claiming
+    // "fixed" for a no-op made every `doctor --fix` re-apply the same
+    // non-fix forever. Say so honestly and apply nothing.
+    #[cfg(not(unix))]
+    {
+        return Ok(Applied::Skipped(
+            "cannot verify or tighten NTFS ACLs from here; the keyring is the primary store - \
+             delete the fallback file to rely on it alone"
+                .to_string(),
+        ));
+    }
+
+    #[allow(unreachable_code)]
     Ok(Applied::Done(format!(
         "fixed permissions on {}",
         path.display()
