@@ -55,6 +55,26 @@ pub fn join(ctx: &AppContext, args: &crate::cli::TeamsJoinArgs) -> Result<Outcom
     Ok(Outcome::new("teams.join", text, data))
 }
 
+/// The team vault on this machine, stated honestly.
+///
+/// A hosted team is a group of people in the org; the vault a local MCP
+/// registration reads for a team is a file this machine owns
+/// (`<home>/teams/<name>/vault.db`, the path `mn mcp add --local --team
+/// <name>` resolves). Nothing syncs that file to the hosted org yet, so the
+/// note says local-only rather than letting the shared name imply a shared
+/// vault.
+fn team_vault_note(ctx: &AppContext) -> String {
+    team_vault_note_for_home(&ctx.home)
+}
+
+fn team_vault_note_for_home(home: &std::path::Path) -> String {
+    format!(
+        "\nTeam vault (this machine): {}<name>/vault.db — local-only; hosted \
+         team-vault sync is not wired for it yet.\n",
+        home.join("teams").display()
+    )
+}
+
 /// `mn teams list` — the org's teams, with what the caller may do with each.
 pub fn list(ctx: &AppContext, _args: &crate::cli::TeamsListArgs) -> Result<Outcome> {
     let client = crate::cloud::signed_in_client(ctx)?;
@@ -62,9 +82,15 @@ pub fn list(ctx: &AppContext, _args: &crate::cli::TeamsListArgs) -> Result<Outco
 
     let data = json!({
         "teams": response.teams.iter().map(team_json).collect::<Vec<_>>(),
+        "team_vault_dir": ctx.home.join("teams").display().to_string(),
+        "team_vault_sync": "local-only",
     });
 
-    Ok(Outcome::new("teams.list", render_teams(&response), data))
+    Ok(Outcome::new(
+        "teams.list",
+        format!("{}{}", render_teams(&response), team_vault_note(ctx)),
+        data,
+    ))
 }
 
 /// `mn teams create <name>` — a new team, which the creator owns.
@@ -103,9 +129,125 @@ pub fn members(ctx: &AppContext, args: &crate::cli::TeamsMembersArgs) -> Result<
         "members": detail.members.iter().map(team_member_json).collect::<Vec<_>>(),
         "projects": detail.projects.iter().map(team_project_json).collect::<Vec<_>>(),
         "can_manage": detail.can_manage,
+        "team_vault_dir": ctx.home.join("teams").display().to_string(),
+        "team_vault_sync": "local-only",
     });
 
-    Ok(Outcome::new("teams.members", render_detail(&detail), data))
+    Ok(Outcome::new(
+        "teams.members",
+        format!("{}{}", render_detail(&detail), team_vault_note(ctx)),
+        data,
+    ))
+}
+
+/// `mn teams rename <id> <name>` — creator or org admin. The server answers
+/// with the full detail, so the confirmation shows what it now holds.
+pub fn rename(ctx: &AppContext, args: &crate::cli::TeamsRenameArgs) -> Result<Outcome> {
+    let id = args.id.trim();
+    anyhow::ensure!(!id.is_empty(), "a team id is required");
+    let name = args.name.trim();
+    anyhow::ensure!(
+        !name.is_empty(),
+        "a team needs a name: `mn teams rename <id> <name>`"
+    );
+
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let detail = client.rename_team(id, name)?;
+
+    Ok(Outcome::new(
+        "teams.rename",
+        format!(
+            "Renamed team to {}\n{}",
+            detail.team.name,
+            team_vault_note(ctx)
+        ),
+        json!({ "team": team_json(&detail.team), "can_manage": detail.can_manage }),
+    ))
+}
+
+/// `mn teams delete <id>` — destructive, so it asks first.
+pub fn delete(ctx: &AppContext, args: &crate::cli::TeamsDeleteArgs) -> Result<Outcome> {
+    let id = args.id.trim();
+    anyhow::ensure!(!id.is_empty(), "a team id is required");
+
+    let client = crate::cloud::signed_in_client(ctx)?;
+    // Best effort label, like `mn projects delete`: decoration, not the write.
+    let label = client
+        .team(id)
+        .ok()
+        .map(|detail| format!("{} ({})", detail.team.name, detail.team.id))
+        .unwrap_or_else(|| id.to_string());
+
+    if args.dry_run {
+        return Ok(Outcome::new(
+            "teams.delete",
+            format!("Would delete team {label}. Nothing was deleted.\n"),
+            json!({ "dry_run": true, "would_delete": true, "deleted": false, "id": id }),
+        ));
+    }
+    if !crate::output::confirm(
+        &format!("Delete team {label}? Its projects are untouched."),
+        args.yes,
+    )? {
+        return Ok(Outcome::new(
+            "teams.delete",
+            "Cancelled: nothing was deleted.\n",
+            json!({ "cancelled": true }),
+        ));
+    }
+
+    client.delete_team(id)?;
+
+    Ok(Outcome::new(
+        "teams.delete",
+        format!("Deleted team {label}. Its projects are untouched.\n"),
+        json!({ "deleted": true, "id": id }),
+    ))
+}
+
+/// `mn teams add-member <id> <email>` — an account already in the org.
+pub fn add_member(ctx: &AppContext, args: &crate::cli::TeamsAddMemberArgs) -> Result<Outcome> {
+    let id = args.id.trim();
+    anyhow::ensure!(!id.is_empty(), "a team id is required");
+    let email = args.email.trim();
+    anyhow::ensure!(!email.is_empty(), "an email address is required");
+
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let detail = client.add_team_member(id, email)?;
+
+    Ok(Outcome::new(
+        "teams.add_member",
+        render_detail(&detail),
+        json!({
+            "team": team_json(&detail.team),
+            "members": detail.members.iter().map(team_member_json).collect::<Vec<_>>(),
+            "can_manage": detail.can_manage,
+        }),
+    ))
+}
+
+/// `mn teams remove-member <id> <user-id>` — leave, or be removed by a manager.
+pub fn remove_member(
+    ctx: &AppContext,
+    args: &crate::cli::TeamsRemoveMemberArgs,
+) -> Result<Outcome> {
+    let id = args.id.trim();
+    anyhow::ensure!(!id.is_empty(), "a team id is required");
+    let user_id = args.user_id.trim();
+    anyhow::ensure!(!user_id.is_empty(), "a user id is required");
+
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let detail = client.remove_team_member(id, user_id)?;
+
+    Ok(Outcome::new(
+        "teams.remove_member",
+        render_detail(&detail),
+        json!({
+            "team": team_json(&detail.team),
+            "members": detail.members.iter().map(team_member_json).collect::<Vec<_>>(),
+            "can_manage": detail.can_manage,
+        }),
+    ))
 }
 
 /* ---------------------------------- views ---------------------------------- */
@@ -163,7 +305,8 @@ fn render_row(team: &Team) -> String {
 fn render_created(team: &Team) -> String {
     format!(
         "Created team {} ({})\n  {} member(s) · {} project(s)\n\
-         \nAdd people and grant projects in the console: {}\n",
+         \nAdd people with `mn teams add-member <id> <email>`; grant projects with \
+         `mn projects access grant <id> --team <id> --level <level>` or in the console: {}\n",
         team.name,
         team.id,
         team.member_count,
@@ -196,7 +339,7 @@ fn render_detail(detail: &TeamDetail) -> String {
     // text promise an action the API then refuses.
     if detail.can_manage {
         out.push_str(
-            "This credential can change the team (rename, delete, members) in the console.\n",
+            "This credential can change the team (`mn teams rename|delete|add-member|remove-member`, or in the console).\n",
         );
     } else {
         out.push_str("This credential cannot change the team — its creator or an org admin can.\n");
@@ -293,6 +436,14 @@ mod tests {
             created_by_email: Some("owner@example.com".into()),
             created_at: "2026-03-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn the_team_vault_note_names_the_local_path_and_says_local_only() {
+        let text = team_vault_note_for_home(std::path::Path::new("/home/dev/.memnoth"));
+        assert!(text.contains("teams"), "{text}");
+        assert!(text.contains("local-only"), "{text}");
+        assert!(text.contains("not wired"), "{text}");
     }
 
     fn member(email: &str, org_role: &str) -> TeamMember {
