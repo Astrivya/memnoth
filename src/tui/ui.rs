@@ -3185,11 +3185,14 @@ mod tests {
         );
         // ...and DROPDOWN_LINES-1 cleared blank rows sit above it, inside the
         // fixed-height box, instead of transcript showing through.
-        for y in (border_y - DROPDOWN_LINES)..border_y - 1 {
+        for line in lines
+            .iter()
+            .skip(border_y.saturating_sub(DROPDOWN_LINES))
+            .take(DROPDOWN_LINES - 1)
+        {
             assert!(
-                lines[y].trim().is_empty(),
-                "row {y} inside the fixed dropdown must be blank, got {:?}",
-                lines[y]
+                line.trim().is_empty(),
+                "a row inside the fixed dropdown must be blank, got {line:?}"
             );
         }
     }
