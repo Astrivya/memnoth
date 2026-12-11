@@ -42,6 +42,10 @@ pub(crate) struct StreamCall {
     pub id: String,
     pub name: String,
     pub input: Value,
+    /// The argument bytes did not parse as JSON (typically a reply cut off
+    /// mid-call). Such a call must never be dispatched: `input` is `{}` and
+    /// the turn loop answers it with an error result instead of a tool run.
+    pub malformed: bool,
 }
 
 /// What a finished stream produced: the same shape as one absorbed reply.
@@ -84,16 +88,26 @@ struct PartialCall {
 
 impl PartialCall {
     fn finish(self) -> StreamCall {
-        let input = if self.arguments.trim().is_empty() {
-            json!({})
+        // Unparseable arguments are flagged, never wrapped as `_raw` and
+        // handed to a tool: a half-arrived call (the usual cause) must not
+        // execute with guessed arguments. Valid JSON that is not an object
+        // is coerced to `{"value": …}` so dispatch fails on the tool's own
+        // argument validation rather than on a shape it cannot index.
+        let (input, malformed) = if self.arguments.trim().is_empty() {
+            (json!({}), false)
         } else {
-            serde_json::from_str(&self.arguments)
-                .unwrap_or_else(|_| json!({ "_raw": self.arguments }))
+            match serde_json::from_str::<Value>(&self.arguments) {
+                Ok(object @ Value::Object(_)) => (object, false),
+                Ok(Value::Null) => (json!({}), false),
+                Ok(other) => (json!({ "value": other }), false),
+                Err(_) => (json!({}), true),
+            }
         };
         StreamCall {
             id: self.id,
             name: self.name,
             input,
+            malformed,
         }
     }
 }
@@ -134,6 +148,27 @@ impl std::error::Error for StreamError {}
 /// `on_delta` fires for every text or reasoning piece, in order. The caller
 /// decides what a piece is worth: the screen coalesces them into one live
 /// entry, a headless caller may ignore them.
+/// The provider's own mid-stream error sentence, when a payload carries one.
+///
+/// Gateways interleave `{"error": {"message": …}}` chunks (OpenAI shape) or
+/// `{"type": "error", "error": …}` events (Anthropic shape) into an otherwise
+/// healthy stream. Surfacing that sentence is the difference between "the
+/// stream broke" and the reason the provider stopped.
+fn stream_error_message(payload: &Value) -> Option<String> {
+    let from_error = |error: &Value| match error {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        other => other["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+    };
+    if payload["type"].as_str() == Some("error") {
+        return from_error(&payload["error"]);
+    }
+    from_error(&payload["error"])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_stream(
     client: &reqwest::blocking::Client,
@@ -142,6 +177,7 @@ pub(crate) fn post_stream(
     body: &Value,
     kind: Kind,
     provider_name: Option<&str>,
+    cancel: Option<&crate::provider::CancelToken>,
     on_delta: &mut dyn FnMut(Delta),
 ) -> Result<StreamOutcome, StreamError> {
     // Scrub candidate: the credential rides in a header value, so recover
@@ -162,6 +198,16 @@ pub(crate) fn post_stream(
             None
         }
     });
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        return Err(StreamError::Fatal(anyhow::anyhow!(
+            "cancelled before the request to {} was sent; nothing was changed",
+            endpoint_host(url)
+        )));
+    }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let mut request = client.post(url).json(body);
     for (name, value) in headers {
         request = request.header(name, value);
@@ -174,14 +220,17 @@ pub(crate) fn post_stream(
     let status = response.status();
     if !status.is_success() {
         let text = response.text().unwrap_or_default();
-        return Err(StreamError::Fatal(crate::provider::provider_status_error(
-            status.as_u16(),
-            &text,
-            kind,
-            provider_name,
-            secret.as_deref(),
-            url,
-        )));
+        return Err(StreamError::Fatal(
+            crate::provider::provider_status_error_for_model(
+                status.as_u16(),
+                &text,
+                kind,
+                provider_name,
+                secret.as_deref(),
+                url,
+                model.as_deref(),
+            ),
+        ));
     }
 
     let reader = BufReader::new(response);
@@ -434,11 +483,20 @@ impl OpenAiStream {
         // carries `truncated`, and the stats line says so once.
         let truncated = finish_reason.as_deref() == Some("length");
 
-        let finished: Vec<StreamCall> = calls
-            .into_iter()
-            .filter(|call| !call.name.is_empty())
-            .map(PartialCall::finish)
-            .collect();
+        // A reply cut off at the token budget cannot be trusted to have
+        // finished its tool calls: the arguments are a prefix, not a call.
+        // They are dropped here (and again at Step ingestion) so a truncated
+        // call is never dispatched; the partial text still returns, marked
+        // truncated.
+        let finished: Vec<StreamCall> = if truncated {
+            Vec::new()
+        } else {
+            calls
+                .into_iter()
+                .filter(|call| !call.name.trim().is_empty())
+                .map(PartialCall::finish)
+                .collect()
+        };
         let tool_calls: Vec<Value> = finished
             .iter()
             .map(|call| {
@@ -548,6 +606,7 @@ impl AnthropicStream {
             }
             if let Some(reason) = payload["stop_reason"].as_str() {
                 *stop_reason = Some(reason.to_string());
+                *whole_message_terminated = true;
             }
             for content in payload["content"].as_array().into_iter().flatten() {
                 let kind = content["type"].as_str().unwrap_or_default().to_string();
@@ -678,7 +737,21 @@ impl AnthropicStream {
             cache_read_tokens,
             cache_write_tokens,
             stop_reason,
+            ..
         } = self;
+        let truncated = stop_reason.as_deref() == Some("max_tokens");
+        // Whether any tool call will survive decides what may be echoed:
+        // a truncated reply's calls never dispatch, and a thinking block
+        // with no signature cannot be echoed beside a tool call (the
+        // provider rejects it), so it is dropped from the echo.
+        let has_surviving_calls = !truncated
+            && blocks.iter().any(|block| {
+                block.kind == "tool_use"
+                    && block
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| !call.name.trim().is_empty())
+            });
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut finished = Vec::new();
@@ -696,14 +769,21 @@ impl AnthropicStream {
                 }
                 "thinking" => {
                     reasoning.push_str(&block.reasoning);
-                    content.push(json!({
-                        "type": "thinking",
-                        "thinking": block.reasoning,
-                        "signature": block.signature,
-                    }));
+                    if !(has_surviving_calls && block.signature.trim().is_empty()) {
+                        content.push(json!({
+                            "type": "thinking",
+                            "thinking": block.reasoning,
+                            "signature": block.signature,
+                        }));
+                    }
                 }
                 "tool_use" => {
-                    if let Some(call) = block.call {
+                    if truncated {
+                        continue;
+                    }
+                    if let Some(call) = block.call
+                        && !call.name.trim().is_empty()
+                    {
                         let call = call.finish();
                         content.push(json!({
                             "type": "tool_use",
@@ -717,7 +797,6 @@ impl AnthropicStream {
                 _ => {}
             }
         }
-        let truncated = stop_reason.as_deref() == Some("max_tokens");
 
         StreamOutcome {
             text: text.trim().to_string(),
