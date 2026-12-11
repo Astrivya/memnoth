@@ -176,21 +176,34 @@ impl Session {
     }
 
     /// First run: the tour is on top and swallows keys, so a test that presses
-    /// a key before leaving it is testing the tour, not the screen. Esc is the
-    /// tour's own way out, but the tour has several stages (a stage-1-only
-    /// needle disappears while later stages still own the keyboard) and a
-    /// loaded runner redraws slower than any fixed sleep, so press Esc until
-    /// the prompt itself is visible, and fail loudly if it never is.
+    /// a key before leaving it is testing the tour, not the screen. Esc leaves
+    /// the tour from every stage (its footer says so on every page), but the
+    /// tour takes a moment to appear, a loaded runner redraws slower than any
+    /// fixed sleep, and the prompt it uncovers has several footer shapes
+    /// (`enter run …`, `type message …`), so the only reliable contract is:
+    /// keep pressing Esc while the tour footer is on screen, and insist that
+    /// the prompt eventually appears.
     fn dismiss_onboarding(&mut self) {
         let esc = char::from(27).to_string();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !self.wait_for_any(&["type message"], Duration::from_millis(200)) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let text = self.text();
+            let tour = text.contains("esc exit tour");
+            let prompt = text.contains("Ask Memnoth")
+                || text.contains("type message")
+                || text.contains("enter run");
+            if !tour && prompt {
+                return;
+            }
             assert!(
                 Instant::now() < deadline,
                 "the onboarding tour did not close:\n{}",
                 self.diagnose()
             );
-            self.send(&esc);
+            if tour {
+                self.send(&esc);
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
