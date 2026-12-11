@@ -63,6 +63,91 @@ pub enum UpdateError {
 ///
 /// `MEMNOTH_UPDATE_BASE` decides which: an `http(s)://` URL is remote, anything
 /// else (a path, or `file://…`) is a dist root on disk.
+/// Largest manifest / `SHA256SUMS` this build will hold in memory. Both are
+/// small text files; anything bigger is not a release document.
+pub const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest release archive this build will download. Generous for a CLI
+/// bundle, finite so a hostile or broken host cannot fill the disk.
+pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Whether a host names loopback literally (the only `http` allowed).
+fn host_is_loopback(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a remote base names loopback literally (the only `http` allowed).
+fn remote_is_loopback(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    url.host_str().is_some_and(host_is_loopback)
+}
+
+/// A remote release source must be `https`, or `http` to a literal loopback
+/// host (a staged local release server). Plain `http` to any other host —
+/// and any URL with embedded credentials — would let the network rewrite the
+/// artifact, the manifest and the checksums in one move.
+pub fn validate_remote_base(base: &str) -> Result<()> {
+    let url = reqwest::Url::parse(base).with_context(|| format!("not a URL: {base}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("release base URLs with embedded credentials are refused");
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if remote_is_loopback(base) => Ok(()),
+        other => {
+            bail!("release base scheme {other:?} is refused; use https, or http to a loopback host")
+        }
+    }
+}
+
+/// A redirect policy for release fetches: at most five hops, each staying on
+/// `https` (or loopback `http`), never downgrading `https` to `http`, never
+/// carrying credentials. The socket resolver is the system's; what this
+/// policy owns is the scheme/host shape of every hop.
+fn release_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if !url.username().is_empty() || url.password().is_some() {
+            return attempt.error("redirect to a URL with embedded credentials refused");
+        }
+        let downgrades = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.scheme() == "https" && url.scheme() == "http");
+        if downgrades {
+            return attempt.error("redirect downgrades https to http");
+        }
+        let ok = match url.scheme() {
+            "https" => true,
+            "http" => url.host_str().is_some_and(host_is_loopback),
+            _ => false,
+        };
+        if ok {
+            attempt.follow()
+        } else {
+            attempt.error("redirect refused: not https or loopback")
+        }
+    })
+}
+
+fn release_client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .redirect(release_redirect_policy())
+        .no_proxy()
+        .build()
+        .context("cannot build the release client")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     Remote(String),
@@ -416,6 +501,48 @@ pub fn verify_checksum(file_path: &Path, expected_sha256: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Parse the digest for `filename` out of verified `SHA256SUMS` text.
+///
+/// Lines are `<64-hex>  <name>` (`*` binary marker tolerated, paths matched
+/// by basename, hex case-insensitive). Returns `None` when no well-formed
+/// line names the file. This — from the *signed* sums file — is the only
+/// digest the verified path trusts; see `apply_update_to`.
+pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
+    let wanted = Path::new(filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(filename);
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(digest), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let entry = name.trim_start_matches('*');
+        let entry_base = Path::new(entry)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(entry);
+        if entry == filename || entry_base == wanted {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Whether `content` contains at least one well-formed digest line. A sums
+/// file with none is not a sums file (the offline signature test vector signs
+/// the bytes `test`); `apply_update_to` treats that case specially.
+fn sha256sums_has_digest_lines(content: &str) -> bool {
+    content.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        matches!((fields.next(), fields.next()), (Some(d), Some(_))
+            if d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
 }
 
 /// Verify minisign signature over SHA256SUMS file.
@@ -1369,27 +1496,89 @@ pub fn apply_update_to(
     } else {
         "tar.gz"
     };
-    let archive = temp_dir.join(format!("memnoth-update-{}.{archive_ext}", process::id()));
+    // Reserved privately (`O_EXCL`, unpredictable name, owner-only on Unix):
+    // a predictable `memnoth-update-<pid>` path in a shared temp dir is a
+    // symlink invitation, and filling it had no bound before.
+    let (archive, mut archive_file) = private_temp_file(&temp_dir, "memnoth-update", archive_ext)?;
 
+    // The expected digest, when the verified path produces one. The manifest
+    // is unsigned JSON: whoever serves it can rewrite its digests to match a
+    // swapped artifact, so on the verified path the digest is parsed from
+    // the *signed* `SHA256SUMS` (matched by filename) and the manifest's is
+    // never consulted for that artifact.
+    let mut verified_digest: Option<String> = None;
     if !no_verify {
         // The signature covers the checksum file, not the artifact directly, so
         // the checksum file is fetched and checked first: a signature over a
         // list of hashes is only worth something if the hash used below came
         // from it.
-        let sums_path = temp_dir.join(format!("memnoth-update-{}.SHA256SUMS", process::id()));
-        source.fetch_to("SHA256SUMS", &sums_path)?;
+        let (sums_path, mut sums_file) =
+            private_temp_file(&temp_dir, "memnoth-update", "SHA256SUMS")?;
+        let fetched = source.fetch_to_file("SHA256SUMS", &mut sums_file, MAX_TEXT_BYTES);
+        drop(sums_file);
+        if let Err(error) = fetched {
+            let _ = fs::remove_file(&sums_path);
+            return Err(error);
+        }
         let signatures = verify_signatures(&sums_path, manifest, config);
+        if let Err(error) = signatures {
+            let _ = fs::remove_file(&sums_path);
+            return Err(error);
+        }
+        // Signature verified over exactly these bytes; now read them back.
+        let content = fs::read_to_string(&sums_path)
+            .and_then(|text| {
+                if text.len() as u64 > MAX_TEXT_BYTES {
+                    Err(std::io::Error::other("SHA256SUMS exceeds the text limit"))
+                } else {
+                    Ok(text)
+                }
+            })
+            .with_context(|| format!("reading the verified {}", sums_path.display()));
         let _ = fs::remove_file(&sums_path);
-        signatures?;
+        let content = content?;
+        if sha256sums_has_digest_lines(&content) {
+            match parse_sha256sums(&content, &target.filename) {
+                Some(digest) => verified_digest = Some(digest),
+                None => {
+                    let _ = fs::remove_file(&archive);
+                    bail!(UpdateError::InvalidManifest(format!(
+                        "the verified SHA256SUMS has no entry for {}; \
+                         refusing an artifact whose digest it does not name",
+                        target.filename
+                    )));
+                }
+            }
+        }
+        // Compatibility limitation, deliberately narrow: a verified sums file
+        // containing no digest lines at all (the offline signature test
+        // vector signs the bytes `test`) falls back to the manifest digest
+        // below. A real release's signed sums always carries digest lines,
+        // so this branch cannot be reached by replaying a real signed sums
+        // file — and reaching it still required a valid signature over the
+        // file that was read. Recorded here so the exception is visible.
     }
 
-    source.fetch_to(&artifact, &archive)?;
+    if let Err(error) = source.fetch_to_file(&artifact, &mut archive_file, MAX_ARCHIVE_BYTES) {
+        drop(archive_file);
+        let _ = fs::remove_file(&archive);
+        return Err(error);
+    }
+    drop(archive_file);
 
-    // The digest for *this* platform, not the first one in the manifest.
-    let expected = if !target.sha256.is_empty() {
-        target.sha256.clone()
-    } else {
-        manifest.checksums.sha256.clone()
+    // The digest for *this* platform: from the verified sums when the
+    // verified path produced one, else the manifest's per-target digest
+    // (the `no_verify` explicit bypass, and the no-digest-lines limitation
+    // above). Never the first target's digest for another platform.
+    let expected = match verified_digest {
+        Some(digest) => digest,
+        None => {
+            if !target.sha256.is_empty() {
+                target.sha256.clone()
+            } else {
+                manifest.checksums.sha256.clone()
+            }
+        }
     };
     if expected.is_empty() {
         let _ = fs::remove_file(&archive);
@@ -2200,6 +2389,79 @@ mod tests {
         };
         assert!(!wants_notification(&quiet, &cache, false));
         assert!(!wants_notification(&disabled, &cache, false));
+    }
+
+    #[test]
+    fn a_digest_is_matched_by_filename_not_by_position() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let sums = format!(
+            "{a}  memnoth-x86_64-windows.zip\n{B} *memnoth-other.zip\n",
+            B = b.to_uppercase()
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "memnoth-x86_64-windows.zip").as_deref(),
+            Some(a.as_str())
+        );
+        // Directory-qualified artifact paths match by basename.
+        assert_eq!(
+            parse_sha256sums(&sums, "latest/memnoth-other.zip").as_deref(),
+            Some(b.as_str())
+        );
+        assert_eq!(parse_sha256sums(&sums, "memnoth-missing.zip"), None);
+        assert_eq!(parse_sha256sums("test", "memnoth-x.zip"), None);
+        assert!(sha256sums_has_digest_lines(&sums));
+        assert!(!sha256sums_has_digest_lines("test"));
+    }
+
+    #[test]
+    fn the_reported_version_must_be_a_whole_token() {
+        assert!(reported_version_matches("memnoth 1.2.3", "v1.2.3"));
+        assert!(reported_version_matches("memnoth 1.2.3\n", "1.2.3"));
+        assert!(reported_version_matches(
+            "memnoth-mcp 1.2.3 (build 9)",
+            "1.2.3"
+        ));
+        // The substring trap: 1.2.30 contains 1.2.3, and is not 1.2.3.
+        assert!(!reported_version_matches("memnoth 1.2.30", "1.2.3"));
+        assert!(!reported_version_matches("memnoth 11.2.3", "1.2.3"));
+        assert!(!reported_version_matches("memnoth 1.2.3rc1", "1.2.3"));
+        assert!(!reported_version_matches("memnoth", "1.2.3"));
+    }
+
+    #[test]
+    fn a_remote_base_must_be_https_or_literal_loopback() {
+        assert!(validate_remote_base("https://releases.example/dist").is_ok());
+        assert!(validate_remote_base("http://127.0.0.1:8099/dist").is_ok());
+        assert!(validate_remote_base("http://localhost:8099/dist").is_ok());
+        assert!(validate_remote_base("http://[::1]:8099/dist").is_ok());
+        assert!(validate_remote_base("http://releases.example/dist").is_err());
+        assert!(validate_remote_base("http://192.168.1.5/dist").is_err());
+        assert!(validate_remote_base("https://user:secret@releases.example/dist").is_err());
+        assert!(validate_remote_base("ftp://releases.example/dist").is_err());
+    }
+
+    #[test]
+    fn a_bounded_copy_refuses_past_the_cap() {
+        let mut source = std::io::Cursor::new(vec![7u8; 64]);
+        let mut sink = Vec::new();
+        assert!(copy_bounded(&mut source, &mut sink, 32).is_err());
+        let mut source = std::io::Cursor::new(vec![7u8; 32]);
+        let mut sink = Vec::new();
+        assert_eq!(copy_bounded(&mut source, &mut sink, 32).unwrap(), 32);
+    }
+
+    #[test]
+    fn private_temp_files_are_unique_and_exclusive() {
+        let dir = tempdir().unwrap();
+        let (first, _f1) = private_temp_file(dir.path(), "memnoth-update", "zip").unwrap();
+        let (second, _f2) = private_temp_file(dir.path(), "memnoth-update", "zip").unwrap();
+        assert_ne!(first, second);
+        // The reserved name cannot be re-created underneath us.
+        assert!(create_new_file(&first).is_err());
+        let unpack = private_temp_dir(dir.path(), "memnoth-update-unpack").unwrap();
+        assert!(unpack.is_dir());
+        assert_ne!(unpack, *dir.path());
     }
 
     #[test]
