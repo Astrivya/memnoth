@@ -57,6 +57,9 @@ pub struct QuestionOverlay {
     cursor: usize,
     /// The custom answer being typed, when the custom row is active.
     typing: Option<String>,
+    /// A half-typed custom answer kept when the arrows navigate away from
+    /// the free-text row mid-typing, restored when the row is chosen again.
+    custom_draft: String,
     /// Sent once, on submit or skip. Dropped after, so a second Enter cannot
     /// answer twice.
     reply: Option<std::sync::mpsc::Sender<Answers>>,
@@ -150,6 +153,16 @@ fn ellipsize(text: &str, max: usize) -> String {
     out
 }
 
+/// Where the cursor opens on a question: the recommended option when the
+/// model marked one, else the first option. Never the free-text row.
+fn initial_cursor(question: &crate::provider::Question) -> usize {
+    question
+        .options
+        .iter()
+        .position(|option| option.recommended)
+        .unwrap_or(0)
+}
+
 impl QuestionOverlay {
     /// A card with nothing to ask. Only the by-kind factory makes one; the
     /// real card is opened through [`QuestionOverlay::new`].
@@ -159,13 +172,18 @@ impl QuestionOverlay {
 
     pub fn new(request: QuestionRequest, reply: std::sync::mpsc::Sender<Answers>) -> Self {
         let answers = vec![Vec::new(); request.questions.len()];
+        // The cursor opens on the recommended option when the model marked
+        // one, else the first — never on the free-text row, which is where
+        // a person lands only by moving there on purpose.
+        let cursor = request.questions.first().map(initial_cursor).unwrap_or(0);
         Self {
             visible: false,
             request,
             at: 0,
             answers,
-            cursor: 0,
+            cursor,
             typing: None,
+            custom_draft: String::new(),
             reply: Some(reply),
         }
     }
@@ -190,8 +208,9 @@ impl QuestionOverlay {
             return OverlayAction::Close;
         }
         self.at += 1;
-        self.cursor = 0;
+        self.cursor = initial_cursor(self.question());
         self.typing = None;
+        self.custom_draft.clear();
         OverlayAction::None
     }
 
@@ -232,7 +251,7 @@ impl QuestionOverlay {
                 self.answers[self.at] = vec![text];
                 return self.advance();
             }
-            self.typing = Some(String::new());
+            self.typing = Some(std::mem::take(&mut self.custom_draft));
             return OverlayAction::None;
         }
         let label = self.question().options[self.cursor].label.clone();
@@ -418,8 +437,14 @@ impl QuestionOverlay {
             // Label and description chunks are zipped by row index: line i
             // carries label chunk i padded to the shared column, then
             // description chunk i — reading order survives both wrapping.
-            // Descriptions stay muted on every row, selected or not; the
-            // accent belongs to `❯`, the number and the label.
+            // The selected row reads in full: blue label, white description
+            // on the card's black ground. Unselected descriptions stay
+            // muted so the eye lands on the choice, not the catalogue.
+            let desc_style = if here {
+                Style::default().fg(t.text)
+            } else {
+                muted_style
+            };
             let row_count = if stacked {
                 label_lines.len()
             } else {
@@ -443,8 +468,8 @@ impl QuestionOverlay {
                     ));
                 }
                 if !stacked && let Some(chunk) = desc_chunks.get(index) {
-                    spans.push(Span::styled(" ".repeat(DESC_GAP), muted_style));
-                    spans.push(Span::styled(chunk.clone(), muted_style));
+                    spans.push(Span::styled(" ".repeat(DESC_GAP), desc_style));
+                    spans.push(Span::styled(chunk.clone(), desc_style));
                 }
                 lines.push(Line::from(spans));
             }
@@ -452,7 +477,7 @@ impl QuestionOverlay {
                 for chunk in &desc_chunks {
                     lines.push(Line::from(Span::styled(
                         format!("{label_indent}{chunk}"),
-                        muted_style,
+                        desc_style,
                     )));
                 }
             }
@@ -530,6 +555,23 @@ impl Overlay for QuestionOverlay {
         if !self.visible || self.request.questions.is_empty() {
             return OverlayAction::Close;
         }
+        // Up/Down always navigate options, even mid-typing: a person who
+        // started a custom answer and then reaches for the arrows means
+        // "show me the options again", not "move a text cursor that
+        // cannot move". Leaving typing keeps the selection where the
+        // arrows take it; Esc remains the way back to the half-typed text
+        // via the free-text row.
+        if self.typing.is_some() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let buffer = self.typing.take().unwrap_or_default();
+            if !buffer.trim().is_empty() {
+                self.custom_draft = buffer;
+            }
+            match key.code {
+                KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+                _ => self.cursor = (self.cursor + 1).min(self.question().options.len()),
+            }
+            return OverlayAction::None;
+        }
         // A typed custom answer owns the keyboard: digits in an answer are
         // digits, not option numbers.
         if let Some(buffer) = self.typing.as_mut() {
@@ -537,6 +579,7 @@ impl Overlay for QuestionOverlay {
                 KeyCode::Enter => return self.choose(),
                 KeyCode::Esc => {
                     self.typing = None;
+                    self.custom_draft.clear();
                     return OverlayAction::None;
                 }
                 KeyCode::Backspace => {
@@ -571,7 +614,7 @@ impl Overlay for QuestionOverlay {
             KeyCode::Left => {
                 if self.at > 0 {
                     self.at -= 1;
-                    self.cursor = 0;
+                    self.cursor = initial_cursor(self.question());
                 }
                 OverlayAction::None
             }
@@ -624,8 +667,10 @@ impl Overlay for QuestionOverlay {
             return;
         }
         // Approval-card chrome: borders on the card edges, border token for
-        // the rule, surface token behind the block, and one breathing
-        // column inside the borders — so the content room is width − 4.
+        // the rule, and one breathing column inside the borders — so the
+        // content room is width − 4. The ground is the terminal's own
+        // (black by default), not the surface token: the ask card sits in
+        // the conversation, and the ash fill read as a foreign panel.
         let room = (area.width as usize).saturating_sub(4);
         if room == 0 {
             return;
@@ -662,7 +707,6 @@ impl Overlay for QuestionOverlay {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.border))
-            .style(Style::default().bg(t.surface))
             .title(Span::styled(
                 title_text,
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
@@ -683,10 +727,7 @@ impl Overlay for QuestionOverlay {
         };
         let mut shown = lines;
         shown.truncate(height.saturating_sub(2) as usize);
-        frame.render_widget(
-            Paragraph::new(shown).style(Style::default().bg(t.surface)),
-            inset,
-        );
+        frame.render_widget(Paragraph::new(shown), inset);
 
         // The key row sits where the composer's hint would be, so the eye
         // does not have to move: this surface has its own keys. Left-aligned
@@ -694,7 +735,7 @@ impl Overlay for QuestionOverlay {
         // composer footer — so a narrow window loses the tail honestly
         // instead of both ends to centering.
         let hint_text = if self.typing.is_some() {
-            "enter use this answer · esc cancel typing"
+            "enter use this answer · ↑↓ back to options · esc cancel typing"
         } else if question.multi_select {
             "↑↓ move · space toggle · enter next · ←→ question · esc dismiss card (unanswered = skipped)"
         } else {
@@ -798,6 +839,60 @@ mod tests {
         assert_eq!(overlay.at, 1, "picking an answer advances");
         assert_eq!(overlay.answers[0], vec!["One brand".to_string()]);
         assert_eq!(rx.try_recv().ok(), None, "nothing is sent mid-card");
+    }
+
+    /// The cursor opens on the recommended option — never the free-text
+    /// row — and on the first option when none is recommended.
+    #[test]
+    fn cursor_opens_on_recommended_never_on_custom() {
+        let mut req = request();
+        req.questions[0].options[0].recommended = false;
+        req.questions[0].options[1].recommended = true;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let overlay = QuestionOverlay::new(req, tx);
+        assert_eq!(overlay.cursor, 1, "recommended option is highlighted");
+        assert!(!overlay.on_custom());
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let overlay = QuestionOverlay::new(request(), tx);
+        assert_eq!(
+            overlay.cursor, 0,
+            "no recommendation on Q2 means first option"
+        );
+    }
+
+    /// Arrows navigate out of a half-typed custom answer instead of being
+    /// swallowed by the text field, and the draft survives the detour.
+    #[test]
+    fn arrows_navigate_out_of_typing_and_keep_the_draft() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut overlay = QuestionOverlay::new(request(), tx);
+        let mut app = App::new("s", false);
+        overlay.show();
+
+        press(&mut overlay, &mut app, KeyCode::Down);
+        press(&mut overlay, &mut app, KeyCode::Down);
+        assert!(
+            overlay.on_custom(),
+            "two downs from the first option reach custom"
+        );
+        press(&mut overlay, &mut app, KeyCode::Enter);
+        assert_eq!(overlay.typing.as_deref(), Some(""));
+        press(&mut overlay, &mut app, KeyCode::Char('a'));
+        press(&mut overlay, &mut app, KeyCode::Char('b'));
+
+        press(&mut overlay, &mut app, KeyCode::Up);
+        assert_eq!(overlay.typing, None, "arrow leaves typing mode");
+        assert_eq!(overlay.cursor, 1, "arrow still navigates the options");
+
+        press(&mut overlay, &mut app, KeyCode::Down);
+        assert!(overlay.on_custom());
+        press(&mut overlay, &mut app, KeyCode::Enter);
+        assert_eq!(
+            overlay.typing.as_deref(),
+            Some("ab"),
+            "re-entering the free-text row restores the draft"
+        );
     }
 
     #[test]
@@ -1181,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_description_stays_muted_while_its_label_is_accent() {
+    fn selected_description_is_white_while_its_label_is_blue() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut overlay = QuestionOverlay::new(aligned_request(), tx);
         overlay.cursor = 2; // the long, wrapping description
@@ -1191,8 +1286,9 @@ mod tests {
         assert_ne!(t.accent, t.text);
         let lines = overlay.card_lines(&overlay.request.questions[0], 72, t);
 
-        // Selected row: pointer, number and label accent/bold; every piece
-        // of its (wrapped) description muted — never the whole row accent.
+        // Selected row: pointer, number and label accent/bold (blue); every
+        // piece of its (wrapped) description white on the card's black
+        // ground — the whole choice reads at full strength.
         let selected = lines
             .iter()
             .find(|line| plain(line).contains("Mid"))
@@ -1215,7 +1311,7 @@ mod tests {
             .iter()
             .find(|span| span.content.as_ref().to_string().contains("gamma"))
             .expect("description span");
-        assert_eq!(desc.style.fg, Some(t.muted));
+        assert_eq!(desc.style.fg, Some(t.text));
 
         let mut saw_wrapped = false;
         for line in &lines {
@@ -1227,8 +1323,8 @@ mod tests {
                 {
                     assert_eq!(
                         span.style.fg,
-                        Some(t.muted),
-                        "description span {text:?} must stay muted when selected"
+                        Some(t.text),
+                        "description span {text:?} must be white when selected"
                     );
                     saw_wrapped |= text.contains("going") || text.contains("wraps");
                 }
@@ -1424,7 +1520,10 @@ mod tests {
         let mut req = aligned_request();
         req.questions[0].options[0].label = "Recommended route".into();
         let (tx, _rx) = std::sync::mpsc::channel();
-        let overlay = QuestionOverlay::new(req, tx);
+        let mut overlay = QuestionOverlay::new(req, tx);
+        // The cursor opens on the recommended row (the long label); pin it
+        // here so this row is the selected one under test.
+        overlay.cursor = 0;
         let t =
             crate::tui::theme::Tokens::for_palette(crate::tui::theme::Palette::GithubDarkDimmed);
         let lines = overlay.card_lines(&overlay.request.questions[0], 72, t);
@@ -1462,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn box_chrome_insets_content_on_the_surface_with_the_border_token() {
+    fn box_chrome_insets_content_on_the_terminal_ground_with_the_border_token() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut overlay = QuestionOverlay::new(request(), tx);
         let app = App::new("s", false);
@@ -1482,7 +1581,11 @@ mod tests {
             .find(|&y| (0..100u16).any(|x| buffer[(x, y)].symbol() == "╭"))
             .expect("card has a top border");
         assert_eq!(buffer[(0, top)].fg, t.border, "border token on the rule");
-        assert_eq!(buffer[(0, top)].bg, t.surface, "surface behind the block");
+        assert_eq!(
+            buffer[(0, top)].bg,
+            ratatui::style::Color::Reset,
+            "the card ground is the terminal's own (black), not the surface token"
+        );
         assert_eq!(buffer[(1, top)].symbol(), " ", "title keeps its lead space");
         let title_x = (0..100u16)
             .find(|&x| buffer[(x, top)].symbol() == "S")
@@ -1490,10 +1593,10 @@ mod tests {
         assert_eq!(buffer[(title_x, top)].fg, t.accent, "title stays accent");
 
         // One breathing column inside the border (approval-card inset):
-        // column 1 is blank surface, content starts at column 2.
+        // column 1 is blank ground, content starts at column 2.
         let content_y = top + 1;
         assert_eq!(buffer[(1, content_y)].symbol(), " ");
-        assert_eq!(buffer[(1, content_y)].bg, t.surface);
+        assert_eq!(buffer[(1, content_y)].bg, ratatui::style::Color::Reset);
         assert_eq!(
             buffer[(2, content_y)].symbol(),
             "W",
