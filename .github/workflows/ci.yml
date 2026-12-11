@@ -55,7 +55,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-workspace-crates: "true"
-          shared-key: rust-dev
+          # Per-job keys: sharing one key between lint and generated made
+          # the two jobs evict each other's artifacts (last saver wins).
+          shared-key: rust-lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Formatting first: it is seconds, and it keeps the expensive clippy
@@ -79,8 +81,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-dev
-          save-if: false
+          cache-workspace-crates: "true"
+          shared-key: rust-generated
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Every artifact is generated from the one command registry. A stale file
       # fails here instead of shipping a reference, man page, schema or
@@ -361,9 +364,22 @@ jobs:
         include:
           - os: ubuntu-latest
             group: linux
-            scope: linux
-            args: --workspace
-            run: ""
+            scope: linux-1
+            coverage_of: linux
+            args: --workspace --partition slice:1/3
+            run: "--partition slice:1/3"
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-2
+            coverage_of: linux
+            args: --workspace --partition slice:2/3
+            run: "--partition slice:2/3"
+          - os: ubuntu-latest
+            group: linux
+            scope: linux-3
+            coverage_of: linux
+            args: --workspace --partition slice:3/3
+            run: "--partition slice:3/3"
 
     steps:
       - uses: actions/checkout@v4
@@ -453,14 +469,20 @@ jobs:
             group: macos
             scope: macos-1
             coverage_of: macos
-            args: --workspace --partition slice:1/2
-            run: "--partition slice:1/2"
+            args: --workspace --partition slice:1/3
+            run: "--partition slice:1/3"
           - os: macos-15-intel
             group: macos
             scope: macos-2
             coverage_of: macos
-            args: --workspace --partition slice:2/2
-            run: "--partition slice:2/2"
+            args: --workspace --partition slice:2/3
+            run: "--partition slice:2/3"
+          - os: macos-15-intel
+            group: macos
+            scope: macos-3
+            coverage_of: macos
+            args: --workspace --partition slice:3/3
+            run: "--partition slice:3/3"
 
     steps:
       - uses: actions/checkout@v4
