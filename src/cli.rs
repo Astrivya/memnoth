@@ -2213,6 +2213,15 @@ pub enum OrgCommand {
     /// Show or set the vault namespace.
     #[command(name = "namespace")]
     Namespace(OrgNamespaceArgs),
+    /// Read this org's audit trail (owner or admin).
+    #[command(name = "audit")]
+    Audit(OrgAuditArgs),
+    /// List the organizations this credential belongs to.
+    #[command(name = "orgs")]
+    Orgs(OrgOrgsArgs),
+    /// Switch a browser session to another organization.
+    #[command(name = "switch-org")]
+    SwitchOrg(OrgSwitchArgs),
 }
 
 /// Arguments for `mn org sso`.
@@ -2368,6 +2377,15 @@ pub struct OrgInviteArgs {
     #[arg(long, value_name = "ROLE")]
     pub role: Option<String>,
 
+    /// Guest invite: the one project it reaches. Requires `--access-level`
+    /// and makes the invite a guest invite regardless of `--role`.
+    #[arg(long, value_name = "ID")]
+    pub project: Option<String>,
+
+    /// Guest invite: the level on that project (viewer, developer or admin).
+    #[arg(long, value_name = "LEVEL")]
+    pub access_level: Option<String>,
+
     /// Output as JSON. The link and code are in the envelope.
     #[arg(long, global = true)]
     pub json: bool,
@@ -2379,6 +2397,42 @@ pub struct OrgWithdrawArgs {
     /// Invite id, as `mn org invites` reports it.
     #[arg(value_name = "ID")]
     pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org audit`.
+#[derive(Debug, Args)]
+pub struct OrgAuditArgs {
+    /// Maximum entries to return (server clamps to 1–500).
+    #[arg(long, value_name = "LIMIT")]
+    pub limit: Option<i64>,
+
+    /// Only entries whose action matches exactly, e.g. `project.created`.
+    #[arg(long, value_name = "ACTION")]
+    pub action: Option<String>,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org orgs`.
+#[derive(Debug, Args)]
+pub struct OrgOrgsArgs {
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org switch-org`.
+#[derive(Debug, Args)]
+pub struct OrgSwitchArgs {
+    /// The organization slug, as `mn org orgs` reports it.
+    #[arg(value_name = "SLUG")]
+    pub slug: String,
 
     /// Output as JSON.
     #[arg(long, global = true)]
