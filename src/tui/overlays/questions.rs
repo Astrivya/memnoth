@@ -12,14 +12,22 @@
 //! ```text
 //! ╭ QUESTION 1 OF 3 · Scope ──────────────────────────────╮
 //! │ What car topics should the report cover?             │
+//! │ pick one                                             │
 //! │                                                      │
-//! │ ❯ 1  Broad overview            the whole market      │
-//! │   2  One brand                 deepest, one marque   │
-//! │   3  Safety and prices         the two buying axes   │
-//! │   ✎  Their own answer…                               │
+//! │ ❯ 1  Broad overview          the whole market        │
+//! │   2  One brand  recommended  deepest, one marque     │
+//! │   3  Safety and prices       the two buying axes     │
+//! │      ✎  Their own answer…                            │
 //! ╰──────────────────────────────────────────────────────╯
-//!   ↑↓ move · 1–9 pick · space toggle · i type · ←→ question · esc skip
+//!   ↑↓ move · 1–9 pick · space toggle · i type · ←→ question · esc dismiss card (unanswered = skipped)
 //! ```
+//!
+//! Columns never move: the gutter (`❯` or blanks) is always reserved, numbers
+//! are right-aligned to the widest row index (free-text row included), and the
+//! label column is sized to the longest label *with* its `recommended` tag —
+//! so every description starts at the same x, and a wrapped description hangs
+//! under the description column. Only gutter, number and label take the
+//! accent on the selected row; its description stays muted.
 //!
 //! Keyboard first: the numbered keys are the fast path, arrows are the
 //! discoverable one, and nothing needs a mouse. Every question is answered or
@@ -52,6 +60,94 @@ pub struct QuestionOverlay {
     /// Sent once, on submit or skip. Dropped after, so a second Enter cannot
     /// answer twice.
     reply: Option<std::sync::mpsc::Sender<Answers>>,
+}
+
+/// Wrap styled segments (label, `recommended` tag, picked mark) to `width`
+/// columns, keeping each segment's style on its own words. Segments are
+/// built structurally by the caller — never found by searching the rendered
+/// text for a tag word — so a label that merely contains "recommended" is
+/// not mis-coloured, and a tag that wraps keeps its tag style.
+fn wrap_segments(segments: &[(String, Style)], width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    // `split(' ')` yields an empty part per *extra* space; the single
+    // separator between words yields none, so a word after the first in a
+    // segment has `pending + 1` spaces before it, and a segment's first
+    // word has exactly its leading spaces (the tag's two, the mark's one).
+    let mut tokens: Vec<(String, Style, usize)> = Vec::new();
+    let mut pending_spaces = 0usize;
+    for (text, style) in segments {
+        let mut seen_word = false;
+        for part in text.split(' ') {
+            if part.is_empty() {
+                pending_spaces += 1;
+                continue;
+            }
+            let sep = if seen_word {
+                pending_spaces + 1
+            } else {
+                pending_spaces
+            };
+            tokens.push((part.to_string(), *style, sep));
+            seen_word = true;
+            pending_spaces = 0;
+        }
+    }
+
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut line: Vec<Span<'static>> = Vec::new();
+    let mut line_len = 0usize;
+    for (word, style, spaces_before) in tokens {
+        let mut chunks: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for ch in word.chars() {
+            current.push(ch);
+            if current.chars().count() == width {
+                chunks.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        if chunks.is_empty() {
+            chunks.push(String::new());
+        }
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let sep = if index == 0 { spaces_before } else { 0 };
+            let chunk_len = chunk.chars().count();
+            if line_len == 0 {
+                line.push(Span::styled(chunk, style));
+                line_len = chunk_len;
+            } else if line_len + sep + chunk_len <= width {
+                if sep > 0 {
+                    line.push(Span::styled(" ".repeat(sep), style));
+                }
+                line.push(Span::styled(chunk, style));
+                line_len += sep + chunk_len;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line.push(Span::styled(chunk, style));
+                line_len = chunk_len;
+            }
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// One drawn line, cut to `max` columns with an ellipsis saying so.
+fn ellipsize(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = line.chars().take(max - 1).collect();
+    out.push('…');
+    out
 }
 
 impl QuestionOverlay {
@@ -176,7 +272,7 @@ impl QuestionOverlay {
         }
         lines.push(Line::from(Span::styled(
             if question.multi_select {
-                "pick any · space toggles"
+                "pick one or more · space toggles"
             } else {
                 "pick one"
             },
@@ -527,7 +623,10 @@ impl Overlay for QuestionOverlay {
         if area.width < 20 || area.height < 6 {
             return;
         }
-        let room = (area.width as usize).saturating_sub(2);
+        // Approval-card chrome: borders on the card edges, border token for
+        // the rule, surface token behind the block, and one breathing
+        // column inside the borders — so the content room is width − 4.
+        let room = (area.width as usize).saturating_sub(4);
         if room == 0 {
             return;
         }
@@ -545,46 +644,85 @@ impl Overlay for QuestionOverlay {
             area.width,
             height,
         );
+        let title_plain = format!(
+            " {} · QUESTION {} OF {} ",
+            question.header.to_uppercase(),
+            self.at + 1,
+            self.request.questions.len()
+        );
+        let title_text = if title_plain.chars().count() > (area.width as usize).saturating_sub(2) {
+            format!(
+                " {} ",
+                ellipsize(title_plain.trim(), (area.width as usize).saturating_sub(4))
+            )
+        } else {
+            title_plain
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(t.accent))
+            .border_style(Style::default().fg(t.border))
+            .style(Style::default().bg(t.surface))
             .title(Span::styled(
-                format!(
-                    " {} · QUESTION {} OF {} ",
-                    question.header.to_uppercase(),
-                    self.at + 1,
-                    self.request.questions.len()
-                ),
+                title_text,
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ))
             .title_alignment(Alignment::Left);
         frame.render_widget(Clear, card);
         let inner = block.inner(card);
         frame.render_widget(block, card);
+        let inset = if inner.width > 2 {
+            Rect::new(
+                inner.x + 1,
+                inner.y,
+                inner.width.saturating_sub(2),
+                inner.height,
+            )
+        } else {
+            inner
+        };
         let mut shown = lines;
         shown.truncate(height.saturating_sub(2) as usize);
-        frame.render_widget(Paragraph::new(shown), inner);
-
-        // The key row sits where the composer's hint would be, so the eye does
-        // not have to move: this surface has its own keys.
-        let hint = if self.typing.is_some() {
-            "enter use this answer · esc dismiss"
-        } else if question.multi_select {
-            "↑↓ move · space toggle · enter next · ←→ question · esc dismiss"
-        } else {
-            "↑↓ move · 1–6 pick · i type your own · ←→ question · esc dismiss"
-        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(t.muted))))
-                .alignment(Alignment::Center),
+            Paragraph::new(shown).style(Style::default().bg(t.surface)),
+            inset,
+        );
+
+        // The key row sits where the composer's hint would be, so the eye
+        // does not have to move: this surface has its own keys. Left-aligned
+        // at the content inset and ellipsized to the room — like the
+        // composer footer — so a narrow window loses the tail honestly
+        // instead of both ends to centering.
+        let hint_text = if self.typing.is_some() {
+            "enter use this answer · esc cancel typing"
+        } else if question.multi_select {
+            "↑↓ move · space toggle · enter next · ←→ question · esc dismiss card (unanswered = skipped)"
+        } else {
+            "↑↓ move · 1–6 pick · i type your own · ←→ question · esc dismiss card (unanswered = skipped)"
+        };
+        let hint = ellipsize(hint_text, (area.width as usize).saturating_sub(4));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(hint, Style::default().fg(t.muted)))),
             Rect::new(
-                area.x,
+                area.x + 2,
                 area.y + area.height.saturating_sub(1),
-                area.width,
+                area.width.saturating_sub(4),
                 1,
             ),
         );
+    }
+
+    fn desired_height(&self, width: u16) -> Option<u16> {
+        if self.request.questions.is_empty() {
+            return None;
+        }
+        let room = (width as usize).saturating_sub(4);
+        if room == 0 {
+            return None;
+        }
+        let lines = self.card_lines(self.question(), room, tokens());
+        // Content rows + two borders + the key-hint row in the band.
+        Some((lines.len() + 3) as u16)
     }
 
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
@@ -594,7 +732,7 @@ impl Overlay for QuestionOverlay {
             ("space", "Toggle, when several are allowed"),
             ("enter", "Take it and go to the next question"),
             ("←→", "Previous or next question"),
-            ("esc", "Skip this question"),
+            ("esc", "Dismiss card (unanswered = skipped)"),
         ]
     }
 }
@@ -705,11 +843,20 @@ mod tests {
     }
 
     #[test]
-    fn escape_skips_one_question_and_says_so() {
+    fn escape_dismisses_the_whole_card_and_unanswered_counts_as_skipped() {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut overlay = QuestionOverlay::new(request(), tx);
         let mut app = App::new("s", false);
         overlay.show();
+        // Help must say what Escape does: dismiss the whole card, with every
+        // unanswered question counting as skipped — not skip one question.
+        assert!(
+            overlay
+                .help_text()
+                .contains(&("esc", "Dismiss card (unanswered = skipped)")),
+            "{:?}",
+            overlay.help_text()
+        );
         // One Escape ends the whole card; what was not chosen is `skipped`.
         assert!(matches!(
             press(&mut overlay, &mut app, KeyCode::Esc),
@@ -758,7 +905,10 @@ mod tests {
         );
         assert!(wide.contains("recommended"), "{wide}");
         assert!(wide.contains("Their own answer"), "{wide}");
-        assert!(wide.contains("esc dismiss"), "{wide}");
+        assert!(
+            wide.contains("esc dismiss card (unanswered = skipped)"),
+            "{wide}"
+        );
 
         let narrow = screen(&mut overlay, &app, 60, 20);
         assert!(narrow.contains("QUESTION 1 OF 2"), "{narrow}");
@@ -819,7 +969,60 @@ mod tests {
             screen.contains("↑↓ move · 1–6 pick · i type your own"),
             "the keys stay under the card: {screen}"
         );
-        assert!(screen.contains("esc dismiss"), "{screen}");
+        assert!(
+            screen.contains("esc dismiss card (unanswered = skipped)"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_selected_row_carries_one_pointer_and_no_radio_circle() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut overlay = QuestionOverlay::new(request(), tx);
+        let mut app = App::new("s", false);
+        overlay.show();
+
+        let rendered = screen(&mut overlay, &app, 100, 24);
+        let broad = rendered
+            .lines()
+            .find(|row| row.contains("Broad"))
+            .expect("first option row renders");
+        let one_brand = rendered
+            .lines()
+            .find(|row| row.contains("One brand"))
+            .expect("second option row renders");
+        // Cursor starts on the first row: exactly one `❯`, no circle beside it.
+        assert_eq!(broad.matches('❯').count(), 1, "{rendered}");
+        assert!(!broad.contains('○') && !broad.contains('●'), "{broad}");
+        // Unselected rows align their number with a blank — no pointer, no circle.
+        assert!(!one_brand.contains('❯'), "{rendered}");
+        assert!(
+            !one_brand.contains('○') && !one_brand.contains('●'),
+            "{one_brand}"
+        );
+        assert!(
+            !rendered.contains('○') && !rendered.contains('●'),
+            "{rendered}"
+        );
+        assert!(rendered.contains("✎"), "{rendered}");
+
+        // Moving the cursor moves the single pointer with it.
+        press(&mut overlay, &mut app, KeyCode::Down);
+        let rendered = screen(&mut overlay, &app, 100, 24);
+        let broad = rendered
+            .lines()
+            .find(|row| row.contains("Broad"))
+            .expect("first option row renders");
+        let one_brand = rendered
+            .lines()
+            .find(|row| row.contains("One brand"))
+            .expect("second option row renders");
+        assert!(!broad.contains('❯'), "{rendered}");
+        assert_eq!(one_brand.matches('❯').count(), 1, "{rendered}");
+        assert!(
+            !rendered.contains('○') && !rendered.contains('●'),
+            "{rendered}"
+        );
     }
 
     #[test]
