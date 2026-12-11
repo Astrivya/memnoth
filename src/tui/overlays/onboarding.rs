@@ -980,13 +980,27 @@ impl Overlay for OnboardingOverlay {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
-        if !self.visible || area.width < 40 || area.height < 14 {
+        if !self.visible {
             return;
         }
         let t = tokens();
         // The whole frame, every frame: this is a page, not a panel over one, so
         // nothing of the session behind it may show through a gap.
         frame.render_widget(Clear, area);
+        // Below the page floor the tour says so instead of drawing nothing:
+        // a blank screen with a live keyboard reads as a hang, and esc still
+        // exits the tour from here.
+        if area.width < 40 || area.height < 14 {
+            let note = "resize to at least 40×14 for the tour";
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    crate::output::ellipsize(note, area.width as usize),
+                    Style::default().fg(t.muted),
+                ))),
+                area,
+            );
+            return;
+        }
 
         // The column, never wider than 72 and never touching the edge: at 80
         // columns the old 72% measure was 57, so every authored line of body
@@ -1304,7 +1318,7 @@ impl OnboardingOverlay {
                     caption,
                     action: "↵  continue".to_string(),
                     left: "e  the exact rules".to_string(),
-                    right: "esc  skip".to_string(),
+                    right: "s skip page · esc exit tour".to_string(),
                 }
             }
             Stage::Prove => Page {
@@ -1334,8 +1348,8 @@ impl OnboardingOverlay {
                         .unwrap_or_else(|| "no key · no network · about two seconds".to_string()),
                 ],
                 action: "↵  run it".to_string(),
-                left: "tab  leave it in the prompt".to_string(),
-                right: "esc  skip".to_string(),
+                left: "tab  exits the tour".to_string(),
+                right: "s skip page · esc exit tour".to_string(),
             },
             Stage::Answer => self.answer_page(),
             Stage::Model => Page {
@@ -1355,7 +1369,7 @@ impl OnboardingOverlay {
                 }],
                 action: "↵  use the selected line".to_string(),
                 left: "↑↓  move".to_string(),
-                right: "esc  skip".to_string(),
+                right: "s skip page · esc exit tour".to_string(),
             },
             Stage::Key => {
                 let form = self.key.as_ref();
@@ -1449,7 +1463,7 @@ impl OnboardingOverlay {
                 caption: vec!["Nothing leaves the disk.".to_string()],
                 action: "↵  continue".to_string(),
                 left: "s  skip both".to_string(),
-                right: "esc  skip".to_string(),
+                right: "s skip page · esc exit tour".to_string(),
             },
             Stage::Agents => Page {
                 eyebrow: "YOUR AGENTS",
@@ -1472,7 +1486,7 @@ impl OnboardingOverlay {
                 } else {
                     "space  tick".to_string()
                 },
-                right: "esc  skip".to_string(),
+                right: "s skip page · esc exit tour".to_string(),
             },
             Stage::Set => {
                 let mut block = Vec::new();
@@ -1552,7 +1566,7 @@ impl OnboardingOverlay {
             },
             action: "↵  continue".to_string(),
             left: "/why  ask this about your own code".to_string(),
-            right: "esc  skip".to_string(),
+            right: "s skip page · esc exit tour".to_string(),
         }
     }
 
@@ -2148,7 +2162,8 @@ mod tests {
             "writes",
             "never",
             "e  the exact rules",
-            "esc  skip",
+            "s skip page",
+            "esc exit tour",
         ] {
             assert!(text.contains(needle), "missing {needle:?}:\n{text}");
         }
@@ -2234,7 +2249,7 @@ mod tests {
         assert_eq!(action, 10 + (30 * ACTION_ROW / 100) as usize);
         let footer = rows
             .iter()
-            .position(|row| row.contains("esc  skip"))
+            .position(|row| row.contains("esc exit tour"))
             .expect("a footer row");
         assert_eq!(footer, 10 + 29, "the footer left the page band");
         assert!(
@@ -2303,22 +2318,25 @@ mod tests {
     /// letting the two halves of the footer print over each other.
     #[test]
     fn the_footer_keeps_the_way_out_when_the_page_is_narrow() {
-        // 48 columns leaves a 40-cell measure: `tab leave it in the prompt` and
-        // `b back · esc skip` cannot share the row any more.
+        // 48 columns leaves a 40-cell measure: `tab exits the tour` and
+        // `b back · s skip page · esc exit tour` cannot share the row.
         let text = frame_text(Stage::Prove, 48, 24);
-        assert!(text.contains("esc  skip"), "{text}");
+        assert!(text.contains("esc exit tour"), "{text}");
+        assert!(text.contains("tab  exits the tour"), "{text}");
         assert!(
             !text.contains("b  back"),
             "the narrow footer overlaps itself:\n{text}"
         );
     }
 
-    /// Too small to be a page is too small to draw one: the session behind it
-    /// is better than a tour cut in half.
+    /// Too small to be a page says so, instead of drawing a blank screen a
+    /// live keyboard could be mistaken for a hang.
     #[test]
-    fn a_terminal_too_small_for_a_page_draws_nothing() {
+    fn a_terminal_too_small_for_a_page_draws_a_resize_note() {
         let text = frame_text(Stage::Trust, 39, 14);
-        assert!(text.trim().is_empty(), "{text}");
+        assert!(text.contains("resize to at least 40×14"), "{text}");
+        let short = frame_text(Stage::Trust, 60, 12);
+        assert!(short.contains("resize to at least 40×14"), "{short}");
     }
 
     /// The host list is stable when there is nothing installed: the page says
