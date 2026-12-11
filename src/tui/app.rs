@@ -1125,6 +1125,25 @@ pub struct App {
     /// The background graph index, when launch started one. The home row reads
     /// its stage every frame; see [`crate::tui::graph_index`].
     pub(crate) graph_index: crate::tui::graph_index::GraphIndex,
+    /// A graph-status read running off the UI thread (after `/cd`), landed
+    /// on the next pass of the loop. The status walk compares every file in
+    /// the new root against the index; doing it inline froze the frame
+    /// after a move for as long as the new tree took to walk.
+    pub(crate) graph_status_rx: Option<std::sync::mpsc::Receiver<crate::tui::GraphStatus>>,
+    /// Deferred-launch compute (vault prepare, brief facts, settings,
+    /// account) running off the UI thread; landed by the loop drain in
+    /// `run_inner`. Launch used to run all of it inline after the first
+    /// frame — on a slow or large machine the brief froze with every key
+    /// queued unread, Ctrl-C included.
+    pub(crate) launch_rx: Option<std::sync::mpsc::Receiver<crate::tui::LaunchCompute>>,
+    /// Last graph status actually read. `refresh` reuses it instead of
+    /// re-walking the workspace per submit; a fresh read lands off-thread
+    /// through `graph_status_rx` and replaces this.
+    pub(crate) graph_status: Option<crate::tui::GraphStatus>,
+    /// Last resolved provider settings, keyed by a hash of the config they
+    /// were resolved from. Resolution walks the credential store; the brief
+    /// rebuild after every command paid that walk every time.
+    pub(crate) settings_cache: Option<(u64, Result<crate::provider::Settings, String>)>,
     /// The row a running verb is working on, when that verb has one.
     pub(crate) verb_row: Option<crate::tui::graph_index::VerbRow>,
     /// Workspace root, shortened for the header.
@@ -1998,6 +2017,10 @@ impl App {
             autonomy: crate::mode::Autonomy::default(),
             graph_attention: None,
             graph_index: crate::tui::graph_index::GraphIndex::idle(),
+            graph_status_rx: None,
+            launch_rx: None,
+            graph_status: None,
+            settings_cache: None,
             verb_row: None,
             root: String::new(),
             vault: String::new(),
