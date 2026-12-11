@@ -90,9 +90,12 @@ fn validate(path: &Path, servers: &[ServerConfig]) -> Result<()> {
         if server.name.trim().is_empty() {
             bail!("{} has a server with an empty name", path.display());
         }
-        if seen.contains(&server.name.as_str()) {
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(server.name.as_str()))
+        {
             bail!(
-                "{} names `{}` twice; two servers cannot share a name",
+                "{} names `{}` twice; two servers cannot share a name (case-insensitive)",
                 path.display(),
                 server.name
             );
@@ -126,21 +129,54 @@ pub fn save_config(path: &Path, servers: &[ServerConfig]) -> Result<()> {
         servers: servers.to_vec(),
     })
     .context("cannot serialize the server list")?;
+    #[cfg(unix)]
+    let mode = std::fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    });
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, format!("{text}\n"))
         .with_context(|| format!("cannot write {}", temp.display()))?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode));
+    }
     std::fs::rename(&temp, path)
         .with_context(|| format!("cannot replace {} with the new server list", path.display()))
 }
 
 /// Flip one server's `enabled` flag, leaving every other byte of the list intact.
+///
+/// The name matches case-insensitively: hosts treat `Context7` and
+/// `context7` as one server, and a toggle that misses on case would report
+/// "no such server" for an entry plainly on the list.
 pub fn set_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
     let mut servers = load_config(path)?;
-    let Some(server) = servers.iter_mut().find(|server| server.name == name) else {
+    let Some(server) = servers
+        .iter_mut()
+        .find(|server| server.name.eq_ignore_ascii_case(name))
+    else {
         bail!("{} has no server named `{name}`", path.display());
     };
     server.enabled = enabled;
     save_config(path, &servers)
+}
+
+/// Remove one server from the list, case-insensitively. Returns whether an
+/// entry was present and removed.
+pub fn remove_server(path: &Path, name: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut servers = load_config(path)?;
+    let before = servers.len();
+    servers.retain(|server| !server.name.eq_ignore_ascii_case(name));
+    if servers.len() == before {
+        return Ok(false);
+    }
+    save_config(path, &servers)?;
+    Ok(true)
 }
 
 /// Where the default config lives, next to the rest of the user's memnoth state.

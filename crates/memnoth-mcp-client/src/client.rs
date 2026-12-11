@@ -38,6 +38,9 @@ pub struct ToolInfo {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// The server's `annotations.readOnlyHint`: `Some(true)` read-only,
+    /// `Some(false)` may mutate, `None` the server did not say.
+    pub read_only_hint: Option<bool>,
 }
 
 impl ToolInfo {
@@ -54,6 +57,9 @@ impl ToolInfo {
                 // the whole list over one sloppy definition.
                 None => Value::Object(serde_json::Map::new()),
             },
+            read_only_hint: value
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool),
         })
     }
 }
