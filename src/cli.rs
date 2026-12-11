@@ -1861,6 +1861,105 @@ pub enum ProjectsCommand {
     /// File one already-recorded session under the current project.
     #[command(name = "file")]
     File(ProjectsFileArgs),
+    /// Who can reach a project, and at what effective level.
+    #[command(name = "access")]
+    Access(ProjectsAccessArgs),
+    /// Change who can see a project without a grant: `org` or `restricted`.
+    #[command(name = "set-visibility")]
+    SetVisibility(ProjectsSetVisibilityArgs),
+}
+
+/// `mn projects access …` — grants on one project.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessArgs {
+    #[command(subcommand)]
+    pub action: ProjectsAccessCommand,
+}
+
+/// Project access subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ProjectsAccessCommand {
+    /// List grants and effective levels for one project.
+    #[command(name = "list")]
+    List(ProjectsAccessListArgs),
+    /// Grant a person or a team one level on a project.
+    #[command(name = "grant")]
+    Grant(ProjectsAccessGrantArgs),
+    /// Revoke a person's or a team's grant on a project.
+    #[command(name = "revoke")]
+    Revoke(ProjectsAccessRevokeArgs),
+}
+
+/// Arguments for `mn projects access list`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessListArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects access grant`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessGrantArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Grant to this user id (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "USER_ID")]
+    pub user: Option<String>,
+
+    /// Grant to this team id (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "TEAM_ID")]
+    pub team: Option<String>,
+
+    /// Level to grant: viewer, developer or admin.
+    #[arg(long, value_name = "LEVEL")]
+    pub level: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects access revoke`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessRevokeArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Revoke this user id's grant (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "USER_ID")]
+    pub user: Option<String>,
+
+    /// Revoke this team id's grant (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "TEAM_ID")]
+    pub team: Option<String>,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects set-visibility`.
+#[derive(Debug, Args)]
+pub struct ProjectsSetVisibilityArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// New visibility: `org` or `restricted`.
+    #[arg(value_name = "VISIBILITY")]
+    pub visibility: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 /// Arguments for `mn projects list`.
