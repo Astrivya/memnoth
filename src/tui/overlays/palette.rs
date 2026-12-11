@@ -59,6 +59,48 @@ impl PaletteOverlay {
             list_state: ListState::default(),
         }
     }
+
+    /// Put the selected command on the prompt line. `submit` is Enter's
+    /// privilege only: Tab completes (`submit == false`) and never runs.
+    /// The palette fills the line and lets the session submit it; it never
+    /// runs a command itself, so the transcript shows the same line as if
+    /// it had been typed. Only a command with a required argument stops at
+    /// the prompt even on Enter; `/kg status` runs instead of looking stuck.
+    fn complete_selected(&self, app: &mut App, submit: bool) {
+        let chosen = {
+            let items = self.palette.filtered_items();
+            items
+                .get(self.palette.selected_index())
+                .map(|item| (item.command.clone(), needs_arguments(item)))
+        };
+        match chosen {
+            Some((command, needs_more)) => {
+                app.input = if command == "!cmd" {
+                    "!".to_string()
+                } else if command == "@file" {
+                    "@".to_string()
+                } else {
+                    let line = insertable(&command);
+                    if needs_more { format!("{line} ") } else { line }
+                };
+                app.cursor = app.input.chars().count();
+                app.pending_submit =
+                    submit && !needs_more && !matches!(app.input.as_str(), "!" | "@");
+            }
+            None => {
+                // Nothing matched (Enter only; Tab stays open): the words
+                // that were typed are the command, kept editable because a
+                // spelling the palette could not resolve is exactly the one
+                // a person wants to finish or fix.
+                if submit {
+                    let typed = self.palette.filter().trim().to_string();
+                    app.input = format!("/{typed}");
+                    app.cursor = app.input.chars().count();
+                    app.pending_submit = false;
+                }
+            }
+        }
+    }
 }
 
 /// Every slash command, in one list.
@@ -112,7 +154,8 @@ fn build_palette_config() -> PaletteConfig {
             .into(),
         rows,
         items,
-        footer_hint: "Type to filter  |  Up/Down navigate  |  Enter run  |  Esc close".into(),
+        footer_hint: "Type to filter  |  ↑↓ navigate  |  Enter run  |  Tab complete  |  Esc clears, then closes"
+            .into(),
     }
 }
 
@@ -177,7 +220,17 @@ impl Overlay for PaletteOverlay {
         }
 
         match key.code {
-            KeyCode::Esc => OverlayAction::Close,
+            // Esc ladder, like the slash dropdown: first press clears the
+            // filter and keeps the list, second press closes.
+            KeyCode::Esc => {
+                if self.palette.filter().is_empty() {
+                    OverlayAction::Close
+                } else {
+                    self.palette.set_filter(String::new());
+                    self.list_state.select(Some(0));
+                    OverlayAction::None
+                }
+            }
             KeyCode::Up => {
                 self.palette.select_previous();
                 self.list_state.select(Some(self.palette.selected_index()));
@@ -215,42 +268,7 @@ impl Overlay for PaletteOverlay {
                 OverlayAction::None
             }
             KeyCode::Enter => {
-                let chosen = {
-                    let items = self.palette.filtered_items();
-                    items
-                        .get(self.palette.selected_index())
-                        .map(|item| (item.command.clone(), needs_arguments(item)))
-                };
-                // Nothing matched: the words that were typed are the command.
-                // They go into the prompt unchanged and unsent, because a
-                // spelling the palette could not resolve is exactly the one a
-                // person wants to finish or fix.
-                match chosen {
-                    Some((command, needs_more)) => {
-                        // The palette fills the line and lets the session submit
-                        // it; it never runs a command itself, so the transcript
-                        // shows the same line as if it had been typed. Only a
-                        // command with a required argument stops at the prompt;
-                        // `/kg status` runs on Enter instead of looking stuck.
-                        app.input = if command == "!cmd" {
-                            "!".to_string()
-                        } else if command == "@file" {
-                            "@".to_string()
-                        } else {
-                            let line = insertable(&command);
-                            if needs_more { format!("{line} ") } else { line }
-                        };
-                        app.cursor = app.input.chars().count();
-                        app.pending_submit =
-                            !needs_more && !matches!(app.input.as_str(), "!" | "@");
-                    }
-                    None => {
-                        let typed = self.palette.filter().trim().to_string();
-                        app.input = format!("/{typed}");
-                        app.cursor = app.input.chars().count();
-                        app.pending_submit = false;
-                    }
-                }
+                self.complete_selected(app, true);
                 OverlayAction::Close
             }
             // A control chord is a command, never text: ctrl-t inside the
@@ -277,10 +295,21 @@ impl Overlay for PaletteOverlay {
                 }
                 OverlayAction::None
             }
+            // Tab completes into the prompt, exactly like the slash dropdown:
+            // the pick lands on the line to be read or extended, and closes
+            // the palette without running anything.
             KeyCode::Tab => {
-                self.palette.select_next();
-                self.list_state.select(Some(self.palette.selected_index()));
-                OverlayAction::None
+                let has_pick = self
+                    .palette
+                    .filtered_items()
+                    .get(self.palette.selected_index())
+                    .is_some();
+                if has_pick {
+                    self.complete_selected(app, false);
+                    OverlayAction::Close
+                } else {
+                    OverlayAction::None
+                }
             }
             KeyCode::Delete => {
                 let mut filter = self.palette.filter().to_string();
@@ -303,9 +332,14 @@ impl Overlay for PaletteOverlay {
 
         let items = self.palette.filtered_items();
 
-        // Centered popup: 70% width, 60% height
-        let width = (area.width as f32 * 0.7) as u16;
-        let height = (area.height as f32 * 0.6) as u16;
+        // Centered popup: 70% width, 60% height — but never shorter than
+        // the fixed bands (title, rows, query, footer) plus a few item
+        // rows, or the layout solver squeezes the footer away entirely.
+        let width = ((area.width as f32 * 0.7) as u16).clamp(1, area.width.max(1));
+        let wanted = (area.height as f32 * 0.6) as u16;
+        let height = wanted
+            .clamp(0, area.height)
+            .max((area.height).min(14).min(area.height));
         let x = (area.width.saturating_sub(width)) / 2;
         let y = (area.height.saturating_sub(height)) / 2;
         let popup_area = Rect::new(x, y, width, height);
@@ -334,7 +368,7 @@ impl Overlay for PaletteOverlay {
                 Constraint::Length(3), // title + subtitle
                 Constraint::Length(2), // metadata rows
                 Constraint::Length(1), // the query
-                Constraint::Min(8),    // items list
+                Constraint::Min(2),    // items list (defensive: see height clamp)
                 Constraint::Length(2), // footer
             ])
             .split(inner);
@@ -484,6 +518,43 @@ mod tests {
             items.len() < palette.palette.config.items.len(),
             "the list is narrowed, not just reordered"
         );
+    }
+
+    /// Esc ladder: the first press clears the filter and keeps the palette
+    /// open; the second closes it.
+    #[test]
+    fn esc_clears_the_filter_before_it_closes() {
+        let mut app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        for ch in "vault".chars() {
+            palette.handle_key(key(KeyCode::Char(ch)), &mut app);
+        }
+        let action = palette.handle_key(key(KeyCode::Esc), &mut app);
+        assert!(
+            matches!(action, OverlayAction::None),
+            "first esc stays open"
+        );
+        assert!(palette.palette.filter().is_empty(), "filter cleared");
+        assert!(!palette.palette.filtered_items().is_empty());
+        let action = palette.handle_key(key(KeyCode::Esc), &mut app);
+        assert!(matches!(action, OverlayAction::Close), "second esc closes");
+    }
+
+    /// Tab grammar, same as the slash dropdown: complete into the prompt and
+    /// stop there — never run, and close the palette.
+    #[test]
+    fn tab_completes_into_the_prompt_without_running() {
+        let mut app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        for ch in "help".chars() {
+            palette.handle_key(key(KeyCode::Char(ch)), &mut app);
+        }
+        let action = palette.handle_key(key(KeyCode::Tab), &mut app);
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(app.input, "/help");
+        assert!(!app.pending_submit, "a completion key never runs");
     }
 
     #[test]
