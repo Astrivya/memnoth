@@ -356,7 +356,14 @@ impl SlashMenu {
         // model browser, so listing `/models list` and `/models use` under the
         // line that was just completed says the same thing twice. A row that
         // matches exactly stays listed: it is what Enter will accept.
-        let exact = self.items.iter().any(|item| item.command == typed);
+        // Compared on the display name, not the full command string: rows
+        // carry their usage tail (`/cd [directory]`), so an exact string
+        // equality never fired for them and the menu closed the moment the
+        // name was completed — `/cd` vanished from its own dropdown.
+        let exact = self
+            .items
+            .iter()
+            .any(|item| display_name(&item.command).eq_ignore_ascii_case(&typed));
         if !exact
             && !matches!(
                 crate::tui::app::parse_line(&typed),
@@ -638,10 +645,15 @@ impl SlashMenu {
             // list. Registry order put the session-only rows at the very end,
             // which is how a working `/mcps` became a command nobody found.
             let surface = |root: &str| {
-                if query.is_empty()
+                let root = root.to_ascii_lowercase();
+                // Priority surfaces lead on an empty filter, and keep leading
+                // while the typed prefix still names them: `/c` must surface
+                // `/cd` inside the visible window, not below a dozen
+                // never-run `c…` roots sorted purely by recency.
+                if (query.is_empty() || root.starts_with(&query))
                     && matches!(
-                        root.to_ascii_lowercase().as_str(),
-                        "mcps" | "models" | "stats" | "vault" | "sessions" | "home"
+                        root.as_str(),
+                        "mcps" | "models" | "stats" | "vault" | "sessions" | "home" | "cd" | "pwd"
                     )
                 {
                     0
