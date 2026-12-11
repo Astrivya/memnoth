@@ -25,8 +25,16 @@ const SEARCH_MAX_CHARS: usize = 6000;
 const FETCH_MAX_CHARS: usize = 12_000;
 /// Every request in this module has the same short budget.
 const TIMEOUT_SECONDS: u64 = 15;
+/// Redirects are followed manually (see [`send_with_redirects`]): at most
+/// this many hops, each re-validated through the full request path.
+const MAX_REDIRECTS: usize = 5;
+/// Hard cap on one response body, read with `take(cap + 1)` so an oversized
+/// reply is detected without ever holding it in memory. Search JSON and
+/// DuckDuckGo HTML need far less; a fetched page is clipped to
+/// [`FETCH_MAX_CHARS`] for the model afterwards anyway.
+const MAX_BODY_BYTES: u64 = 512 * 1024;
 
-fn enabled() -> Result<()> {
+pub(crate) fn enabled() -> Result<()> {
     if std::env::var_os("MEMNOTH_WEB_RESEARCH").is_some_and(|value| value == "1") {
         Ok(())
     } else {
@@ -41,10 +49,100 @@ fn client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(TIMEOUT_SECONDS))
         .user_agent(concat!("memnoth/", env!("CARGO_PKG_VERSION")))
-        .redirect(crate::net_guard::redirect_policy())
+        // No auto-redirects: a `Location` is a new URL chosen by a remote
+        // server and must go through `validate_before_request` (fresh DNS)
+        // like any other hop — see `send_with_redirects`.
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .context("cannot build the web research client")
+}
+
+/// Read a response body bounded to `cap` bytes, saying whether it was cut.
+///
+/// Reads `cap + 1` at most: if the extra byte exists the body was larger than
+/// the cap and the caller must not treat the prefix as the whole reply
+/// (search JSON refuses it; a fetched page is clipped and labelled).
+fn read_bounded_text(response: reqwest::blocking::Response, cap: u64) -> Result<(String, bool)> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    response
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("cannot read the response body")?;
+    Ok(truncate_bytes_to_text(&bytes, cap))
+}
+
+/// `(text, truncated)` for the first `cap` bytes, lossy at a cut codepoint.
+fn truncate_bytes_to_text(bytes: &[u8], cap: u64) -> (String, bool) {
+    let cap = cap as usize;
+    let truncated = bytes.len() > cap;
+    let take = if truncated { cap } else { bytes.len() };
+    (
+        String::from_utf8_lossy(&bytes[..take]).into_owned(),
+        truncated,
+    )
+}
+
+/// Resolve a `Location` against the URL that produced it.
+fn next_redirect_url(current: &reqwest::Url, location: &str) -> Result<reqwest::Url> {
+    current
+        .join(location)
+        .with_context(|| format!("the server redirected to an unparsable Location: {location:?}"))
+}
+
+/// Send one request, following redirects **manually**: every hop (the first
+/// included) goes through `validate_before_request` — fresh DNS, private and
+/// loopback answers refused — plus the caller's `extra` check when given
+/// (`fetch` adds `refuse_private` per hop, because `net_guard` permits a
+/// literal loopback that web research must never browse to).
+///
+/// `make` builds a fresh request for the hop URL, so a re-issued POST keeps
+/// its body. A POST is only re-issued on 307/308; a 301/302/303 would turn
+/// it into a GET the server did not ask this code to invent, so it refuses.
+fn send_with_redirects<F>(
+    initial: &str,
+    is_post: bool,
+    extra: Option<fn(&reqwest::Url) -> Result<()>>,
+    mut make: F,
+) -> Result<(reqwest::blocking::Response, reqwest::Url)>
+where
+    F: FnMut(&reqwest::Url) -> reqwest::blocking::RequestBuilder,
+{
+    let mut current = initial.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        let validated = crate::net_guard::validate_before_request(&current)
+            .map_err(|error| anyhow::anyhow!("refusing the request to {current}: {error}"))?;
+        if let Some(extra) = extra {
+            extra(&validated)?;
+        }
+        let response = make(&validated)
+            .send()
+            .with_context(|| format!("cannot reach {validated}"))?;
+        let status = response.status().as_u16();
+        if ![301, 302, 303, 307, 308].contains(&status) {
+            return Ok((response, validated));
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+        else {
+            return Ok((response, validated));
+        };
+        if hop == MAX_REDIRECTS {
+            bail!("too many redirects (>{MAX_REDIRECTS}) starting at {initial}");
+        }
+        if is_post && status != 307 && status != 308 {
+            bail!(
+                "refusing a {status} redirect of a POST to {location:?}: \
+                 only 307/308 preserve the request body"
+            );
+        }
+        current = next_redirect_url(&validated, &location)?.to_string();
+    }
+    bail!("too many redirects starting at {initial}")
 }
 
 /// One search hit, before it is shaped for the model.
@@ -133,16 +231,22 @@ fn exa(query: &str, limit: usize, key: &str) -> Result<Vec<Hit>> {
     const URL: &str = "https://api.exa.ai/search";
     crate::net_guard::validate_before_request(URL)
         .map_err(|error| anyhow::anyhow!("refusing the Exa request: {error}"))?;
-    let body = json!({ "query": query, "numResults": limit });
-    let response = client()?
-        .post(URL)
-        .header("authorization", format!("Bearer {key}"))
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .with_context(|| format!("cannot reach {URL}"))?;
+    let body = json!({ "query": query, "numResults": limit }).to_string();
+    let http = client()?;
+    let (response, _) = send_with_redirects(URL, true, None, |url| {
+        http.post(url.clone())
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(body.clone())
+    })?;
     let status = response.status();
-    let text = response.text().context("cannot read the Exa reply")?;
+    let (text, truncated) = read_bounded_text(response, MAX_BODY_BYTES)?;
+    if truncated {
+        bail!(
+            "Exa answered {status} with more than {MAX_BODY_BYTES} bytes; \
+             refusing a truncated JSON reply"
+        );
+    }
     if !status.is_success() {
         bail!("Exa answered {status}: {}", clip(&text, 200));
     }
@@ -167,14 +271,12 @@ fn duckduckgo(query: &str, limit: usize) -> Result<Vec<Hit>> {
     let mut url = reqwest::Url::parse("https://html.duckduckgo.com/html/")
         .context("cannot build the DuckDuckGo URL")?;
     url.query_pairs_mut().append_pair("q", query);
-    crate::net_guard::validate_before_request(url.as_str())
-        .map_err(|error| anyhow::anyhow!("refusing the search request: {error}"))?;
-    let text = client()?
-        .get(url)
-        .send()
-        .context("cannot reach the search endpoint")?
-        .text()
-        .context("cannot read the search reply")?;
+    let http = client()?;
+    let (response, _) =
+        send_with_redirects(url.as_str(), false, None, |hop| http.get(hop.clone()))?;
+    // A truncated HTML reply still yields its complete leading hits; the
+    // bounded read is what matters, not refusing the page.
+    let (text, _truncated) = read_bounded_text(response, MAX_BODY_BYTES)?;
     Ok(parse_duckduckgo(&text, limit))
 }
 
@@ -267,20 +369,32 @@ fn plain(text: &str) -> String {
 /// Web research is stricter than a local provider: no literal loopback, no
 /// private ranges, no plaintext. `net_guard` permits explicit loopback for
 /// provider endpoints, which must never become a browsing target.
-fn refuse_private(url: &reqwest::Url) -> Result<()> {
+pub(crate) fn refuse_private(url: &reqwest::Url) -> Result<()> {
     use std::net::IpAddr;
     if url.scheme() != "https" {
         bail!("web research only fetches https URLs");
     }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    // A zoned literal names a local interface (`fe80::1%25eth0`): strip the
+    // zone only to *classify* it, then refuse it — web research never browses
+    // to a link-local target however it is spelled.
     let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let zoned = bare.contains('%');
+    let bare = bare.split('%').next().unwrap_or(bare);
     let literal = bare.parse::<IpAddr>().ok();
-    let forbidden = literal.is_some_and(|ip| match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private() || ip.is_link_local() || ip.is_loopback() || ip.is_unspecified()
-        }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
-    }) || matches!(host.as_str(), "localhost")
+    let forbidden = zoned
+        || literal.is_some_and(|ip| match ip {
+            IpAddr::V4(ip) => {
+                ip.is_private() || ip.is_link_local() || ip.is_loopback() || ip.is_unspecified()
+            }
+            IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unique_local()
+            }
+        })
+        || matches!(host.as_str(), "localhost")
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal");
@@ -311,20 +425,27 @@ pub fn fetch(url: &str) -> Result<String> {
     } else {
         validated.to_string()
     };
-    let response = client()?
-        .get(&target)
-        .send()
-        .with_context(|| format!("cannot fetch {target}"))?;
-    let final_url = response.url().to_string();
+    let http = client()?;
+    // Every hop — including a redirect chosen by the page or by Jina — is
+    // re-validated through the full request path and `refuse_private`.
+    let (response, final_url) = send_with_redirects(&target, false, Some(refuse_private), |hop| {
+        http.get(hop.clone())
+    })?;
+    let final_url = final_url.to_string();
     let status = response.status();
-    let text = response.text().context("cannot read the page")?;
+    let (text, truncated) = read_bounded_text(response, MAX_BODY_BYTES)?;
     if !status.is_success() {
         bail!("{final_url} answered {status}: {}", clip(&text, 200));
     }
     Ok(format!(
-        "Fetched {final_url}{}\n\n{}",
+        "Fetched {final_url}{}\n\n{}{}",
         if jina { " through Jina reader" } else { "" },
-        clip(&text, FETCH_MAX_CHARS)
+        clip(&text, FETCH_MAX_CHARS),
+        if truncated {
+            format!("\n… truncated (the response exceeded {MAX_BODY_BYTES} bytes)")
+        } else {
+            String::new()
+        }
     ))
 }
 
@@ -373,6 +494,51 @@ mod web_research_tests {
         assert_eq!(hits[0].title, "One & Two");
         assert_eq!(hits[0].url, "https://example.com/one");
         assert_eq!(hits[0].snippet, "The first snippet.");
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_marked_truncated_not_silently_shortened() {
+        let (text, truncated) = truncate_bytes_to_text(b"0123456789", 4);
+        assert!(truncated);
+        assert_eq!(text, "0123");
+        let (text, truncated) = truncate_bytes_to_text(b"0123", 4);
+        assert!(!truncated);
+        assert_eq!(text, "0123");
+        // A cut inside a multi-byte codepoint is lossy, never a panic.
+        let (text, truncated) = truncate_bytes_to_text("héllo".as_bytes(), 2);
+        assert!(truncated);
+        assert!(text.starts_with('h'), "{text:?}");
+    }
+
+    #[test]
+    fn redirect_locations_resolve_against_the_hop_that_named_them() {
+        let base = reqwest::Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(
+            next_redirect_url(&base, "/c").unwrap().as_str(),
+            "https://example.com/c"
+        );
+        assert_eq!(
+            next_redirect_url(&base, "https://other.example/d")
+                .unwrap()
+                .as_str(),
+            "https://other.example/d"
+        );
+        assert!(next_redirect_url(&base, "http://127.0.0.1:9/x").is_ok());
+        // The resolved loopback hop is refused by the per-hop private check.
+        let hop = next_redirect_url(&base, "http://127.0.0.1:9/x").unwrap();
+        assert!(refuse_private(&hop).is_err());
+    }
+
+    #[test]
+    fn zoned_literals_are_refused_as_local_targets() {
+        // The `url` parser itself rejects a zoned literal on this version;
+        // where a parser accepts one, `refuse_private` refuses it. Either
+        // layer refusing is the property under test.
+        if let Ok(url) = reqwest::Url::parse("https://[fe80::1%25eth0]/x") {
+            assert!(refuse_private(&url).is_err());
+        }
+        let v6 = reqwest::Url::parse("https://[fd00::1]/x").unwrap();
+        assert!(refuse_private(&v6).is_err(), "unique-local must be refused");
     }
 
     #[test]
