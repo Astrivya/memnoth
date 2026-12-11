@@ -854,7 +854,24 @@ where
         }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(error) => {
+                // A malformed line is a JSON-RPC parse error, not silence:
+                // the host is waiting on an id it will never see otherwise.
+                // Reply -32700 with a null id and keep serving.
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {error}"),
+                    }
+                });
+                let resp = if legacy { legacy_response(resp) } else { resp };
+                stdout.write_all(resp.to_string().as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+                continue;
+            }
         };
         match msg.get("method").and_then(Value::as_str) {
             Some("initialize") => {
