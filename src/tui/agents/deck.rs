@@ -127,6 +127,11 @@ pub struct AgentDeck {
     query: String,
     /// The `/` filter field currently owns keyboard input.
     searching: bool,
+    /// Selection snapshot taken when search opened, restored by its Esc:
+    /// leaving a search must land back on the run you were reading, not row 0.
+    pre_search_id: Option<String>,
+    pre_search_selected: usize,
+    pre_search_inbox: usize,
     /// Case-insensitive filter over the source-backed attention request fields.
     inbox_query: String,
     attention_filter: AttentionFilterCache,
@@ -161,6 +166,9 @@ impl AgentDeck {
             tree_view: false,
             query: String::new(),
             searching: false,
+            pre_search_id: None,
+            pre_search_selected: 0,
+            pre_search_inbox: 0,
             inbox_query: String::new(),
             attention_filter: AttentionFilterCache::default(),
             mode: Mode::Roster,
@@ -333,6 +341,39 @@ impl AgentDeck {
 
     fn selected_child(&self) -> Option<&ChildInfo> {
         self.child_at_visible(self.selected)
+    }
+
+    /// Snapshot the selection when `/` opens search, for its Esc to restore.
+    fn snapshot_pre_search(&mut self) {
+        self.pre_search_id = self.selected_child().map(|child| child.agent_id.clone());
+        self.pre_search_selected = self.selected;
+        self.pre_search_inbox = self.inbox_selected;
+    }
+
+    /// Clear the active filter and put the selection back where search
+    /// found it — by run identity on the roster, so a filtered index that
+    /// no longer means the same row cannot resurrect the wrong run.
+    fn restore_pre_search(&mut self, app: &App) {
+        match self.mode {
+            Mode::Roster => {
+                self.query.clear();
+                self.rebuild_filter();
+                self.selected = self
+                    .pre_search_id
+                    .as_deref()
+                    .and_then(|id| self.visible_position(|child| child.agent_id == *id))
+                    .unwrap_or_else(|| {
+                        self.pre_search_selected
+                            .min(self.filtered_order.len().saturating_sub(1))
+                    });
+            }
+            Mode::Inbox => {
+                self.inbox_query.clear();
+                self.refresh_attention_filter(app);
+                let len = self.attention_filter.source_indexes.len();
+                self.inbox_selected = self.pre_search_inbox.min(len.saturating_sub(1));
+            }
+        }
     }
 
     /// Bound rendered roster rows to the available terminal height. The full
@@ -971,17 +1012,28 @@ impl AgentDeck {
             Some(child) => format!("state: {} {}", child.status.glyph(), child.status.label()),
             None => "state: unavailable".to_string(),
         };
-        let tabs = detail_view::DetailPage::ALL
-            .iter()
-            .map(|page| {
-                if *page == self.detail_page {
-                    format!("[{}]", page.label())
-                } else {
-                    format!(" {}", page.label())
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("   ");
+        // The active tab is accent + BOLD (brackets kept as the wordless
+        // cue): one muted string for every tab made the current page a
+        // matter of squinting at punctuation.
+        let mut tab_spans: Vec<Span<'static>> = Vec::new();
+        for (index, page) in detail_view::DetailPage::ALL.iter().enumerate() {
+            if index > 0 {
+                tab_spans.push(Span::styled("   ", Style::default().fg(t.muted)));
+            }
+            let active = *page == self.detail_page;
+            let text = if active {
+                format!("[{}]", page.label())
+            } else {
+                format!(" {}", page.label())
+            };
+            let style = if active {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            tab_spans.push(Span::styled(text, style));
+        }
+        let tabs = Line::from(tab_spans);
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -997,7 +1049,7 @@ impl AgentDeck {
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(state, Style::default().fg(t.muted))),
-                Line::from(Span::styled(tabs, Style::default().fg(t.muted))),
+                tabs,
             ]),
             vertical[0],
         );
@@ -1155,16 +1207,7 @@ impl Overlay for AgentDeck {
             match key.code {
                 KeyCode::Esc => {
                     self.searching = false;
-                    match self.mode {
-                        Mode::Roster => {
-                            self.query.clear();
-                            self.selected = 0;
-                        }
-                        Mode::Inbox => {
-                            self.inbox_query.clear();
-                            self.inbox_selected = 0;
-                        }
-                    }
+                    self.restore_pre_search(app);
                 }
                 KeyCode::Enter => self.searching = false,
                 KeyCode::Backspace => match self.mode {
@@ -1220,22 +1263,13 @@ impl Overlay for AgentDeck {
                     Mode::Inbox => !self.inbox_query.is_empty(),
                 } =>
             {
-                match self.mode {
-                    Mode::Roster => {
-                        self.query.clear();
-                        self.rebuild_filter();
-                        self.selected = 0;
-                    }
-                    Mode::Inbox => {
-                        self.inbox_query.clear();
-                        self.inbox_selected = 0;
-                    }
-                }
+                self.restore_pre_search(app);
                 OverlayAction::None
             }
             KeyCode::Esc => OverlayAction::Close,
             KeyCode::Char('q') => OverlayAction::Close,
             KeyCode::Char('/') => {
+                self.snapshot_pre_search();
                 self.searching = true;
                 OverlayAction::None
             }
@@ -2535,6 +2569,50 @@ mod tests {
             deck.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app),
             OverlayAction::Close
         ));
+    }
+
+    /// Search Esc restores the pre-search selection (by run), instead of
+    /// dropping the cursor on row 0 of the unfiltered roster.
+    #[test]
+    fn search_esc_restores_the_pre_search_selection() {
+        let temp = tempfile::tempdir().expect("temporary agent directory");
+        let mut delegator = memnoth_agent::Delegator::new(temp.path().join("agents"));
+        delegator
+            .root(None, "review", "inspect the API")
+            .expect("first run");
+        let second = delegator
+            .root(None, "builder", "update the docs")
+            .expect("second run");
+        let mut app = App::new("s", false);
+        app.delegator = Some(delegator);
+        let mut deck = AgentDeck::new();
+        deck.refresh(&app);
+        deck.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut app);
+        assert_eq!(
+            deck.selected_child().map(|run| run.agent_id.as_str()),
+            Some(second.agent_id.as_str())
+        );
+
+        deck.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &mut app,
+        );
+        for ch in "api".chars() {
+            deck.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut app,
+            );
+        }
+        assert_eq!(deck.visible().len(), 1);
+
+        deck.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(!deck.searching);
+        assert!(deck.query.is_empty());
+        assert_eq!(
+            deck.selected_child().map(|run| run.agent_id.as_str()),
+            Some(second.agent_id.as_str()),
+            "esc returns to the run search found selected"
+        );
     }
 
     #[test]
