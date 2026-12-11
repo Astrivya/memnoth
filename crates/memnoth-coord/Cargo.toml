@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-coord"
-version = "0.2.7"
+version = "0.2.8"
 license.workspace = true
 edition = "2024"
 

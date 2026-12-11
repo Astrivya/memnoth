@@ -1,6 +1,6 @@
 [package]
 name = "memnoth-provider-config"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 license = "Apache-2.0"
 description = "Provider configuration with secure API key storage for memnoth"
@@ -9,8 +9,8 @@ homepage = "https://memnoth.astrivya.ai"
 publish = false
 
 [dependencies]
-memnoth-auth = { version = "0.2.7", path = "../memnoth-auth" }
-memnoth-provider-registry = { version = "0.2.7", path = "../memnoth-provider-registry" }
+memnoth-auth = { version = "0.2.8", path = "../memnoth-auth" }
+memnoth-provider-registry = { version = "0.2.8", path = "../memnoth-provider-registry" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["clock", "std"] }

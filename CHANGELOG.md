@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-11
+
+### Fixed
+
+- **SLSA build provenance attestation.** The release workflow pinned `actions/attest-build-provenance@v1`, whose Sigstore transparency-log calls now fail with HTTP 500, blocking the release-ready gate after every other job passed. Pinned to v4.2.2 by commit SHA, matching the other pinned actions in the workflow.
+
+### Changed
+
+- **CI test partitioning.** Linux and macOS test jobs split three-way and the lint/generated cache keys split (`rust-lint`, `rust-generated`), shortening the critical path on the tagged commit.
+
 ## [0.2.7] - 2026-12-10
 
 ### Added
