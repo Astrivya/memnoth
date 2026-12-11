@@ -62,7 +62,7 @@ impl From<&[u8]> for Frame {
 
 /// Errors that can arise while framing or deframing a byte stream.
 #[derive(Debug, thiserror::Error)]
-pub enum FramingError {
+pub enum FrameCodecError {
     /// Underlying I/O error from the stream.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -87,10 +87,10 @@ pub enum FramingError {
 /// is nothing left to read.
 ///
 /// If the version byte or length field arrives but the payload is truncated,
-/// [`FramingError::UnexpectedEof`] is returned, signalling a broken stream.
+/// [`FrameCodecError::UnexpectedEof`] is returned, signalling a broken stream.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<Option<Frame>, FramingError> {
+) -> Result<Option<Frame>, FrameCodecError> {
     let mut header = [0u8; HEADER_SIZE];
 
     // A graceful close before any header byte is read means "no more frames."
@@ -99,11 +99,11 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         return Ok(None);
     }
     if n != HEADER_SIZE {
-        return Err(FramingError::UnexpectedEof);
+        return Err(FrameCodecError::UnexpectedEof);
     }
 
     if header[0] != VERSION {
-        return Err(FramingError::BadVersion {
+        return Err(FrameCodecError::BadVersion {
             expected: VERSION,
             got: header[0],
         });
@@ -112,7 +112,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let length = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
 
     if length > MAX_PAYLOAD_SIZE {
-        return Err(FramingError::PayloadTooLarge {
+        return Err(FrameCodecError::PayloadTooLarge {
             length,
             max: MAX_PAYLOAD_SIZE,
         });
@@ -122,9 +122,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     if length > 0 {
         reader.read_exact(&mut payload).await.map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
-                FramingError::UnexpectedEof
+                FrameCodecError::UnexpectedEof
             } else {
-                FramingError::Io(e)
+                FrameCodecError::Io(e)
             }
         })?;
     }
@@ -136,9 +136,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &Frame,
-) -> Result<(), FramingError> {
+) -> Result<(), FrameCodecError> {
     if frame.payload.len() > MAX_PAYLOAD_SIZE {
-        return Err(FramingError::PayloadTooLarge {
+        return Err(FrameCodecError::PayloadTooLarge {
             length: frame.payload.len(),
             max: MAX_PAYLOAD_SIZE,
         });
@@ -157,11 +157,11 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// A convenience wrapper that turns any bidirectional stream into a
 /// frame-oriented channel.
 #[derive(Debug)]
-pub struct Framer<S> {
+pub struct FrameCodec<S> {
     stream: S,
 }
 
-impl<S> Framer<S> {
+impl<S> FrameCodec<S> {
     /// Wrap a stream.
     pub fn new(stream: S) -> Self {
         Self { stream }
@@ -183,14 +183,14 @@ impl<S> Framer<S> {
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Framer<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> FrameCodec<S> {
     /// Read the next frame from the stream.
-    pub async fn read_frame(&mut self) -> Result<Option<Frame>, FramingError> {
+    pub async fn read_frame(&mut self) -> Result<Option<Frame>, FrameCodecError> {
         read_frame(&mut self.stream).await
     }
 
     /// Write a frame to the stream and flush.
-    pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), FramingError> {
+    pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), FrameCodecError> {
         write_frame(&mut self.stream, frame).await
     }
 }
@@ -203,8 +203,8 @@ mod tests {
     async fn round_trips_a_frame_through_a_duplex() {
         let (left, right) = tokio::io::duplex(8192);
 
-        let mut reader = Framer::new(left);
-        let mut writer = Framer::new(right);
+        let mut reader = FrameCodec::new(left);
+        let mut writer = FrameCodec::new(right);
 
         let msg = b"hello, binary world!";
         writer.write_frame(&Frame::from_slice(msg)).await.unwrap();
@@ -218,7 +218,7 @@ mod tests {
         let (left, right) = tokio::io::duplex(8192);
         drop(right);
 
-        let mut reader = Framer::new(left);
+        let mut reader = FrameCodec::new(left);
         assert_eq!(reader.read_frame().await.unwrap(), None);
     }
 
@@ -233,7 +233,7 @@ mod tests {
 
         let frame = read_frame(&mut left).await;
         match frame {
-            Err(FramingError::BadVersion { expected, got }) => {
+            Err(FrameCodecError::BadVersion { expected, got }) => {
                 assert_eq!(expected, VERSION);
                 assert_eq!(got, 0xFF);
             }
@@ -244,11 +244,14 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_payload() {
         let (left, right) = tokio::io::duplex(8192);
-        let mut writer = Framer::new(right);
+        let mut writer = FrameCodec::new(right);
 
         let big = vec![0u8; MAX_PAYLOAD_SIZE + 1];
         let result = writer.write_frame(&Frame::new(big)).await;
-        assert!(matches!(result, Err(FramingError::PayloadTooLarge { .. })));
+        assert!(matches!(
+            result,
+            Err(FrameCodecError::PayloadTooLarge { .. })
+        ));
         drop(left);
     }
 
@@ -256,8 +259,8 @@ mod tests {
     async fn reads_multiple_sequential_frames() {
         let (left, right) = tokio::io::duplex(8192);
 
-        let mut writer = Framer::new(right);
-        let mut reader = Framer::new(left);
+        let mut writer = FrameCodec::new(right);
+        let mut reader = FrameCodec::new(left);
 
         for i in 0..5u8 {
             writer.write_frame(&Frame::from_slice(&[i])).await.unwrap();
@@ -273,8 +276,8 @@ mod tests {
     async fn handles_zero_length_payload() {
         let (left, right) = tokio::io::duplex(8192);
 
-        let mut writer = Framer::new(right);
-        let mut reader = Framer::new(left);
+        let mut writer = FrameCodec::new(right);
+        let mut reader = FrameCodec::new(left);
 
         writer.write_frame(&Frame::from_slice(b"")).await.unwrap();
 
@@ -293,7 +296,7 @@ mod tests {
 
         let result = read_frame(&mut left).await;
         assert!(
-            matches!(result, Err(FramingError::UnexpectedEof)),
+            matches!(result, Err(FrameCodecError::UnexpectedEof)),
             "{result:?}"
         );
     }
@@ -304,7 +307,7 @@ mod tests {
 
         tokio::spawn(async move {
             // A *valid* header that claims 10 bytes, then only 3 of them: the
-            // version byte has to be there, or the framer rejects the header as
+            // version byte has to be there, or the codec rejects the header as
             // a bad version and this stops testing a truncated payload at all.
             right.write_all(&[VERSION]).await.unwrap();
             right.write_all(&10u32.to_le_bytes()).await.unwrap();
@@ -313,7 +316,7 @@ mod tests {
 
         let result = read_frame(&mut left).await;
         assert!(
-            matches!(result, Err(FramingError::UnexpectedEof)),
+            matches!(result, Err(FrameCodecError::UnexpectedEof)),
             "{result:?}"
         );
     }

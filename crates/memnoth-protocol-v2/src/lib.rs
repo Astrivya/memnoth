@@ -32,7 +32,7 @@
 //!
 //! ```
 //! use tokio::io::duplex;
-//! use memnoth_protocol_v2::{Framer, Frame};
+//! use memnoth_protocol_v2::{FrameCodec, Frame};
 //! #
 //! # tokio::runtime::Builder::new_current_thread()
 //! #     .enable_all()
@@ -40,18 +40,19 @@
 //! #     .unwrap()
 //! #     .block_on(async {
 //! let (a, b) = duplex(8196);
-//! let mut writer = Framer::new(a);
-//! let mut reader = Framer::new(b);
+//! let mut writer = FrameCodec::new(a);
+//! let mut reader = FrameCodec::new(b);
 //! writer.write_frame(&Frame::from_slice(b"hello")).await.unwrap();
 //! let frame = reader.read_frame().await.unwrap().unwrap();
 //! assert_eq!(frame.payload, b"hello");
 //! # });
 //! ```
 
-pub mod framer;
+pub mod frame_codec;
 pub mod handshake;
 
-pub use framer::{
-    Frame, Framer, FramingError, LENGTH_PREFIX_SIZE, MAX_PAYLOAD_SIZE, read_frame, write_frame,
+pub use frame_codec::{
+    Frame, FrameCodec, FrameCodecError, LENGTH_PREFIX_SIZE, MAX_PAYLOAD_SIZE, read_frame,
+    write_frame,
 };
 pub use handshake::{HandshakeError, VERSION, client_handshake, server_handshake};
