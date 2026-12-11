@@ -289,18 +289,21 @@ pub enum Verb {
 
 /// Arguments for `mn cd` / `/cd`.
 ///
-/// A bare `/cd` reports the current root and the usage line; it never means
-/// "go home". Paths are resolved against the session root, never the process
-/// cwd.
+/// A bare `/cd` reports the current root, its trust state and the usage line;
+/// it never means "go home". Paths are resolved against the session root,
+/// never the process cwd.
 #[derive(Debug, Args, Default)]
 pub struct CdArgs {
-    /// Directory: absolute, relative to the session root, `~`, or `-` for the
-    /// previous directory.
+    /// Directory: absolute, relative to the session root, `~`, a leading
+    /// `%VAR%`/`$VAR`, or `-` for the previous directory. On Windows a
+    /// drive-relative path (`C:foo`) resolves against the session root when
+    /// it is on that drive.
     #[arg(value_name = "DIRECTORY")]
     pub path: Option<String>,
 }
 
-/// Arguments for `mn pwd` / `/pwd`.
+/// Arguments for `mn pwd` / `/pwd` (prints the root, its trust state, and the
+/// previous directory when there is one).
 #[derive(Debug, Args, Default)]
 pub struct PwdArgs {}
 
