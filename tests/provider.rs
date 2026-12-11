@@ -17,7 +17,10 @@ use std::thread::JoinHandle;
 
 use serde_json::{Value, json};
 
-use memnoth::provider::{Answer, AuthStyle, Exchange, Kind, Settings, Tools, run_turn};
+use memnoth::provider::{
+    Answer, AuthStyle, CancelToken, Exchange, Kind, Settings, Tools, run_turn,
+    run_turn_attached_with_cancel, run_turn_scoped,
+};
 
 /// A server that answers `responses` in order, on loopback, then stops.
 struct Mock {
@@ -478,5 +481,331 @@ fn a_turn_that_never_stops_calling_tools_is_stopped_and_says_so() {
         answer.text
     );
     assert_eq!(tools.calls.len(), memnoth::provider::MAX_ROUNDS);
+    assert!(
+        answer.text.contains("final synthesis request failed"),
+        "a failed final request is named, not swallowed: {}",
+        answer.text
+    );
+    mock.finish().join().expect("mock server");
+}
+
+/// The JSON body of one recorded request (head + body were stored together).
+fn request_body(raw: &str) -> Value {
+    let start = raw.find('{').expect("request body");
+    serde_json::from_str(&raw[start..]).expect("request body parses")
+}
+
+#[test]
+fn a_keyless_provider_turn_runs_without_a_key() {
+    let mock = Mock::start(vec![json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "answered locally" }
+        }]
+    })]);
+    let mut settings = settings(Kind::OpenAi, &mock.base_url);
+    settings.keyless = true;
+    settings.api_key = None;
+    settings.auth_style = AuthStyle::None;
+    assert!(settings.ready());
+    let mut tools = FakeTools {
+        answer: String::new(),
+        calls: Vec::new(),
+    };
+    let answer = run_turn(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "hello?",
+        &mut tools,
+        &mut |_| {},
+    )
+    .expect("a keyless turn must run");
+    assert_eq!(answer.text, "answered locally");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        !requests[0].to_ascii_lowercase().contains("authorization:"),
+        "a keyless turn sends no credential header: {}",
+        requests[0]
+    );
+    mock.finish().join().expect("mock server");
+}
+
+#[test]
+fn a_precancelled_turn_is_refused_before_any_request() {
+    let mock = Mock::start(vec![json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "never" }
+        }]
+    })]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    let token = CancelToken::new();
+    token.cancel();
+    let mut tools = FakeTools {
+        answer: String::new(),
+        calls: Vec::new(),
+    };
+    let error = run_turn_attached_with_cancel(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "hello?",
+        &[],
+        None,
+        &mut tools,
+        &mut |_| {},
+        "test-session",
+        &mut |_| {},
+        token,
+    )
+    .expect_err("a cancelled turn must stop");
+    assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    assert!(tools.calls.is_empty());
+    assert!(mock.requests().is_empty(), "no request was sent");
+    // The mock thread is still parked in accept(); dropping the handle
+    // without joining is fine here because the listener drops with it.
+    drop(mock);
+}
+
+#[test]
+fn duplicate_and_empty_call_ids_are_normalized_across_echo_results_and_events() {
+    let mock = Mock::start(vec![
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "dup",
+                            "type": "function",
+                            "function": { "name": "kg_status", "arguments": "{}" }
+                        },
+                        {
+                            "id": "dup",
+                            "type": "function",
+                            "function": { "name": "kg_status", "arguments": "{}" }
+                        },
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": { "name": "kg_status", "arguments": "{}" }
+                        }
+                    ]
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "done looking" }
+            }]
+        }),
+    ]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    let mut tools = FakeTools {
+        answer: "indexed".into(),
+        calls: Vec::new(),
+    };
+    let mut events = Vec::new();
+    let answer = run_turn_attached_with_cancel(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "status?",
+        &[],
+        None,
+        &mut tools,
+        &mut |_| {},
+        "test-session",
+        &mut |event| events.push(event),
+        CancelToken::new(),
+    )
+    .expect("the turn completes");
+    assert_eq!(answer.text, "done looking");
+    assert_eq!(tools.calls.len(), 3);
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let second = request_body(&requests[1]);
+    let messages = second["messages"].as_array().expect("messages");
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+        .expect("assistant echo");
+    let echo_ids: Vec<&str> = assistant["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["id"].as_str().expect("echo id"))
+        .collect();
+    let mut unique: Vec<&str> = echo_ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), 3, "echo ids are unique: {echo_ids:?}");
+    assert!(echo_ids.iter().all(|id| !id.is_empty()), "{echo_ids:?}");
+
+    let result_ids: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["tool_call_id"].as_str().expect("result id"))
+        .collect();
+    assert_eq!(result_ids.len(), 3);
+    let mut sorted_results = result_ids.clone();
+    sorted_results.sort();
+    assert_eq!(
+        sorted_results, unique,
+        "results answer exactly the ids the echo carries"
+    );
+
+    // Lifecycle events carry the same normalized ids.
+    let event_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            memnoth_harness_api::ApiEvent::ToolStart { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(event_ids.len(), 3);
+    assert!(event_ids.iter().all(|id| echo_ids.contains(&id.as_str())));
+    mock.finish().join().expect("mock server");
+}
+
+#[test]
+fn unparseable_tool_arguments_are_answered_never_dispatched() {
+    let mock = Mock::start(vec![
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-broken",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": "{\"command\": \"git diff"
+                        }
+                    }]
+                }
+            }]
+        }),
+        json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "the call was cut off" }
+            }]
+        }),
+    ]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    let mut tools = FakeTools {
+        answer: "ran".into(),
+        calls: Vec::new(),
+    };
+    let answer = run_turn(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "show the diff",
+        &mut tools,
+        &mut |_| {},
+    )
+    .expect("the model can recover from the error result");
+    assert_eq!(answer.text, "the call was cut off");
+    assert!(
+        tools.calls.is_empty(),
+        "a truncated call must never reach the tool: {:?}",
+        tools.calls
+    );
+    let requests = mock.requests();
+    assert!(
+        requests[1].contains("was not run"),
+        "the model is told why: {}",
+        requests[1]
+    );
+    mock.finish().join().expect("mock server");
+}
+
+#[test]
+fn a_truncated_reply_keeps_its_text_and_runs_no_tool() {
+    let mock = Mock::start(vec![json!({
+        "choices": [{
+            "finish_reason": "length",
+            "message": {
+                "role": "assistant",
+                "content": "half an answer",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "run_command",
+                        "arguments": "{\"command\":\"git"
+                    }
+                }]
+            }
+        }]
+    })]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    let mut tools = FakeTools {
+        answer: "ran".into(),
+        calls: Vec::new(),
+    };
+    let answer = run_turn(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "show the diff",
+        &mut tools,
+        &mut |_| {},
+    )
+    .expect("partial text returns as a truncated answer");
+    assert_eq!(answer.text, "half an answer");
+    assert!(answer.truncated);
+    assert!(tools.calls.is_empty(), "no truncated call dispatched");
+    assert_eq!(mock.requests().len(), 1);
+    mock.finish().join().expect("mock server");
+}
+
+#[test]
+fn a_turn_with_no_tools_offered_omits_tools_from_the_wire() {
+    let mock = Mock::start(vec![json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "no tools needed" }
+        }]
+    })]);
+    let settings = settings(Kind::OpenAi, &mock.base_url);
+    let mut tools = FakeTools {
+        answer: String::new(),
+        calls: Vec::new(),
+    };
+    let answer = run_turn_scoped(
+        &settings,
+        Path::new("/ws"),
+        &[],
+        "hello?",
+        &mut tools,
+        &mut |_| {},
+        "test-session",
+        &mut |_| {},
+        &[],
+    )
+    .expect("the scoped turn completes");
+    assert_eq!(answer.text, "no tools needed");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let body = request_body(&requests[0]);
+    assert!(
+        body.get("tools").is_none(),
+        "empty tools are omitted: {body}"
+    );
+    assert!(
+        body.get("tool_choice").is_none(),
+        "tool_choice follows tools off the wire: {body}"
+    );
     mock.finish().join().expect("mock server");
 }
