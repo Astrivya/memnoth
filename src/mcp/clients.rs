@@ -815,7 +815,7 @@ fn set_opencode_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<Stri
     }
     let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
     text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &text, false)?;
     Ok(path.display().to_string())
 }
 
@@ -879,7 +879,7 @@ fn set_codex_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<String>
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &out, false)?;
     Ok(path.display().to_string())
 }
 
@@ -930,7 +930,7 @@ fn set_claude_enabled(
     }
     let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
     text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &text, false)?;
     Ok(path.display().to_string())
 }
 
@@ -1283,12 +1283,81 @@ pub fn write_named_for_workspace(
     })
 }
 
+/// Write a host config atomically: temp file in the same directory, then
+/// rename over the target, preserving the existing file's mode on Unix.
+///
+/// With `backup_once`, the current file is copied to `<path>.bak` first — but
+/// only when no `.bak` exists yet, so the backup always holds the file as it
+/// was before Memnoth first touched it, never an intermediate state.
+pub(crate) fn atomic_write(path: &Path, text: &str, backup_once: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    let mode = std::fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    });
+    if backup_once && path.is_file() {
+        let backup = backup_path(path);
+        if !backup.exists() {
+            std::fs::copy(path, &backup).with_context(|| {
+                format!("cannot back up {} to {}", path.display(), backup.display())
+            })?;
+        }
+    }
+    let temp = temp_sibling(path);
+    std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode));
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(())
+}
+
+/// `<path>.bak`, appended rather than replacing the extension (`mcp.json.bak`).
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let temp_name = format!(".{file_name}.tmp{}", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    }
+}
+
+#[cfg(test)]
 fn write_json(
     path: &Path,
     container: &str,
     name: &str,
     entry: &Entry,
     dry_run: bool,
+) -> Result<()> {
+    write_json_backup(path, container, name, entry, dry_run, false)
+}
+
+fn write_json_backup(
+    path: &Path,
+    container: &str,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
 ) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -1366,21 +1435,28 @@ fn write_json(
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let mut text =
         serde_json::to_string_pretty(&*root).context("cannot serialize the client config")?;
     text.push('\n');
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &text, backup_once)
 }
 
 /// OpenCode's local server format is a command vector, nested in `mcp.servers`.
 /// The host CLI is preferred by `mcp add`; this writer is the deterministic
 /// fallback when OpenCode itself is not installed. JSONC is readable for
 /// status, but deliberately not rewritten so comments cannot be lost.
+#[cfg(test)]
 fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
+    write_opencode_backup(path, name, entry, dry_run, false)
+}
+
+fn write_opencode_backup(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
+) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             serde_json::from_str::<Value>(&text).with_context(|| {
@@ -1464,14 +1540,10 @@ fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Resu
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let mut output =
         serde_json::to_string_pretty(&root).context("cannot serialize OpenCode config")?;
     output.push('\n');
-    std::fs::write(path, output).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &output, backup_once)
 }
 
 /// Remove Memnoth from OpenCode's project config without disturbing peers.
@@ -1533,13 +1605,300 @@ pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: boo
         Err(error) => return status(false, true, format!("cannot serialize config: {error}")),
     };
     output.push('\n');
-    if let Err(error) = std::fs::write(&path, output) {
-        return status(false, true, format!("cannot write config: {error}"));
+    if let Err(error) = atomic_write(&path, &output, false) {
+        return status(false, true, format!("cannot write config: {error:#}"));
     }
     status(true, false, "removed from project OpenCode config".into())
 }
 
+/// Remove the `memnoth` entry from one host's config, shape-aware per host.
+///
+/// Peers and unrelated keys survive: JSON containers lose only our key,
+/// Codex loses only its `[mcp_servers.memnoth]` table (surgical line delete,
+/// so comments elsewhere in the TOML survive), and OpenCode keeps its
+/// refusal to rewrite JSONC. Zed's JSONC file is handled by the surgical
+/// writer in `super` (`remove_zed_jsonc`); a strict-JSON Zed file lands here.
+pub fn remove_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    dry_run: bool,
+) -> ClientStatus {
+    remove_named_for_workspace(kind, home, workspace, SERVER_NAME, dry_run)
+}
+
+/// Remove one named entry from one host's config.
+pub fn remove_named_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    dry_run: bool,
+) -> ClientStatus {
+    if kind == ClientKind::OpenCode && name.eq_ignore_ascii_case(SERVER_NAME) {
+        let ws = workspace.unwrap_or(home);
+        return remove_opencode_for_workspace(home, ws, dry_run);
+    }
+    let path = kind.config_path_for(home, workspace);
+    let path_text = path.display().to_string();
+    let was = status_named_for_workspace(kind, home, workspace, name, "").registered;
+    let result = match kind {
+        ClientKind::Codex => remove_codex(&path, name, dry_run),
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+            remove_json_entry(&path, kind.container_key(), name, dry_run)
+        }
+        ClientKind::OpenCode => remove_opencode_entry(&path, name, dry_run),
+    };
+    match result {
+        Ok(true) if dry_run => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: true,
+            found: true,
+            ok: true,
+            detail: format!("would remove `{name}` from {}", kind.name()),
+        },
+        Ok(true) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text.clone(),
+            present: path.exists(),
+            registered: false,
+            found: false,
+            ok: true,
+            detail: format!("removed `{name}` from {path_text}"),
+        },
+        Ok(false) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: false,
+            found: false,
+            ok: true,
+            detail: "not configured".to_string(),
+        },
+        Err(error) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: was,
+            found: was,
+            ok: false,
+            detail: format!("not removed: {error:#}"),
+        },
+    }
+}
+
+/// Remove one key from a JSON container file. Returns whether it was there.
+/// A JSONC file is refused rather than reserialized (comments would die);
+/// the Zed surgical path in `super` owns that shape.
+fn remove_json_entry(path: &Path, container: &str, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut root: Value = match serde_json::from_str(&text) {
+        Ok(root) => root,
+        Err(error) => {
+            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
+                bail!(
+                    "{} is JSON with comments; refusing to rewrite it to remove `{name}` (use the host's surgical writer)",
+                    path.display()
+                );
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "{} is not valid JSON; refusing to rewrite it",
+                    path.display()
+                )
+            });
+        }
+    };
+    let servers = root
+        .as_object_mut()
+        .with_context(|| format!("{} does not hold a JSON object", path.display()))?
+        .get_mut(container)
+        .and_then(Value::as_object_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    out.push('\n');
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// OpenCode removal for a strict-JSON file, for any entry name.
+fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut root: Value = match serde_json::from_str(&text) {
+        Ok(root) => root,
+        Err(error) => {
+            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
+                bail!(
+                    "{} is JSONC; remove mcp.servers.{name} manually to preserve comments",
+                    path.display()
+                );
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "{} is not valid JSON; refusing to rewrite it",
+                    path.display()
+                )
+            });
+        }
+    };
+    let servers = root
+        .as_object_mut()
+        .and_then(|root| root.get_mut("mcp"))
+        .and_then(Value::as_object_mut)
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(Value::as_object_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    out.push('\n');
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// Remove `[mcp_servers.<name>]` (and any sub-table) from a Codex TOML file
+/// by deleting its lines, so comments and peer tables survive byte-for-byte.
+/// An inline `memnoth = {...}` entry under `[mcp_servers]` has no table to
+/// delete surgically and falls back to a reserializing remove.
+fn remove_codex(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if let Some(out) = remove_codex_table_lines(&text, name) {
+        toml::from_str::<toml::Value>(&out).with_context(|| {
+            format!(
+                "{} would no longer be valid TOML; refusing to rewrite it",
+                path.display()
+            )
+        })?;
+        if dry_run {
+            return Ok(true);
+        }
+        atomic_write(path, &out, false)?;
+        return Ok(true);
+    }
+    // No such table header: the entry may be an inline table, or absent.
+    let mut root: toml::Value = toml::from_str(&text).with_context(|| {
+        format!(
+            "{} is not valid TOML; refusing to rewrite it",
+            path.display()
+        )
+    })?;
+    let servers = root
+        .as_table_mut()
+        .and_then(|table| table.get_mut("mcp_servers"))
+        .and_then(toml::Value::as_table_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let out = toml::to_string_pretty(&root).context("cannot serialize the Codex config")?;
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// The TOML text with one server table's lines deleted, or `None` when no
+/// such table header exists. Pure, so the shape is testable without a file.
+fn remove_codex_table_lines(text: &str, name: &str) -> Option<String> {
+    let targets = [
+        format!("[mcp_servers.{name}]"),
+        format!("[mcp_servers.\"{name}\"]"),
+    ];
+    let sub_prefix = format!("[mcp_servers.{name}.");
+    let sub_prefix_quoted = format!("[mcp_servers.\"{name}\".");
+    let is_target = |trimmed: &str| {
+        targets.iter().any(|target| trimmed == target.as_str())
+            || trimmed.starts_with(&sub_prefix)
+            || trimmed.starts_with(&sub_prefix_quoted)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    let mut removed_any = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            skipping = is_target(trimmed);
+            if skipping {
+                removed_any = true;
+            }
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !removed_any {
+        return None;
+    }
+    // Preserve a missing trailing newline distinction is not worth bytes:
+    // TOML writers in this module always terminate the file with one.
+    Some(out)
+}
+
+#[cfg(test)]
 fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
+    write_codex_backup(path, name, entry, dry_run, false)
+}
+
+fn write_codex_backup(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
+) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             toml::from_str::<toml::Value>(&text).with_context(|| {
@@ -1634,12 +1993,8 @@ fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let text = toml::to_string_pretty(&*root).context("cannot serialize the Codex config")?;
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &text, backup_once)
 }
 
 /// Whether this host's own config file or config directory exists.
