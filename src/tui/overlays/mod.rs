@@ -170,6 +170,14 @@ pub trait Overlay: Debug + Send {
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![]
     }
+
+    /// Rows this overlay needs at `width`, when it knows before drawing.
+    ///
+    /// Docked surfaces (the question card) use this to size their band to
+    /// content instead of a fixed tall band with dead space above the card.
+    fn desired_height(&self, _width: u16) -> Option<u16> {
+        None
+    }
 }
 
 /// Overlay stack manager.
@@ -258,6 +266,13 @@ impl OverlayStack {
     /// Check if any overlay is visible.
     pub fn has_overlay(&self) -> bool {
         !self.overlays.is_empty()
+    }
+
+    /// The top overlay's self-reported height at `width`, if it has one.
+    pub fn top_desired_height(&self, width: u16) -> Option<u16> {
+        self.overlays
+            .last()
+            .and_then(|overlay| overlay.desired_height(width))
     }
 
     /// Whether the top overlay is `kind`. The footer reads this to name the
