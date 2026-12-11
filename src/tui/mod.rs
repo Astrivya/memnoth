@@ -801,12 +801,12 @@ impl LaunchPlan {
 }
 
 /// Inputs the deferred launch needs that are not the app or the machine.
+/// The tour presentation and the update check ride the landing drain in
+/// `run_inner` (which owns `tour`/`update_tx`), so they are not here.
 struct LaunchInputs<'a> {
     store: &'a SessionStore,
     first_run: bool,
-    tour: bool,
     plan: LaunchPlan,
-    update_tx: &'a mpsc::Sender<Option<crate::update_cmd::UpdateNotice>>,
 }
 
 /// Present the first-run tour before the first frame when one is due.
@@ -853,9 +853,7 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
     let LaunchInputs {
         store,
         first_run,
-        tour: _,
         plan,
-        update_tx: _,
     } = inputs;
     // The graph read is off-thread like the post-`/cd` one: `kg status`
     // walks the workspace comparing mtimes, which on a large root takes
@@ -916,10 +914,7 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
             settings,
             home,
             context: plan.context.then(|| context_pane(&ctx, &session)),
-            account: plan
-                .account
-                .then(|| crate::auth::signed_in_account())
-                .flatten(),
+            account: plan.account.then(crate::auth::signed_in_account).flatten(),
             project: plan
                 .project
                 .then(|| crate::projects::filed_under(&ctx))
@@ -1480,9 +1475,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                 LaunchInputs {
                     store: &store,
                     first_run,
-                    tour,
                     plan,
-                    update_tx: &update_tx,
                 },
             );
         }
@@ -5190,56 +5183,37 @@ fn vault_fact(ctx: &AppContext) -> Fact {
     // brief rebuild after every command paid that per rebuild. The file's
     // (mtime, length) changes on every write, which is exactly when the
     // counts can have changed — an unchanged file serves the last fact.
-    {
-        use std::sync::Mutex;
-        static CACHE: std::sync::OnceLock<Mutex<Option<((u64, u128, std::path::PathBuf), Fact)>>> =
-            std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-        let stamp = std::fs::metadata(&ctx.vault_path).ok().map(|meta| {
-            (
-                meta.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs(), d.subsec_nanos()))
-                    .map(|(secs, nanos)| {
-                        secs.wrapping_mul(1_000_000_000).wrapping_add(nanos as u64)
-                    })
-                    .unwrap_or(0),
-                meta.len() as u128,
-                ctx.vault_path.clone(),
-            )
-        });
-        if let (Some(stamp), Ok(cache)) = (stamp, cache.lock()) {
-            if let Some(((cached_stamp, cached_len, cached_path), fact)) = &*cache
-                && *cached_stamp == stamp.0
-                && *cached_len == stamp.1
-                && *cached_path == stamp.2
-            {
-                return fact.clone();
-            }
-        }
-        let fact = vault_fact_uncached(ctx);
-        if let Some(stamp) = std::fs::metadata(&ctx.vault_path).ok().map(|meta| {
-            (
-                meta.modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| (d.as_secs(), d.subsec_nanos()))
-                    .map(|(secs, nanos)| {
-                        secs.wrapping_mul(1_000_000_000).wrapping_add(nanos as u64)
-                    })
-                    .unwrap_or(0),
-                meta.len() as u128,
-                ctx.vault_path.clone(),
-            )
-        }) && let Ok(mut cache) = cache.lock()
-        {
-            *cache = Some((stamp, fact.clone()));
-        }
-        return fact;
+    fn stamp(ctx: &AppContext) -> Option<VaultFactKey> {
+        let meta = std::fs::metadata(&ctx.vault_path).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| {
+                d.as_secs()
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(d.subsec_nanos() as u64)
+            })
+            .unwrap_or(0);
+        Some((mtime_ns, meta.len() as u128, ctx.vault_path.clone()))
     }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(VaultFactKey, Fact)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let (Some(key), Ok(cache)) = (stamp(ctx), cache.lock())
+        && let Some((cached_key, fact)) = &*cache
+        && *cached_key == key
+    {
+        return fact.clone();
+    }
+    let fact = vault_fact_uncached(ctx);
+    if let (Some(key), Ok(mut cache)) = (stamp(ctx), cache.lock()) {
+        *cache = Some((key, fact.clone()));
+    }
+    fact
 }
 
+type VaultFactKey = (u64, u128, std::path::PathBuf);
 fn vault_fact_uncached(ctx: &AppContext) -> Fact {
     let value = match crate::vault::open_existing(ctx) {
         Ok(engine) => match engine.stats() {
