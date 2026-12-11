@@ -36,7 +36,13 @@ pub fn run(ctx: &AppContext, args: &OrgArgs) -> Result<Outcome> {
         OrgCommand::SetRole(args) => set_role(ctx, &args.user_id, &args.role),
         OrgCommand::RemoveMember(args) => remove_member(ctx, &args.user_id),
         OrgCommand::Invites(_) => invites(ctx),
-        OrgCommand::Invite(args) => invite(ctx, &args.email, args.role.as_deref()),
+        OrgCommand::Invite(args) => invite(
+            ctx,
+            &args.email,
+            args.role.as_deref(),
+            args.project.as_deref(),
+            args.access_level.as_deref(),
+        ),
         OrgCommand::Withdraw(args) => withdraw(ctx, &args.id),
         OrgCommand::Sso(args) => sso(ctx, args.json),
         OrgCommand::Seats => seats(ctx),
@@ -45,6 +51,9 @@ pub fn run(ctx: &AppContext, args: &OrgArgs) -> Result<Outcome> {
         OrgCommand::ExtensionInstall(args) => extension_install(ctx, &args.spec),
         OrgCommand::ExtensionUninstall(args) => extension_uninstall(ctx, &args.name),
         OrgCommand::Namespace(args) => namespace(ctx, args),
+        OrgCommand::Audit(args) => audit(ctx, args.limit, args.action.as_deref()),
+        OrgCommand::Orgs(_) => orgs(ctx),
+        OrgCommand::SwitchOrg(args) => switch_org(ctx, &args.slug),
     }
 }
 
@@ -384,14 +393,44 @@ fn inviter(invite: &Invite) -> &str {
 }
 
 /// `mn org invite` — the one command that can print a working credential.
-fn invite(ctx: &AppContext, email: &str, role: Option<&str>) -> Result<Outcome> {
+///
+/// With `--project` + `--access-level` it is a guest invite: exactly one
+/// project at one level, which is the whole membership a guest gets. The
+/// server requires both fields for a guest and forbids them otherwise, so a
+/// half-named guest invite is refused here with the same sentence.
+fn invite(
+    ctx: &AppContext,
+    email: &str,
+    role: Option<&str>,
+    project: Option<&str>,
+    access_level: Option<&str>,
+) -> Result<Outcome> {
     let client = crate::cloud::signed_in_client(ctx)?;
 
     let email = email.trim();
     anyhow::ensure!(!email.is_empty(), "an email address is required");
 
-    let role = normalized_role(role);
-    let created = client.create_invite(email, role.as_deref())?;
+    let project = project.map(str::trim).filter(|p| !p.is_empty());
+    let access_level = access_level.map(str::trim).filter(|l| !l.is_empty());
+    let created = match (project, access_level) {
+        (Some(project), Some(level)) => {
+            if let Some(role) = normalized_role(role)
+                && role != "guest"
+            {
+                anyhow::bail!(
+                    "only a guest invite names a project; drop --role or use an org invite without --project"
+                );
+            }
+            client.create_guest_invite(email, project, level)?
+        }
+        (None, None) => {
+            let role = normalized_role(role);
+            client.create_invite(email, role.as_deref())?
+        }
+        _ => anyhow::bail!(
+            "a guest invite names a project: pass both --project <id> and --access-level <level>"
+        ),
+    };
 
     Ok(Outcome::new(
         "org.invite",
@@ -409,6 +448,9 @@ fn render_invite(created: &InviteCreated) -> String {
     ));
 
     out.push_str(&format!("Role: {}\n", created.role));
+    if created.role == "guest" {
+        out.push_str("Guest invite: this reaches exactly one project, at the level it carries.\n");
+    }
     out.push_str(&format!("Expires: {}\n", created.expires_at));
 
     match &created.link {
@@ -458,6 +500,109 @@ fn withdraw(ctx: &AppContext, id: &str) -> Result<Outcome> {
         json!({ "withdrawn": { "id": id } }),
     ))
 }
+/* ---------------------------------- audit ----------------------------------- */
+
+/// `mn org audit` — this tenant's audit trail (owner/admin, paid plan).
+///
+/// The server refuses a non-admin with 403 and a free plan with 402; both
+/// refusals surface verbatim rather than being dressed up locally.
+fn audit(ctx: &AppContext, limit: Option<i64>, action: Option<&str>) -> Result<Outcome> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let log = client.org_audit(limit, action.map(str::trim).filter(|a| !a.is_empty()))?;
+
+    let data = json!({
+        "entries": log.entries.iter().map(|entry| json!({
+            "id": entry.id,
+            "actor_email": entry.actor_email,
+            "action": entry.action,
+            "entity": entry.entity,
+            "entity_id": entry.entity_id,
+            "meta": entry.meta,
+            "at": entry.at,
+        })).collect::<Vec<_>>(),
+    });
+
+    Ok(Outcome::new("org.audit", render_audit(&log), data))
+}
+
+fn render_audit(log: &memnoth_cloud_client::OrgAuditLog) -> String {
+    let mut out = String::new();
+    out.push_str("Audit log\n");
+    out.push_str("=========\n\n");
+    if log.entries.is_empty() {
+        out.push_str("No audit entries match.\n");
+        return out;
+    }
+    for entry in &log.entries {
+        let actor = entry.actor_email.as_deref().unwrap_or("system");
+        out.push_str(&format!(
+            "  {}  {}  {} {} {}\n",
+            entry.at, actor, entry.action, entry.entity, entry.entity_id
+        ));
+        if !entry.meta.is_null() {
+            out.push_str(&format!("    {}\n", entry.meta));
+        }
+    }
+    out.push_str(&format!(
+        "\n{} entr{} shown.\n",
+        log.entries.len(),
+        if log.entries.len() == 1 { "y" } else { "ies" }
+    ));
+    out
+}
+
+/* ------------------------------- organizations ------------------------------- */
+
+/// `mn org orgs` — every org this credential belongs to.
+fn orgs(ctx: &AppContext) -> Result<Outcome> {
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let response = client.organizations()?;
+
+    let mut out = format!("Organizations ({})\n\n", response.orgs.len());
+    if response.orgs.is_empty() {
+        out.push_str("This credential belongs to no organization.\n");
+    }
+    for org in &response.orgs {
+        let current = if org.current { "  current" } else { "" };
+        out.push_str(&format!(
+            "  {}  {}  role {}  plan {}{}\n",
+            org.slug, org.name, org.role, org.plan, current
+        ));
+    }
+    let data = json!({
+        "orgs": response.orgs.iter().map(|org| json!({
+            "slug": org.slug,
+            "name": org.name,
+            "role": org.role,
+            "plan": org.plan,
+            "member_count": org.member_count,
+            "current": org.current,
+        })).collect::<Vec<_>>(),
+    });
+    Ok(Outcome::new("org.orgs", out, data))
+}
+
+/// `mn org switch-org <slug>` — move a browser session's org selection.
+///
+/// An API key is bound to the org it was minted in and the server refuses the
+/// switch; that refusal is surfaced, not retried into a different credential.
+fn switch_org(ctx: &AppContext, slug: &str) -> Result<Outcome> {
+    let slug = slug.trim();
+    anyhow::ensure!(!slug.is_empty(), "an organization slug is required");
+    let client = crate::cloud::signed_in_client(ctx)?;
+    let switched = client.switch_org(slug)?;
+
+    Ok(Outcome::new(
+        "org.switch_org",
+        format!(
+            "Session org selection is now {} (role {})\n\
+             An API key stays bound to the org it was minted in.\n",
+            switched.slug, switched.role
+        ),
+        json!({ "slug": switched.slug, "role": switched.role }),
+    ))
+}
+
 /// `mn org namespace` — the vault namespace this org's memory lives under.
 ///
 /// A namespace is a file: `vault-<name>.db` beside the default `vault.db`.
@@ -514,9 +659,31 @@ fn namespace(ctx: &AppContext, args: &OrgNamespaceArgs) -> Result<Outcome> {
 fn seats(ctx: &AppContext) -> Result<Outcome> {
     let client = crate::cloud::signed_in_client(ctx)?;
     let org = client.org()?;
-    let text = if org.seats > 0 {
+    let text = seats_text(&org);
+    let data = json!({
+        "seats": org.seats,
+        "seats_used": org.seats_used,
+        "seats_remaining": org.seats.saturating_sub(org.seats_used),
+        "plan": org.plan,
+        // A local estimate from the counts above, not the server's decision:
+        // `/org` carries no availability verdict, and the add routes count
+        // pending invites too. Kept for shape compatibility, labelled so no
+        // reader mistakes it for the gate.
+        "can_add_member": org.seats == 0 || org.seats_used < org.seats,
+        "can_add_member_source": "local_estimate",
+        "server_decides_at_add_time": true,
+    });
+    Ok(Outcome::new("org.seats", text, data))
+}
+
+/// Seat counts as text. The counts are the server's; whether another member
+/// may be added is not decided here — the server decides at add time and may
+/// refuse (402 seat ceiling, counting pending invites as reserved seats)
+/// even when this arithmetic shows room.
+fn seats_text(org: &OrgInfo) -> String {
+    let counts = if org.seats > 0 {
         format!(
-            "Seats: {} of {} used ({} remaining).\nPlan: {}",
+            "Seats: {} of {} used ({} remaining).\nPlan: {}\n",
             org.seats_used,
             org.seats,
             org.seats.saturating_sub(org.seats_used),
@@ -524,18 +691,15 @@ fn seats(ctx: &AppContext) -> Result<Outcome> {
         )
     } else {
         format!(
-            "Seats: {} used (no seat count reported on this plan).\nPlan: {}",
+            "Seats: {} used (no seat count reported on this plan).\nPlan: {}\n",
             org.seats_used, org.plan
         )
     };
-    let data = json!({
-        "seats": org.seats,
-        "seats_used": org.seats_used,
-        "seats_remaining": org.seats.saturating_sub(org.seats_used),
-        "plan": org.plan,
-        "can_add_member": org.seats == 0 || org.seats_used < org.seats,
-    });
-    Ok(Outcome::new("org.seats", text, data))
+    format!(
+        "{counts}The server decides at add time and may refuse (seat ceiling \
+         402, pending invites counted as reserved). This count is not an \
+         availability verdict."
+    )
 }
 
 /// `mn org ip-clause` — print the IP-ownership clause that governs this org.
@@ -978,6 +1142,15 @@ mod tests {
             "{}",
             render_org(&unplanned)
         );
+    }
+
+    #[test]
+    fn seats_text_says_the_server_decides_at_add_time() {
+        let text = seats_text(&org("Acme"));
+        assert!(text.contains("3 of 10"), "{text}");
+        assert!(text.contains("server decides at add time"), "{text}");
+        assert!(text.contains("402"), "{text}");
+        assert!(text.contains("not an"), "{text}");
     }
 
     #[test]
