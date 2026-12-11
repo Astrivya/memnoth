@@ -165,10 +165,10 @@ const CATALOG: &[CatalogEntry] = &[
         transport: Transport::Stdio,
         auth: Access::None,
         docs: "https://playwright.dev/docs/getting-started-mcp",
-        setup: Some("npx @playwright/mcp@latest"),
+        setup: Some("npx -y @playwright/mcp@latest"),
         install: Install::Stdio {
             command: "npx",
-            args: &["@playwright/mcp@latest"],
+            args: &["-y", "@playwright/mcp@latest"],
         },
         note: "Local stdio; the browser is downloaded on first use. The client starts the process.",
     },
@@ -330,6 +330,39 @@ const CATALOG: &[CatalogEntry] = &[
         note: "Needs the Stripe CLI. OAuth sessions are revocable and full-access keys are being retired for MCP.",
     },
 ];
+
+/// Why this catalog entry must not be written yet, or `None` to proceed.
+///
+/// Env-dependent entries refuse honestly instead of writing a config that
+/// cannot start: Grafana needs its URL and service-account token in the
+/// host environment, and Sentry's endpoint must be scoped to an org and
+/// project this screen does not know.
+fn catalog_blocker(entry: &CatalogEntry) -> Option<String> {
+    match entry.name {
+        "Grafana" => {
+            let missing: Vec<&str> = ["GRAFANA_URL", "GRAFANA_SERVICE_ACCOUNT_TOKEN"]
+                .into_iter()
+                .filter(|name| {
+                    std::env::var(name).map_or(true, |value| value.trim().is_empty())
+                })
+                .collect();
+            if missing.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Grafana needs {} in the host environment before it can be registered; set {} and retry — Memnoth will not write an entry that cannot start",
+                    missing.join(" and "),
+                    missing.join(", ")
+                ))
+            }
+        }
+        "Sentry" => Some(
+            "Sentry's endpoint must be scoped to your org and project (https://mcp.sentry.dev/mcp/{organization}/{project}); Memnoth will not register the unscoped URL — copy the setup URL and fill in your org and project"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
 
 /// Search words for one catalog entry.
 ///
@@ -919,8 +952,9 @@ impl McpsOverlay {
             return;
         };
         if let Some(server) = self.agent_server(name) {
+            let canonical = server.name.clone();
             let target = !server.enabled;
-            match crate::agent_mcp::set_enabled(&ctx, name, target) {
+            match crate::agent_mcp::set_enabled(&ctx, &canonical, target) {
                 Ok(path) => {
                     self.reload();
                     self.reselect(name);
@@ -947,6 +981,10 @@ impl McpsOverlay {
             ));
             return;
         };
+        if let Some(blocker) = catalog_blocker(entry) {
+            self.note = Some(blocker);
+            return;
+        }
         let (command, args, url) = match entry.install {
             Install::Http(url) => (None, Vec::new(), Some(url)),
             Install::Stdio { command, args } => (
@@ -1152,7 +1190,7 @@ impl McpsOverlay {
                     },
                     summary: row.detail.clone(),
                     fields,
-                    note: "Memnoth's server in the host's config; this screen cannot start or stop it."
+                    note: "Memnoth's server in the host's config; space switches it only where the host keeps a config switch."
                         .to_string(),
                 })
             }
@@ -1172,6 +1210,18 @@ impl McpsOverlay {
                 }
                 fields.push(("Switch", self.switch_hint(&name)));
                 fields.push(("Command", format!("mn mcp add --local --clients {name}")));
+                if let Some(registration) = self.registrations.get(&name)
+                    && registration.transport == ClientTransport::Stdio
+                    && !registration.command_exists
+                    && let Some(command) = registration.command.as_deref()
+                {
+                    fields.push((
+                        "Stale",
+                        format!(
+                            "`{command}` not found — re-run `mn mcp add --local --clients {name}`"
+                        ),
+                    ));
+                }
                 if let Some(field) = self.probe_field(&name) {
                     fields.push(field);
                 }
@@ -1187,7 +1237,7 @@ impl McpsOverlay {
                     },
                     summary: summary.to_string(),
                     fields,
-                    note: "Local-only command — no account, no key, nothing uploaded. space switches a registered host where the host keeps that in its config.".to_string(),
+                    note: "Enter registers Memnoth locally (no account, no key, nothing uploaded). space switches a registered host where the host keeps that in its config. X unregisters.".to_string(),
                 })
             }
             Tab::Agent => {
@@ -1311,7 +1361,10 @@ impl McpsOverlay {
                 name.to_string(),
                 self.host_scope_text(name).to_string(),
                 self.server_cell(name, plain),
-                self.agent_enabled_cell(name, plain),
+                // The Enabled column on this tab is the *host's* switch —
+                // the agent's own list lives on the Agent tab. Showing the
+                // agent switch here made a linked host read as off.
+                self.enabled_cell(name, plain),
                 self.host_path(name)
                     .filter(|path| !path.is_empty())
                     .unwrap_or("—")
@@ -1337,7 +1390,9 @@ impl McpsOverlay {
     }
 
     fn agent_server(&self, name: &str) -> Option<&ServerConfig> {
-        self.agent_servers.iter().find(|server| server.name == name)
+        self.agent_servers
+            .iter()
+            .find(|server| server.name.eq_ignore_ascii_case(name))
     }
 
     /// The agent's switch spelled out, for the detail panel: an `—` in the
@@ -1437,7 +1492,7 @@ impl McpsOverlay {
         };
         if !row.registered {
             self.note = Some(format!(
-                "{name} has no Memnoth entry to switch. Enter copies the command that wires it."
+                "{name} has no Memnoth entry to switch. Enter on the Connect host tab wires it."
             ));
             return;
         }
@@ -1566,6 +1621,11 @@ impl McpsOverlay {
             self.note = Some("No home directory to locate host configs.".into());
             return true;
         };
+        if let Some(blocker) = catalog_blocker(entry) {
+            self.outcome =
+                Some(Outcome::warn(format!("{name} was not installed")).skipped(blocker));
+            return true;
+        }
         let detected = self.detected.clone().unwrap_or_default();
         let kinds: Vec<ClientKind> = detected
             .iter()
@@ -1896,7 +1956,17 @@ impl McpsOverlay {
                 self.toggle_agent_switch(&name);
             }
             Tab::Wired => {
-                self.note = Some("This screen cannot start or stop a host-owned server. Enter copies its config path.".into());
+                // Delegate to the real host toggle when the host keeps a
+                // config-level switch; only host-side enablement is refused.
+                let name = self.rows().get(self.selected).cloned();
+                let has_switch = name
+                    .as_deref()
+                    .is_some_and(|name| self.host_row(name).and_then(|row| row.enabled).is_some());
+                if has_switch {
+                    self.toggle_enabled();
+                } else {
+                    self.note = Some("This host keeps enablement in its own state, not in a file: use the host's UI. Enter copies its config path.".into());
+                }
             }
         }
     }
@@ -1916,8 +1986,9 @@ impl McpsOverlay {
         let Some(server) = self.agent_server(&name) else {
             return;
         };
+        let canonical = server.name.clone();
         let target = !server.enabled;
-        match crate::agent_mcp::set_enabled(&ctx, &name, target) {
+        match crate::agent_mcp::set_enabled(&ctx, &canonical, target) {
             Ok(path) => {
                 self.reload();
                 self.reselect(&name);
@@ -2080,9 +2151,12 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Enter => {
-                // A suggested catalog row installs; every other row keeps the
-                // copy affordance its detail panel describes.
-                if !(self.tab == Tab::Catalog && self.install_selected()) {
+                // Connect-host registers for real; a suggested catalog row
+                // installs; every other row keeps the copy affordance its
+                // detail panel describes.
+                if self.tab == Tab::Hosts {
+                    self.connect_host_selected();
+                } else if !(self.tab == Tab::Catalog && self.install_selected()) {
                     self.copy(app);
                 }
                 OverlayAction::None
@@ -2208,26 +2282,13 @@ impl Overlay for McpsOverlay {
                 OverlayAction::None
             }
             KeyCode::Char('X') if !ctrl && !self.searching => {
-                if !matches!(self.tab, Tab::Wired | Tab::Hosts) {
-                    self.note = Some("Select a Wired in or Connect host row first.".into());
-                } else if let (Some(name), Some(ctx)) =
-                    (self.rows().get(self.selected).cloned(), self.ctx.clone())
-                {
-                    match crate::mcp::remove(&ctx, std::slice::from_ref(&name), false, false) {
-                        Ok(report) => {
-                            let removed =
-                                report.results.iter().filter(|row| !row.registered).count();
-                            self.note = Some(format!(
-                                "Unregistered {name} from {removed} config(s); restart the host to unload it."
-                            ));
-                            self.reload();
-                        }
-                        Err(error) => {
-                            self.note = Some(format!("Could not unregister {name}: {error:#}"));
-                        }
+                match self.tab {
+                    Tab::Agent => self.remove_agent_selected(),
+                    Tab::Wired | Tab::Hosts => self.remove_host_selected(),
+                    Tab::Catalog => {
+                        self.note =
+                            Some("Select a Wired in, Connect host or Agent MCPs row first.".into())
                     }
-                } else {
-                    self.note = Some("No session context: cannot unregister a host.".into());
                 }
                 OverlayAction::None
             }
@@ -2816,7 +2877,10 @@ impl Overlay for McpsOverlay {
             ("u", "copy the vendor documentation URL"),
             ("p", "copy the host config path"),
             ("d", "probe registered hosts: initialize + tools/list"),
-            ("X", "unregister Memnoth from the selected host"),
+            (
+                "X",
+                "unregister the selected host, or remove the selected agent server",
+            ),
             ("r", "re-read host configs"),
             ("?", "toggle this help"),
             ("esc", "back"),
@@ -3092,20 +3156,23 @@ mod tests {
         assert_eq!(overlay.host_glyph("claude"), "●");
         let detail = overlay.detail();
         assert!(
-            detail.contains("cannot start or stop"),
-            "the screen must not claim a lifecycle it does not own: {detail}"
+            detail.contains("space switches it only where the host keeps a config switch"),
+            "the screen must say where space works and where it does not: {detail}"
         );
         assert!(
             !detail.contains("off for this session"),
             "a fake toggle is not allowed: {detail}"
         );
+        // This host row has no config switch (enabled: None), so space
+        // explains the host-side boundary instead of pretending to toggle.
         overlay.space();
         assert!(
             overlay
                 .note
                 .as_deref()
-                .is_some_and(|note| note.contains("cannot start or stop")),
-            "space must explain the boundary"
+                .is_some_and(|note| note.contains("own state")),
+            "space must explain the boundary: {:?}",
+            overlay.note
         );
     }
 
@@ -3296,8 +3363,9 @@ mod tests {
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"]["Playwright"]["command"], "npx");
+        assert_eq!(root["mcpServers"]["Playwright"]["args"][0], "-y");
         assert_eq!(
-            root["mcpServers"]["Playwright"]["args"][0],
+            root["mcpServers"]["Playwright"]["args"][1],
             "@playwright/mcp@latest"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3621,7 +3689,7 @@ mod tests {
             overlay
                 .note
                 .as_deref()
-                .is_some_and(|note| note.contains("Nothing here to copy")),
+                .is_some_and(|note| note.contains("Nothing here to connect")),
             "{:?}",
             overlay.note
         );
