@@ -5148,12 +5148,12 @@ fn fetch_team_updates(ctx: &AppContext, app: &mut App) {
 /// The session comes first because it is the thing the person is in, and it is
 /// the segment that survives when a narrow window has to cut the caption.
 fn identity_line(identity: Option<&crate::auth::Identity>, name: &str, _resumed: bool) -> String {
-    // The default conversation on a local machine says nothing: the name is
-    // the default and there is no account, so the row would restate the screen.
-    // It appears when the name is one someone chose, or when an account changes
-    // who can see this conversation. The role was dropped: it is `/whoami`
-    // detail, not something that changes the next action.
-    if name == crate::session::DEFAULT_SESSION && identity.is_none() {
+    // The default conversation says nothing here — signed in or not. The
+    // caption exists for the one case that changes what the screen means:
+    // a session someone chose by name. `session "main" · <org>` on every
+    // launch was pure noise (reported as such), and the account itself is
+    // one `/whoami` away. The role was dropped earlier for the same reason.
+    if name == crate::session::DEFAULT_SESSION {
         return String::new();
     }
     let who = match identity {
@@ -6139,6 +6139,35 @@ mod tests {
         assert!(app.ctrl_c_armed);
         handle_key(&mut app, ctrl_c(), root);
         assert!(app.quit, "the second idle ctrl-c quits");
+    }
+
+    /// The home identity caption is for chosen session names only: the
+    /// default session stays silent even when signed in (`session "main" ·
+    /// <org>` on every launch was reported as pure noise).
+    #[test]
+    fn identity_caption_only_names_chosen_sessions() {
+        let identity = crate::auth::Identity {
+            email: "dev@example.com".to_string(),
+            org_name: "Default".to_string(),
+            role: "owner".to_string(),
+        };
+        assert_eq!(
+            identity_line(Some(&identity), crate::session::DEFAULT_SESSION, false),
+            "",
+            "the default session never captions, signed in or not"
+        );
+        assert_eq!(
+            identity_line(None, crate::session::DEFAULT_SESSION, false),
+            ""
+        );
+        assert_eq!(
+            identity_line(Some(&identity), "payments", false),
+            "session \"payments\" · Default"
+        );
+        assert_eq!(
+            identity_line(None, "payments", false),
+            "session \"payments\" · local"
+        );
     }
 
     /// D3: a chord bound through the keymap table switches surfaces — the
