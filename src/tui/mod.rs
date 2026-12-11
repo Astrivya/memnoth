@@ -483,41 +483,135 @@ fn finish_cd(
     // The workspace is retargeted: rows selected from the old tree no longer
     // describe what is on screen, and the graph facts below replace them.
     app.reset_selection();
-    match crate::cd::change(ctx, raw, mode, ctx.trust_folder) {
+    let result = match take_pending_preview(raw) {
+        Some(preview) => crate::cd::decide(ctx, &preview, mode, ctx.trust_folder),
+        None => crate::cd::change(ctx, raw, mode, ctx.trust_folder),
+    };
+    report_cd_change(app, ctx, store, session, result);
+}
+
+/// Apply an already-previewed `/cd` (the trusted immediate path) through the
+/// same one-re-check commit, so previewing and then resolving a second time
+/// never happens on either door.
+fn finish_cd_decided(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    preview: &crate::cd::Preview,
+    mode: crate::cd::MoveMode,
+) {
+    app.pending_cd = None;
+    clear_pending_preview();
+    app.reset_selection();
+    let result = crate::cd::decide(ctx, preview, mode, ctx.trust_folder);
+    report_cd_change(app, ctx, store, session, result);
+}
+
+/// Report a committed (or refused) move: save the new root for resume, say
+/// where the session is now and how to get back, and retarget the graph.
+fn report_cd_change(
+    app: &mut App,
+    ctx: &mut AppContext,
+    store: &SessionStore,
+    session: &Session,
+    result: std::result::Result<crate::cd::Change, anyhow::Error>,
+) {
+    match result {
         Ok(change) => {
             app.set_paths(display_path(&ctx.root), display_path(&ctx.vault_path));
+            // Completion (mentions and path arguments) follows the session
+            // root, so a move retargets it now rather than at the next `@`.
+            app.completion.workspace_root = ctx.root.clone();
+            app.slash.set_workspace_root(&ctx.root);
             if let Err(error) = store.save_cwd(&app.name, &ctx.root) {
                 app.push(
                     EntryRole::Info,
-                    format!("directory changed, but it could not be saved for resume: {error}"),
+                    format!(
+                        "directory changed, but it could not be saved for resume (the next launch returns to the launch directory): {error}"
+                    ),
                 );
             }
-            app.push(
-                EntryRole::Info,
-                format!(
-                    "Workspace: {}{}",
-                    crate::cd::display(&change.to),
-                    if change.trusted_now {
-                        " · trusted for this machine"
-                    } else if change.restricted {
-                        " · restricted (no project config or hooks)"
-                    } else {
-                        ""
-                    }
-                ),
+            let mut message = format!(
+                "Workspace: {}{}",
+                crate::cd::display(&change.to),
+                if change.trusted_now {
+                    " · trusted for this machine"
+                } else if change.restricted {
+                    " · restricted (no project config or hooks)"
+                } else {
+                    ""
+                }
             );
-            // A directory change retargets the derived graph too. The home
-            // brief still described the old workspace until this re-read, and
-            // the new root had no background index of its own. Launch decides
-            // the same way: read once, refresh the facts, and index off the UI
-            // thread when the graph is missing or behind.
-            let graph = graph_state(ctx);
-            refresh_with_graph(ctx, app, session, &graph);
-            if should_index_for(&graph) {
-                app.graph_index.start(ctx);
+            if change.changed
+                && let Some(previous) = &ctx.previous_root
+            {
+                message.push_str(&format!(
+                    "\nprevious: {} — /cd - to go back",
+                    crate::cd::display(previous)
+                ));
             }
+            app.push(EntryRole::Info, message);
+            // A directory change retargets the derived graph too, but the
+            // status read walks the new root comparing files against the
+            // index — seconds on a large tree, and doing it inline froze
+            // the frame right after the move (the reported `/cd ..` hang).
+            // Retarget the brief now with a neutral graph row, and let the
+            // real status land on a later pass of the loop (see the
+            // `graph_status_rx` drain), exactly like launch defers its
+            // non-essential reads past the first frame.
+            refresh_with_graph(ctx, app, session, &GraphStatus::default());
+            spawn_graph_status(ctx, app);
         }
         Err(error) => app.push(EntryRole::Info, format!("{error:#}")),
+    }
+}
+
+/// What `y`/`n`/Esc mean while a write, shell or consent decision is
+/// standing: `y` approves, `n` or Esc declines, everything else — Enter
+/// included — is not an answer and leaves the question standing. Enter used
+/// to approve; a stray Enter (the most-pressed key on a keyboard) must never
+/// be the key that agrees to a change.
+fn decision_answer(key: &KeyEvent) -> Option<bool> {
+    // Ctrl-C declines the pending question; it never quits the session from
+    // inside a decision. Quitting takes a second Ctrl-C once nothing is
+    // standing (see the ladder in `handle_key`).
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return Some(false);
+    }
+    match key.code {
+        KeyCode::Char('y' | 'Y') => Some(true),
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
+        _ => None,
+    }
+}
+
+/// What one key means while an untrusted `/cd` decision is standing.
+///
+/// `y` trusts, `r` enters restricted, Esc/`n`/`3` cancels — and ctrl-c
+/// cancels too, instead of being swallowed as a stray character that leaves
+/// the question (and the preview behind it) standing forever. Enter is
+/// deliberately not an answer here either. Everything else keeps the
+/// decision standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCdAction {
+    Trust,
+    Restricted,
+    Cancel,
+    Keep,
+}
+
+fn pending_cd_action(key: &KeyEvent) -> PendingCdAction {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        return PendingCdAction::Cancel;
+    }
+    match key.code {
+        KeyCode::Char('y' | 'Y') => PendingCdAction::Trust,
+        KeyCode::Char('r' | 'R') => PendingCdAction::Restricted,
+        KeyCode::Esc | KeyCode::Char('3' | 'n' | 'N') => PendingCdAction::Cancel,
+        _ => PendingCdAction::Keep,
     }
 }
 
@@ -1484,31 +1578,33 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                 &pending.raw,
                                 crate::cd::MoveMode::Restricted,
                             ),
-                            KeyCode::Esc | KeyCode::Char('3' | 'n' | 'N') => {
+                            PendingCdAction::Cancel => {
+                                clear_pending_preview();
                                 app.push(EntryRole::Info, "stay here · nothing was changed");
                             }
-                            _ => app.pending_cd = Some(pending),
+                            PendingCdAction::Keep => app.pending_cd = Some(pending),
                         }
                     } else if let Some(pending) = app.pending_consent.take() {
                         // The parked verb is the verb that runs. A key that is
-                        // not an answer leaves the question standing rather
-                        // than quietly discarding it.
-                        match key.code {
-                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                        // not an answer (Enter included) leaves the question
+                        // standing rather than quietly discarding it.
+                        match decision_answer(&key) {
+                            Some(true) => {
                                 run_verb(&mut app, ctx, &pending.line, pending.verb);
                             }
-                            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                            Some(false) => {
                                 app.push(EntryRole::Info, "cancelled · nothing was changed");
                             }
-                            _ => app.pending_consent = Some(pending),
+                            None => app.pending_consent = Some(pending),
                         }
                     } else if let Some(pending) = app.pending_shell.take() {
                         // Three outcomes, not two: a key that is not an answer
-                        // must leave the question standing. Only y/n/enter/esc
-                        // decide, and the command that was parked is the command
-                        // that runs — it is not looked up a second time.
-                        match key.code {
-                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                        // must leave the question standing. Only y/n/esc
+                        // decide (Enter never does), and the command that was
+                        // parked is the command that runs — it is not looked
+                        // up a second time.
+                        match decision_answer(&key) {
+                            Some(true) => {
                                 // The box keeps its promise: `background` decides
                                 // whether this lands in the transcript or on the
                                 // rail, and the command is the parked one.
@@ -1522,25 +1618,20 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                                     format!("approved · {}", pending.command),
                                 );
                             }
-                            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                            Some(false) => {
                                 app.push(
                                     EntryRole::Info,
                                     format!("declined · {} was not run", pending.command),
                                 );
                             }
-                            _ => app.pending_shell = Some(pending),
+                            None => app.pending_shell = Some(pending),
                         }
                     } else if let Some(pending) = approval.take() {
-                        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                        let decision = match key.code {
-                            KeyCode::Char('y' | 'Y') | KeyCode::Enter => Some(true),
-                            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
-                            KeyCode::Char('c') if ctrl => {
-                                app.quit = true;
-                                None
-                            }
-                            _ => None,
-                        };
+                        // Every answer goes through `decision_answer`, where
+                        // Enter is not one and Ctrl-C declines: a pending
+                        // approval is a question, and Ctrl-C answers it
+                        // before it is ever a quit (see the ladder).
+                        let decision = decision_answer(&key);
                         match decision {
                             Some(answer) => {
                                 let _ = pending.reply.send(answer);
@@ -2325,6 +2416,16 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
 
     match key.code {
         KeyCode::Char('c') if ctrl => {
+            // The Ctrl-C ladder, one rung per press — never an instant quit
+            // while anything is still standing between the person and an
+            // empty, idle prompt:
+            //   busy turn      -> cancel it (second press quits)
+            //   slash dropdown -> close it
+            //   overlay        -> pop the top one
+            //   draft text     -> clear it
+            //   idle + empty   -> arm; a second press quits
+            // (Pending approval/consent/shell/`/cd` decisions are answered
+            // decline/cancel by their own handlers before this arm runs.)
             if app.busy {
                 if app.ctrl_c_armed {
                     app.quit = true;
@@ -2336,11 +2437,32 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
                         "cancelling the turn — ctrl-c again to quit".to_string(),
                     );
                 }
+            } else if app.slash.is_open() {
+                app.slash.close();
+            } else if app.overlay_stack.has_overlay() {
+                app.overlay_stack.pop();
+            } else if !app.input.is_empty() {
+                app.input.clear();
+                app.cursor = 0;
+                app.sync_slash();
+                app.push(
+                    EntryRole::Info,
+                    "draft cleared — ctrl-c again to quit".to_string(),
+                );
+            } else if app.ctrl_c_armed {
+                app.quit = true;
             } else {
+                app.ctrl_c_armed = true;
+                app.push(EntryRole::Info, "ctrl-c again to quit".to_string());
+            }
+        }
+        // Ctrl-D quits only from an empty prompt; with a draft standing it
+        // is not an answer to anything and must not throw the line away.
+        KeyCode::Char('d') if ctrl => {
+            if app.input.is_empty() {
                 app.quit = true;
             }
         }
-        KeyCode::Char('d') if ctrl => app.quit = true,
         // The link a pending sign-in printed, opened without leaving the
         // session: the same helper the command line uses, and only when there
         // is a link to open. Nothing opens on its own — a browser that appears
@@ -5637,6 +5759,177 @@ mod tests {
         assert!(pwd);
         assert!(directory_verb("/cdfoo").is_none());
         assert!(directory_verb("cd elsewhere").is_none());
+    }
+
+    /// The pending `/cd` decision keys: an explicit answer decides, ctrl-c
+    /// cancels (instead of being swallowed by the standing question), and a
+    /// stray character never moves the session.
+    #[test]
+    fn pending_cd_keys_decide_or_keep_the_question_standing() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        for code in [KeyCode::Char('y'), KeyCode::Char('Y')] {
+            assert_eq!(
+                pending_cd_action(&key(code, KeyModifiers::NONE)),
+                PendingCdAction::Trust,
+                "{code:?}"
+            );
+        }
+        for code in [KeyCode::Char('r'), KeyCode::Char('R')] {
+            assert_eq!(
+                pending_cd_action(&key(code, KeyModifiers::NONE)),
+                PendingCdAction::Restricted,
+                "{code:?}"
+            );
+        }
+        for code in [KeyCode::Esc, KeyCode::Char('n'), KeyCode::Char('N')] {
+            assert_eq!(
+                pending_cd_action(&key(code, KeyModifiers::NONE)),
+                PendingCdAction::Cancel,
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            pending_cd_action(&key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            PendingCdAction::Cancel
+        );
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Char('q'),
+            KeyCode::Tab,
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(
+                pending_cd_action(&key(code, KeyModifiers::NONE)),
+                PendingCdAction::Keep,
+                "{code:?} must not decide a /cd trust question"
+            );
+        }
+    }
+
+    /// D4: Enter is not an answer to a write, shell or consent decision —
+    /// only an explicit `y` approves and `n`/Esc declines.
+    #[test]
+    fn enter_never_decides_an_approval_shell_or_consent_question() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(decision_answer(&key(KeyCode::Char('y'))), Some(true));
+        assert_eq!(decision_answer(&key(KeyCode::Char('Y'))), Some(true));
+        assert_eq!(decision_answer(&key(KeyCode::Char('n'))), Some(false));
+        assert_eq!(decision_answer(&key(KeyCode::Esc)), Some(false));
+        assert_eq!(
+            decision_answer(&key(KeyCode::Enter)),
+            None,
+            "enter leaves the question standing"
+        );
+        assert_eq!(decision_answer(&key(KeyCode::Char('x'))), None);
+        // Ctrl-C declines a standing question; it is never a quit from
+        // inside a decision.
+        assert_eq!(
+            decision_answer(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(false)
+        );
+    }
+
+    /// Ctrl-C peels one layer at a time: a draft is cleared before it can
+    /// quit, and an idle empty prompt takes two presses — the first arms,
+    /// the second quits. An instant quit on the first press from idle was
+    /// the reported "ctrl-c just closes it" defect.
+    #[test]
+    fn ctrl_c_peels_one_layer_before_it_can_quit() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let root = std::path::Path::new(".");
+        let mut app = App::new("s", false);
+        app.draft("a half-typed thought".to_string());
+        handle_key(&mut app, ctrl_c(), root);
+        assert!(!app.quit, "first ctrl-c must not quit over a draft");
+        assert!(app.input.is_empty(), "first ctrl-c clears the draft");
+
+        handle_key(&mut app, ctrl_c(), root);
+        assert!(!app.quit, "idle ctrl-c arms before it quits");
+        assert!(app.ctrl_c_armed);
+        handle_key(&mut app, ctrl_c(), root);
+        assert!(app.quit, "the second idle ctrl-c quits");
+    }
+
+    /// D3: a chord bound through the keymap table switches surfaces — the
+    /// persisted binding is consulted before any hardcoded arm.
+    #[test]
+    fn a_rebound_key_switches_the_surface_via_the_keymap_table() {
+        let mut app = App::new("s", false);
+        app.surface_keymap.rebind(crate::tui::keymap::KeyBinding {
+            key: "alt+d".into(),
+            action: "surface: review".into(),
+            description: "bound by /keymap".into(),
+        });
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            std::path::Path::new("."),
+        );
+        assert_eq!(app.surface, crate::tui::surface::Surface::Review);
+        assert_eq!(app.focus_owner, "review");
+        assert!(app.input.is_empty(), "a bound chord is not a character");
+    }
+
+    /// D2: Ctrl+4 means the same thing busy or idle — Memory surface plus
+    /// the vault browser, never the old pane-focus meaning.
+    #[test]
+    fn ctrl_4_is_memory_plus_vault_busy_or_idle() {
+        for busy in [false, true] {
+            let mut app = App::new("s", false);
+            app.busy = busy;
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('4'), KeyModifiers::CONTROL),
+                std::path::Path::new("."),
+            );
+            assert_eq!(
+                app.surface,
+                crate::tui::surface::Surface::Memory,
+                "busy={busy}"
+            );
+            assert!(
+                app.overlay_stack
+                    .top_is(crate::tui::overlays::OverlayKind::Vault),
+                "busy={busy}: the vault browser is the surface's content"
+            );
+            assert_eq!(app.active_pane, 0, "busy={busy}: no pane-focus meaning");
+        }
+    }
+
+    /// A stashed preview belongs only to the raw path it was previewed from.
+    #[test]
+    fn a_stashed_preview_matches_only_its_own_raw_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let preview = crate::cd::preview(&ctx, ".").unwrap();
+        assert!(preview_matches(&preview, "."));
+        assert!(preview_matches(&preview, "  .  "));
+        assert!(!preview_matches(&preview, ".."));
+    }
+
+    /// Bare `/cd` is the report form: root, trust state and usage in one entry.
+    #[test]
+    fn bare_cd_reports_the_root_its_trust_and_the_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let session = Session::new(crate::session::SESSION_MODEL);
+        inline_cd(
+            &mut app,
+            &mut ctx,
+            &store,
+            &session,
+            "/cd",
+            &crate::cli::CdArgs::default(),
+        );
+        let text = &app.entries.last().expect("the report entry").text;
+        assert!(text.contains(&crate::cd::display(dir.path())), "{text}");
+        assert!(text.contains("trust:"), "{text}");
+        assert!(text.contains("usage: /cd <directory>"), "{text}");
+        assert!(text.contains("/cd - previous"), "{text}");
+        assert!(app.pending_cd.is_none());
     }
 
     /// The launch budget is the contract for "immediately": nothing that can
