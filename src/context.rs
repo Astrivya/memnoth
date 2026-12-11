@@ -425,10 +425,39 @@ impl AppContext {
     /// it; the vault and sessions live under `~/.memnoth` and are deliberately
     /// machine-scoped, so they do not move with the workspace.
     pub fn retarget(&mut self, root: PathBuf) {
-        self.previous_root = Some(std::mem::replace(&mut self.root, root.clone()));
-        self.graph_path = std::env::var_os("MEMNOTH_GRAPH")
+        // Every derived path is computed before any field moves, so the three
+        // assignments below are the whole commit: a failure while deriving
+        // (the `MEMNOTH_GRAPH` lookup) cannot leave the new root beside the
+        // old root's graph, with `previous_root` already overwritten.
+        let graph_path = std::env::var_os("MEMNOTH_GRAPH")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
+        let previous_root = std::mem::replace(&mut self.root, root);
+        self.previous_root = Some(previous_root);
+        self.graph_path = graph_path;
+    }
+
+    /// The current root in canonical form (the root itself when it cannot be
+    /// canonicalized, e.g. it was deleted under a running session).
+    pub fn canonical_root(&self) -> PathBuf {
+        std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
+    }
+
+    /// The boundary a `/cd` is checked against, canonicalized once: the
+    /// primary root first, then each added root not already listed.
+    ///
+    /// Computed per move — one canonicalization per root — instead of once per
+    /// candidate path, which is what checking the typed path and every symlink
+    /// hop used to cost.
+    pub fn boundary_roots(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.canonical_root()];
+        for root in &self.added_roots {
+            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        out
     }
 
     /// Resolve every path for this invocation.
@@ -1162,6 +1191,80 @@ mod tests {
                 None => std::env::remove_var("MEMNOTH_HOME"),
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn retarget_moves_root_previous_and_graph_together() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-retarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let prior_graph = std::env::var_os("MEMNOTH_GRAPH");
+        unsafe {
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_GRAPH");
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let mut ctx = AppContext::resolve(&cli(Some(a.clone()), None, "default")).unwrap();
+        assert_eq!(ctx.graph_path, a.join(".memnoth").join("graph.db"));
+
+        ctx.retarget(b.clone());
+        assert_eq!(ctx.root, b);
+        assert_eq!(ctx.previous_root, Some(a.clone()));
+        assert_eq!(ctx.graph_path, b.join(".memnoth").join("graph.db"));
+
+        // An explicit graph override survives a retarget: it names a graph the
+        // person chose, and following the new root would silently abandon it.
+        let override_path = tmp.join("elsewhere/graph.db");
+        unsafe { std::env::set_var("MEMNOTH_GRAPH", &override_path) };
+        ctx.retarget(a.clone());
+        assert_eq!(ctx.root, a);
+        assert_eq!(ctx.previous_root, Some(b));
+        assert_eq!(ctx.graph_path, override_path);
+
+        unsafe {
+            match prior_graph {
+                Some(value) => std::env::set_var("MEMNOTH_GRAPH", value),
+                None => std::env::remove_var("MEMNOTH_GRAPH"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boundary_roots_canonicalizes_primary_first_and_dedupes_added() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-boundary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        unsafe {
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_GRAPH");
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let mut ctx = AppContext::resolve(&cli(Some(a.clone()), None, "default")).unwrap();
+        ctx.added_roots = vec![b.clone(), b.clone(), a.clone()];
+        let boundary = ctx.boundary_roots();
+        assert_eq!(
+            boundary.len(),
+            2,
+            "the primary root repeated as added is one root"
+        );
+        assert_eq!(boundary[0], ctx.canonical_root());
+        assert_eq!(boundary[1], std::fs::canonicalize(&b).unwrap());
+
+        // A deleted root canonicalizes to itself rather than panicking the
+        // boundary check that runs on every `/cd`.
+        let missing = tmp.join("gone");
+        ctx.root = missing.clone();
+        assert_eq!(ctx.canonical_root(), missing);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
