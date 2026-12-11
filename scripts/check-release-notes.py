@@ -265,12 +265,22 @@ def read_cargo_versions(path: Path) -> tuple[str | None, str | None]:
 
 
 def crate_versions(cli_root: Path) -> list[tuple[str, str]]:
-    """(crate name, version) for each explicit-version crate manifest."""
+    """(crate name, version) for each explicit-version crate manifest.
+
+    Includes fuzz/Cargo.toml: it is a workspace member carrying its own
+    explicit version copy, and a crates/-only scan is how it drifted
+    unchecked while bump-version.py (which scans tracked manifests) saw it.
+    Both checkers now scan the same member set.
+    """
     crates = cli_root / "crates"
     if not crates.is_dir():
         return []
+    manifests = sorted(crates.glob("*/Cargo.toml"))
+    fuzz_manifest = cli_root / "fuzz" / "Cargo.toml"
+    if fuzz_manifest.is_file():
+        manifests.append(fuzz_manifest)
     found: list[tuple[str, str]] = []
-    for manifest in sorted(crates.glob("*/Cargo.toml")):
+    for manifest in manifests:
         package, _ = read_cargo_versions(manifest)
         if package is not None:
             found.append((manifest.parent.name, package))

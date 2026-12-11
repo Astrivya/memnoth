@@ -21,7 +21,9 @@ precedence, not string order.
 
 Behaviour:
   * every tracked `Cargo.toml` with an explicit `[package] version` is
-    updated, at any depth (`crates/`, `fuzz/`, future members);
+    updated, at any depth (`crates/`, `fuzz/`, future members), together
+    with every inter-crate `memnoth-*` dependency pin in those manifests
+    (external dependency pins are never touched);
   * only the exact workspace package entries in `Cargo.lock` are changed;
   * the changelog's `[Unreleased]` section becomes `[<new>] - <date>` and a
     fresh empty `[Unreleased]` heading is left above it;
@@ -291,6 +293,29 @@ def package_name(text: str) -> str | None:
     return None
 
 
+# Inter-crate dependency pins: `memnoth-foo = { version = "X", path = ... }`.
+# These are workspace-internal version requirements, so they move with the
+# workspace version. They sat at 0.2.1 while every member package was bumped
+# to 0.2.7 by hand for several releases — cargo accepts the range, so nothing
+# complained, and a published crate could resolve against a stale pin. The
+# bump updates them with everything else (non-memnoth pins are untouched).
+INTERCRATE_PIN_RE = re.compile(
+    r'(?m)^([ \t]*)(memnoth-[\w-]+)([ \t]*=[ \t]*\{[^}\n]*?\bversion\b[ \t]*=[ \t]*")([^"]+)(")'
+)
+
+
+def replace_intercrate_pins(text: str, new: str) -> str:
+    return INTERCRATE_PIN_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{match.group(3)}{new}{match.group(5)}",
+        text,
+    )
+
+
+def intercrate_pin_versions(text: str) -> list[tuple[str, str]]:
+    """(crate name, pinned version) for every inter-crate dependency pin."""
+    return [(match.group(2), match.group(4)) for match in INTERCRATE_PIN_RE.finditer(text)]
+
+
 def update_manifests(
     old: str, new: str, files: dict[Path, bytes], repairs: list[str]
 ) -> list[Path]:
@@ -322,17 +347,24 @@ def update_manifests(
                     "Cargo.toml must state the version in both [package] and"
                     " [workspace.package]"
                 )
+            updated = replace_intercrate_pins(updated, new)
         else:
             current = table_version(original, "package")
             if current is None:
                 # A member that inherits the workspace version has no copy to
-                # drift. The root tables are the source of truth.
+                # drift. The root tables are the source of truth — but its
+                # inter-crate pins still state a version and still move.
+                updated = replace_intercrate_pins(updated, new)
+                if updated != original:
+                    files[path] = updated.encode("utf-8")
+                    changed.append(path)
                 continue
             updated, done, found = replace_table_version(updated, "package", new, path)
             if not done:
                 raise BumpError(f"could not find the [package] version in {path.relative_to(ROOT)}")
             if found != old:
                 repairs.append(f"{path.relative_to(ROOT)}: {found} -> {new}")
+            updated = replace_intercrate_pins(updated, new)
         if updated != original:
             files[path] = updated.encode("utf-8")
             changed.append(path)
@@ -534,9 +566,15 @@ def validate_targets(
     drift: list[str] = []
     expected = new
     for path in manifests:
-        version = table_version(read_text(path), "package")
+        text = read_text(path)
+        version = table_version(text, "package")
         if version is not None and version != expected:
             drift.append(f"{path.relative_to(ROOT)}: {version} != {expected}")
+        for crate, pinned in intercrate_pin_versions(text):
+            if pinned != expected:
+                drift.append(
+                    f"{path.relative_to(ROOT)}: inter-crate pin {crate} = {pinned} != {expected}"
+                )
     root_text = read_text(ROOT / "Cargo.toml")
     for table in ("package", "workspace.package"):
         version = table_version(root_text, table)
@@ -684,6 +722,22 @@ def self_test() -> None:
     assert 'version = "0.1.5"' in updated
     assert 'other = { version = "0.1.4" }' in updated, "dependency pin was rewritten"
     assert "\r\n" in updated, "CRLF was not preserved"
+    # Inter-crate (memnoth-*) pins move with the workspace version; pins of
+    # external crates do not.
+    pin_text = (
+        '[dependencies]\n'
+        'memnoth-engine = { version = "0.1.4", path = "../memnoth-engine" }\n'
+        'memnoth-mcp = { version = "0.1.4", path = "../memnoth-mcp", default-features = false }\n'
+        'other = { version = "0.1.4" }\n'
+    )
+    pin_updated = replace_intercrate_pins(pin_text, "0.1.5")
+    assert 'memnoth-engine = { version = "0.1.5"' in pin_updated, "inter-crate pin not updated"
+    assert 'memnoth-mcp = { version = "0.1.5"' in pin_updated, "inter-crate pin not updated"
+    assert 'other = { version = "0.1.4" }' in pin_updated, "external pin was rewritten"
+    assert intercrate_pin_versions(pin_text) == [
+        ("memnoth-engine", "0.1.4"),
+        ("memnoth-mcp", "0.1.4"),
+    ]
 
 
 def main(argv: list[str]) -> int:

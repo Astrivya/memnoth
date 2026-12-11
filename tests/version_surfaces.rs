@@ -1,10 +1,15 @@
 //! One version, in every manifest that states one.
 //!
 //! W12-12's gate: the version was written down in the root package, in
-//! `[workspace.package]`, and in all 30 crate manifests by hand, so a release
+//! `[workspace.package]`, and in every member manifest by hand, so a release
 //! could bump four of them and ship a binary whose `--version` disagreed with the
 //! archive name. This test fails the moment those copies drift, which is cheaper
-//! than a release script that remembers to edit them.
+//! than a release script that remembers to edit them. It covers `crates/*`
+//! AND `fuzz/`: fuzz is a full workspace member with its own explicit copy,
+//! and it was invisible here while every other checker scanned it. A member
+//! that inherits the workspace version (`version.workspace = true`) FAILS
+//! this test rather than being skipped — one explicit shape, guarded
+//! everywhere, instead of a copy that drifts where nobody looks.
 
 use std::path::{Path, PathBuf};
 
@@ -55,17 +60,31 @@ fn every_manifest_states_the_same_version() {
         .map(|entry| entry.path().join("Cargo.toml"))
         .filter(|path| path.is_file())
         .collect();
+    // fuzz/ is a workspace member with an explicit version copy of its own.
+    // Scanning crates/ alone left it free to drift (it did: it shipped a
+    // version nobody checked it against the root).
+    let fuzz_manifest = root.join("fuzz").join("Cargo.toml");
+    assert!(
+        fuzz_manifest.is_file(),
+        "fuzz/Cargo.toml is a workspace member manifest and must be scanned"
+    );
+    manifests.push(fuzz_manifest);
     manifests.sort();
     assert!(
         manifests.len() > 20,
-        "expected the workspace's crates, found {}",
+        "expected the workspace's crates plus fuzz, found {}",
         manifests.len()
     );
 
     for manifest in manifests {
         let text = read(&manifest);
         let Some(version) = table_version(&text, "[package]") else {
-            continue;
+            panic!(
+                "{} has no explicit [package] version (inherited via \
+                 version.workspace = true, or missing); this test guards explicit \
+                 copies in one shape — state the version here like every other member",
+                manifest.display()
+            );
         };
         assert_eq!(
             version,
