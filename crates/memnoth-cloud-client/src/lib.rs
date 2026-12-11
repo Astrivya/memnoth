@@ -167,6 +167,134 @@ pub struct AcceptInviteResponse {
     pub role: String,
 }
 
+/// One person on a project's Sharing page (`GET /projects/{id}/access`).
+///
+/// `level` is the direct grant, if any; `effective` is what the union rule
+/// (org role, direct grant, team grants, visibility default) produces — the
+/// level the server will enforce. Both are spelled exactly as the control
+/// plane reports them (`viewer` | `developer` | `admin`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessPerson {
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    /// `owner` | `admin` | `billing` | `member` | `guest`.
+    #[serde(default)]
+    pub org_role: String,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub effective: Option<String>,
+}
+
+/// One team on a project's Sharing page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessTeam {
+    pub team_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub level: Option<String>,
+    /// `none` when the team has no grant on this project.
+    #[serde(default)]
+    pub effective: String,
+}
+
+/// `GET /api/v1/projects/{id}/access`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAccess {
+    pub project_id: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub people: Vec<AccessPerson>,
+    #[serde(default)]
+    pub teams: Vec<AccessTeam>,
+}
+
+/// One row of `GET /api/v1/org/audit` — the tenant's own audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    #[serde(default)]
+    pub actor_email: Option<String>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub entity: String,
+    #[serde(default)]
+    pub entity_id: String,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+    /// RFC 3339, kept as text like the rest of this client's timestamps.
+    pub at: String,
+}
+
+/// `GET /api/v1/org/audit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgAuditLog {
+    #[serde(default)]
+    pub entries: Vec<AuditEntry>,
+}
+
+/// One service account (`GET /api/v1/service-accounts`).
+///
+/// A machine identity in the org: it cannot sign in, only its keys
+/// authenticate. `active` is false once revoked; the row stays listed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub live_keys: i64,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+/// `GET /api/v1/service-accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountsResponse {
+    #[serde(default)]
+    pub service_accounts: Vec<ServiceAccountInfo>,
+    #[serde(default)]
+    pub demo: bool,
+}
+
+/// `POST /api/v1/service-accounts` — the account, before any token exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountCreated {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// `POST /api/v1/service-accounts/{id}/tokens` — the token, shown once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountToken {
+    pub token: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
 // Telemetry is a **local** preference: the control plane has no endpoint for it,
 // and the call this client used to make (`POST /telemetry/preferences`) answered
 // 404 on every deployment. The setting lives in `config.toml`; see `mn telemetry`
@@ -1186,6 +1314,184 @@ impl CloudClient {
     /// GET /api/v1/teams/{id} — one team, its people and the projects it reaches.
     pub fn team(&self, id: &str) -> CloudResult<TeamDetail> {
         Self::handle_response(self.get(&format!("teams/{id}"))?)
+    }
+
+    /// PATCH /api/v1/teams/{id} — rename a team (creator or org admin).
+    ///
+    /// The server answers with the full detail, so a rename leaves the caller
+    /// looking at exactly what the org now holds.
+    pub fn rename_team(&self, id: &str, name: &str) -> CloudResult<TeamDetail> {
+        let body = serde_json::json!({ "name": name });
+        Self::handle_response(self.patch(&format!("teams/{id}"), &body)?)
+    }
+
+    /// DELETE /api/v1/teams/{id} — creator or org admin. Memberships go with
+    /// it; the projects themselves are untouched.
+    pub fn delete_team(&self, id: &str) -> CloudResult<OkResponse> {
+        Self::handle_response(self.delete(&format!("teams/{id}"))?)
+    }
+
+    /// POST /api/v1/teams/{id}/members — add an org member by email.
+    ///
+    /// The server resolves the email; an address that is not in the org gets
+    /// the same refusal as one with no account, so this cannot probe the roster.
+    pub fn add_team_member(&self, id: &str, email: &str) -> CloudResult<TeamDetail> {
+        let body = serde_json::json!({ "email": email });
+        Self::handle_response(self.post(&format!("teams/{id}/members"), &body)?)
+    }
+
+    /// DELETE /api/v1/teams/{id}/members/{user_id} — leave, or be removed.
+    pub fn remove_team_member(&self, id: &str, user_id: &str) -> CloudResult<TeamDetail> {
+        Self::handle_response(self.delete(&format!("teams/{id}/members/{user_id}"))?)
+    }
+
+    /// GET /api/v1/projects/{id}/access — who reaches a project, and at what
+    /// effective level under the union rule.
+    pub fn project_access(&self, id: &str) -> CloudResult<ProjectAccess> {
+        Self::handle_response(self.get(&format!("projects/{id}/access"))?)
+    }
+
+    /// POST /api/v1/projects/{id}/access — grant a person or a team exactly
+    /// one level. Exactly one of `user_id` / `team_id` must be set; the server
+    /// refuses both-or-neither, and so does this client, before the round trip.
+    pub fn grant_project_access(
+        &self,
+        id: &str,
+        user_id: Option<&str>,
+        team_id: Option<&str>,
+        level: &str,
+    ) -> CloudResult<OkResponse> {
+        match (user_id, team_id) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => {
+                return Err(CloudError::ConfigError(
+                    "grant exactly one of user_id or team_id".into(),
+                ));
+            }
+        }
+        let body = serde_json::json!({
+            "user_id": user_id,
+            "team_id": team_id,
+            "level": level,
+        });
+        Self::handle_response(self.post(&format!("projects/{id}/access"), &body)?)
+    }
+
+    /// DELETE /api/v1/projects/{id}/access/{kind}/{subject} — revoke one grant.
+    ///
+    /// `kind` is `users` or `teams`, as the route spells it. Idempotent on the
+    /// server: revoking a grant that is already gone is still success.
+    pub fn revoke_project_access(
+        &self,
+        id: &str,
+        kind: &str,
+        subject: &str,
+    ) -> CloudResult<OkResponse> {
+        if !matches!(kind, "users" | "teams") {
+            return Err(CloudError::ConfigError(
+                "kind must be `users` or `teams`".into(),
+            ));
+        }
+        Self::handle_response(self.delete(&format!("projects/{id}/access/{kind}/{subject}"))?)
+    }
+
+    /// PATCH /api/v1/projects/{id} with only `visibility` — who can see the
+    /// project without a grant (`org` | `restricted`).
+    pub fn set_project_visibility(&self, id: &str, visibility: &str) -> CloudResult<ProjectInfo> {
+        let body = serde_json::json!({ "visibility": visibility });
+        let envelope: ProjectEnvelope =
+            Self::handle_response(self.patch(&format!("projects/{id}"), &body)?)?;
+        Ok(envelope.project)
+    }
+
+    /// POST /api/v1/orgs/invites with `role: "guest"` — an invite that reaches
+    /// exactly one project at one level.
+    ///
+    /// The server requires both fields for a guest and forbids them for any
+    /// other role, so this is a separate call from `create_invite` rather than
+    /// two optional parameters on it.
+    pub fn create_guest_invite(
+        &self,
+        email: &str,
+        project_id: &str,
+        access_level: &str,
+    ) -> CloudResult<InviteCreated> {
+        let body = serde_json::json!({
+            "email": email,
+            "role": "guest",
+            "project_id": project_id,
+            "access_level": access_level,
+        });
+        Self::handle_response(self.post("orgs/invites", &body)?)
+    }
+
+    /// GET /api/v1/org/audit — the tenant's audit trail (admin, paid plan).
+    ///
+    /// `action` is exact-match on the writer's vocabulary; an unknown action
+    /// returns an empty list rather than a guess.
+    pub fn org_audit(&self, limit: Option<i64>, action: Option<&str>) -> CloudResult<OrgAuditLog> {
+        let mut url = self
+            .base_url
+            .join("org/audit")
+            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        if let Some(action) = action {
+            url.query_pairs_mut().append_pair("action", action);
+        }
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers())
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
+        Self::handle_response(response)
+    }
+
+    /// GET /api/v1/service-accounts — the org's machine identities.
+    pub fn service_accounts(&self) -> CloudResult<ServiceAccountsResponse> {
+        Self::handle_response(self.get("service-accounts")?)
+    }
+
+    /// POST /api/v1/service-accounts — create one (owner or admin).
+    ///
+    /// `role` is `member` (default) or `admin`; the server refuses `owner`.
+    /// No token exists until `mint_service_account_token` is called.
+    pub fn create_service_account(
+        &self,
+        name: &str,
+        role: Option<&str>,
+    ) -> CloudResult<ServiceAccountCreated> {
+        let body = serde_json::json!({ "name": name, "role": role });
+        Self::handle_response(self.post("service-accounts", &body)?)
+    }
+
+    /// DELETE /api/v1/service-accounts/{id} — revoke every key, then deactivate.
+    ///
+    /// Answers `{"revoked_keys": n}`; the count is the server's own.
+    pub fn revoke_service_account(&self, id: &str) -> CloudResult<serde_json::Value> {
+        Self::handle_response(self.delete(&format!("service-accounts/{id}"))?)
+    }
+
+    /// POST /api/v1/service-accounts/{id}/tokens — mint a key. Shown once.
+    ///
+    /// `scope` is `read` (the server default) or `write`; `project_id` binds
+    /// the key to one project the caller administers.
+    pub fn mint_service_account_token(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        scope: Option<&str>,
+        project_id: Option<&str>,
+    ) -> CloudResult<ServiceAccountToken> {
+        let body = serde_json::json!({
+            "name": name,
+            "scope": scope,
+            "project_id": project_id,
+        });
+        Self::handle_response(self.post(&format!("service-accounts/{id}/tokens"), &body)?)
     }
 
     /// GET /api/v1/updates — the org's recent activity, newest first.
