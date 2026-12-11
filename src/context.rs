@@ -150,7 +150,10 @@ pub fn mounted_console_page(url: &str) -> String {
 }
 
 /// The default tool profile when neither the flag nor the config names one.
-pub const DEFAULT_PROFILE: &str = "full";
+///
+/// Aligned with the MCP server's own default (`memory`): the CLI context and
+/// the server must not disagree about the profile a bare invocation serves.
+pub const DEFAULT_PROFILE: &str = "memory";
 
 /// The CLI's own settings. Never holds a secret.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -344,7 +347,7 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_MCP_URL.to_string())
     }
 
-    /// The configured profile, or `full`.
+    /// The configured profile, or [`DEFAULT_PROFILE`].
     pub fn profile(&self) -> String {
         self.profile
             .clone()
@@ -579,12 +582,12 @@ impl AppContext {
     }
 
     /// The tool profile this invocation serves: `MEMNOTH_MCP_PROFILE`, then
-    /// config, then `full` — the same order the server uses.
+    /// config, then [`DEFAULT_PROFILE`] — the same order the server uses.
     pub fn profile(&self) -> String {
         std::env::var("MEMNOTH_MCP_PROFILE")
             .ok()
             .or_else(|| self.config.profile.clone())
-            .unwrap_or_else(|| "full".to_string())
+            .unwrap_or_else(|| DEFAULT_PROFILE.to_string())
     }
 
     /// A mutable copy of the loaded config. Callers persist it with `save`;
