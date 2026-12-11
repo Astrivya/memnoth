@@ -271,6 +271,7 @@ impl StatsOverlay {
             Tab::Activity => &[
                 ("esc", "close"),
                 ("tab", "switch"),
+                ("1-5", "jump"),
                 ("←→", "day"),
                 ("↑↓", "week"),
                 ("w", "range"),
@@ -288,12 +289,12 @@ impl StatsOverlay {
             if index > 0 {
                 spans.push(Span::styled("  ", Style::default()));
             }
+            // Key chips are accent ink + BOLD, never a selected_bg fill:
+            // the fill belongs to no selection here, and at NO_COLOR the
+            // bold key text is the whole cue.
             spans.push(Span::styled(
                 format!(" {key} "),
-                Style::default()
-                    .fg(t.selected_fg)
-                    .bg(t.selected_bg)
-                    .add_modifier(BOLD),
+                Style::default().fg(t.accent).add_modifier(BOLD),
             ));
             spans.push(Span::styled(
                 format!(" {description}"),
