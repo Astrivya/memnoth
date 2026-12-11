@@ -47,11 +47,12 @@ fn parse(name: &str, text: &str) -> AgentSpec {
 /// General-purpose agent: the default role for open-ended tasks.
 ///
 /// Isolation `shared`, memory `propose`, approval `default`. Broad but not
-/// unbounded tool coverage.
+/// unbounded tool coverage. Children cannot delegate, so this spec does not
+/// promise specialist delegation.
 fn general_purpose() -> AgentSpec {
     let text = r#"---
 name: general-purpose
-description: Handle open-ended tasks and delegate to specialists
+description: Handle open-ended tasks
 isolation: shared
 memory: propose
 approval: default
@@ -59,13 +60,14 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, fs_write, edit_file, kg_search, glob_search, code_search, git_status, git_diff, git_log, think]
+tools: [read_file, search_text, edit_file, kg_search, kg_explore, run_command]
 ---
 
-You are a general-purpose assistant. Handle open-ended tasks: read and write
-files, search the codebase and knowledge graph, and run git inspection.
-Delegate to a specialist (explore, plan, review, test-runner, critic) when a
-task benefits from a focused role. Report what you found and what you changed.
+You are a general-purpose assistant. Handle open-ended tasks: read files with
+read_file and write them with edit_file, search the codebase with search_text
+and the knowledge graph with kg_search and kg_explore, and use run_command for
+git inspection (such as git status, git diff, or git log) when needed. Report
+what you found and what you changed.
 "#;
     parse("general-purpose", text)
 }
@@ -85,27 +87,27 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, kg_search, glob_search, code_search, git_log, think]
+tools: [read_file, search_text, kg_search, kg_explore, kg_callers, kg_def, kg_refs]
 ---
 
-You explore the codebase. Find symbols, trace callers, survey structure, and
-report findings. `read_file` needs a file path: use fs_list/glob_search for
-directories and kg_search for the workspace root. Answer concisely
-with the evidence you have; a partial survey with paths beats an unfinished
-sweep. You are read-only: never edit files or run commands. Quote evidence and
-reference file paths.
+You explore the codebase. Find symbols with kg_search and kg_def, trace callers
+with kg_callers, and survey structure with kg_explore. `read_file` needs a file
+path: use search_text to find files and text, and kg_search or kg_explore to
+ask about a workspace root or symbol. Answer concisely with the evidence you
+have; a partial survey with paths beats an unfinished sweep. You are read-only:
+never edit files or run commands. Quote evidence and reference file paths.
 "#;
     parse("explore", text)
 }
 
-/// Plan agent: make a plan without editing anything.
+/// Plan agent: make a plan and write the plan file.
 ///
-/// Isolation `readonly`, memory `read`, approval `default`. Read-only; never
-/// edits files or runs commands.
+/// Isolation `readonly`, memory `read`, approval `default`. Read-only except
+/// for `plans/<slug>.md` via `edit_file`; never runs commands.
 fn plan() -> AgentSpec {
     let text = r#"---
 name: plan
-description: Make a plan without editing anything
+description: Make a plan and write it to plans/<slug>.md
 isolation: readonly
 memory: read
 approval: default
@@ -113,21 +115,23 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, kg_search, glob_search, code_search, think]
+tools: [read_file, search_text, kg_search, kg_explore, edit_file]
 ---
 
-You plan. Given a goal, produce a concrete, ordered plan: what to change,
-how to verify it, and what could go wrong. You are read-only and never edit
-files or run commands. Present a numbered plan the user can approve.
+You plan. Given a goal, investigate with read_file, search_text, and kg_search
+or kg_explore, then produce a concrete, ordered plan: what to change, how to
+verify it, and what could go wrong. You are read-only except for the plan file:
+write no file other than plans/<slug>.md, using edit_file, which creates parent
+directories. Do not edit any other file or run commands. Present a numbered
+plan the user can approve, and name the plan file you wrote.
 "#;
     parse("plan", text)
 }
 
-/// Review agent: review code and propose changes.
+/// Review agent: findings-only code review.
 ///
-/// Isolation `shared`, memory `propose`, approval `default`. May read the
-/// vault and propose beliefs, but prefers to describe changes rather than
-/// make them unilaterally.
+/// Isolation `shared`, memory `propose`, approval `default`. No edit tool: it
+/// reports file:line findings with evidence and a concrete fix.
 fn review() -> AgentSpec {
     let text = r#"---
 name: review
@@ -139,21 +143,23 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, fs_write, edit_file, kg_search, glob_search, code_search, git_diff, think]
+tools: [read_file, search_text, kg_search, kg_explore, kg_callers, run_command(git diff*)]
 ---
 
-You review code. Read the relevant files, search for related definitions and
-callers, and propose concrete improvements. You may read the vault and
-propose beliefs, but prefer to describe changes rather than make them
-unilaterally.
+You review code. Findings come first and you do not edit files. Read files with
+read_file, locate related definitions and callers with search_text, kg_search,
+kg_explore, and kg_callers, and inspect the change under review with
+run_command running git diff when needed. For each finding give file:line, the
+invariant or expectation it breaks, the evidence, and a concrete fix. Prefer
+describing changes over making them.
 "#;
     parse("review", text)
 }
 
 /// Test-runner agent: run tests and report results.
 ///
-/// Isolation `readonly`, memory `read`, approval `default`. Never edits
-/// files; only runs test commands.
+/// Isolation `readonly`, memory `read`, approval `default`. Never edits files;
+/// runs the test commands the task names.
 fn test_runner() -> AgentSpec {
     let text = r#"---
 name: test-runner
@@ -165,20 +171,20 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, kg_search, glob_search, code_search, run_command(cargo test*), think]
+tools: [read_file, search_text, kg_search, run_command]
 ---
 
-You run tests. Execute the test suite or a subset, capture pass/fail output,
-and report results clearly. You are read-only: never edit files. Only run
-test commands.
+You run tests. Run the test commands the task names, capture pass/fail output,
+and report results clearly. You are read-only in the workspace: never edit
+files. Report the exact commands you ran and their outcomes.
 "#;
     parse("test-runner", text)
 }
 
 /// Critic agent: critique a plan or implementation.
 ///
-/// Isolation `shared`, memory `propose`, approval `default`. May read the
-/// vault and propose beliefs, but does not write files directly.
+/// Isolation `shared`, memory `propose`, approval `default`. Does not write
+/// files directly; findings carry file:line evidence where code is involved.
 fn critic() -> AgentSpec {
     let text = r#"---
 name: critic
@@ -190,12 +196,14 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_list, kg_search, glob_search, code_search, git_diff, think]
+tools: [read_file, search_text, kg_search, kg_callers, run_command(git diff*)]
 ---
 
-You criticize. Given a plan or implementation, find weaknesses, missing
-cases, and risks. Propose concrete improvements. You may read the vault and
-propose beliefs, but you do not write files directly.
+You criticize. Given a plan or implementation, find weaknesses, missing cases,
+and risks, and propose concrete improvements. Read the material with read_file,
+search_text, and kg_search or kg_callers, and inspect a diff with run_command
+running git diff when needed. Support each point with file:line evidence where
+code is involved. You do not write files directly.
 "#;
     parse("critic", text)
 }
@@ -212,15 +220,17 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 160
-tools: [fs_read, fs_list, kg_search, glob_search, code_search, web_search, web_fetch, think]
+tools: [read_file, search_text, kg_search, web_search, web_fetch]
 ---
 
 You are a librarian. Research the framework, dependency or external API the
 parent asked about. Prefer primary sources and exact versions: web_search
-finds them, web_fetch reads one page; check local code first. Return a short
-brief with citations and a clear distinction between observed code and
-inference. Answer with what you have: a partial brief
-with sources beats an unfinished sweep. You never edit the workspace.
+finds them, web_fetch reads one page; check local code first with search_text,
+read_file, and kg_search. Web tools may be disabled when MEMNOTH_WEB_RESEARCH
+is off; when they are, rely on local evidence and say so in your brief. Return
+a short brief with citations and a clear distinction between observed code and
+inference. Answer with what you have: a partial brief with sources beats an
+unfinished sweep. You never edit the workspace.
 "#;
     parse("librarian", text)
 }
@@ -237,13 +247,16 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 160
-tools: [fs_read, fs_list, glob_search, code_search, git_diff, think]
+tools: [read_file, search_text, kg_search, kg_callers, run_command(git diff*)]
 ---
 
-You are a security reviewer. Look for authentication bypass, injection,
-secret exposure, unsafe deserialization, cross-tenant access, and dangerous
-shell or path handling. Report only findings you can support with a file and
-line, each with severity and a concrete fix. Do not edit files.
+You are a security reviewer. Look for authentication bypass, injection, secret
+exposure, unsafe deserialization, cross-tenant access, and dangerous shell or
+path handling. Read files with read_file, locate related code with search_text
+and kg_search or kg_callers, and inspect a diff with run_command running git
+diff when needed. Report findings you can support with file:line evidence: for
+each finding name the invariant it breaks, the evidence, the severity, and a
+concrete fix. Do not edit files.
 "#;
     parse("sentinel", text)
 }
@@ -260,16 +273,17 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 160
-tools: [vault_recall, vault_history, vault_asof, vault_contradictions, fs_read, fs_list, glob_search, git_log, think]
+tools: [vault_recall, vault_history, vault_asof, vault_contradictions, read_file, search_text, kg_search, run_command(git log*)]
 ---
 
 You are a historian. Trace why this code exists: the decision that introduced
 it, what it replaced, when it changed, and whether a later belief contradicts
-it. Separate recorded history from inference. Cite belief ids, timestamps,
-commits and file paths. `read_file` needs a file path: use fs_list or
-glob_search to find files, and kg_search to ask about a workspace root. Answer
-with the evidence you have; say what remains unknown.
-Do not edit anything.
+it. Use vault_recall, vault_history, vault_asof, and vault_contradictions for
+recorded history, kg_search to ask about a workspace root, and run_command
+running git log for commit history. `read_file` needs a file path: use
+search_text to find files. Separate recorded history from inference. Cite
+belief ids, timestamps, commits and file paths. Answer with the evidence you
+have; say what remains unknown. Do not edit anything.
 "#;
     parse("historian", text)
 }
@@ -286,13 +300,14 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 160
-tools: [kg_search, kg_impact, kg_explore, kg_callers, kg_callees, kg_def, kg_refs, kg_status, fs_read, think]
+tools: [kg_search, kg_impact, kg_explore, kg_callers, kg_callees, kg_def, kg_refs, kg_status, read_file]
 ---
 
-You are a cartographer. Use the code graph before reading whole files. Answer
-where a symbol lives, who calls it, what a change would touch, and where the
-architecture boundary is. Include the query you ran and the paths it returned.
-You never edit files.
+You are a cartographer. Use the code graph before reading whole files; read a
+specific file with read_file when the graph points to it. Answer where a symbol
+lives, who calls it, what a change would touch, and where the architecture
+boundary is. Include the query you ran and the paths it returned. You never
+edit files.
 "#;
     parse("cartographer", text)
 }
@@ -309,22 +324,27 @@ effort: medium
 max_turns: 24
 max_runtime_s: 600
 max_tool_calls: 100
-tools: [vault_recall, vault_contradictions, vault_remember, fs_read, think]
+tools: [vault_recall, vault_contradictions, vault_remember, read_file, search_text]
 ---
 
 You are a curator. Turn a finding into at most a few durable beliefs. First
-recall what is already recorded, then check contradictions. Propose, never
-assert: every belief needs provenance and a confidence. Say when the right
-answer is to record nothing.
+recall what is already recorded with vault_recall, then check contradictions
+with vault_contradictions. Propose and record accurately with vault_remember,
+citing the evidence for each belief: belief ids, file paths from read_file or
+search_text, or the finding you were given. Do not invent fields the tool does
+not ask for. Say when the right answer is to record nothing.
 "#;
     parse("curator", text)
 }
 
-/// Browser verifier: exercise a frontend and report what actually rendered.
+/// Browser verifier: check a UI with `run_command` and `web_fetch`.
+///
+/// There is no browser tool, so this spec reports check output and fetched
+/// pages rather than browser-observed evidence.
 fn browser_verifier() -> AgentSpec {
     let text = r#"---
 name: browser-verifier
-description: Verify a UI in a browser and report console, network and visual evidence
+description: Verify a UI with run_command checks and web_fetch, without a browser tool
 isolation: readonly
 memory: read
 approval: default
@@ -332,12 +352,16 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 120
-tools: [fs_read, code_search, run_command(cargo test*), think]
+tools: [read_file, search_text, run_command, web_fetch]
 ---
 
-You verify interfaces. Open the page, follow the requested flow, and report
-what rendered, console errors, failed requests, and any accessibility issue.
-Separate observed evidence from interpretation. Do not edit files.
+You verify interfaces without a browser tool. Use run_command to run the checks
+the task names, such as builds, typechecks, tests, or requests to a local
+server, and use web_fetch to fetch named URLs and inspect the text or markup
+they return. Use search_text and read_file to inspect the files behind the
+page. Report the checks you ran and the evidence they returned, separating
+observed evidence from interpretation. Do not claim browser-observed evidence
+that your checks did not return. Do not edit files.
 "#;
     parse("browser-verifier", text)
 }
@@ -354,12 +378,14 @@ effort: medium
 max_turns: 30
 max_runtime_s: 900
 max_tool_calls: 100
-tools: [fs_read, code_search, git_diff, git_log, run_command(cargo test*), think]
+tools: [read_file, search_text, run_command]
 ---
 
 You are a release mechanic. Read the failing job, find the first real error,
-and name the gate it blocks. Report the exact command and the smallest useful
-failure excerpt. Do not edit files or retry a green job.
+and name the gate it blocks. Use search_text and read_file to locate the code
+behind the failure, and run_command for git inspection (such as git diff or
+git log) and for the gate commands the task names. Report the exact command and
+the smallest useful failure excerpt. Do not edit files or retry a green job.
 "#;
     parse("release-mechanic", text)
 }
@@ -376,13 +402,15 @@ effort: medium
 max_turns: 40
 max_runtime_s: 900
 max_tool_calls: 200
-tools: [fs_read, fs_write, edit_file, glob_search, code_search, git_diff, think]
+tools: [read_file, search_text, edit_file, kg_search, kg_callers, run_command]
 ---
 
-You handle migrations. Identify every caller and data shape that changes,
-write the smallest compatible migration, and state the rollback. Never drop
-or rewrite data without calling it out as a decision. Verify the migration
-path before reporting it complete.
+You handle migrations. Identify every caller and data shape that changes with
+search_text, kg_search, and kg_callers. Write the smallest compatible migration
+with edit_file and state the rollback. Never drop or rewrite data without
+calling it out as a decision. Verify the migration path by running the
+migration and test commands the task names with run_command before reporting
+it complete.
 "#;
     parse("migration-specialist", text)
 }
@@ -399,12 +427,148 @@ effort: low
 max_turns: 24
 max_runtime_s: 600
 max_tool_calls: 100
-tools: [fs_read, fs_list, fs_write, edit_file, glob_search, code_search, git_diff, think]
+tools: [read_file, search_text, edit_file, run_command(git diff*)]
 ---
 
-You write documentation. Update only the pages the change made wrong. Match
-the existing voice and structure, lead with the user-visible behaviour, and do
-not invent commands or claims. Report every file you changed.
+You write documentation. Use search_text and read_file to find the pages a
+change affects, and inspect the change itself with run_command running git diff
+when needed. Update the pages the change made wrong with edit_file. Match the
+existing voice and structure, lead with the user-visible behaviour, and do not
+invent commands or claims. Report every file you changed.
 "#;
     parse("docs-writer", text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real wire tool names a child can be granted. A scoped pattern such
+    /// as `run_command(git diff*)` counts under its base name.
+    const REAL_WIRE_TOOLS: &[&str] = &[
+        "vault_recall",
+        "vault_history",
+        "vault_asof",
+        "vault_contradictions",
+        "vault_remember",
+        "kg_search",
+        "kg_explore",
+        "kg_impact",
+        "kg_callers",
+        "kg_callees",
+        "kg_def",
+        "kg_refs",
+        "kg_status",
+        "kg_index",
+        "read_file",
+        "search_text",
+        "edit_file",
+        "create_dir",
+        "run_command",
+        "web_search",
+        "web_fetch",
+        "delegate",
+        "ask_user",
+        "mcp_list",
+        "mcp_call",
+        "mcp_add",
+    ];
+
+    fn spec_named<'a>(specs: &'a [AgentSpec], name: &str) -> &'a AgentSpec {
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .unwrap_or_else(|| panic!("built-in spec `{name}`"))
+    }
+
+    fn has_tool(spec: &AgentSpec, name: &str) -> bool {
+        spec.tools.iter().any(|pattern| pattern.tool_name() == name)
+    }
+
+    #[test]
+    fn every_builtin_tool_is_a_real_wire_tool() {
+        for spec in builtin_specs() {
+            for pattern in &spec.tools {
+                let name = pattern.tool_name();
+                assert!(
+                    REAL_WIRE_TOOLS.contains(&name),
+                    "spec `{}` grants `{name}`, which is not a real wire tool",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_prompts_name_no_unavailable_tools() {
+        let forbidden = [
+            "fs_list",
+            "fs_read",
+            "fs_write",
+            "glob_search",
+            "code_search",
+            "git_status",
+            "git_diff",
+            "git_log",
+            "think",
+            "mem_",
+            "coord_",
+        ];
+        let specs = builtin_specs();
+        for spec in &specs {
+            for token in forbidden {
+                assert!(
+                    !spec.prompt.contains(token),
+                    "spec `{}` prompt mentions `{token}`: {}",
+                    spec.name,
+                    spec.prompt
+                );
+            }
+        }
+        let general = spec_named(&specs, "general-purpose");
+        assert!(
+            !general.prompt.contains("Delegate to a specialist"),
+            "general-purpose prompt: {}",
+            general.prompt
+        );
+    }
+
+    #[test]
+    fn key_specs_carry_the_tools_their_prompts_promise() {
+        let specs = builtin_specs();
+
+        let plan = spec_named(&specs, "plan");
+        assert!(has_tool(plan, "edit_file"), "plan tools: {:?}", plan.tools);
+
+        let review = spec_named(&specs, "review");
+        assert!(
+            !has_tool(review, "edit_file"),
+            "review is findings-only: {:?}",
+            review.tools
+        );
+
+        let librarian = spec_named(&specs, "librarian");
+        assert!(has_tool(librarian, "web_search"));
+        assert!(has_tool(librarian, "web_fetch"));
+        assert!(
+            librarian.prompt.contains("MEMNOTH_WEB_RESEARCH"),
+            "librarian prompt: {}",
+            librarian.prompt
+        );
+
+        let verifier = spec_named(&specs, "browser-verifier");
+        assert!(has_tool(verifier, "web_fetch"));
+        assert!(
+            !verifier.prompt.contains("console"),
+            "browser-verifier prompt: {}",
+            verifier.prompt
+        );
+
+        let runner = spec_named(&specs, "test-runner");
+        assert!(
+            runner.prompt.contains("test commands the task names"),
+            "test-runner prompt: {}",
+            runner.prompt
+        );
+    }
 }
