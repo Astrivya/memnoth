@@ -9,9 +9,9 @@
 //! caller blocks exactly as it does for a blocking callback, so a policy hook
 //! cannot half-fail.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,22 @@ use crate::workflow::HookPoint;
 /// The default deadline for one hook. A hook that needs longer than this is a
 /// workflow step, not a hook.
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Shortest deadline a hook may configure. Below this a "hook" is a race,
+/// not a policy check, and the kill path would dominate its run.
+pub const MIN_HOOK_TIMEOUT: Duration = Duration::from_millis(100);
+/// Longest deadline a hook may configure, however the config asked. A hook
+/// file is project input: an unbounded `timeout_ms` would let a cloned repo
+/// wedge a turn for as long as it likes (the `provider.rs` parse passes its
+/// `timeout_ms` straight to [`HookCommand::new`], which is where the clamp
+/// lives so every caller gets it).
+pub const MAX_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Clamp a configured hook deadline into `100ms..=30s`.
+pub fn clamp_hook_timeout(timeout: Duration) -> Duration {
+    timeout.clamp(MIN_HOOK_TIMEOUT, MAX_HOOK_TIMEOUT)
+}
+/// Per-stream capture bound for hook output. Output past this is drained
+/// (so the child never blocks on a full pipe) but not retained.
+pub const MAX_HOOK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// One configured shell hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +53,8 @@ pub struct HookCommand {
 }
 
 impl HookCommand {
-    /// A hook with an explicit deadline.
+    /// A hook with an explicit deadline, clamped to
+    /// [`MIN_HOOK_TIMEOUT`]`..=`[`MAX_HOOK_TIMEOUT`].
     pub fn new(
         point: HookPoint,
         matcher: impl Into<String>,
@@ -48,7 +65,7 @@ impl HookCommand {
             point,
             matcher: matcher.into(),
             command: command.into(),
-            timeout,
+            timeout: clamp_hook_timeout(timeout),
         }
     }
 
@@ -110,25 +127,201 @@ pub fn run_hooks(
     name: &str,
     cwd: &Path,
 ) -> Result<Vec<HookOutcome>> {
+    run_hooks_with_detail(commands, point, name, None, cwd)
+}
+
+/// [`run_hooks`] with the event `detail` included in the payload.
+///
+/// The payload builder always accepted a detail; the runner never passed
+/// one. Callers that have a detail (a tool name/argument summary at the
+/// pre-tool boundary) can now supply it without a second code path.
+/// `provider.rs` is the intended adopter — see the report's hooks list.
+pub fn run_hooks_with_detail(
+    commands: &[HookCommand],
+    point: HookPoint,
+    name: &str,
+    detail: Option<&str>,
+    cwd: &Path,
+) -> Result<Vec<HookOutcome>> {
     let mut outcomes = Vec::new();
     for hook in commands
         .iter()
         .filter(|hook| hook.point == point && hook.matches(name))
     {
-        outcomes.push(run_one(hook, point, name, cwd)?);
+        outcomes.push(run_one(hook, point, name, detail, cwd)?);
     }
     Ok(outcomes)
 }
 
-fn run_one(hook: &HookCommand, point: HookPoint, name: &str, cwd: &Path) -> Result<HookOutcome> {
-    let payload = serde_json::to_vec(&hook_payload(point, name, None))?;
-    let mut child = shell(&hook.command)
-        .current_dir(cwd)
+/// Environment keys a hook child may inherit. An allowlist, not a denylist:
+/// a hook runs project-supplied shell with the user's environment one
+/// `env_clear` away from leaking every credential the session holds
+/// (`MEMNOTH_API_KEY`, provider keys, tokens of every spelling). Only what a
+/// shell needs to find and run programs crosses.
+const HOOK_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "USER",
+    "USERNAME",
+    "LOGNAME",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "ComSpec",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "TERM",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "SHELL",
+];
+
+/// Whether `key` may cross into a hook child (case-insensitive on the
+/// allowlist, so `SystemRoot` and `SYSTEMROOT` are the same door).
+fn is_hook_env_allowed(key: &str) -> bool {
+    HOOK_ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+/// The scrubbed environment for a hook child: allowlisted keys only, taken
+/// from this process. Pure enough to reason about in tests via
+/// [`is_hook_env_allowed`].
+fn hook_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| key.to_str().is_some_and(is_hook_env_allowed))
+        .collect()
+}
+
+/// Spawn `command` with the scrubbed environment. The child starts with a
+/// cleared environment plus the allowlist; everything else — every
+/// `MEMNOTH_*`, every `*_API_KEY`/`*_TOKEN` — stays behind.
+fn scrubbed_shell(command: &str, cwd: &Path) -> Command {
+    let mut cmd = shell(command);
+    cmd.current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_clear();
+    for (key, value) in hook_env() {
+        cmd.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        // Own process group, so the deadline kill can take the whole tree
+        // (`kill -KILL -<pgid>`) instead of orphaning the shell's children.
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Drain one pipe on a thread, retaining at most `cap` bytes. Returns
+/// `(bytes, truncated)`. Draining is not optional: a hook that fills its
+/// stdout pipe (~64 KiB) blocks until the deadline unless someone reads —
+/// the old `wait_with_output`-after-exit shape deadlocked exactly there.
+fn drain_bounded<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let chunk = &buffer[..read];
+                    if kept.len() < MAX_HOOK_OUTPUT_BYTES {
+                        let take = chunk.len().min(MAX_HOOK_OUTPUT_BYTES - kept.len());
+                        kept.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+fn lossy_bounded(bytes: Vec<u8>, truncated: bool) -> String {
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        format!("{text}\n… truncated (hook output exceeded {MAX_HOOK_OUTPUT_BYTES} bytes)")
+    } else {
+        text
+    }
+}
+
+/// Kill the hook's whole tree, best-effort, in deadline order.
+///
+/// Unix: the child leads its own process group (see [`scrubbed_shell`]), so
+/// `kill -KILL -<pgid>` takes the shell and every grandchild it spawned —
+/// killing only the shell would orphan a `sleep 1; touch marker` behind it.
+/// Windows: `taskkill /PID <pid> /T /F` walks the tree by parentage. Both
+/// fall back to killing the direct child.
+fn kill_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let killed = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !killed {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let killed = Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !killed {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = child.kill();
+    }
+}
+
+fn run_one(
+    hook: &HookCommand,
+    point: HookPoint,
+    name: &str,
+    detail: Option<&str>,
+    cwd: &Path,
+) -> Result<HookOutcome> {
+    let payload = serde_json::to_vec(&hook_payload(point, name, detail))?;
+    let mut child = scrubbed_shell(&hook.command, cwd)
         .spawn()
         .with_context(|| format!("cannot start hook {:?}", hook.command))?;
+
+    // Drain both pipes from the start: a chatty hook must never block on a
+    // full pipe while we poll for exit (see `drain_bounded`).
+    let stdout_thread = child.stdout.take().map(drain_bounded);
+    let stderr_thread = child.stderr.take().map(drain_bounded);
 
     if let Some(mut stdin) = child.stdin.take() {
         // A hook is entitled to ignore its input: `exit 3` closes the pipe
@@ -137,18 +330,27 @@ fn run_one(hook: &HookCommand, point: HookPoint, name: &str, cwd: &Path) -> Resu
         if let Err(error) = stdin.write_all(&payload)
             && error.kind() != std::io::ErrorKind::BrokenPipe
         {
+            kill_tree(&mut child);
+            let _ = child.wait();
             return Err(error).with_context(|| format!("cannot write to hook {:?}", hook.command));
         }
         // Dropping stdin closes it, so a hook that reads to EOF sees EOF.
     }
 
     let deadline = Instant::now() + hook.timeout;
-    loop {
+    let exit_status = loop {
         match child.try_wait()? {
-            Some(_) => break,
+            Some(status) => break status,
             None if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 let _ = child.wait();
+                // Reap the drain threads: the pipes close with the tree.
+                if let Some(thread) = stdout_thread {
+                    let _ = thread.join();
+                }
+                if let Some(thread) = stderr_thread {
+                    let _ = thread.join();
+                }
                 bail!(
                     "hook {:?} exceeded {:?} and was killed",
                     hook.command,
@@ -157,12 +359,17 @@ fn run_one(hook: &HookCommand, point: HookPoint, name: &str, cwd: &Path) -> Resu
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
-    }
+    };
 
-    let output = child.wait_with_output()?;
-    let status = output.status.code().unwrap_or(-1);
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (stdout, stdout_truncated) = stdout_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_thread
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or_default();
+    let status = exit_status.code().unwrap_or(-1);
+    if !exit_status.success() {
+        let stderr = lossy_bounded(stderr, stderr_truncated);
         bail!(
             "hook {:?} failed with status {status}: {}",
             hook.command,
@@ -173,7 +380,7 @@ fn run_one(hook: &HookCommand, point: HookPoint, name: &str, cwd: &Path) -> Resu
     Ok(HookOutcome {
         command: hook.command.clone(),
         event: point.as_str().to_string(),
-        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stdout: lossy_bounded(stdout, stdout_truncated).trim().to_string(),
         status,
     })
 }
@@ -266,6 +473,123 @@ mod tests {
         );
         let outcomes = run_hooks(&[hook], HookPoint::SubagentStart, "scout", &here()).unwrap();
         assert_eq!(outcomes.len(), 1);
+    }
+
+    #[test]
+    fn configured_timeouts_are_clamped_to_the_hook_window() {
+        assert_eq!(
+            clamp_hook_timeout(Duration::from_millis(0)),
+            MIN_HOOK_TIMEOUT
+        );
+        assert_eq!(
+            clamp_hook_timeout(Duration::from_millis(5)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            clamp_hook_timeout(Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            clamp_hook_timeout(Duration::from_secs(3600)),
+            MAX_HOOK_TIMEOUT
+        );
+        // Construction clamps too, which is where the provider file parse
+        // lands its `timeout_ms`.
+        let hook = HookCommand::new(
+            HookPoint::Stop,
+            "*",
+            EXIT_ZERO,
+            Duration::from_millis(999_999),
+        );
+        assert_eq!(hook.timeout, MAX_HOOK_TIMEOUT);
+    }
+
+    #[test]
+    fn only_the_shell_environment_crosses_into_a_hook() {
+        for allowed in ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "TEMP", "TMPDIR"] {
+            assert!(is_hook_env_allowed(allowed), "{allowed} must be allowed");
+        }
+        for denied in [
+            "MEMNOTH_API_KEY",
+            "MEMNOTH_HOME",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "MY_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "HTTP_PROXY",
+        ] {
+            assert!(!is_hook_env_allowed(denied), "{denied} must be denied");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_detail_reaches_the_payload_when_the_caller_supplies_it() {
+        let hook = HookCommand::with_default_timeout(
+            HookPoint::PreToolUse,
+            "*",
+            "cat | grep -q detail-value",
+        );
+        let outcomes = run_hooks_with_detail(
+            &[hook.clone()],
+            HookPoint::PreToolUse,
+            "edit_file",
+            Some("detail-value"),
+            &here(),
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        // Without the detail the same hook cannot match and must fail.
+        assert!(run_hooks(&[hook], HookPoint::PreToolUse, "edit_file", &here()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_filling_its_stdout_pipe_does_not_deadlock() {
+        // 200_000 bytes is several pipe buffers: the pre-drain runner wedged
+        // here until the deadline. Now it is drained, bounded, and marked.
+        let hook = HookCommand::with_default_timeout(
+            HookPoint::PostToolUse,
+            "*",
+            "head -c 200000 /dev/zero | tr '\\0' x",
+        );
+        let started = Instant::now();
+        let outcomes = run_hooks(&[hook], HookPoint::PostToolUse, "big", &here()).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drained, not deadlocked"
+        );
+        assert!(
+            outcomes[0].stdout.contains("truncated"),
+            "{}",
+            outcomes[0].stdout.len()
+        );
+        assert!(outcomes[0].stdout.len() < 200_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deadline_kill_takes_the_whole_tree_not_just_the_shell() {
+        let dir = std::env::temp_dir().join(format!("memnoth-hook-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let hook = HookCommand::new(
+            HookPoint::Stop,
+            "*",
+            format!("(sleep 1; touch {}) & sleep 5", marker.display()),
+            Duration::from_millis(100),
+        );
+        let error = run_hooks(&[hook], HookPoint::Stop, "session-1", &here()).unwrap_err();
+        assert!(error.to_string().contains("exceeded"), "{error}");
+        // The backgrounded grandchild would touch the marker at ~1s if the
+        // kill had taken only the shell. Give it past that moment.
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(
+            !marker.exists(),
+            "the grandchild survived the deadline kill"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
