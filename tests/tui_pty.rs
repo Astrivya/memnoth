@@ -31,10 +31,6 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const ROWS: u16 = 24;
 const COLS: u16 = 80;
 
-/// A line from the first page of the tour. It is what a test checks to know
-/// the tour is still open: the overlay is full-screen and has no title bar to
-/// look for.
-const FIRST_RUN_NEEDLE: &str = "This folder, and nothing else.";
 /// The narrow acceptance width from the design doc. At exactly 40 the global
 /// "terminal too small" guard in `tui::ui::draw` lets the real screen through.
 const NARROW_COLS: u16 = 40;
@@ -181,17 +177,20 @@ impl Session {
 
     /// First run: the tour is on top and swallows keys, so a test that presses
     /// a key before leaving it is testing the tour, not the screen. Esc is the
-    /// tour's own way out, from every stage.
+    /// tour's own way out, but the tour has several stages (a stage-1-only
+    /// needle disappears while later stages still own the keyboard) and a
+    /// loaded runner redraws slower than any fixed sleep, so press Esc until
+    /// the prompt itself is visible, and fail loudly if it never is.
     fn dismiss_onboarding(&mut self) {
-        if !self.text().contains(FIRST_RUN_NEEDLE) {
-            return;
-        }
         let esc = char::from(27).to_string();
-        self.send(&esc);
-        std::thread::sleep(Duration::from_millis(300));
-        if self.text().contains(FIRST_RUN_NEEDLE) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.wait_for_any(&["type message"], Duration::from_millis(200)) {
+            assert!(
+                Instant::now() < deadline,
+                "the onboarding tour did not close:\n{}",
+                self.diagnose()
+            );
             self.send(&esc);
-            std::thread::sleep(Duration::from_millis(300));
         }
     }
 
