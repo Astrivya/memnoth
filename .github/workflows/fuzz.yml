@@ -5,8 +5,12 @@ name: fuzz
 # seven sanitizer targets. So it runs nightly and on demand, with a real budget
 # and a corpus that survives between runs.
 #
-# The per-push gate is in ci.yml: `cargo fuzz build` proves every target still
-# compiles under nightly with the sanitizer enabled.
+# There is deliberately NO per-push sanitizer build: ci.yml compiles the fuzz
+# targets as ordinary workspace bins under clippy --all-targets on stable
+# (memnoth-fuzz is a workspace member), which proves they still compile but
+# exercises neither the sanitizer instrumentation nor a single fuzz input.
+# The nightly sanitizer build/run below is the only coverage of that code
+# path — keep it nightly rather than pretending push CI already gates it.
 on:
   schedule:
     - cron: "20 3 * * *"
