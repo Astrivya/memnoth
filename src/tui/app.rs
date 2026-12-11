@@ -26,24 +26,27 @@ use crate::cli::{
     DriftArgs, ExportArgs, GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs,
     ImpactArgs, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs, KeysRevokeAllArgs,
     KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, McpArgs, McpCommand, MergeArgs, OpenArgs,
-    OrgAddMemberArgs, OrgArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
+    OrgAddMemberArgs, OrgArgs, OrgAuditArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
     OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs, OrgMembersArgs, OrgNamespaceAction,
-    OrgNamespaceArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgSsoArgs,
-    OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs,
-    PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs,
-    ProfileCommand, ProfileSetArgs, ProfileShowArgs, ProjectsArgs, ProjectsCommand,
-    ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
-    ProjectsUnassignedArgs, ProjectsUseArgs, PwdArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
-    ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs, ServeArgs, SessionArgs,
-    SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs,
-    SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs, SyncArgs, TeamAuditArgs,
-    TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs, TeamPresenceArgs, TeamReleaseArgs,
-    TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDisputedArgs,
-    TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs,
-    TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs, TelemetryCommand, TelemetryOffArgs,
-    TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand, Verb,
-    VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs, WorktreeCommand,
-    WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
+    OrgNamespaceArgs, OrgOrgsArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs,
+    OrgSsoArgs, OrgSwitchArgs, OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs,
+    PrivacyCommand, PrivacyModeArgs, PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs,
+    PrivacyStatusArgs, ProfileArgs, ProfileCommand, ProfileSetArgs, ProfileShowArgs,
+    ProjectsAccessArgs, ProjectsAccessCommand, ProjectsAccessGrantArgs, ProjectsAccessListArgs,
+    ProjectsAccessRevokeArgs, ProjectsArgs, ProjectsCommand, ProjectsCreateArgs,
+    ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
+    ProjectsSetVisibilityArgs, ProjectsUnassignedArgs, ProjectsUseArgs, PwdArgs, ReceiptArgs,
+    ReceiptCommand, ReceiptShowArgs, ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs,
+    ServeArgs, SessionArgs, SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs,
+    SkillCommand, SkillEditArgs, SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs,
+    SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs,
+    TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs, TeamsAddMemberArgs,
+    TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDeleteArgs, TeamsDisputedArgs, TeamsEnforceArgs,
+    TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs, TeamsNamespaceArgs,
+    TeamsProvenanceArgs, TeamsRemoveMemberArgs, TeamsRenameArgs, TelemetryArgs, TelemetryCommand,
+    TelemetryOffArgs, TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand,
+    Verb, VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs,
+    WorktreeCommand, WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
 };
 use crate::tui::jobs::{JobStatus, Jobs};
 use crate::tui::panes::{DiffPane, TasksPane, TranscriptPane};
@@ -2628,10 +2631,13 @@ impl App {
         // ended — including a stream that ended without an answer.
         let now = crate::session::now_ms();
         for entry in self.entries.iter_mut() {
-            if entry.role == EntryRole::Thinking && entry.at_ms >= self.turn_started_ms {
-                if entry.live && entry.duration_ms.is_none() {
+            if entry.at_ms >= self.turn_started_ms {
+                if entry.role == EntryRole::Thinking && entry.live && entry.duration_ms.is_none() {
                     entry.duration_ms = Some(now.saturating_sub(entry.at_ms).max(0));
                 }
+                // Every live flag from this turn ends here, whatever role
+                // carried it, so no entry can keep ticking or drawing a
+                // streaming marker after the turn is over.
                 entry.live = false;
             }
         }
@@ -3865,7 +3871,23 @@ impl App {
             // row would read as a second prompt. The trailing padding is added
             // after the message's rows, so both pads are real visual lines and
             // the viewport, follow and hit-test math stay exact.
-            if entry.role == EntryRole::User && index > 0 {
+            if entry.role == EntryRole::User {
+                // One unbanded row of air at the end of the previous turn,
+                // mirroring the gap below this card: without it the last
+                // answer/info line sits directly on the card's grey top pad.
+                // A previous user turn already ends with that gap after its
+                // card, so consecutive prompts do not double it. The banded
+                // top pad itself is unconditional, so even the first card of
+                // a transcript is padded instead of sitting flush at the top.
+                if index > 0 && self.entries[index - 1].role != EntryRole::User {
+                    out.push((
+                        EntryRole::Info,
+                        ratatui::text::Line::from(""),
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 out.push((
                     EntryRole::User,
                     ratatui::text::Line::from(""),
@@ -4043,7 +4065,6 @@ impl App {
                     .map(ratatui::text::Line::from)
                     .collect(),
             };
-            let last = rendered.len().saturating_sub(1);
             let is_answer = entry.role == EntryRole::Answer;
             let stats = if !entry.live {
                 entry.stats.clone()
@@ -4051,13 +4072,10 @@ impl App {
                 None
             };
             for (position, line) in rendered.into_iter().enumerate() {
-                let mut line = line;
-                if entry.live && position == last {
-                    line.spans.push(ratatui::text::Span::styled(
-                        "▍",
-                        ratatui::style::Style::default(),
-                    ));
-                }
+                // No trailing caret on the last line: while streaming it reads
+                // as a stray block at the end of the person's text, and if a
+                // live flag ever outlives its turn it stays there forever.
+                // Motion lives in the gutter glyphs instead.
                 out.push((entry.role, line, position == 0, None, Some(index)));
             }
             // Close the user's card with the same blank padded row that opened
@@ -4074,8 +4092,15 @@ impl App {
             }
             // One unbanded row of air after the user's card. Without it the
             // next reasoning header sits directly on the surface band and the
-            // turn reads as one dense block.
-            if entry.role == EntryRole::User {
+            // turn reads as one dense block. When the next entry is another
+            // user turn (a steer), suppress it: the two cards' banded pads
+            // already separate them, and an unbanded row between would slit
+            // the band in two.
+            let next_is_user = self
+                .entries
+                .get(index + 1)
+                .is_some_and(|next| next.role == EntryRole::User);
+            if entry.role == EntryRole::User && !next_is_user {
                 out.push((
                     EntryRole::Info,
                     ratatui::text::Line::from(""),
@@ -4111,18 +4136,34 @@ impl App {
                 && let Some((_owner, items)) =
                     self.follow_ups.iter().find(|(owner, _)| *owner == index)
             {
+                if !items.is_empty() {
+                    // One row of air before the buttons so they read as a
+                    // separate offer, not as more answer text.
+                    out.push((
+                        EntryRole::Info,
+                        ratatui::text::Line::from(""),
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 for (position, item) in items.iter().enumerate() {
                     let focused = self.follow_up_focus == Some(position);
                     let marker = if focused { "›" } else { " " };
-                    let text = ratatui::text::Line::from(format!(
-                        "{marker} [{}] {}",
-                        position + 1,
-                        item.label
-                    ));
-                    // Info carries the row's muted glyph; the fourth field marks
-                    // it as a button so the drawer can give it ink-only focus
-                    // and the hit-test can map a click to this prompt.
-                    out.push((EntryRole::Info, text, false, Some(position), None));
+                    let prefix = format!("{marker} [{}] ", position + 1);
+                    let avail = width.saturating_sub(prefix.chars().count()).max(1);
+                    // Long labels wrap under the label text instead of
+                    // truncating at the pane edge; every wrapped line keeps
+                    // the button index for hit-testing.
+                    for (chunk_at, chunk) in wrap_text(&item.label, avail).into_iter().enumerate() {
+                        let indent = if chunk_at == 0 {
+                            prefix.clone()
+                        } else {
+                            " ".repeat(prefix.chars().count())
+                        };
+                        let text = ratatui::text::Line::from(format!("{indent}{chunk}"));
+                        out.push((EntryRole::Info, text, false, Some(position), None));
+                    }
                 }
             }
         }
@@ -4312,12 +4353,15 @@ impl App {
     /// Both are functions of the prompt, not separate modes: every edit
     /// recomputes them, so no state can disagree with what is on screen.
     pub fn sync_slash(&mut self) {
-        self.slash.sync(&self.input, self.cursor);
         let root = if self.completion.workspace_root.as_os_str().is_empty() {
             std::env::current_dir().unwrap_or_default()
         } else {
             self.completion.workspace_root.clone()
         };
+        // Path-argument completion follows the session root (which `/cd`
+        // moves), not the process cwd it launched from.
+        self.slash.set_workspace_root(&root);
+        self.slash.sync(&self.input, self.cursor);
         self.sync_mentions(&root);
     }
 }
@@ -6468,6 +6512,7 @@ fn parse_mcp(args: &[String]) -> Parsed {
                 action: McpCommand::Test {
                     tool: flags.get("tool").cloned(),
                     profile: flags.get("profile").cloned(),
+                    allow_writes: args[1..].iter().any(|arg| arg == "--allow-writes"),
                     upload: args[1..].iter().any(|arg| arg == "--upload"),
                 },
             }))
@@ -6483,7 +6528,11 @@ fn parse_mcp(args: &[String]) -> Parsed {
 
 /// The project verbs, as `/projects --help` would write them.
 const PROJECTS_USAGE: &str = "usage: /projects <list | create <name> [--visibility org|restricted] | rename <id> <name> | \
-     delete <id> --yes | use <id> | use --clear | unassigned | file <session> [--project ID]>";
+     delete <id> --yes | use <id> | use --clear | unassigned | file <session> [--project ID] | \
+     access <list <id> | grant <id> --user ID|--team ID --level LEVEL | revoke <id> --user ID|--team ID> | \
+     set-visibility <id> org|restricted>";
+const PROJECTS_ACCESS_USAGE: &str = "usage: /projects access <list <id> | grant <id> --user ID|--team ID \
+     --level viewer|developer|admin | revoke <id> --user ID|--team ID>";
 
 /// `/projects` — the org's projects, from inside the session.
 fn parse_projects(args: &[String]) -> Parsed {
@@ -6583,6 +6632,65 @@ fn parse_projects(args: &[String]) -> Parsed {
                 None => Parsed::Usage(PROJECTS_USAGE.to_string()),
             }
         }
+        "access" => {
+            let (sub, sub_rest) = match rest.split_first() {
+                Some((first, tail)) => (first.as_str(), tail),
+                None => return Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+            };
+            let (flags, positional) = split_flags(sub_rest);
+            let id = positional.first().cloned();
+            match (sub, id) {
+                ("list", Some(id)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::Access(ProjectsAccessArgs {
+                        action: ProjectsAccessCommand::List(ProjectsAccessListArgs {
+                            id,
+                            json: false,
+                        }),
+                    }),
+                })),
+                ("grant", Some(id)) => {
+                    let level = flags.get("level").cloned();
+                    match level {
+                        Some(level) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                            action: ProjectsCommand::Access(ProjectsAccessArgs {
+                                action: ProjectsAccessCommand::Grant(ProjectsAccessGrantArgs {
+                                    id,
+                                    user: flags.get("user").cloned(),
+                                    team: flags.get("team").cloned(),
+                                    level,
+                                    json: false,
+                                }),
+                            }),
+                        })),
+                        None => Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+                    }
+                }
+                ("revoke", Some(id)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::Access(ProjectsAccessArgs {
+                        action: ProjectsAccessCommand::Revoke(ProjectsAccessRevokeArgs {
+                            id,
+                            user: flags.get("user").cloned(),
+                            team: flags.get("team").cloned(),
+                            json: false,
+                        }),
+                    }),
+                })),
+                _ => Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+            }
+        }
+        "set-visibility" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(visibility)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::SetVisibility(ProjectsSetVisibilityArgs {
+                        id: id.clone(),
+                        visibility: visibility.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage(PROJECTS_USAGE.to_string()),
+            }
+        }
         other => Parsed::Unknown(format!(
             "unknown projects command {other:?}\n{PROJECTS_USAGE}"
         )),
@@ -6673,6 +6781,7 @@ const ORG_USAGE: &str = "usage: /org <show | rename <name> | members | add-membe
                        remove-member <user-id> | invites | invite [<email>] [--role ROLE] | \
                        withdraw <id> | sso | seats | ip-clause | dpa-clause | \
                        extension-install <spec> | extension-uninstall <name> | \
+                       audit [--limit N] [--action ACTION] | orgs | switch-org <slug> | \
                        namespace [show | set <name>]>";
 // The /org page lists the same verbs as controls; adding one without a row
 // fails the directory-actions coverage test.
@@ -6808,6 +6917,30 @@ fn parse_org(args: &[String]) -> Parsed {
                 Some(_) => Parsed::Usage("usage: /org namespace <show | set <name>>".to_string()),
             }
         }
+        "audit" => {
+            let (flags, _) = split_flags(rest);
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::Audit(OrgAuditArgs {
+                    limit: flags
+                        .get("limit")
+                        .and_then(|value| value.parse::<i64>().ok()),
+                    action: flags.get("action").cloned(),
+                    json: false,
+                }),
+            }))
+        }
+        "orgs" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::Orgs(OrgOrgsArgs { json: false }),
+        })),
+        "switch-org" => match rest.first() {
+            Some(slug) => Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::SwitchOrg(OrgSwitchArgs {
+                    slug: slug.clone(),
+                    json: false,
+                }),
+            })),
+            None => Parsed::Usage("usage: /org switch-org <slug>".to_string()),
+        },
         other => Parsed::Unknown(format!("unknown org command {other:?}\n{ORG_USAGE}")),
     }
 }
@@ -6866,6 +6999,73 @@ fn parse_teams(args: &[String]) -> Parsed {
             // and copy a uuid out of `/teams`.
             None => Parsed::TeamsOverlay,
         },
+        "rename" => {
+            let (_, positional) = split_flags(rest);
+            match (
+                positional.first(),
+                joined_words(positional.get(1..).unwrap_or(&[])),
+            ) {
+                (Some(id), Some(name)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::Rename(TeamsRenameArgs {
+                        id: id.clone(),
+                        name,
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams rename <id> <name>".to_string()),
+            }
+        }
+        "delete" => {
+            let (flags, positional) = split_flags(rest);
+            match positional.first() {
+                Some(id)
+                    if flags.contains_key("yes")
+                        || flags.contains_key("dry_run")
+                        || flags.contains_key("dry-run") =>
+                {
+                    Parsed::Run(Verb::Teams(TeamsArgs {
+                        action: TeamsCommand::Delete(TeamsDeleteArgs {
+                            id: id.clone(),
+                            yes: flags.contains_key("yes"),
+                            dry_run: flags.contains_key("dry_run") || flags.contains_key("dry-run"),
+                            json: false,
+                        }),
+                    }))
+                }
+                Some(_) => Parsed::Usage(
+                    "deleting a team asks for confirmation, and this session owns the \
+                     terminal — answer it by typing the flag:\n  /teams delete <id> --yes"
+                        .to_string(),
+                ),
+                None => Parsed::Usage("usage: /teams delete <id> --yes".to_string()),
+            }
+        }
+        "add-member" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(email)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::AddMember(TeamsAddMemberArgs {
+                        id: id.clone(),
+                        email: email.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams add-member <id> <email>".to_string()),
+            }
+        }
+        "remove-member" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(user_id)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs {
+                        id: id.clone(),
+                        user_id: user_id.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams remove-member <id> <user-id>".to_string()),
+            }
+        }
         "join" => match rest.first() {
             Some(code) => Parsed::Run(Verb::Teams(TeamsArgs {
                 action: TeamsCommand::Join(TeamsJoinArgs { code: code.clone() }),
@@ -7063,12 +7263,25 @@ fn fuzzy_hits(query: &str, text: &str) -> Option<Vec<usize>> {
 /// There is no time-stamped "recent" list in the prompt state, so calling these
 /// files recent would be a lie. The first files in tree order are nearby and
 /// deterministic; the query narrows them with the same fuzzy matcher as ever.
+/// The walk behind both mention pickers. One directory listing per
+/// keystroke is the budget; a walk that collects the whole tree (build
+/// output included) per keystroke is the lag this picker used to ship.
+fn mention_walk(workspace_root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    WalkDir::new(workspace_root)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some("target" | ".git" | "node_modules" | "dist" | "build" | ".memnoth")
+                    ))
+        })
+}
+
 fn nearby_files(workspace_root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(workspace_root)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    for entry in mention_walk(workspace_root).filter_map(Result::ok) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -7208,22 +7421,24 @@ fn fuzzy_find_paths(workspace_root: &Path, query: &str) -> Vec<PathBuf> {
     let query_lower = query.replace('\\', "/").to_lowercase();
     let mut matches = Vec::new();
 
-    // Walk the workspace directory
+    // Walk the workspace directory once, streaming: collecting every file
+    // first (the old shape) materialised the whole tree per keystroke.
+    // Examination and match caps bound the worst case on huge roots; the
+    // heavy directories are pruned by `mention_walk`.
+    let mut examined = 0usize;
+    for entry in mention_walk(workspace_root)
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
     {
-        let entries = WalkDir::new(workspace_root)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .collect::<Vec<_>>();
-
-        for entry in entries {
-            let path = entry.path();
-            // Get relative path from workspace root
-            if let Ok(rel_path) = path.strip_prefix(workspace_root) {
-                let path_str = rel_path.to_string_lossy().replace('\\', "/").to_lowercase();
-                if is_subsequence(&query_lower, &path_str) {
-                    matches.push(rel_path.to_path_buf());
-                }
+        examined += 1;
+        if examined > 8192 || matches.len() >= 200 {
+            break;
+        }
+        let path = entry.path();
+        if let Ok(rel_path) = path.strip_prefix(workspace_root) {
+            let path_str = rel_path.to_string_lossy().replace('\\', "/").to_lowercase();
+            if is_subsequence(&query_lower, &path_str) {
+                matches.push(rel_path.to_path_buf());
             }
         }
     }
@@ -9554,9 +9769,10 @@ mod tests {
             .iter()
             .filter(|(_, _, _, _, entry)| entry.is_none())
             .count();
-        // Both card pads + the gap after the card + the answer's air row and
-        // pace row. All five are drawn and all five count towards `max_scroll`.
-        assert_eq!(padding, 5, "every added row is a visual line: {rows:?}");
+        // Ending air + both card pads + the gap after the card + the answer's
+        // air row and pace row. All six are drawn and all six count towards
+        // `max_scroll`.
+        assert_eq!(padding, 6, "every added row is a visual line: {rows:?}");
         assert_eq!(app.max_scroll(), rows.len().saturating_sub(4));
     }
 
