@@ -29,8 +29,17 @@ pub use redaction::{redact_header_value, redact_token};
 
 use std::path::PathBuf;
 
-/// Default path for the credentials file: ~/.memnoth/credentials
+/// Default path for the credentials file: `$MEMNOTH_HOME/credentials` when
+/// the state directory is redirected, else `~/.memnoth/credentials`.
+///
+/// The redirect matters: every other piece of state (config, vault, trust)
+/// follows `MEMNOTH_HOME`, and a credentials file that stayed in the real
+/// home meant an isolated home still read — and `doctor --fix` still
+/// "repaired" — the developer's actual keychain fallback file.
 pub fn default_credentials_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("MEMNOTH_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("credentials");
+    }
     dirs::home_dir()
         .expect("home directory must be resolvable")
         .join(".memnoth")
