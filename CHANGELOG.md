@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Anthropic turn URLs no longer duplicate `/v1` (`/v1/v1/messages`); `mn config set provider.kind` accepts every supported kind via `Kind::parse`; `mn setup` can no longer write the rejected `memnoth` kind or mark an unwritten provider step complete.
 - Connect probe and turn URLs share one derivation from the preset models endpoint, so OpenCode, Mistral and Command Code all reach `.../chat/completions` correctly for both shell and streamed turns.
+- **`/cd` is faster, safer and easier to drive.** Preview and confirm now resolve the destination once, canonicalize each boundary root once, and read the trust store once per move; the target is rechecked (including symlink hops) before any trust grant is written. Windows drive-relative paths (`C:foo`, bare `C:`), rooted `\foo`, `~user` refusal, leading `%VAR%`/`$VAR` expansion, verbatim-local vs UNC handling, and a resume fallback that no longer re-adds the current root are all handled. Bare `/cd` and `/pwd` report trust state and the previous root; Tab completes directories in `/cd <fragment>`; Ctrl+C cancels a pending move decision.
+- **Question cards align.** Options share fixed number, label and description columns with hanging indents; only the selected label takes accent ink while its description stays muted; multi-select shows a picked mark inside the label column; the card chrome matches the approval card.
+- **Plan mode asks instead of forcing.** Open questions go through the `ask_user` card (including a chat-only, no-plan-file choice) rather than prose bullets, and writing a plan file is optional.
+- **Stale MCP tool names expire.** A server that fails to connect or list tools drops its cached tool names, so the next prompt hint never advertises tools that server no longer offers.
 
 ## [0.2.6] - 2026-12-10
 
