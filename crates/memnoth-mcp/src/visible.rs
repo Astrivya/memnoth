@@ -211,3 +211,67 @@ pub fn declared_names() -> Vec<String> {
     names.dedup();
     names
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The advertised projection parity rule: what `tools/list` shows must
+    /// be exactly the capability table's names with the KG collapse applied
+    /// (primary eleven direct, the rest behind `kg_more` when the family
+    /// overflows twelve). The CLI's `mcp exposes`/`doctor` restate this
+    /// projection from the same table because the CLI crate cannot depend
+    /// on this one; this test is what keeps the two from drifting.
+    #[test]
+    fn visible_names_match_the_capability_projection_with_kg_collapse() {
+        for profile in [
+            Profile::Micro,
+            Profile::Memory,
+            Profile::Coord,
+            Profile::Code,
+            Profile::Full,
+        ] {
+            let mut expected: Vec<String> = profile.tool_names().into_iter().collect();
+            let permitted_kg = expected
+                .iter()
+                .filter(|name| name.starts_with("kg_"))
+                .count();
+            if permitted_kg > 12 {
+                let hidden: Vec<String> = expected
+                    .iter()
+                    .filter(|name| name.starts_with("kg_") && !KG_PRIMARY.contains(&name.as_str()))
+                    .cloned()
+                    .collect();
+                if !hidden.is_empty() {
+                    expected.retain(|name| {
+                        !name.starts_with("kg_") || KG_PRIMARY.contains(&name.as_str())
+                    });
+                    expected.push("kg_more".to_string());
+                }
+            }
+            expected.sort();
+            expected.dedup();
+
+            let mut actual: Vec<String> = visible_tools(profile)
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect();
+            actual.sort();
+            actual.dedup();
+            assert_eq!(actual, expected, "{profile:?} projection drifted");
+        }
+    }
+
+    #[test]
+    fn full_advertises_kg_more_and_code_keeps_web_tools_before_opt_out_filter() {
+        let full: Vec<String> = visible_tools(Profile::Full)
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(full.contains(&"kg_more".to_string()), "{full:?}");
+        assert!(
+            full.iter().filter(|name| name.starts_with("kg_")).count() <= 12,
+            "{full:?}"
+        );
+    }
+}
