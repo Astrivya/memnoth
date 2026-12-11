@@ -35,9 +35,31 @@ pub(crate) fn configure_trusted_workspace(vault: Option<&Path>) -> Result<()> {
     if !root.is_dir() {
         anyhow::bail!("the trusted MCP workspace is not a directory");
     }
-    TRUSTED_WORKSPACE_ROOT
-        .set(root)
-        .map_err(|_| anyhow::anyhow!("the MCP trusted workspace was already configured"))
+    // Idempotent for the same root: a second configure (serve stacking, an
+    // embedder re-entry) with the identical workspace is a no-op, while a
+    // *different* root is a real conflict and still refused.
+    match TRUSTED_WORKSPACE_ROOT.set(root.clone()) {
+        Ok(()) => Ok(()),
+        Err(_) => match TRUSTED_WORKSPACE_ROOT.get() {
+            Some(existing) if *existing == root => Ok(()),
+            _ => anyhow::bail!(
+                "the MCP trusted workspace was already configured to a different root"
+            ),
+        },
+    }
+}
+
+/// Display form of a canonicalized path: Windows `\\?\` verbatim prefixes
+/// (and `\\?\UNC\`) are stripped so tool output names paths hosts can use.
+pub(crate) fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    }
 }
 
 /// Inject the process workspace for graph calls and refuse caller-supplied
@@ -47,7 +69,12 @@ pub(crate) fn bind_trusted_workspace(args: &Value, vault: Option<&Path>) -> Resu
         crate::workspace_root_for_vault(vault).and_then(|path| path.canonicalize().ok())
     });
     let Some(root) = root else {
-        return Ok(args.clone());
+        // Fail closed: with no trusted root, a caller-supplied workspace is
+        // exactly the escape this pin exists to prevent. Graph tools refuse
+        // rather than indexing whatever directory the caller names.
+        anyhow::bail!(
+            "graph tools require a trusted MCP workspace (set MEMNOTH_MCP_WORKSPACE or serve a workspace-local vault); refusing to use a caller-supplied workspace"
+        );
     };
     let requested = args
         .get("workspace")
@@ -66,7 +93,7 @@ pub(crate) fn bind_trusted_workspace(args: &Value, vault: Option<&Path>) -> Resu
         anyhow::bail!("the requested MCP workspace is not a directory");
     }
     let mut bound = args.clone();
-    bound["workspace"] = json!(requested.display().to_string());
+    bound["workspace"] = json!(display_path(&requested));
     Ok(bound)
 }
 
@@ -1246,7 +1273,7 @@ mod tests {
         let args = bind_trusted_workspace(&json!({}), Some(&vault)).unwrap();
         assert_eq!(
             args["workspace"],
-            root.canonicalize().unwrap().display().to_string()
+            display_path(&root.canonicalize().unwrap())
         );
 
         let inside = bind_trusted_workspace(
@@ -1256,11 +1283,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             inside["workspace"],
-            root.join("src")
-                .canonicalize()
-                .unwrap()
-                .display()
-                .to_string()
+            display_path(&root.join("src").canonicalize().unwrap())
         );
 
         let sibling = temp.join("other");
@@ -1273,6 +1296,25 @@ mod tests {
             .is_err()
         );
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn bind_refuses_when_no_trusted_root_resolves() {
+        // No configured root (nextest runs this test in its own process) and
+        // no workspace-local vault: a caller-supplied workspace must not be
+        // honoured, and even an empty call fails closed.
+        assert!(
+            bind_trusted_workspace(&json!({"workspace": "/tmp"}), None).is_err(),
+            "caller-supplied workspace with no trusted root must refuse"
+        );
+        assert!(
+            bind_trusted_workspace(&json!({}), Some(Path::new("/tmp/vault.db"))).is_err(),
+            "a vault outside a .memnoth directory derives no root"
+        );
+        assert!(
+            display_path(Path::new(r"\\?\C:\repo")) == r"C:\repo",
+            "verbatim prefix must be stripped from displayed paths"
+        );
     }
 
     #[test]
