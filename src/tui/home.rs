@@ -247,7 +247,7 @@ fn status_row(home: &Home, width: usize) -> Line<'static> {
     let t = tokens();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
-    for label in ["workspace", "graph", "vault", "sandbox"] {
+    for label in ["workspace", "graph", "vault"] {
         let Some(fact) = home.facts.iter().find(|fact| fact.label == label) else {
             continue;
         };
@@ -467,7 +467,7 @@ fn value_style(fact: &Fact) -> Style {
 /// colour only emphasises it, so `NO_COLOR` loses nothing a reader needs.
 fn badge(fact: &Fact) -> Option<(char, Style)> {
     let t = tokens();
-    if !matches!(fact.label, "graph" | "vault" | "model" | "sandbox") {
+    if !matches!(fact.label, "graph" | "vault" | "model") {
         return None;
     }
     let (mark, colour) = match fact.state {
@@ -616,7 +616,7 @@ fn update_row(update: &TeamUpdate, width: usize, selected: bool) -> Line<'static
 }
 
 fn visible_fact(fact: &Fact) -> bool {
-    matches!(fact.label, "workspace" | "vault" | "graph" | "sandbox")
+    matches!(fact.label, "workspace" | "vault" | "graph")
 }
 
 fn inline_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {

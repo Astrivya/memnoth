@@ -4845,47 +4845,14 @@ fn home(
             &config,
         )
     }) {
-        Ok(plan) => {
-            let status = memnoth_sandbox::status::status(&plan);
-            // The row states what is true of this machine, in the status
-            // model's own words: the filesystem claim and the network claim,
-            // separately, because they are separate facts. It used to name the
-            // absent Windows helper instead, which made a working policy
-            // sandbox read as broken and pointed at `/doctor` — a verb with no
-            // fix to offer. The helper detail stays in `doctor`, where it can
-            // be read beside everything else.
-            // Enforced reads green; policy-checked (Windows builds without
-            // the helper) is neutral, never a green `●`: claiming Ready for
-            // a boundary this machine does not apply was the confusing row
-            // users reported. Off is a deliberate config choice, also
-            // neutral here — `doctor` carries the detail either way.
-            let (value, state) = match status.report.mode {
-                "enforced" => (
-                    format!(
-                        "{} · net {}",
-                        status.report.filesystem, status.report.network
-                    ),
-                    HomeState::Ready,
-                ),
-                "off" => ("sandbox off (config)".to_string(), HomeState::Empty),
-                _ => (
-                    "policy only — not enforced here".to_string(),
-                    HomeState::Empty,
-                ),
-            };
-            facts.push(Fact {
-                label: "sandbox",
-                value,
-                state,
-            });
-        }
+        // No sandbox fact row makes the brief: on most machines the honest
+        // value is some variant of "not enforced here", which read as noise
+        // nobody could act on (reported as such). The full sandbox state
+        // stays in `doctor`; a refused policy still earns its `/doctor`
+        // step below.
+        Ok(_) => {}
         Err(_) => {
             sandbox_refused = true;
-            facts.push(Fact {
-                label: "sandbox",
-                value: "not enforced — policy refused · /doctor".to_string(),
-                state: HomeState::Missing,
-            });
         }
     }
 
