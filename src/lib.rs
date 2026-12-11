@@ -204,6 +204,7 @@ pub fn run() -> ExitCode {
     // Workspace trust comes before `.env`, the graph, `AGENTS.md`, the sandbox
     // policy, hooks or MCP configuration. `--trust-folder` allows this run and
     // writes nothing; without a terminal the answer is no.
+    let mut trust_passed = false;
     if needs_trust(cli.verb.as_ref()) {
         let root = cli
             .root
@@ -212,9 +213,19 @@ pub fn run() -> ExitCode {
         if let Err(error) = trust::check(&root, cli.trust_folder) {
             return fail(cli.json, &ErrorOutcome::from_anyhow(&error));
         }
+        // `check` passed: either the folder was already trusted, the terminal
+        // granted it, or `--trust-folder` allowed this one run. All three are
+        // "trust passed" for the `.env` gate below.
+        trust_passed = true;
     }
-    // After the trust decision, never before: this is the project's `.env`.
-    env_file::load();
+    // After the trust decision, never before — and only when it passed. A verb
+    // that needs no trust (`doctor`, `auth`, `version`, …) never reads the
+    // working folder's `.env`: `doctor` in a cloned folder must report the
+    // real home, not the `MEMNOTH_HOME` that folder's `.env` names. The
+    // denylist in `env_file` is the second wall for trusted folders.
+    if env_load_allowed(trust_passed) {
+        env_file::load();
+    }
 
     let json = cli.json;
     let ctx = match AppContext::new(&cli) {
@@ -352,8 +363,22 @@ fn needs_trust(verb: Option<&Verb>) -> bool {
                 | Verb::Agents(_)
                 | Verb::Automation(_)
                 | Verb::Setup(_)
+                // Session-adjacent verbs run a turn against the folder's
+                // vault/session state exactly like `ask` does, so they need
+                // the same trust answer before anything reads the project.
+                | Verb::Btw(_)
+                | Verb::Compact(_)
+                | Verb::Recap
+                | Verb::Delegate(_)
         ),
     }
+}
+
+/// Whether the project `.env` may be read on this run: only after the trust
+/// decision passed (including a one-run `--trust-folder`). Kept as a named
+/// predicate so the gate is testable without launching the binary.
+fn env_load_allowed(trust_passed: bool) -> bool {
+    trust_passed
 }
 
 fn fail(json: bool, error: &ErrorOutcome) -> ExitCode {
@@ -440,6 +465,25 @@ mod startup_tests {
         let cli = Cli::from_arg_matches(&matches).expect("doctor parses");
         assert!(matches!(cli.verb, Some(Verb::Doctor(_))));
         assert_eq!(validate_registry(&cmd, &cli), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn turn_running_verbs_need_trust_so_their_dotenv_is_gated() {
+        for args in [
+            vec!["mn", "btw", "why?"],
+            vec!["mn", "compact"],
+            vec!["mn", "recap"],
+            vec!["mn", "delegate", "scout", "look"],
+        ] {
+            let cli = Cli::try_parse_from(args.clone()).expect("verb parses");
+            assert!(needs_trust(cli.verb.as_ref()), "{args:?} must need trust");
+        }
+        // `doctor` reads only ~/.memnoth: it must need no trust, and therefore
+        // (see env_load_allowed) must never load a cloned folder's `.env`.
+        let doctor = Cli::try_parse_from(["mn", "doctor"]).expect("doctor parses");
+        assert!(!needs_trust(doctor.verb.as_ref()));
+        assert!(!env_load_allowed(false));
+        assert!(env_load_allowed(true));
     }
 
     #[test]
