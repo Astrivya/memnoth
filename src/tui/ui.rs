@@ -24,6 +24,15 @@ use crate::tui::theme::tokens;
 /// is what the filter is for.
 const MAX_ROWS: usize = 5;
 
+/// The dropdown's fixed height in visual lines, whenever it is open and
+/// the frame has the room. The list used to size itself to its current
+/// matches, so every keystroke that narrowed or widened the filter moved
+/// the top edge — the eye chased the list instead of reading it. A fixed
+/// budget (blank-padded at the top when matches run out) keeps both edges
+/// still; wrapped descriptions spend from the same budget, so the count
+/// of visible commands varies but the box never does.
+const DROPDOWN_LINES: usize = 9;
+
 /// Cells the transcript's glyph gutter occupies: the glyph cell plus one space.
 ///
 /// Measured, not assumed: `Line::from("❯ ").width()` and
@@ -1492,6 +1501,9 @@ fn draw_completions(
     }
 
     let room = room as usize;
+    // Fixed height: the budget is the same on every frame the list is open
+    // (bounded only by the frame itself), never by the match count.
+    let budget = room.min(DROPDOWN_LINES);
     let selected = app.slash.selected_index().min(rows.len() - 1);
     let column = app.slash.name_column();
     // The dropdown is themed, not hard-coded: every colour comes from the
@@ -1517,29 +1529,37 @@ fn draw_completions(
         && (start..=selected)
             .map(|index| heights[index])
             .sum::<usize>()
-            > room
+            > budget
     {
         start += 1;
     }
 
-    // Rows are drawn from the window start until the row cap or the screen runs
-    // out. A description takes as many lines as it needs, so the budget is in
-    // lines, not rows: a long description costs the row below it, never its own
-    // tail.
+    // Rows are drawn from the window start until the row cap or the fixed
+    // budget runs out. A description takes as many lines as it needs, so
+    // the budget is in lines, not rows: a long description costs the row
+    // below it, never its own tail.
     let mut lines: Vec<Line> = Vec::new();
     let mut highlight_drawn = false;
     for (index, row) in rows.iter().enumerate().skip(start) {
-        if index >= start + MAX_ROWS || lines.len() >= room {
+        if index >= start + MAX_ROWS || lines.len() >= budget {
             break;
         }
         let is_selected = index == selected;
         let mut block = row_lines(row, column, is_selected, width, t);
-        block.truncate(room - lines.len());
+        block.truncate(budget - lines.len());
         lines.extend(block);
         highlight_drawn |= is_selected;
     }
     if lines.is_empty() {
         return None;
+    }
+    // Pad at the top to the fixed height: fewer matches must not move the
+    // box. The prompt edge is already anchored; this anchors the top too.
+    let pad = budget.saturating_sub(lines.len());
+    if pad > 0 {
+        let mut padded: Vec<Line> = (0..pad).map(|_| Line::from("")).collect();
+        padded.extend(lines);
+        lines = padded;
     }
 
     let height = lines.len() as u16;
@@ -1572,6 +1592,9 @@ fn draw_mention_completions(
     }
     let selected = app.mentions.selected_index().min(rows.len() - 1);
     let t = tokens();
+    // Same fixed height as the `/` list: one budget for both pickers, so
+    // neither jumps as its filter narrows.
+    let budget = (room as usize).min(DROPDOWN_LINES);
 
     let mut start = selected.saturating_sub(MAX_ROWS - 1);
     while rows.len().saturating_sub(start) > MAX_ROWS {
@@ -1580,13 +1603,19 @@ fn draw_mention_completions(
     let start = start.min(selected);
     let mut lines: Vec<Line> = Vec::new();
     for (index, row) in rows.iter().enumerate().skip(start) {
-        if index >= start + MAX_ROWS || lines.len() >= room as usize {
+        if index >= start + MAX_ROWS || lines.len() >= budget {
             break;
         }
         lines.extend(mention_row_lines(row, index == selected, width, t));
     }
     if lines.is_empty() {
         return None;
+    }
+    let pad = budget.saturating_sub(lines.len());
+    if pad > 0 {
+        let mut padded: Vec<Line> = (0..pad).map(|_| Line::from("")).collect();
+        padded.extend(lines);
+        lines = padded;
     }
 
     let height = lines.len() as u16;
@@ -3128,6 +3157,41 @@ mod tests {
         let text = screen(&mut app, 110, 32);
         assert!(text.contains("recall"), "{text}");
         assert!(text.contains("esc close"), "{text}");
+    }
+
+    /// The dropdown has a fixed height: with one match left, the rows above
+    /// it are cleared blank instead of letting the transcript show through
+    /// and the box shrink — the top edge must not move as the filter narrows.
+    #[test]
+    fn the_dropdown_height_is_fixed_regardless_of_match_count() {
+        let mut app = App::new("s", false);
+        for i in 0..30 {
+            app.push(EntryRole::Answer, format!("transcript filler {i}"));
+        }
+        typed(&mut app, "/hel");
+        assert_eq!(app.slash.rows().len(), 1, "the fixture narrows to one root");
+        let text = screen(&mut app, 100, 32);
+        let lines: Vec<&str> = text.lines().collect();
+        // The dropdown anchors to the composer's top border row.
+        let border_y = lines
+            .iter()
+            .rposition(|line| line.contains("╭"))
+            .expect("the composer top border renders");
+        // The single match sits directly above that border...
+        assert!(
+            lines[border_y - 1].contains("/help"),
+            "the one match hugs the prompt box: {:?}",
+            lines[border_y - 1]
+        );
+        // ...and DROPDOWN_LINES-1 cleared blank rows sit above it, inside the
+        // fixed-height box, instead of transcript showing through.
+        for y in (border_y - DROPDOWN_LINES)..border_y - 1 {
+            assert!(
+                lines[y].trim().is_empty(),
+                "row {y} inside the fixed dropdown must be blank, got {:?}",
+                lines[y]
+            );
+        }
     }
 
     /// Type a line as if it had been typed, cursor at the end.
