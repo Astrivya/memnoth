@@ -4066,6 +4066,16 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     vec!["admin".into(), "member".into()],
                     "member",
                 ),
+                ParamSpec::string_opt(
+                    "project",
+                    "Guest invite only: the one project it reaches (requires --access-level)",
+                    "",
+                ),
+                ParamSpec::string_opt(
+                    "access_level",
+                    "Guest invite only: level on that project (viewer, developer or admin)",
+                    "",
+                ),
             ],
             DangerLevel::CloudWrite,
             AuthLevel::Cloud,
@@ -4765,7 +4775,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     position: Some(0),
                     ..ParamSpec::string(
                         "directory",
-                        "Absolute path, path relative to the session root, ~, or - for previous",
+                        "Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous",
                     )
                 }],
                 DangerLevel::LocalWrite,
@@ -4780,7 +4790,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
             let mut spec = cloud_spec(
                 "pwd",
                 &["pwd"],
-                "Print this session's working directory",
+                "Print this session's working directory, its trust state, and the previous directory",
                 vec![],
                 DangerLevel::Safe,
                 AuthLevel::None,
