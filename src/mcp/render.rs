@@ -16,6 +16,10 @@ use super::{
 pub fn render_doctor(report: &DoctorReport) -> String {
     let mut text = String::new();
     text.push_str("mcp\n");
+    text.push_str(&format!(
+        "  verdict    {}\n",
+        if report.ok { "ok" } else { "FAILED" }
+    ));
     text.push_str(&format!("  endpoint   {}\n", report.url));
     text.push_str(&format!(
         "  profile    {} · {} tools\n",
@@ -401,8 +405,8 @@ pub fn render_exposes(report: &ExposesReport) -> String {
     text.push_str("mcp exposes:\n");
     for p in &report.profiles {
         text.push_str(&format!(
-            "  {}: {} tools ({} bytes)\n",
-            p.profile, p.tool_count, p.tools_list_bytes
+            "  {}: {} tools ({} name-list bytes; wire tools/list carries schemas)\n",
+            p.profile, p.tool_count, p.name_list_bytes
         ));
         for tool in &p.tools {
             text.push_str(&format!("    {}\n", tool));
