@@ -531,10 +531,34 @@ fn execute_edit(args: EditArgs) -> Result<String> {
 }
 
 /// Get skill names for shell completion.
+///
+/// Cached against the skills directory's identity and mtime: the `@`
+/// picker calls this on every keystroke, and a full registry scan
+/// (frontmatter parse per skill file) per keystroke is exactly the lag
+/// the picker must not ship. Names only change when entries are added,
+/// removed or renamed, all of which move the directory mtime.
 pub fn skill_names() -> Vec<String> {
-    SkillRegistry::new()
+    use std::sync::Mutex;
+    type NamesKey = (std::path::PathBuf, Option<std::time::SystemTime>);
+    type NamesCache = Mutex<Option<(NamesKey, Vec<String>)>>;
+    static CACHE: std::sync::OnceLock<NamesCache> = std::sync::OnceLock::new();
+    let dir = crate::default_skills_dir().unwrap_or_default();
+    let stamp = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some(((cached_dir, cached_stamp), names)) = &*cache
+        && *cached_dir == dir
+        && *cached_stamp == stamp
+    {
+        return names.clone();
+    }
+    let names = SkillRegistry::new()
         .map(|r| r.list_names())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some(((dir, stamp), names.clone()));
+    }
+    names
 }
 
 #[cfg(test)]
