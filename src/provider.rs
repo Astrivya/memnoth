@@ -4044,6 +4044,40 @@ pub fn run_turn_with(
     )
 }
 
+/// Fold one streamed outcome into a step: usage accounting plus the
+/// per-turn call normalization every wire shares (see
+/// [`Conversation::normalize_step`]).
+fn step_from_streamed(
+    conversation: &mut Conversation<'_>,
+    outcome: crate::provider_stream::StreamOutcome,
+) -> Step {
+    conversation.add_usage(ProviderUsage {
+        input: outcome.input_tokens,
+        output: outcome.output_tokens,
+        input_reported: outcome.input_reported,
+        output_reported: outcome.output_reported,
+        reasoning: outcome.reasoning_tokens,
+        cache_read: outcome.cache_read_tokens,
+        cache_write: outcome.cache_write_tokens,
+    });
+    let step = Step {
+        text: outcome.text,
+        calls: outcome
+            .calls
+            .into_iter()
+            .map(|call| Call {
+                id: call.id,
+                name: call.name,
+                input: call.input,
+                malformed: call.malformed,
+            })
+            .collect(),
+        raw_content: outcome.raw_content,
+        truncated: outcome.truncated,
+    };
+    conversation.normalize_step(step)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn_attached(
     settings: &Settings,
@@ -4224,10 +4258,15 @@ pub fn run_turn_attached(
 
         let mut results = Vec::new();
         for (call_index, call) in step.calls.iter().enumerate() {
-            // Some compatible providers omit tool-call IDs. Give the UI
-            // lifecycle a deterministic ID for this round so parallel calls
-            // still settle independently. Keep the provider's original ID in
-            // the model response below: only the event stream needs this one.
+            if conversation.cancelled() {
+                bail!(
+                    "cancelled before `{}` ran; the turn stopped and nothing further was changed",
+                    call.name
+                );
+            }
+            // Step ingestion already normalized ids (empty/duplicate ids
+            // synthesized deterministically and rewritten into the raw
+            // echo), so the id events carry is the id the results answer.
             let event_call_id = lifecycle_call_id(&call.id, round, call_index);
             emit(ApiEvent::ToolStart {
                 session_id: session_id.to_string(),
@@ -4826,6 +4865,15 @@ struct Conversation<'a> {
     /// The session id a derived header (OpenCode Go) is built from. It is a
     /// turn fact, not config, so it cannot be pasted or persisted by mistake.
     session_id: String,
+    /// Tool-call ids this turn has already used, so a later empty or
+    /// duplicated id is re-synthesized instead of colliding with the result
+    /// an earlier round is still carrying.
+    seen_call_ids: BTreeSet<String>,
+    /// Deterministic counter behind synthesized ids: the nth synthesized id
+    /// of a turn is always the same string for the same provider replies.
+    call_seq: usize,
+    /// Shared cancellation flag checked between rounds and tool calls.
+    cancel: Option<CancelToken>,
 }
 
 impl<'a> Conversation<'a> {
@@ -5096,6 +5144,155 @@ impl<'a> Conversation<'a> {
         add_reported(&mut self.cache_write_tokens, usage.cache_write);
     }
 
+    /// Whether the host has cancelled this turn.
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    /// One synthesized id for a call whose provider id is empty or already
+    /// used this turn. Deterministic in turn order (`call-0`, `call-1`, …,
+    /// skipping any the provider itself used), so the assistant echo, the
+    /// tool results and the lifecycle events all name the same call.
+    fn synthesize_call_id(&mut self) -> String {
+        loop {
+            let candidate = format!("call-{}", self.call_seq);
+            self.call_seq += 1;
+            if !self.seen_call_ids.contains(&candidate) {
+                self.seen_call_ids.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+
+    /// Normalize one provider step before anything is dispatched or echoed.
+    ///
+    /// Both wires and both transports (streamed, whole-reply) land here:
+    ///
+    /// * nameless calls are dropped, on the record and in the raw echo;
+    /// * a truncated step (`length` / `max_tokens`) loses every call — its
+    ///   arguments are a prefix, not a call — while its text survives,
+    ///   marked truncated by the caller;
+    /// * empty or duplicate ids (per-turn seen set) are replaced with a
+    ///   synthesized deterministic id, rewritten into the raw echo so the
+    ///   assistant message, the tool results and the events agree;
+    /// * non-object arguments were coerced at ingestion; unparseable ones
+    ///   ride along flagged [`Call::malformed`] and are answered, never run.
+    fn normalize_step(&mut self, mut step: Step) -> Step {
+        let survivors: Vec<Call> = if step.truncated {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for mut call in step.calls {
+                if call.name.trim().is_empty() {
+                    continue;
+                }
+                call.name = call.name.trim().to_string();
+                let id = call.id.trim().to_string();
+                call.id = if !id.is_empty() && !self.seen_call_ids.contains(&id) {
+                    self.seen_call_ids.insert(id.clone());
+                    self.call_seq += 1;
+                    id
+                } else {
+                    self.synthesize_call_id()
+                };
+                if call.malformed {
+                    call.input = json!({});
+                }
+                out.push(call);
+            }
+            out
+        };
+        step.raw_content = self.rewrite_raw_echo(step.raw_content, &survivors);
+        step.calls = survivors;
+        step
+    }
+
+    /// Patch the raw assistant echo so it carries exactly the surviving
+    /// calls, with their normalized ids and inputs, in order. Non-tool
+    /// blocks (text, signed thinking) keep their places; an unsigned
+    /// thinking block beside surviving calls is dropped, because the
+    /// provider rejects that echo on the next round.
+    fn rewrite_raw_echo(&self, raw: Value, survivors: &[Call]) -> Value {
+        match self.settings.kind {
+            Kind::Anthropic => {
+                let Some(blocks) = raw.as_array() else {
+                    return raw;
+                };
+                let mut next = survivors.iter();
+                let mut out: Vec<Value> = Vec::new();
+                for block in blocks {
+                    match block["type"].as_str().unwrap_or_default() {
+                        "tool_use" => {
+                            if let Some(call) = next.next() {
+                                let mut block = block.clone();
+                                block["id"] = json!(call.id);
+                                block["name"] = json!(call.name);
+                                block["input"] = call.input.clone();
+                                out.push(block);
+                            }
+                            // No survivor left for this block: it was a
+                            // dropped (nameless or truncated) call.
+                        }
+                        "thinking" => {
+                            let signed = block["signature"]
+                                .as_str()
+                                .is_some_and(|signature| !signature.trim().is_empty());
+                            if signed || survivors.is_empty() {
+                                out.push(block.clone());
+                            }
+                        }
+                        _ => out.push(block.clone()),
+                    }
+                }
+                for call in next {
+                    out.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.input,
+                    }));
+                }
+                Value::Array(out)
+            }
+            Kind::OpenAi | Kind::Memnoth | Kind::Kilo => {
+                let mut raw = raw;
+                let mut entries: Vec<Value> = Vec::new();
+                if let Some(existing) = raw["tool_calls"].as_array() {
+                    let mut next = survivors.iter();
+                    for entry in existing {
+                        if let Some(call) = next.next() {
+                            let mut entry = entry.clone();
+                            entry["id"] = json!(call.id);
+                            entry["type"] = json!("function");
+                            entry["function"]["name"] = json!(call.name);
+                            entry["function"]["arguments"] = json!(call.input.to_string());
+                            entries.push(entry);
+                        }
+                    }
+                    for call in next {
+                        entries.push(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": { "name": call.name, "arguments": call.input.to_string() },
+                        }));
+                    }
+                } else {
+                    for call in survivors {
+                        entries.push(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": { "name": call.name, "arguments": call.input.to_string() },
+                        }));
+                    }
+                }
+                raw["tool_calls"] = Value::Array(entries);
+                raw
+            }
+        }
+    }
+
     fn record_usage(&mut self, usage: &Value, anthropic: bool) {
         let (input, output) = if anthropic {
             (
@@ -5168,12 +5365,19 @@ impl<'a> Conversation<'a> {
                         reply["stop_reason"].as_str().unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: reply["content"].clone(),
                     truncated: reply["stop_reason"].as_str() == Some("max_tokens"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (stop_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["stop_reason"].as_str().unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
             Kind::OpenAi | Kind::Kilo => {
                 let usage = &reply["usage"];
@@ -5220,12 +5424,21 @@ impl<'a> Conversation<'a> {
                             .unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
                     truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (finish_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
             Kind::Memnoth => {
                 let usage = &reply["usage"];
@@ -5270,12 +5483,21 @@ impl<'a> Conversation<'a> {
                             .unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
                     truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (finish_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
         }
     }
@@ -7723,6 +7945,646 @@ mod attachment_tests {
         assert!(
             format!("{credits:#}").contains("out of credits"),
             "the cloud's own 402 keeps its billing wording"
+        );
+
+        let missing = provider_status_error_for_model(
+            404,
+            body,
+            Kind::OpenAi,
+            None,
+            None,
+            "https://example.test/v1/chat/completions?api-version=secret-path",
+            Some("no-such-model"),
+        );
+        let text = format!("{missing:#}");
+        assert!(text.contains("404"), "{text}");
+        assert!(text.contains("check the model id"), "{text}");
+        assert!(text.contains("no-such-model"), "{text}");
+        assert!(
+            !text.contains("/v1/chat/completions"),
+            "the gateway path must not leak: {text}"
+        );
+        assert!(
+            !text.contains("api-version"),
+            "the query must not leak: {text}"
+        );
+    }
+
+    #[test]
+    fn a_fallback_approval_names_the_real_tool_and_mcp_add_hides_values() {
+        let fallback = approval_for("kg_index", &json!({ "full": true }));
+        assert_eq!(fallback.tool, "kg_index", "never the generic `write`");
+
+        let request = approval_for(
+            "mcp_add",
+            &json!({
+                "name": "srv",
+                "command": "srv-bin",
+                "args": ["--port", "9"],
+                "env": { "TOKEN": "supersecretvalue" },
+                "headers": { "Authorization": "Bearer abc123" },
+                "token_env": "MY_TOKEN",
+            }),
+        );
+        assert!(request.body.contains("--port"), "{}", request.body);
+        assert!(
+            request.body.contains("TOKEN"),
+            "env names show: {}",
+            request.body
+        );
+        assert!(
+            request.body.contains("Authorization"),
+            "header names show: {}",
+            request.body
+        );
+        assert!(request.body.contains("MY_TOKEN"), "{}", request.body);
+        assert!(
+            !request.body.contains("supersecretvalue"),
+            "env values never show: {}",
+            request.body
+        );
+        assert!(
+            !request.body.contains("abc123"),
+            "header values never show: {}",
+            request.body
+        );
+    }
+
+    #[test]
+    fn an_ask_rule_reaches_the_approver_in_every_mode_with_the_full_command() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Recording {
+            seen: Arc<Mutex<Vec<(String, String, String)>>>,
+            approve: bool,
+        }
+        impl Approver for Recording {
+            fn approve(&mut self, request: &ApprovalRequest) -> bool {
+                self.seen.lock().unwrap().push((
+                    request.tool.to_string(),
+                    request.title.clone(),
+                    request.body.clone(),
+                ));
+                self.approve
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::create_dir_all(&ctx.home).unwrap();
+        std::fs::write(
+            ctx.home.join("rules.txt"),
+            "Bash(echo ask-marker *) => ask\n",
+        )
+        .unwrap();
+        let command =
+            "echo ask-marker a-command-that-keeps-going-well-past-the-clipped-title-length";
+        for mode in crate::mode::Mode::ALL {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut tools = Toolbox::new(&ctx)
+                .with_approver(Box::new(Recording {
+                    seen: Arc::clone(&seen),
+                    approve: true,
+                }))
+                .with_mode(mode, crate::mode::Autonomy::Ask);
+            let out = tools
+                .call("run_command", &json!({ "command": command }))
+                .unwrap_or_else(|error| panic!("{mode}: {error:#}"));
+            assert!(out.contains("exit 0"), "{mode}: {out}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                1,
+                "{mode} must reach the approver once: {seen:?}"
+            );
+            assert_eq!(seen[0].0, "run_command");
+            assert!(
+                seen[0].2.contains(command),
+                "{mode}: the card carries the full command, not the clipped title: {}",
+                seen[0].2
+            );
+            // And the persisted approval row carries the same full detail.
+            let approvals = tools.take_approvals();
+            assert_eq!(approvals.len(), 1, "{mode}");
+            assert!(
+                approvals[0].subject.contains(command),
+                "{mode}: persisted subject lost the command tail: {}",
+                approvals[0].subject
+            );
+        }
+    }
+
+    #[test]
+    fn review_mode_refuses_vault_remember_and_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Review, crate::mode::Autonomy::Ask);
+        let error = tools
+            .call(
+                "vault_remember",
+                &json!({ "name": "auth", "text": "uses httpOnly cookies" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Review"), "{error}");
+        assert!(!ctx.vault_path.exists(), "nothing was recorded");
+        assert!(
+            tools.take_approvals().is_empty(),
+            "no approval row for a write the tool layer refused"
+        );
+    }
+
+    #[test]
+    fn an_untrusted_root_loads_no_project_hooks_but_a_trusted_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let exit_three = if cfg!(windows) { "exit /B 3" } else { "exit 3" };
+        write_hook(
+            dir.path(),
+            &format!(
+                "[[hooks]]\nevent = \"pre_tool_use\"\nmatcher = \"read_file\"\ncommand = \"{exit_three}\"\n"
+            ),
+        );
+        // Untrusted: trust_folder off and no persisted grant for a fresh
+        // tempdir, so the project hook file is never loaded.
+        let mut untrusted = test_context(dir.path());
+        untrusted.trust_folder = false;
+        let mut tools = Toolbox::new(&untrusted);
+        assert!(!tools.activatable());
+        let read = tools.call("read_file", &json!({"path": "a.txt"})).unwrap();
+        assert!(read.contains("hello"), "{read}");
+
+        // Trusted for this run: the same hook refuses the call.
+        let trusted = test_context(dir.path());
+        let mut tools = Toolbox::new(&trusted);
+        assert!(tools.activatable());
+        let error = tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pre_tool_use"), "{error}");
+    }
+
+    #[test]
+    fn an_untrusted_root_contributes_no_project_policy_but_user_policy_remains() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), "- project-secret-rule\n").unwrap();
+        std::fs::write(root.path().join("CLAUDE.md"), "- project-claude-rule\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".memnoth")).unwrap();
+        std::fs::write(home.path().join(".memnoth/AGENTS.md"), "- user-rule\n").unwrap();
+
+        let restricted = project_policy_in(root.path(), false, Some(home.path().to_path_buf()))
+            .expect("user policy remains");
+        assert!(restricted.contains("user-rule"), "{restricted}");
+        assert!(
+            !restricted.contains("project-secret-rule"),
+            "project policy must be omitted for an untrusted root: {restricted}"
+        );
+        assert!(!restricted.contains("project-claude-rule"), "{restricted}");
+
+        let trusted = project_policy_in(root.path(), true, Some(home.path().to_path_buf()))
+            .expect("project policy loads when trusted");
+        assert!(trusted.contains("project-secret-rule"), "{trusted}");
+    }
+
+    #[test]
+    fn an_untrusted_root_loads_no_project_agent_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".memnoth/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".memnoth/agents/projonly.md"),
+            "---\nname: projonly\ndescription: Project only agent\n---\nYou are projonly.\n",
+        )
+        .unwrap();
+
+        let mut untrusted = test_context(dir.path());
+        untrusted.trust_folder = false;
+        // The test context homes the vault inside the workspace; a real
+        // invocation's home is the per-machine ~/.memnoth, so point the
+        // user layer at an empty directory distinct from the project.
+        untrusted.home = dir.path().join("user-home");
+        let names: Vec<String> = Toolbox::new(&untrusted)
+            .delegate_set()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(names.iter().any(|name| name == "explore"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "projonly"),
+            "project layer must not load for an untrusted root: {names:?}"
+        );
+
+        let trusted_ctx = test_context(dir.path());
+        let trusted = Toolbox::new(&trusted_ctx);
+        let names: Vec<String> = trusted
+            .delegate_set()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "projonly"),
+            "a trusted root's project spec loads: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_token_refuses_tool_calls_at_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let ctx = test_context(dir.path());
+        let token = CancelToken::new();
+        let clone = token.clone();
+        let mut tools = Toolbox::new(&ctx).with_cancel_token(token);
+        tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .expect("an un-cancelled token lets the call run");
+        clone.cancel();
+        let error = tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    fn cancelling_during_a_command_kills_it_instead_of_waiting_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct CancelOnApprove(CancelToken);
+        impl Approver for CancelOnApprove {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                self.0.cancel();
+                true
+            }
+        }
+        let token = CancelToken::new();
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(CancelOnApprove(token.clone())))
+            .with_cancel_token(token)
+            .with_mode(crate::mode::Mode::Ask, crate::mode::Autonomy::Ask);
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let started = std::time::Instant::now();
+        let error = tools
+            .call("run_command", &json!({ "command": command }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the watchdog killed the command instead of waiting out its 120s timeout"
+        );
+    }
+
+    #[test]
+    fn scoped_prefixes_need_a_word_boundary_and_path_globs_see_normalized_paths() {
+        assert!(command_prefix_matches("git diff", "git diff HEAD"));
+        assert!(command_prefix_matches("git diff", "git diff"));
+        assert!(!command_prefix_matches("git diff", "git diffx"));
+        assert!(!command_prefix_matches("git diff", "git status"));
+        assert!(command_has_shell_metachars("git diff; rm -rf /"));
+        assert!(command_has_shell_metachars("echo $(whoami)"));
+        assert!(!command_has_shell_metachars("cargo test -p app"));
+        assert_eq!(normalize_scoped_path("src/sub/../a.rs"), "src/a.rs");
+        assert_eq!(normalize_scoped_path("./src//a.rs"), "src/a.rs");
+        assert_eq!(normalize_scoped_path("a/b/../../c.rs"), "c.rs");
+        assert_eq!(
+            normalize_scoped_path("src/../../etc/passwd"),
+            "../etc/passwd"
+        );
+        assert_eq!(normalize_scoped_path("../x.rs"), "../x.rs");
+        assert_eq!(normalize_scoped_path("src\\a.rs"), "src/a.rs");
+    }
+
+    #[test]
+    fn a_scoped_child_cannot_smuggle_metachars_or_escape_its_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut toolbox = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let mut child = ChildTools {
+            inner: &mut toolbox,
+            run_id: "run-scope".into(),
+            name: "scoped".into(),
+            task: "check the diff".into(),
+            allowed: vec!["run_command".into(), "read_file".into()],
+            patterns: vec![
+                ToolPattern::Scoped {
+                    name: "run_command".into(),
+                    spec: memnoth_agent::spec::ScopeSpec::CommandPrefix("git diff".into()),
+                },
+                ToolPattern::Scoped {
+                    name: "read_file".into(),
+                    spec: memnoth_agent::spec::ScopeSpec::Glob("src/**".into()),
+                },
+            ],
+            disallowed: Vec::new(),
+            mcp: Vec::new(),
+            calls: 0,
+            max_calls: 8,
+            observer: None,
+        };
+        let smuggled = child
+            .call(
+                "run_command",
+                &json!({ "command": "git diff HEAD; echo pwned" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(smuggled.contains("metacharacters"), "{smuggled}");
+        let glued = child
+            .call("run_command", &json!({ "command": "git diffx --stat" }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            glued.contains("outside this subagent's granted scope"),
+            "{glued}"
+        );
+        // `./` is normalized away before the glob sees the path.
+        let read = child
+            .call("read_file", &json!({ "path": "./src/a.rs" }))
+            .unwrap();
+        assert!(read.contains("fn a()"), "{read}");
+        // A `..` that cancels inside the glob passes the scope check (it is
+        // judged where it lands), but the inner resolver still refuses any
+        // traversal spelling outright — defense in depth, never a read.
+        let traversed = child
+            .call("read_file", &json!({ "path": "src/sub/../a.rs" }))
+            .unwrap_err()
+            .to_string();
+        assert!(traversed.contains(".."), "{traversed}");
+        // `..` that escapes the glob does not match it any more.
+        let escaped = child
+            .call("read_file", &json!({ "path": "src/../../etc-passwd" }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            escaped.contains("outside this subagent's granted scope"),
+            "{escaped}"
+        );
+    }
+
+    #[test]
+    fn plan_mode_accepts_only_canonical_plan_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        // `.memnoth/plans/*.md` is a plan document too.
+        tools
+            .call(
+                "edit_file",
+                &json!({ "path": ".memnoth/plans/01-x.md", "old": "", "new": "# Plan\n" }),
+            )
+            .expect("the hidden plans directory is a plan location");
+        assert!(ctx.root.join(".memnoth/plans/01-x.md").is_file());
+        // A `..` spelling that lands back in plans is still not a plain
+        // plan path: resolution refuses `..` outright.
+        let escaped = tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/../a.txt", "old": "one", "new": "two" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(escaped.contains("Plan mode"), "{escaped}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_mode_refuses_a_plan_path_that_symlinks_into_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("plans")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("plans/link")).unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        let error = tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/link/evil.md", "old": "", "new": "evil\n" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Plan mode writes only"), "{error}");
+        assert!(
+            !dir.path().join("src/evil.md").exists(),
+            "a symlinked plan path must not write into source"
+        );
+        assert!(
+            tools.take_approvals().is_empty(),
+            "refused before any approval"
+        );
+    }
+
+    #[test]
+    fn step_normalization_synthesizes_ids_drops_nameless_and_rewrites_the_echo() {
+        let settings = super::tests::settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "q");
+        let raw = |calls: Vec<Value>| json!({ "role": "assistant", "content": null, "tool_calls": calls });
+        let step = Step {
+            text: String::new(),
+            calls: vec![
+                Call {
+                    id: "dup".into(),
+                    name: "kg_search".into(),
+                    input: json!({"q": 1}),
+                    malformed: false,
+                },
+                Call {
+                    id: "dup".into(),
+                    name: "kg_search".into(),
+                    input: json!({"q": 2}),
+                    malformed: false,
+                },
+                Call {
+                    id: String::new(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.rs"}),
+                    malformed: false,
+                },
+                Call {
+                    id: "nameless".into(),
+                    name: String::new(),
+                    input: json!({}),
+                    malformed: false,
+                },
+            ],
+            raw_content: raw(vec![
+                json!({"id": "dup", "type": "function", "function": {"name": "kg_search", "arguments": "{\"q\":1}"}}),
+                json!({"id": "dup", "type": "function", "function": {"name": "kg_search", "arguments": "{\"q\":2}"}}),
+                json!({"id": "", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}),
+                json!({"id": "nameless", "type": "function", "function": {"name": "", "arguments": "{}"}}),
+            ]),
+            truncated: false,
+        };
+        let step = conversation.normalize_step(step);
+        assert_eq!(step.calls.len(), 3, "the nameless call is dropped");
+        let ids: Vec<&str> = step.calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids[0], "dup");
+        assert_ne!(ids[1], "dup", "a duplicate id is re-synthesized: {ids:?}");
+        assert!(!ids[2].is_empty(), "an empty id is synthesized: {ids:?}");
+        let echo_ids: Vec<&str> = step.raw_content["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(echo_ids, ids, "the echo carries the normalized ids");
+
+        // The seen set is per-turn: the same provider id next round is new.
+        let again = conversation.normalize_step(Step {
+            text: String::new(),
+            calls: vec![Call {
+                id: "dup".into(),
+                name: "kg_search".into(),
+                input: json!({"q": 3}),
+                malformed: false,
+            }],
+            raw_content: raw(vec![json!({
+                "id": "dup", "type": "function",
+                "function": {"name": "kg_search", "arguments": "{\"q\":3}"}
+            })]),
+            truncated: false,
+        });
+        assert_ne!(
+            again.calls[0].id, "dup",
+            "a repeat id in a later round is synthesized"
+        );
+
+        // A truncated step loses every call, on the record and in the echo.
+        let truncated = conversation.normalize_step(Step {
+            text: "half".into(),
+            calls: vec![Call {
+                id: "t1".into(),
+                name: "kg_search".into(),
+                input: json!({"q": 1}),
+                malformed: false,
+            }],
+            raw_content: raw(vec![json!({
+                "id": "t1", "type": "function",
+                "function": {"name": "kg_search", "arguments": "{\"q\":1}"}
+            })]),
+            truncated: true,
+        });
+        assert!(truncated.calls.is_empty());
+        assert!(truncated.text == "half");
+        assert_eq!(
+            truncated.raw_content["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "the echo cannot carry a call that will not be answered"
+        );
+    }
+
+    #[test]
+    fn absorb_flags_unparseable_arguments_and_coerces_non_objects() {
+        let settings = super::tests::settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "q");
+        let reply = |arguments: &str| {
+            json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": { "name": "kg_search", "arguments": arguments }
+                        }]
+                    }
+                }]
+            })
+        };
+        let broken = conversation.absorb(&reply("{not json")).unwrap();
+        assert!(
+            broken.calls[0].malformed,
+            "unparseable args are flagged, never _raw"
+        );
+        assert_eq!(broken.calls[0].input, json!({}));
+        let listed = conversation.absorb(&reply("[1, 2]")).unwrap();
+        assert!(!listed.calls[0].malformed);
+        assert_eq!(listed.calls[0].input, json!({ "value": [1, 2] }));
+    }
+
+    #[test]
+    fn anthropic_thinking_omits_sampling_and_openai_omits_empty_tools() {
+        let mut anthropic = super::tests::settings(Kind::Anthropic);
+        anthropic.model = "claude-opus-4-6".into();
+        anthropic.temperature = Some(0.7);
+        anthropic.top_p = Some(0.9);
+        anthropic.reasoning_efforts = vec!["high".into()];
+        anthropic.reasoning_effort = Some("high".into());
+        let conversation = Conversation::new(&anthropic, Path::new("/ws"), &[], "q");
+        let (body, _, _) = conversation.request();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        let streamed = streaming_body(&body, &anthropic);
+        assert!(streamed.get("temperature").is_none(), "{streamed}");
+        assert!(streamed.get("top_p").is_none(), "{streamed}");
+
+        let openai = super::tests::settings(Kind::OpenAi);
+        let conversation = Conversation::new_with(
+            &openai,
+            Path::new("/ws"),
+            &[],
+            "q",
+            &[],
+            Some(&[] as &[String]),
+            "",
+            true,
+            None,
+        );
+        let (body, _, _) = conversation.request();
+        assert!(
+            body.get("tools").is_none(),
+            "no tools key when empty: {body}"
+        );
+        assert!(
+            body.get("tool_choice").is_none(),
+            "no tool_choice without tools: {body}"
         );
     }
 
