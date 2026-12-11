@@ -175,37 +175,63 @@ impl Source {
         }
     }
 
-    /// Read `<root>/<relative>` into memory.
+    /// Read `<root>/<relative>` into memory, bounded to [`MAX_TEXT_BYTES`].
     pub fn read(&self, relative: &str) -> Result<Vec<u8>> {
         match self {
             Source::Remote(root) => {
+                validate_remote_base(root)?;
                 let url = format!("{}/{relative}", root.trim_end_matches('/'));
-                let response = reqwest::blocking::Client::new()
+                let response = release_client()?
                     .get(&url)
                     .header("Accept", "application/json")
                     .send()?
                     .error_for_status()?;
-                Ok(response.bytes()?.to_vec())
+                read_bounded(response, MAX_TEXT_BYTES)
             }
             Source::Local(root) => {
                 let path = root.join(relative);
-                fs::read(&path).with_context(|| format!("reading {}", path.display()))
+                let mut file =
+                    fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+                read_bounded_file(&mut file, MAX_TEXT_BYTES)
+                    .with_context(|| format!("reading {}", path.display()))
             }
         }
     }
 
-    /// Copy `<root>/<relative>` to `dest`.
+    /// Copy `<root>/<relative>` to `dest`, creating `dest` exclusively
+    /// (`O_EXCL`, owner-only on Unix) so a pre-planted symlink at a guessed
+    /// temp name is never followed. Bounded to [`MAX_ARCHIVE_BYTES`]; use
+    /// [`Source::fetch_to_file`] with [`MAX_TEXT_BYTES`] for text documents.
     pub fn fetch_to(&self, relative: &str, dest: &Path) -> Result<()> {
+        let mut file = create_new_file(dest)?;
+        self.fetch_to_file(relative, &mut file, MAX_ARCHIVE_BYTES)
+    }
+
+    /// Write `<root>/<relative>` into an already-reserved file handle,
+    /// bounded to `max_bytes`. The handle is how the caller gets `O_EXCL`
+    /// creation *and* a streaming write: the name was reserved by
+    /// `create_new` before a byte arrived, so no path-based reopen races it.
+    pub fn fetch_to_file(
+        &self,
+        relative: &str,
+        dest_file: &mut fs::File,
+        max_bytes: u64,
+    ) -> Result<()> {
         match self {
             Source::Remote(root) => {
+                validate_remote_base(root)?;
                 let url = format!("{}/{relative}", root.trim_end_matches('/'));
-                download_file(&url, dest)
+                download_to_file(&url, dest_file, max_bytes)
             }
             Source::Local(root) => {
                 let path = root.join(relative);
-                fs::copy(&path, dest)
-                    .with_context(|| format!("copying {} to {}", path.display(), dest.display()))?;
-                Ok(())
+                let mut source =
+                    fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+                copy_bounded(&mut source, dest_file, max_bytes)
+                    .map(|_| ())
+                    .with_context(|| {
+                        format!("copying {} to {}", path.display(), "the staged download")
+                    })
             }
         }
     }
@@ -494,7 +520,7 @@ pub fn verify_checksum(file_path: &Path, expected_sha256: &str) -> Result<()> {
     let hash = hasher.finalize();
     let actual = hex::encode(hash);
 
-    if actual != expected_sha256 {
+    if actual != expected_sha256.trim().to_ascii_lowercase() {
         bail!(UpdateError::ChecksumMismatch {
             expected: expected_sha256.to_string(),
             actual,
@@ -677,13 +703,34 @@ pub fn verify_new_binary(new_exe: &Path, expected_version: &str) -> Result<()> {
 
     let reported = String::from_utf8_lossy(&output.stdout);
     let expected = expected_version.trim_start_matches('v');
-    if !reported.contains(expected) {
+    if !reported_version_matches(&reported, expected) {
         bail!(UpdateError::NewBinaryFailed(format!(
             "reported {:?} instead of {expected}",
             reported.trim()
         )));
     }
     Ok(())
+}
+
+/// Whether `--version` output reports exactly `expected` as a whole token.
+///
+/// Substring matching accepted `1.2.30` as `1.2.3` (and `v1.2.3` buried in a
+/// longer string), which is the difference between "the new binary is the
+/// release" and "the new binary mentions the release somewhere". Tokens are
+/// whitespace-split, stripped of surrounding punctuation and one leading
+/// `v`, and compared whole: `memnoth 1.2.3` matches `v1.2.3`, `memnoth
+/// 1.2.30` does not match `1.2.3`.
+pub fn reported_version_matches(reported: &str, expected_version: &str) -> bool {
+    let expected = expected_version.trim().trim_start_matches('v');
+    if expected.is_empty() {
+        return false;
+    }
+    reported.split_whitespace().any(|token| {
+        let token = token
+            .trim_matches(|c: char| c == '(' || c == ')' || c == ',' || c == ';')
+            .trim_start_matches('v');
+        token == expected
+    })
 }
 
 /// Whether `download_file` may draw on stderr.
@@ -741,24 +788,148 @@ fn draw_download(done: u64, total: u64, stderr: &mut std::io::Stderr) {
     let _ = stderr.flush();
 }
 
-/// Download a file, drawing a compact bar on stderr when progress is enabled
-/// and a terminal is watching.
-///
-/// The bar is deliberately stderr: an update's result is stdout's answer, and
-/// redirecting the result must not carry a screenful of carriage returns.
-pub fn download_file(url: &str, dest: &Path) -> Result<()> {
-    let client = reqwest::blocking::Client::new();
-    let mut response = client.get(url).send()?.error_for_status()?;
-    let total = response.content_length().unwrap_or(0);
+/// Create `dest` exclusively (`O_EXCL`; mode `0600` at creation on Unix).
+/// Fails if anything already sits there, symlink included.
+fn create_new_file(dest: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(dest)
+        .with_context(|| format!("cannot create {}", dest.display()))
+}
 
-    let mut file = fs::File::create(dest)?;
+/// Copy at most `max_bytes + 1` from `reader`; more than `max_bytes` is an
+/// error naming the cap. The `+1` is how "exactly at the cap" is told apart
+/// from "over it" without trusting a `Content-Length` header.
+fn copy_bounded(
+    reader: &mut impl std::io::Read,
+    writer: &mut impl std::io::Write,
+    max_bytes: u64,
+) -> Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        done += read as u64;
+        if done > max_bytes {
+            bail!("download exceeds the {max_bytes}-byte limit; refusing it");
+        }
+        writer.write_all(&buffer[..read])?;
+    }
+    writer.flush()?;
+    Ok(done)
+}
+
+/// Read a response body into memory, bounded to `max_bytes`.
+fn read_bounded(response: reqwest::blocking::Response, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    response
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("cannot read the response body")?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("response exceeds the {max_bytes}-byte limit; refusing it");
+    }
+    Ok(bytes)
+}
+
+/// Read a file into memory, bounded to `max_bytes`.
+fn read_bounded_file(file: &mut fs::File, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("cannot read the file")?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("file exceeds the {max_bytes}-byte limit; refusing it");
+    }
+    Ok(bytes)
+}
+
+/// Monotonic per-process counter for staging/temp names.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_token() -> (u32, u128, u64) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (process::id(), nanos, counter)
+}
+
+/// Reserve a private temp file in `dir` (`O_EXCL`, `0600` on Unix) under an
+/// unpredictable name and return its path and handle. No new dependency:
+/// `pid + time-nanos + counter`, retried on the vanishingly unlikely clash.
+fn private_temp_file(dir: &Path, prefix: &str, ext: &str) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..100 {
+        let (pid, nanos, counter) = unique_token();
+        let path = dir.join(format!("{prefix}-{pid}-{nanos}-{counter}.{ext}"));
+        match create_new_file(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+                }) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("cannot reserve a unique temp file in {}", dir.display())
+}
+
+/// Create a private temp directory in `dir` (exclusive `create_dir`).
+fn private_temp_dir(dir: &Path, prefix: &str) -> Result<PathBuf> {
+    for _ in 0..100 {
+        let (pid, nanos, counter) = unique_token();
+        let path = dir.join(format!("{prefix}-{pid}-{nanos}-{counter}"));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot create {}", path.display()));
+            }
+        }
+    }
+    bail!("cannot create a unique temp directory in {}", dir.display())
+}
+
+/// Download `url` into an already-reserved file, bounded to `max_bytes`,
+/// drawing the stderr bar / progress handler exactly as before.
+fn download_to_file(url: &str, file: &mut fs::File, max_bytes: u64) -> Result<()> {
+    validate_remote_base(url)?;
+    let mut response = release_client()?.get(url).send()?.error_for_status()?;
+    let total = response.content_length().unwrap_or(0);
+    if total > max_bytes {
+        bail!("download is {total} bytes, over the {max_bytes}-byte limit; refusing it");
+    }
     let handler = HANDLER.lock().ok().and_then(|slot| slot.clone());
     let animate = handler.is_none()
         && total > 0
         && PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     if !animate && handler.is_none() {
-        std::io::copy(&mut response, &mut file)?;
+        copy_bounded(&mut response, file, max_bytes)?;
         return Ok(());
     }
 
@@ -771,16 +942,36 @@ pub fn download_file(url: &str, dest: &Path) -> Result<()> {
         if read == 0 {
             break;
         }
-        file.write_all(&buffer[..read])?;
         done += read as u64;
+        if done > max_bytes {
+            bail!("download exceeds the {max_bytes}-byte limit; refusing it");
+        }
+        file.write_all(&buffer[..read])?;
         if let Some(handler) = &handler {
             handler(done, total);
         } else {
             draw_download(done, total, &mut stderr);
         }
     }
+    file.flush()?;
     let _ = writeln!(stderr);
     Ok(())
+}
+
+/// Download a file to `dest`, drawing a compact bar on stderr when progress
+/// is enabled and a terminal is watching.
+///
+/// `dest` is created exclusively and the download is bounded to
+/// [`MAX_ARCHIVE_BYTES`]: a pre-planted symlink at `dest`, or a host serving
+/// without end, both refuse instead of being followed / filled.
+///
+/// The bar is deliberately stderr: an update's result is stdout's answer, and
+/// redirecting the result must not carry a screenful of carriage returns.
+pub fn download_file(url: &str, dest: &Path) -> Result<()> {
+    let mut file = create_new_file(dest)?;
+    // On any failure the partial file is left for the caller to remove; the
+    // exclusive create above is what keeps a guessed name from being a link.
+    download_to_file(url, &mut file, MAX_ARCHIVE_BYTES)
 }
 
 /// Where the binary an update replaced is kept, so a rollback has something to
@@ -797,19 +988,201 @@ pub fn backup_path(current_exe: &Path) -> PathBuf {
     current_exe.with_file_name(format!("{name}.old"))
 }
 
+/// `current_exe` canonicalized when it exists, else as given. Operating on
+/// the canonical path means a symlinked `mn` swaps the real `memnoth` beside
+/// it, not the link target's neighbour by accident.
+fn canonical_or(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Copy `source` to a uniquely-named staging file beside `destination` and
+/// return the staging path. Beside-the-destination is the point: `rename(2)`
+/// and Windows `MoveFileEx` both fail across volumes (`EXDEV`), and an
+/// extracted artifact in `%TEMP%` can live on another drive from the install.
+/// The staging file is `O_EXCL`-created, never a guessed predictable name.
+#[cfg(not(windows))]
+fn stage_beside(source: &Path, destination: &Path) -> Result<PathBuf> {
+    let name = destination
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "memnoth".to_string());
+    for _ in 0..100 {
+        let (pid, nanos, counter) = unique_token();
+        let staging = destination.with_file_name(format!(".{name}.new-{pid}-{nanos}-{counter}"));
+        match create_new_file(&staging) {
+            Ok(mut file) => {
+                let mut input = fs::File::open(source)
+                    .with_context(|| format!("reading {}", source.display()))?;
+                std::io::copy(&mut input, &mut file).with_context(|| {
+                    format!(
+                        "staging {} beside {}",
+                        source.display(),
+                        destination.display()
+                    )
+                })?;
+                drop(file);
+                make_executable(&staging)?;
+                return Ok(staging);
+            }
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+                }) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bail!(
+        "cannot reserve a staging name beside {}",
+        destination.display()
+    )
+}
+
+/// Refresh the sibling `mn`/`memnoth` alias after a swap or rollback.
+///
+/// The two names ship from one door, but they are not always the same file:
+/// on Unix `mn` is usually a symlink to `memnoth` (which rename-over keeps
+/// valid, and which is re-pointed here if it was a copy), while on Windows
+/// `mn.exe` is a *copy* of the build — swapping `memnoth.exe` alone leaves
+/// `mn.exe` running the old version forever. When the sibling exists as a
+/// regular file it is replaced with the new bytes (staged beside it, moved
+/// aside first on Windows where a running image cannot be overwritten); when
+/// it is a symlink on Unix it is re-pointed at the canonical file name; when
+/// it does not exist nothing is created. Best-effort at call sites: the swap
+/// has already landed, so a stale alias must not turn a good update into a
+/// reported failure.
+pub fn refresh_sibling_alias(current_exe: &Path) -> Result<()> {
+    let canon = canonical_or(current_exe);
+    let Some(name) = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+    else {
+        return Ok(());
+    };
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let stem = name.strip_suffix(suffix).unwrap_or(&name);
+    let alias_stem = match stem {
+        "memnoth" => "mn",
+        "mn" => "memnoth",
+        _ => return Ok(()),
+    };
+    let alias = canon.with_file_name(format!("{alias_stem}{suffix}"));
+    let Ok(meta) = fs::symlink_metadata(&alias) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = canon
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            for _ in 0..100 {
+                let (pid, nanos, counter) = unique_token();
+                let staging =
+                    alias.with_file_name(format!(".{alias_stem}.new-{pid}-{nanos}-{counter}"));
+                match std::os::unix::fs::symlink(&target, &staging) {
+                    Ok(()) => {
+                        fs::rename(&staging, &alias)
+                            .with_context(|| format!("re-pointing alias {}", alias.display()))?;
+                        return Ok(());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(error) => return Err(error).context("creating the alias staging link"),
+                }
+            }
+            bail!(
+                "cannot reserve an alias staging name beside {}",
+                alias.display()
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            // A symlink names its target by path, so a rename-swapped target
+            // is what it already points at; nothing to refresh.
+            Ok(())
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            let (pid, nanos, counter) = unique_token();
+            let aside = alias.with_file_name(format!(
+                "{alias_stem}{suffix}.alias-old-{pid}-{nanos}-{counter}"
+            ));
+            fs::rename(&alias, &aside)
+                .with_context(|| format!("moving alias {} aside", alias.display()))?;
+            match windows_place(&canon, &alias) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&aside);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = fs::rename(&aside, &alias);
+                    Err(error)
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // Unix (and fallback): stage beside the alias, then rename over
+            // it — atomic, same-volume, and a reader never sees half a copy.
+            let staging = stage_beside(&canon, &alias)?;
+            match fs::rename(&staging, &alias) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_file(&staging);
+                    Err(error).with_context(|| format!("refreshing alias {}", alias.display()))
+                }
+            }
+        }
+    }
+}
+
 /// Perform atomic swap of binary on Unix, keeping the replaced binary.
+///
+/// The new bytes are staged beside the destination first (never renamed
+/// across filesystems), the installed binary is renamed to its `.old` slot,
+/// and the staged file is renamed into place. If that second rename fails
+/// the previous binary is renamed back: a failed update leaves the install
+/// exactly as it was, never missing.
 #[cfg(unix)]
 pub fn atomic_swap_unix(current_exe: &Path, new_exe: &Path) -> Result<()> {
-    // Rename the installed binary aside first: a rollback needs the bytes, and
-    // a rename that overwrote them would be a one-way door.
-    let backup = backup_path(current_exe);
+    let current = canonical_or(current_exe);
+    let staging = stage_beside(new_exe, &current)?;
+    let backup = backup_path(&current);
     let _ = fs::remove_file(&backup);
-    fs::rename(current_exe, &backup)
-        .with_context(|| format!("Failed to keep {}", current_exe.display()))?;
-    // rename(2) is atomic when source and dest are on the same filesystem.
-    fs::rename(new_exe, current_exe)
-        .with_context(|| format!("Failed to atomically replace {}", current_exe.display()))?;
-    Ok(())
+    if let Err(error) = fs::rename(&current, &backup) {
+        let _ = fs::remove_file(&staging);
+        return Err(error).with_context(|| format!("Failed to keep {}", current.display()));
+    }
+    match fs::rename(&staging, &current) {
+        Ok(()) => {
+            let _ = refresh_sibling_alias(&current);
+            Ok(())
+        }
+        Err(error) => {
+            let restored = fs::rename(&backup, &current).is_ok();
+            let _ = fs::remove_file(&staging);
+            Err(error).with_context(|| {
+                format!(
+                    "Failed to atomically replace {} (previous binary {})",
+                    current.display(),
+                    if restored {
+                        "restored; nothing was changed"
+                    } else {
+                        "left at the .old slot; run `mn update --rollback`"
+                    }
+                )
+            })
+        }
+    }
 }
 
 /// Place `source` at `destination` on Windows, tolerating both a stale handle
@@ -826,11 +1199,8 @@ fn windows_place(source: &Path, destination: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "memnoth.exe".to_string());
-    let staging = destination.with_file_name(format!(
-        ".{name}.new-{}-{}",
-        process::id(),
-        Utc::now().timestamp_millis()
-    ));
+    let (pid, nanos, counter) = unique_token();
+    let staging = destination.with_file_name(format!(".{name}.new-{pid}-{nanos}-{counter}"));
     fs::copy(source, &staging).with_context(|| {
         format!(
             "staging {} next to {}",
@@ -862,6 +1232,8 @@ fn windows_place(source: &Path, destination: &Path) -> Result<()> {
 /// that session finishes on the build it started with.
 #[cfg(windows)]
 pub fn atomic_swap_windows(current_exe: &Path, new_exe: &Path) -> Result<()> {
+    let canonical = canonical_or(current_exe);
+    let current_exe = canonical.as_path();
     let old_path = backup_path(current_exe);
 
     // A previous update may have left a `.old` that is still mapped by another
@@ -904,6 +1276,9 @@ pub fn atomic_swap_windows(current_exe: &Path, new_exe: &Path) -> Result<()> {
     // release that answers `--version` can still be wrong for the machine, and
     // `mn update --rollback` is the way back.
 
+    // `mn.exe` beside `memnoth.exe` is a copy, not a link: refresh it so the
+    // short name runs the new build too.
+    let _ = refresh_sibling_alias(current_exe);
     Ok(())
 }
 
@@ -919,9 +1294,33 @@ pub fn atomic_swap(current_exe: &Path, new_exe: &Path) -> Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        // Fallback for other platforms
-        fs::rename(new_exe, current_exe)?;
-        Ok(())
+        // Fallback for other platforms: same stage-beside + restore shape.
+        let current = canonical_or(current_exe);
+        let staging = stage_beside(new_exe, &current)?;
+        let backup = backup_path(&current);
+        let _ = fs::remove_file(&backup);
+        fs::rename(&current, &backup)
+            .with_context(|| format!("Failed to keep {}", current.display()))?;
+        match fs::rename(&staging, &current) {
+            Ok(()) => {
+                let _ = refresh_sibling_alias(&current);
+                Ok(())
+            }
+            Err(error) => {
+                let restored = fs::rename(&backup, &current).is_ok();
+                let _ = fs::remove_file(&staging);
+                Err(error).with_context(|| {
+                    format!(
+                        "previous binary {}",
+                        if restored {
+                            "restored"
+                        } else {
+                            "left at the .old slot"
+                        }
+                    )
+                })
+            }
+        }
     }
 }
 
@@ -978,6 +1377,8 @@ pub fn rollback_binary(current_exe: &Path) -> Result<PathBuf> {
         fs::rename(&backup, current_exe)?;
     }
 
+    // A copy-alias (`mn.exe`) must roll back with the binary it copies.
+    let _ = refresh_sibling_alias(current_exe);
     Ok(backup)
 }
 
@@ -1479,6 +1880,9 @@ pub fn apply_update_to(
         .find(|t| t.triple == wanted || t.triple == short)
         .ok_or_else(|| anyhow!("no release artifact for target: {wanted}"))?;
     let source = Source::parse(&config.dist_base_url);
+    if let Source::Remote(base) = &source {
+        validate_remote_base(base)?;
+    }
 
     // A manifest that would walk this machine backwards is refused before a
     // byte of the artifact is sent.
@@ -1593,8 +1997,7 @@ pub fn apply_update_to(
         return Err(error);
     }
 
-    let unpack_dir = temp_dir.join(format!("memnoth-update-{}-unpack", process::id()));
-    let _ = fs::remove_dir_all(&unpack_dir);
+    let unpack_dir = private_temp_dir(&temp_dir, "memnoth-update-unpack")?;
     let artifacts = match extract_artifacts(&archive, &unpack_dir) {
         Ok(artifacts) => artifacts,
         Err(error) => {
@@ -1685,13 +2088,13 @@ fn extract_artifacts(archive: &Path, dir: &Path) -> Result<UpdateArtifacts> {
             match archive_component(&path) {
                 Some(Component::Cli) if found.cli.as_os_str().is_empty() => {
                     let mut target = fs::File::create(&out)?;
-                    std::io::copy(&mut entry, &mut target)?;
+                    copy_bounded(&mut entry, &mut target, MAX_ARCHIVE_BYTES)?;
                     make_executable(&out)?;
                     found.cli = out;
                 }
                 Some(Component::Mcp) if found.mcp.is_none() => {
                     let mut target = fs::File::create(&out)?;
-                    std::io::copy(&mut entry, &mut target)?;
+                    copy_bounded(&mut entry, &mut target, MAX_ARCHIVE_BYTES)?;
                     make_executable(&out)?;
                     found.mcp = Some(out);
                 }
@@ -1707,12 +2110,14 @@ fn extract_artifacts(archive: &Path, dir: &Path) -> Result<UpdateArtifacts> {
             let out = dir.join(path.file_name().unwrap_or_default());
             match archive_component(&path) {
                 Some(Component::Cli) if found.cli.as_os_str().is_empty() => {
-                    entry.unpack(&out)?;
+                    let mut target = fs::File::create(&out)?;
+                    copy_bounded(&mut entry, &mut target, MAX_ARCHIVE_BYTES)?;
                     make_executable(&out)?;
                     found.cli = out;
                 }
                 Some(Component::Mcp) if found.mcp.is_none() => {
-                    entry.unpack(&out)?;
+                    let mut target = fs::File::create(&out)?;
+                    copy_bounded(&mut entry, &mut target, MAX_ARCHIVE_BYTES)?;
                     make_executable(&out)?;
                     found.mcp = Some(out);
                 }
