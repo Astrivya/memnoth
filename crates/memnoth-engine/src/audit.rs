@@ -853,7 +853,29 @@ pub fn verify_log(path: &Path) -> Result<AuditVerification> {
                 )),
             });
         }
-        if !event.hash_matches() {
+        // Lines written before actors were sealed carry no `actor` key and
+        // were sealed with the seven-field seal. They verify against that
+        // seal (every other field is still bound); a tampered legacy line
+        // fails both seals exactly as a modern one fails its own. Without
+        // this, one pre-actor line made the whole vault refuse to open.
+        let legacy_sealed = serde_json::from_str::<Value>(&line)
+            .ok()
+            .is_some_and(|raw| raw.get("actor").is_none());
+        let sealed_ok = if legacy_sealed {
+            let detail = serde_json::to_string(&event.detail).unwrap_or_default();
+            seal_hash(
+                event.seq,
+                event.at,
+                &event.action,
+                &event.target,
+                &event.outcome,
+                &detail,
+                &event.prev,
+            ) == event.hash
+        } else {
+            event.hash_matches()
+        };
+        if !sealed_ok {
             return Ok(AuditVerification {
                 events,
                 ok: false,
@@ -987,6 +1009,51 @@ mod tests {
         let v = verify_log(&path).expect("verify");
         assert!(v.ok, "a restarted writer must not break the chain: {v:?}");
         assert_eq!(v.events, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A line sealed before actors were bound (seven-field seal, no
+    /// `actor` key) still verifies — and a tampered one still fails. One
+    /// such legacy line in a real vault made every vault open refuse.
+    #[test]
+    fn legacy_actorless_lines_verify_against_the_seven_field_seal() {
+        let dir = tmp("legacy");
+        let path = dir.join("audit.jsonl");
+        let detail = json!({"reason": "switched to WAL for concurrent readers"});
+        let detail_json = detail.to_string();
+        let hash = seal_hash(
+            1,
+            1796624315392,
+            "entity.supersede",
+            "storage-backend",
+            "applied",
+            &detail_json,
+            "",
+        );
+        let legacy = json!({
+            "seq": 1,
+            "at": 1796624315392_i64,
+            "action": "entity.supersede",
+            "target": "storage-backend",
+            "outcome": "applied",
+            "detail": detail,
+            "prev": "",
+            "hash": hash,
+        });
+        std::fs::write(&path, format!("{legacy}\n")).expect("write legacy line");
+        let v = verify_log(&path).expect("verify legacy");
+        assert!(v.ok, "legacy seven-field line must verify: {v:?}");
+        assert!(
+            AuditLedger::resume(&path).is_ok(),
+            "a vault with a legacy line must open and resume"
+        );
+
+        // Same line with an edited detail must fail both seals.
+        let mut tampered = legacy.clone();
+        tampered["detail"] = json!({"reason": "switched to WAL for readers"});
+        std::fs::write(&path, format!("{tampered}\n")).expect("write tampered line");
+        let v = verify_log(&path).expect("verify tampered");
+        assert!(!v.ok, "tampered legacy detail must not verify: {v:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
