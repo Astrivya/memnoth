@@ -13,6 +13,10 @@ use crate::output::{ErrorOutcome, Outcome};
 use crate::provider;
 use memnoth_session::{Role, Session};
 
+/// `/recap` summarises the transcript it already has in the prompt, so the
+/// turn is offered no tools at all.
+const ALLOWED_TOOLS: &[String] = &[];
+
 /// `/recap` — one-paragraph summary of this session.
 pub fn run(ctx: &AppContext) -> Result<Outcome, ErrorOutcome> {
     recap(ctx).map_err(|error| ErrorOutcome::from_anyhow(&error))
@@ -37,13 +41,16 @@ fn recap(ctx: &AppContext) -> Result<Outcome> {
 
     let mut tools = provider::Toolbox::new(ctx);
     let mut silent = |_line: &str| {};
-    let answer = provider::run_turn(
+    let answer = provider::run_turn_scoped(
         &settings,
         &ctx.root,
         &[],
         &recap_prompt(&session),
         &mut tools,
         &mut silent,
+        "",
+        &mut |_| {},
+        ALLOWED_TOOLS,
     )?;
 
     Ok(Outcome::new(
@@ -67,7 +74,8 @@ fn recap(ctx: &AppContext) -> Result<Outcome> {
 pub(crate) fn recap_prompt(session: &Session) -> String {
     let mut prompt = String::from(
         "Summarise this coding session in one short paragraph: what was asked, what changed, and \
-         what is still open. Do not call tools. Answer with the paragraph only.\n\n",
+         what is still open. Do not call tools or ask questions; if anything is unclear, state \
+         your assumption or note the gap instead of asking. Answer with the paragraph only.\n\n",
     );
     for message in &session.messages {
         let role = match message.role {
@@ -92,7 +100,17 @@ mod tests {
         session.push(Role::Assistant, "edited src/login.rs");
         let prompt = recap_prompt(&session);
         assert!(prompt.contains("one short paragraph"));
+        assert!(prompt.contains("Do not call tools or ask questions"));
+        assert!(prompt.contains("state your assumption or note the gap"));
         assert!(prompt.contains("user: fix the redirect"));
         assert!(prompt.contains("assistant: edited src/login.rs"));
+    }
+
+    #[test]
+    fn recap_offers_no_tools_at_all() {
+        assert!(
+            ALLOWED_TOOLS.is_empty(),
+            "recap answers from the transcript alone"
+        );
     }
 }
