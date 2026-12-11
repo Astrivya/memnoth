@@ -216,8 +216,149 @@ pub fn display(path: &Path) -> String {
     text.strip_prefix("//?/").unwrap_or(&text).to_string()
 }
 
-/// Expand `~`, reject network paths, then resolve relative paths against the
-/// session root. This is pure path work: no file is read and nothing is trusted.
+/// Expand a leading environment variable (`%NAME%…`, `$NAME…`, `${NAME}…`).
+///
+/// Only the first component expands: a `$` or `%…%` later in the path is the
+/// person's literal folder name and is left alone. An unset variable is an
+/// error naming the variable and the fix, never a silent relative path that
+/// happens to share the name.
+fn expand_leading_env(raw: &str) -> Result<String> {
+    fn valid_name(name: &str, windows_style: bool) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || (windows_style && c == '-'))
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+    }
+    if let Some(rest) = raw.strip_prefix('%') {
+        if let Some(end) = rest.find('%') {
+            let (name, tail) = rest.split_at(end);
+            if valid_name(name, true) {
+                return match std::env::var(name) {
+                    Ok(value) => Ok(format!("{value}{}", &tail[1..])),
+                    Err(_) => bail!(
+                        "Environment variable %{name}% is not set — set it first, or type the full path"
+                    ),
+                };
+            }
+        }
+        return Ok(raw.to_string());
+    }
+    if let Some(rest) = raw.strip_prefix('$') {
+        let (name, tail) = if let Some(braced) = rest.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], &braced[end + 1..]),
+                None => return Ok(raw.to_string()),
+            }
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            (&rest[..end], &rest[end..])
+        };
+        if valid_name(name, false) {
+            return match std::env::var(name) {
+                Ok(value) => Ok(format!("{value}{tail}")),
+                Err(_) => bail!(
+                    "Environment variable ${name} is not set — set it first, or type the full path"
+                ),
+            };
+        }
+    }
+    Ok(raw.to_string())
+}
+
+/// Resolve a Windows path that is not absolute against the *session* root.
+///
+/// `C:foo` (drive-relative) and `\foo` (rooted, no drive) are the two forms
+/// `Path::is_absolute` rejects and a plain `join` mishandles against a session
+/// root on another drive: `root.join("C:foo")` discards the root and
+/// `std::path::absolute` then answers from the *process* cwd on drive `C:` —
+/// a directory the person never named. Drive-relative paths resolve against
+/// the session root when it sits on the same drive, and refuse by name (with
+/// the full form to type) when it does not. Rooted paths borrow the session
+/// root's drive.
+#[cfg(windows)]
+fn lexical_against_root(ctx: &AppContext, expanded: PathBuf, raw: &str) -> Result<PathBuf> {
+    // The drive letter of a prefix component, read from its spelling (`C:` or
+    // the verbatim `\\?\C:`): the only prefix forms a drive-relative path and
+    // a session root can disagree about.
+    fn disk_letter(prefix: &std::path::PrefixComponent) -> Option<u8> {
+        let text = prefix.as_os_str().to_string_lossy();
+        let drive_at = if text.starts_with("//?/") || text.starts_with("\\\\?\\") {
+            4
+        } else {
+            0
+        };
+        let bytes = text.as_bytes();
+        let letter = *bytes.get(drive_at)?;
+        (letter.is_ascii_alphabetic() && bytes.get(drive_at + 1) == Some(&b':'))
+            .then(|| letter.to_ascii_uppercase())
+    }
+    let mut components = expanded.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => {
+            if expanded.is_absolute() {
+                return Ok(expanded);
+            }
+            // Drive-relative: `C:foo`, or bare `C:` for the drive's "current"
+            // directory — which for a session means its root on that drive.
+            let Some(letter) = disk_letter(&prefix) else {
+                return Ok(ctx.root.join(&expanded));
+            };
+            let root_letter = ctx.root.components().find_map(|component| match component {
+                Component::Prefix(p) => disk_letter(&p),
+                _ => None,
+            });
+            if root_letter != Some(letter) {
+                let drive = (letter as char).to_string();
+                return Err(anyhow::anyhow!(
+                    "Drive-relative path {raw} cannot be resolved from this session (it is on drive {}, this path names drive {drive}:) — type the full path, e.g. {drive}:\\<folder>",
+                    root_letter
+                        .map(|byte| format!("{}:", byte as char))
+                        .unwrap_or_else(|| "?".to_string())
+                ));
+            }
+            let rest: PathBuf = components.collect();
+            Ok(if rest.as_os_str().is_empty() {
+                ctx.root.clone()
+            } else {
+                ctx.root.join(rest)
+            })
+        }
+        Some(Component::RootDir) => {
+            // `\foo` / `/foo`: rooted on the session root's drive (its prefix
+            // component, whatever form — disk or share — it takes).
+            let Some(prefix) = ctx
+                .root
+                .components()
+                .next()
+                .filter(|c| matches!(c, Component::Prefix(_)))
+            else {
+                return Ok(ctx.root.join(&expanded));
+            };
+            let mut out = PathBuf::from(prefix.as_os_str());
+            out.extend(components);
+            Ok(out)
+        }
+        _ if expanded.is_absolute() => Ok(expanded),
+        _ => Ok(ctx.root.join(expanded)),
+    }
+}
+
+/// Whether `raw` names a network share, as opposed to a local path.
+fn is_network_path(raw: &str) -> bool {
+    for verbatim in ["\\\\?\\", "//?/"] {
+        if let Some(rest) = raw.strip_prefix(verbatim) {
+            return rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("UNC");
+        }
+    }
+    raw.starts_with("\\\\") || raw.starts_with("//")
+}
+
+/// Expand `~`, a leading environment variable, reject network paths, then
+/// resolve relative paths against the session root. This is pure path work:
+/// no file is read and nothing is trusted.
 fn expand(ctx: &AppContext, raw: &str) -> Result<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -226,13 +367,30 @@ fn expand(ctx: &AppContext, raw: &str) -> Result<PathBuf> {
     if raw == "-" {
         return match &ctx.previous_root {
             Some(path) => Ok(path.clone()),
-            None => bail!("Directory does not exist — no previous directory in this session"),
+            None => bail!(
+                "Directory does not exist — no previous directory in this session; /cd .. or /cd <path> moves from here"
+            ),
         };
     }
     // A UNC / network share would be trusted as a whole by the trust store and
-    // can change underneath us. Refuse it by name before any path work.
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
-        bail!("Network (UNC) paths are not supported");
+    // can change underneath us. Refuse it by name before any path work. The
+    // verbatim local form (`\\?\C:\…`) is *not* a share — it is how a canonical
+    // Windows path is spelled, and it is exactly what the session sidecar
+    // saves — so only `\\?\UNC\…` and bare `\\server\…` refuse here.
+    if is_network_path(raw) {
+        bail!(
+            "Network (UNC) paths are not supported — type a local path, e.g. /cd ~/repo or /cd C:\\repo"
+        );
+    }
+    let raw_owned = expand_leading_env(raw)?;
+    let raw = raw_owned.as_str();
+    // `~user` names somebody else's home. Expanding it to the current user's
+    // home would be wrong and reading it relatively would be a silent guess,
+    // so it is refused by name.
+    if raw.starts_with('~') && raw.len() > 1 && !raw.starts_with("~/") && !raw.starts_with("~\\") {
+        bail!(
+            "Home expansion for another user ({raw}) is not supported — use ~/… for your home, or type the full absolute path"
+        );
     }
     let expanded = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
         let home = dirs::home_dir()
@@ -249,6 +407,9 @@ fn expand(ctx: &AppContext, raw: &str) -> Result<PathBuf> {
     } else {
         PathBuf::from(raw)
     };
+    #[cfg(windows)]
+    let lexical = lexical_against_root(ctx, expanded, raw)?;
+    #[cfg(not(windows))]
     let lexical = if expanded.is_absolute() {
         expanded
     } else {
