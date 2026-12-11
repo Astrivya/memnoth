@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -78,8 +78,19 @@ pub struct Registration {
     pub transport: Transport,
     /// The URL the entry names, when it names one.
     pub url: Option<String>,
-    /// Whether the entry carries an `Authorization` header.
+    /// Whether the entry carries an `Authorization` header, or names a bearer
+    /// token env var the host resolves (`bearer_token_env_var`).
     pub authorized: bool,
+    /// The program a stdio entry launches (first argv token), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Whether [`Registration::command`] resolves on this machine right now.
+    ///
+    /// A registered entry whose binary was moved or uninstalled still reads
+    /// `registered: true`; this is the stale-path flag `doctor` and `/mcps`
+    /// surface with a re-register hint instead of a green "linked".
+    #[serde(default)]
+    pub command_exists: bool,
     /// Whether the host's own config has the server switched on.
     ///
     /// `None` means this host has no config-level switch — the server is
@@ -461,6 +472,17 @@ pub fn status_for_workspace(
     status_with_registration(kind, home, workspace, expected_url).0
 }
 
+/// The status of one named entry in a host config.
+pub fn status_named_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+    name: &str,
+) -> ClientStatus {
+    status_named_with_registration(kind, home, workspace, expected_url, name).0
+}
+
 /// The status, plus what the registered entry type-checks to.
 ///
 /// One parse answers both, so a caller never has to read the prose in
@@ -470,6 +492,18 @@ pub fn status_with_registration(
     home: &Path,
     workspace: Option<&Path>,
     expected_url: &str,
+) -> (ClientStatus, Option<Registration>) {
+    status_named_with_registration(kind, home, workspace, expected_url, SERVER_NAME)
+}
+
+/// The status of one named entry (Memnoth's is `memnoth`), for catalog
+/// read-back verification that must not confuse a third-party entry with ours.
+pub fn status_named_with_registration(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+    name: &str,
 ) -> (ClientStatus, Option<Registration>) {
     let path = kind.config_path_for(home, workspace);
     let path_text = path.display().to_string();
@@ -506,14 +540,14 @@ pub fn status_with_registration(
     };
 
     let parsed = match kind {
-        ClientKind::Codex => read_codex_entry(&text).map(|entry| ParsedJson {
+        ClientKind::Codex => read_codex_entry_named(&text, name).map(|entry| ParsedJson {
             entry,
             jsonc: false,
         }),
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            read_json_entry(&text, SERVER_NAME, kind.container_key())
+            read_json_entry_case_insensitive(&text, name, kind.container_key())
         }
-        ClientKind::OpenCode => read_opencode_entry(&text),
+        ClientKind::OpenCode => read_opencode_entry_named(&text, name),
     };
 
     // A JSONC file still answers whether Memnoth is registered. Keep the format
@@ -557,7 +591,7 @@ pub fn status_with_registration(
                 registered: false,
                 found: false,
                 ok: true,
-                detail: format!("no `{SERVER_NAME}` entry{note}"),
+                detail: format!("no `{name}` entry{note}"),
             },
             None,
         ),
@@ -571,10 +605,20 @@ pub fn status_with_registration(
                 ClientKind::Codex => entry.get("http_headers"),
                 _ => entry.get("headers"),
             };
-            let authorized = headers
+            let bearer_token = entry
+                .get("bearer_token_env_var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            let authorization = headers
                 .and_then(|headers| headers.get("Authorization"))
-                .is_some();
-            let detail = if local {
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let authorized = authorization.is_some() || bearer_token.is_some();
+            let command = stdio_command(&entry);
+            let command_exists = command.as_deref().is_some_and(command_program_exists);
+            let mut detail = if local {
                 format!("registered (local stdio){note}")
             } else {
                 match url {
@@ -587,6 +631,30 @@ pub fn status_with_registration(
                     },
                 }
             };
+            if local
+                && let Some(program) = command.as_deref()
+                && !command_exists
+            {
+                detail.push_str(&format!(
+                    " (command `{program}` not found on this machine; stale registration — re-run `mn mcp add --local --clients {}`)",
+                    kind.name()
+                ));
+            }
+            if let Some(env_name) = bearer_token.as_deref()
+                && std::env::var(env_name)
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                detail.push_str(&format!(
+                    " (bearer_token_env_var=${env_name} is not set in this environment; the host must resolve it)"
+                ));
+            }
+            if let Some(expired_at) = embedded_bearer_expiry(&authorization) {
+                detail.push_str(&format!(
+                    " (embedded bearer expired at epoch {expired_at}; re-register with `mn mcp add --clients {}` to refresh it)",
+                    kind.name()
+                ));
+            }
             let registration = Registration {
                 transport: if local {
                     Transport::Stdio
@@ -595,7 +663,13 @@ pub fn status_with_registration(
                 },
                 url: url.map(str::to_string),
                 authorized,
-                enabled: enabled_state(kind, home, workspace),
+                command,
+                command_exists,
+                enabled: if name.eq_ignore_ascii_case(SERVER_NAME) {
+                    enabled_state(kind, home, workspace)
+                } else {
+                    None
+                },
             };
             (
                 ClientStatus {
@@ -611,6 +685,105 @@ pub fn status_with_registration(
             )
         }
     }
+}
+
+/// The program token a stdio entry launches: a plain `command` string, or the
+/// first element of OpenCode's command vector.
+fn stdio_command(entry: &Value) -> Option<String> {
+    match entry.get("command") {
+        Some(Value::String(command)) if !command.trim().is_empty() => {
+            Some(command.trim().to_string())
+        }
+        Some(Value::Array(argv)) => argv
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Whether a registered program resolves now.
+///
+/// A path-like command is checked as a file; a bare name goes through the same
+/// `PATH` lookup host detection uses. Under `cfg!(test)` that lookup is
+/// disabled by design (see [`find_binary`]), so unit tests see `false` for
+/// bare names — the production binary resolves them normally.
+pub fn command_program_exists(program: &str) -> bool {
+    if program.contains(['/', '\\']) {
+        Path::new(program).is_file()
+    } else {
+        find_binary(program).is_some()
+    }
+}
+
+/// The `exp` claim of an embedded bearer, when it is a JWT that has expired.
+pub(crate) fn embedded_bearer_expiry(authorization: &Option<String>) -> Option<i64> {
+    let header = authorization.as_deref()?;
+    let token = header.strip_prefix("Bearer ").unwrap_or(header).trim();
+    let exp = jwt_exp(token)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    (exp <= now).then_some(exp)
+}
+
+/// Parse the `exp` claim of a JWT without verifying it — expiry display only,
+/// never an authorization decision.
+pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    if parts.next().is_none() || parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64url_decode(payload)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("exp").and_then(Value::as_i64).or_else(|| {
+        value
+            .get("exp")
+            .and_then(Value::as_u64)
+            .map(|exp| exp.min(i64::MAX as u64) as i64)
+    })
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn value_of(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 3);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (index, byte) in chunk.iter().enumerate() {
+            vals[index] = value_of(*byte)?;
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Whether the host's own config switches the Memnoth server off.
@@ -964,15 +1137,34 @@ fn read_json_entry(text: &str, name: &str, container: &str) -> Result<ParsedJson
         },
     };
     Ok(ParsedJson {
-        entry: root
-            .get(container)
-            .and_then(|servers| servers.get(name))
-            .cloned(),
+        entry: entry_in_container(&root, container, name),
         jsonc,
     })
 }
 
+/// One entry by name, exact spelling first, then case-insensitive: hosts
+/// treat `Context7` and `context7` as the same server, and so do the
+/// writers that reuse the existing spelling instead of duplicating it.
+fn entry_in_container(root: &Value, container: &str, name: &str) -> Option<Value> {
+    let servers = root.get(container).and_then(Value::as_object)?;
+    if let Some(entry) = servers.get(name) {
+        return Some(entry.clone());
+    }
+    servers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+fn read_json_entry_case_insensitive(text: &str, name: &str, container: &str) -> Result<ParsedJson> {
+    read_json_entry(text, name, container)
+}
+
 fn read_opencode_entry(text: &str) -> Result<ParsedJson> {
+    read_opencode_entry_named(text, SERVER_NAME)
+}
+
+fn read_opencode_entry_named(text: &str, name: &str) -> Result<ParsedJson> {
     let (root, jsonc) = match serde_json::from_str::<Value>(text) {
         Ok(root) => (root, false),
         Err(error) => match serde_json::from_str::<Value>(&strip_jsonc(text)) {
@@ -980,14 +1172,17 @@ fn read_opencode_entry(text: &str) -> Result<ParsedJson> {
             Err(_) => return Err(error).context("not valid JSONC"),
         },
     };
-    Ok(ParsedJson {
-        entry: root
-            .get("mcp")
-            .and_then(|mcp| mcp.get("servers"))
-            .and_then(|servers| servers.get(SERVER_NAME))
-            .cloned(),
-        jsonc,
-    })
+    let servers = root
+        .get("mcp")
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(Value::as_object);
+    let entry = servers.and_then(|servers| {
+        servers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    });
+    Ok(ParsedJson { entry, jsonc })
 }
 
 /// A JSONC text with comments and trailing commas removed, **for reading only**.
@@ -1105,11 +1300,22 @@ fn strip_trailing_commas(text: &str) -> String {
 }
 
 fn read_codex_entry(text: &str) -> Result<Option<Value>> {
+    read_codex_entry_named(text, SERVER_NAME)
+}
+
+fn read_codex_entry_named(text: &str, name: &str) -> Result<Option<Value>> {
     let root: toml::Value = toml::from_str(text).context("not valid TOML")?;
     let Some(servers) = root.get("mcp_servers") else {
         return Ok(None);
     };
-    let Some(entry) = servers.get(SERVER_NAME) else {
+    let Some(table) = servers.as_table() else {
+        return Ok(None);
+    };
+    let Some(entry) = table
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+    else {
         return Ok(None);
     };
     let table = entry
@@ -1127,6 +1333,12 @@ fn read_codex_entry(text: &str) -> Result<Option<Value>> {
             }
         }
         object.insert("http_headers".into(), Value::Object(map));
+    }
+    if let Some(env_var) = table
+        .get("bearer_token_env_var")
+        .and_then(toml::Value::as_str)
+    {
+        object.insert("bearer_token_env_var".into(), json!(env_var));
     }
     if let Some(command) = table.get("command").and_then(toml::Value::as_str) {
         object.insert("command".into(), json!(command));
@@ -1216,6 +1428,67 @@ pub fn registered_launch(
     Some(RegisteredLaunch { argv, env })
 }
 
+/// The HTTP endpoint a client config actually names, exactly as a host reads
+/// it: url, static headers, and any bearer-token env indirection.
+#[derive(Debug, Clone)]
+pub struct RegisteredHttp {
+    /// The endpoint URL.
+    pub url: String,
+    /// Static headers the host sends (may hold an embedded bearer).
+    pub headers: BTreeMap<String, String>,
+    /// Env var the host resolves its bearer from, when indirection is used.
+    pub token_env: Option<String>,
+}
+
+/// Read the registered HTTP entry for one client. `None` for a stdio entry,
+/// a missing entry, or an unparseable file.
+pub fn registered_http(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Option<RegisteredHttp> {
+    let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+    let entry = match kind {
+        ClientKind::Codex => read_codex_entry(&text).ok()??,
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+            entry_in_container_from_text(&text, kind)?
+        }
+        ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
+    };
+    let url = entry.get("url")?.as_str()?.to_string();
+    let header_key = if kind == ClientKind::Codex {
+        "http_headers"
+    } else {
+        "headers"
+    };
+    let headers = entry
+        .get(header_key)
+        .and_then(Value::as_object)
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let token_env = entry
+        .get("bearer_token_env_var")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(RegisteredHttp {
+        url,
+        headers,
+        token_env,
+    })
+}
+
+fn entry_in_container_from_text(text: &str, _kind: ClientKind) -> Option<Value> {
+    let parsed = read_json_entry(text, SERVER_NAME, _kind.container_key()).ok()?;
+    parsed.entry
+}
+
 /// Write (or, with `dry_run`, only compose) one client's entry.
 /// Write the host registration, choosing project scope for OpenCode.
 pub fn write_for_workspace(
@@ -1246,11 +1519,11 @@ pub fn write_named_for_workspace(
     let existed = path.exists();
 
     match kind {
-        ClientKind::Codex => write_codex(&path, name, entry, dry_run)?,
+        ClientKind::Codex => write_codex_backup(&path, name, entry, dry_run, true)?,
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            write_json(&path, kind.container_key(), name, entry, dry_run)?
+            write_json_backup(&path, kind.container_key(), name, entry, dry_run, true)?
         }
-        ClientKind::OpenCode => write_opencode(&path, name, entry, dry_run)?,
+        ClientKind::OpenCode => write_opencode_backup(&path, name, entry, dry_run, true)?,
     }
 
     let detail = if entry.is_stdio() {
@@ -1590,8 +1863,15 @@ pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: boo
     let Some(servers) = servers else {
         return status(true, false, "not configured".into());
     };
-    if servers.remove(SERVER_NAME).is_none() {
-        return status(true, false, "not configured".into());
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(SERVER_NAME))
+        .cloned();
+    match key {
+        Some(key) => {
+            servers.remove(&key);
+        }
+        None => return status(true, false, "not configured".into()),
     }
     if dry_run {
         return status(
@@ -3066,5 +3346,111 @@ mod tests {
             user.ends_with(Path::new("Code").join("User").join("mcp.json")),
             "{user:?}"
         );
+    }
+
+    #[test]
+    fn jwt_expiry_is_parsed_and_only_past_expiries_are_flagged() {
+        // Header {"alg":"none"} . Payload {"exp":1} . Signature "x".
+        let expired = "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x";
+        assert_eq!(jwt_exp(expired), Some(1));
+        assert_eq!(
+            embedded_bearer_expiry(&Some(format!("Bearer {expired}"))),
+            Some(1)
+        );
+        let future = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.x";
+        assert_eq!(jwt_exp(future), Some(9_999_999_999));
+        assert_eq!(
+            embedded_bearer_expiry(&Some(format!("Bearer {future}"))),
+            None,
+            "a future expiry is not a stale flag"
+        );
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+        assert_eq!(embedded_bearer_expiry(&None), None);
+    }
+
+    #[test]
+    fn codex_remove_deletes_only_its_table_and_preserves_comments_and_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "# top comment\nmodel = \"o3\"\n\n[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\" # ours\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n\n[notice]\na = 1\n",
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
+        assert!(status.ok, "{}", status.detail);
+        assert!(!status.registered);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"), "{text}");
+        assert!(text.contains("[mcp_servers.other]"), "{text}");
+        assert!(text.contains("[notice]"), "{text}");
+        assert!(!text.contains("example.test/mcp"), "{text}");
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert!(parsed["mcp_servers"].get("other").is_some(), "{parsed:?}");
+        // Idempotent: a second remove is "not configured", still ok.
+        let again = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
+        assert!(again.ok && !again.registered, "{}", again.detail);
+    }
+
+    #[test]
+    fn json_remove_preserves_peers_and_top_level_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","mcpServers":{"memnoth":{"url":"https://old.example/mcp"},"other":{"url":"https://other.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::Cursor, dir.path(), None, false);
+        assert!(status.ok, "{}", status.detail);
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["theme"], "dark");
+        assert_eq!(
+            root["mcpServers"]["other"]["url"],
+            "https://other.example/mcp"
+        );
+        assert!(root["mcpServers"].get("memnoth").is_none());
+    }
+
+    #[test]
+    fn codex_bearer_token_env_var_counts_as_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\nbearer_token_env_var = \"MEMNOTH_MCP_TOKEN\"\n",
+        )
+        .unwrap();
+        let (status, registration) = status_with_registration(
+            ClientKind::Codex,
+            dir.path(),
+            None,
+            "https://example.test/mcp",
+        );
+        assert!(status.registered, "{}", status.detail);
+        let registration = registration.expect("a registration");
+        assert!(
+            registration.authorized,
+            "token_env indirection is authorized"
+        );
+        assert!(!status.detail.contains("Bearer "));
+    }
+
+    #[test]
+    fn an_add_writes_one_backup_holding_the_pre_add_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"mcpServers":{"other":{"url":"https://other.example/mcp"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        write_for_workspace(ClientKind::Cursor, dir.path(), None, &entry(), false).unwrap();
+        let backup = backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        // A second add must not overwrite the one-time backup.
+        write_for_workspace(ClientKind::Cursor, dir.path(), None, &entry(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     }
 }
