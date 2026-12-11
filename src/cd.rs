@@ -231,6 +231,9 @@ pub fn is_session_verb(line: &str) -> bool {
 /// A stable, human-readable form of a path (no `\\?\` prefix on Windows).
 pub fn display(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        return format!("//{rest}");
+    }
     text.strip_prefix("//?/").unwrap_or(&text).to_string()
 }
 

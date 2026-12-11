@@ -7578,8 +7578,18 @@ fn render_symbol_hits(data: &Value) -> String {
 }
 
 /// A path, shortened for a header line (`~` for the home directory).
+///
+/// No verbatim prefix ever reaches the screen: canonicalized Windows paths
+/// arrive as `\\?\E:\…` (or `\\?\UNC\server\share`), and showing that raw
+/// is noise the person cannot act on. UNC paths render in their ordinary
+/// `\\server\share` form; local paths lose the prefix entirely.
 pub fn display_path(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
+    let raw = path.display().to_string();
+    let text = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or(raw);
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
@@ -7595,6 +7605,22 @@ pub fn display_path(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_never_shows_the_verbatim_prefix() {
+        assert_eq!(
+            display_path(std::path::Path::new(r"\\?\E:\memnoth-prod\CLI\temp")),
+            r"E:\memnoth-prod\CLI\temp"
+        );
+        assert_eq!(
+            display_path(std::path::Path::new(r"\\?\UNC\server\share\repo")),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            display_path(std::path::Path::new(r"E:\plain\path")),
+            r"E:\plain\path"
+        );
+    }
 
     #[test]
     fn followups_are_derived_from_real_tool_and_write_facts() {
