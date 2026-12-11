@@ -111,6 +111,11 @@ fn task_workspace() -> std::path::PathBuf {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // Graph tools fail closed without a trusted root: this workspace *is*
+    // the trusted root for the test, configured the way serve startup does.
+    // (`configure_trusted_workspace` is idempotent for the same root.)
+    unsafe { std::env::set_var("MEMNOTH_MCP_WORKSPACE", &dir) };
+    let _ = crate::kg_tools::configure_trusted_workspace(None);
     dir
 }
 

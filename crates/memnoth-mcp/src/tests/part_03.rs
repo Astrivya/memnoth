@@ -903,6 +903,10 @@ fn typed_workspace() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("memnoth-typed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".memnoth")).expect("temp workspace");
+    // Graph tools fail closed without a trusted root: pin this workspace the
+    // way serve startup does, so the typed walk's kg_* calls resolve inside it.
+    unsafe { std::env::set_var("MEMNOTH_MCP_WORKSPACE", &dir) };
+    let _ = crate::kg_tools::configure_trusted_workspace(None);
     std::fs::write(
         dir.join("lib.rs"),
         "pub fn typed_helper() -> u32 { 1 }\npub fn typed_caller() -> u32 { typed_helper() }\n",
