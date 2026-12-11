@@ -56,17 +56,94 @@ pub fn validate_provider_before_request(
     validate_with(raw, true, allow_local_network)
 }
 
-/// A redirect is a new URL chosen by the server, so it gets the same literal
-/// and scheme checks as the original. It does not re-resolve: doing blocking
-/// DNS inside a redirect callback would stall every hop, and the socket
-/// resolver is the system's regardless.
+/// How many redirects any client in this product may follow automatically.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// A redirect is a new URL chosen by the server, so it gets the *full*
+/// request-time check — scheme, userinfo, literal ranges **and a fresh DNS
+/// resolution** via [`validate_before_request`]. A name that resolved public
+/// for the original request may resolve private for the redirect target, and
+/// checking only the literal form is how that second hop reaches loopback.
+///
+/// Automatic following is capped at [`MAX_REDIRECTS`], and an `https` origin
+/// may never downgrade to `http` (loopback included). A refused hop stops
+/// the chain and returns the redirect response itself (`attempt.stop()`),
+/// never `attempt.error(..)`: callers check the status and render
+/// "{host} answered 302: …", which names what happened. An error instead
+/// reads as a transport failure, and the provider stream path treats
+/// transport failures as retryable fallbacks — masking a refused redirect
+/// behind a second POST to the original endpoint. Stopping is equally
+/// safe (the hop is never opened) and surfaces truthfully. Callers that
+/// need each `Location` themselves — `web_research` does, with
+/// `Policy::none()` and a manual loop — should prefer that.
 pub fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        match validate_configured_url(attempt.url().as_str()) {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.stop();
+        }
+        let downgrades = attempt
+            .previous()
+            .first()
+            .is_some_and(|first| first.scheme() == "https" && attempt.url().scheme() == "http");
+        if downgrades {
+            return attempt.stop();
+        }
+        match validate_redirect_target(attempt.url().as_str()) {
             Ok(_) => attempt.follow(),
             Err(_) => attempt.stop(),
         }
     })
+}
+
+/// Validate one redirect target through the full request path (DNS included).
+pub fn validate_redirect_target(raw: &str) -> Result<reqwest::Url, String> {
+    validate_before_request(raw)
+}
+
+/// Whether `host` (already lowercased, brackets optional) names loopback
+/// literally: `localhost`, a `*.localhost` name, or a loopback IP literal.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validate a control-plane base URL (`MEMNOTH_CLOUD_URL` and friends).
+///
+/// Stricter than a provider endpoint: `https` only, except `http` to a
+/// literal loopback host (the local-dev plane); embedded credentials, a
+/// query/fragment, an IPv6 zone id, and private/metadata literals are
+/// refused. This is the helper `memnoth-cloud-client` should call from
+/// `with_base_url`/`from_env` — see the report for the one-line wiring; the
+/// crate-local check there is the interim enforcement.
+pub fn validate_cloud_base(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("not a URL: {e}"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(
+            "URLs with embedded credentials are refused; send the token in a header".into(),
+        );
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("a cloud base URL must not carry a query or fragment".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "the URL has no host".to_string())?
+        .to_ascii_lowercase();
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&host) => {}
+        other => {
+            return Err(format!(
+                "cloud base scheme {other:?} is not allowed; use https, or http to a loopback host for a local plane"
+            ));
+        }
+    }
+    // Literal-range and zone checks live in validate_with; https to a
+    // private/metadata literal is refused there.
+    validate_configured_url(raw)
 }
 
 fn validate_with(
@@ -85,6 +162,16 @@ fn validate_with(
         .ok_or_else(|| "the URL has no host".to_string())?
         .to_ascii_lowercase();
     let bare = host.trim_start_matches('[').trim_end_matches(']');
+    // An IPv6 zone id (`fe80::1%25eth0`, `fe80::1%eth0`) names a local
+    // interface, never a remote endpoint. Strip-or-parse games would classify
+    // it by the address half and wave a link-local target through as if it
+    // were ordinary, so a zoned literal is refused outright — before the
+    // literal parse below ever sees it.
+    if bare.contains('%') {
+        return Err(
+            "URLs with an IPv6 zone identifier are refused; name a routable address instead".into(),
+        );
+    }
     let literal: Option<IpAddr> = bare.parse().ok();
     let explicit_local = literal.is_some_and(|ip| ip.is_loopback())
         || host == "localhost"
@@ -255,6 +342,50 @@ mod tests {
     fn credentials_in_a_url_are_refused() {
         let error = validate_configured_url("https://user:secret@api.example.com").unwrap_err();
         assert!(error.contains("credentials"), "{error}");
+    }
+
+    #[test]
+    fn zoned_ipv6_literals_are_refused_before_any_literal_parse() {
+        for refused in [
+            "https://[fe80::1%25eth0]/",
+            "https://[fe80::1%eth0]/",
+            "http://[::1%25lo]/",
+        ] {
+            let error = validate_configured_url(refused).unwrap_err();
+            // Refused either by the explicit zone check in `validate_with`
+            // or — on this `url` crate version — at parse time, which is an
+            // even earlier refusal of the same literals.
+            assert!(
+                error.contains("zone identifier") || error.contains("not a URL"),
+                "{refused}: {error}"
+            );
+            assert!(validate_provider_url(refused, true).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_cloud_base_is_https_or_loopback_without_credentials() {
+        for allowed in [
+            "https://memnoth.astrivya.ai",
+            "https://plane.example/cloud",
+            "http://127.0.0.1:8790",
+            "http://localhost:8790",
+            "https://[::1]:8790",
+        ] {
+            assert!(validate_cloud_base(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://plane.example",
+            "http://192.168.1.10:8790",
+            "https://192.168.1.10",
+            "https://169.254.169.254",
+            "https://user:secret@plane.example",
+            "https://plane.example?next=/x",
+            "https://plane.example#frag",
+            "ftp://plane.example",
+        ] {
+            assert!(validate_cloud_base(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
