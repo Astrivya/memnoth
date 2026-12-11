@@ -99,23 +99,42 @@ fn call_tool(e: &MemoryEngine, c: &Coord, id: i64, name: &str, arguments: Value)
     serde_json::from_str(text).unwrap()
 }
 
+/// The one trusted workspace root for the whole test process.
+///
+/// `kg_tools::TRUSTED_WORKSPACE_ROOT` is a `OnceLock`, and `cargo test` runs
+/// every test in this crate in one process on parallel threads. Configuring a
+/// fresh temp directory per test made the first root win and every later
+/// workspace fail closed (`graph tools may only use the MCP server's trusted
+/// workspace`), and let a test delete the directory another was still using.
+/// `nextest` hides this by isolating each test in its own process, but the
+/// plain `cargo test -p memnoth-mcp` gate must pass too. Configure once here
+/// and give each test a private directory *underneath* this root.
+fn shared_workspace_root() -> &'static std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("memnoth-mcp-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("MEMNOTH_MCP_WORKSPACE", &dir) };
+        crate::kg_tools::configure_trusted_workspace(None)
+            .expect("the test process must have one trusted workspace root");
+        dir
+    })
+}
+
 /// A temp workspace for the task tests. Empty on purpose — `index_full`
 /// over zero files is a real, fast index that exercises the whole worker
-/// path without crawling a repository in a unit test.
+/// path without crawling a repository in a unit test. It lives under the
+/// process' trusted root so graph calls can resolve it while tests run in
+/// parallel.
 fn task_workspace() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "memnoth-mcp-task-{}-{}",
+    let dir = shared_workspace_root().join(format!(
+        "task-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    // Graph tools fail closed without a trusted root: this workspace *is*
-    // the trusted root for the test, configured the way serve startup does.
-    // (`configure_trusted_workspace` is idempotent for the same root.)
-    unsafe { std::env::set_var("MEMNOTH_MCP_WORKSPACE", &dir) };
-    let _ = crate::kg_tools::configure_trusted_workspace(None);
     dir
 }
 

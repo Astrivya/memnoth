@@ -1583,8 +1583,24 @@ jobs:
           name: memnoth-dist-${{ needs.dist.outputs.tag }}
           path: dist
 
+      # Sigstore's Rekor/fulcio are third-party services and do return transient
+      # 5xxs (2026-12-11: `error creating tlog entry - (502) Bad Gateway` failed
+      # an otherwise complete release). Retry once, and still fail the job if
+      # both attempts fail — a retry is not a waiver. Rebuilding or republishing
+      # is far more expensive than repeating this step, and the subjects are the
+      # downloaded dist artifact, so a retry describes the same bytes.
       - name: attest SLSA build provenance (Sigstore, keyless)
+        id: provenance-attempt-1
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: "dist/**"
+
+      - name: retry SLSA build provenance (Sigstore, keyless)
+        id: provenance-attempt-2
+        if: ${{ steps.provenance-attempt-1.outcome == 'failure' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
         with:
           subject-path: "dist/**"
 
@@ -1593,12 +1609,35 @@ jobs:
       # that were published. `actions/attest` is first-party GitHub (it replaces
       # the deprecated actions/attest-sbom) and uses the same OIDC identity as
       # attest-build-provenance above — no new secret, no runtime dependency in
-      # the shipped CLI.
+      # the shipped CLI. It hits the same Sigstore services, so it gets the
+      # same single retry.
       - name: attest SBOM (Sigstore/cosign, keyless)
+        id: sbom-attempt-1
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        continue-on-error: true
         with:
           subject-path: dist/${{ needs.dist.outputs.tag }}/memnoth-x86_64-unknown-linux-gnu.tar.gz
           sbom-path: dist/${{ needs.dist.outputs.tag }}/memnoth-x86_64-unknown-linux-gnu.sbom.spdx.json
+
+      - name: retry SBOM attestation (Sigstore/cosign, keyless)
+        id: sbom-attempt-2
+        if: ${{ steps.sbom-attempt-1.outcome == 'failure' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: dist/${{ needs.dist.outputs.tag }}/memnoth-x86_64-unknown-linux-gnu.tar.gz
+          sbom-path: dist/${{ needs.dist.outputs.tag }}/memnoth-x86_64-unknown-linux-gnu.sbom.spdx.json
+
+      # Fail closed after both attempts. `release-ready` depends on this job,
+      # so a release can never be handed over with a missing attestation.
+      - name: fail if a Sigstore attestation did not complete
+        if: >-
+          ${{ (steps.provenance-attempt-1.outcome == 'failure' && steps.provenance-attempt-2.outcome == 'failure') ||
+              (steps.sbom-attempt-1.outcome == 'failure' && steps.sbom-attempt-2.outcome == 'failure') }}
+        shell: bash
+        run: |
+          echo "Sigstore attestation failed on both attempts; refusing to mark the release ready." >&2
+          exit 1
 
   # Post-publish contract check. `dist` has built and attached the assets and
   # `npm-publish` has published the npm package; this job re-reads the bundle

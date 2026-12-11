@@ -900,13 +900,11 @@ fn index_status_without_an_index_is_an_error_not_a_fresh_verdict() {
 /// store (`kg.db`) the server reads when the CLI's `graph.db` is absent, plus a
 /// one-commit git repo so `kg_changes` has a diff to map.
 fn typed_workspace() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("memnoth-typed-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // A private directory under the process' one trusted root (see
+    // `shared_workspace_root`): no env-var mutation, so a parallel test cannot
+    // redirect this walk's graph calls to a workspace it is about to delete.
+    let dir = task_workspace();
     std::fs::create_dir_all(dir.join(".memnoth")).expect("temp workspace");
-    // Graph tools fail closed without a trusted root: pin this workspace the
-    // way serve startup does, so the typed walk's kg_* calls resolve inside it.
-    unsafe { std::env::set_var("MEMNOTH_MCP_WORKSPACE", &dir) };
-    let _ = crate::kg_tools::configure_trusted_workspace(None);
     std::fs::write(
         dir.join("lib.rs"),
         "pub fn typed_helper() -> u32 { 1 }\npub fn typed_caller() -> u32 { typed_helper() }\n",
@@ -1007,8 +1005,11 @@ fn typed_outputs_match_their_declared_schemas() {
             "vault_proposals" => json!({}),
             "coord_heartbeat" | "coord_leave" => json!({"session_id": session_id.clone()}),
             "coord_task_create" => json!({"title": "typed-task"}),
-            "kg_impact" | "kg_def" | "kg_refs" => json!({"symbol": "typed-entity"}),
-            "kg_search" => json!({"query": "typed"}),
+            "kg_impact" | "kg_def" | "kg_refs" => json!({
+                "workspace": code_arg.clone(),
+                "symbol": "typed-entity"
+            }),
+            "kg_search" => json!({"workspace": code_arg.clone(), "query": "typed"}),
             "kg_status" => json!({"workspace": code_arg.clone()}),
             "kg_index" => json!({"workspace": code_arg.clone(), "embed": false}),
             "kg_trace" | "kg_callees" => {

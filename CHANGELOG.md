@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MCP server tests pass under plain `cargo test`.** Graph-tool tests now share one trusted workspace root with a private directory per test instead of repointing a process-global environment variable. The four `kg_*` tests that passed under `nextest` but failed when `cargo test -p memnoth-mcp` ran them in parallel now pass in both.
+- **Release provenance tolerates a transient Sigstore outage.** Both keyless attestation steps retry once after an upstream 5xx (a `502 Bad Gateway` from Rekor blocked the otherwise green v0.2.8 release), and the job still fails closed if neither attempt succeeds.
+
 ## [0.2.8] - 2026-12-11
 
 ### Fixed
