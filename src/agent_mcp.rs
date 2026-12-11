@@ -115,6 +115,8 @@ pub fn add_with_auth(
     if let Some(url) = url.as_deref() {
         let parsed = crate::net_guard::validate_configured_url(url)
             .map_err(|error| anyhow::anyhow!("refusing an unsafe MCP URL: {error}"))?;
+        refuse_private_dns_resolution(&parsed)
+            .map_err(|error| anyhow::anyhow!("refusing an unsafe MCP URL: {error}"))?;
         if parsed.host_str().is_some_and(|host| {
             let host = host.trim_start_matches('[').trim_end_matches(']');
             let loopback = host.eq_ignore_ascii_case("localhost")
@@ -141,12 +143,62 @@ pub fn add_with_auth(
     add_to(&path(ctx), server)
 }
 
+/// Resolve the URL's host at add time and refuse when any answer is a
+/// private, loopback or reserved address.
+///
+/// A public hostname that resolves into a private range is the DNS-rebinding
+/// shape literal validation cannot see. Resolution *failure* is not a
+/// refusal: the server may simply be unreachable from this add (offline, or
+/// a name only the eventual caller can resolve), and the literal checks
+/// above have already refused every private spelling. What resolves to a
+/// forbidden address here is refused before any config write.
+fn refuse_private_dns_resolution(url: &reqwest::Url) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    let Some(host) = url.host_str() else {
+        return Ok(());
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(()); // literal already validated above
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let Ok(addresses) = (host, port).to_socket_addrs() else {
+        return Ok(());
+    };
+    let ips: Vec<std::net::IpAddr> = addresses.map(|address| address.ip()).collect();
+    if ips.iter().any(|ip| ip_is_forbidden(*ip)) {
+        bail!("{host} resolves to a private, loopback or reserved address");
+    }
+    Ok(())
+}
+
+fn ip_is_forbidden(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || ip.is_documentation()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+        }
+    }
+}
+
 /// Add or replace a server in an explicit file.
 pub fn add_to(path: &Path, server: ServerConfig) -> Result<ServerConfig> {
     let mut servers = load_from(path)?;
     if let Some(existing) = servers
         .iter_mut()
-        .find(|existing| existing.name == server.name)
+        .find(|existing| existing.name.eq_ignore_ascii_case(server.name.as_str()))
     {
         *existing = server.clone();
     } else {
@@ -175,6 +227,24 @@ pub fn set_enabled_at(path: &Path, name: &str, enabled: bool) -> Result<()> {
     }
     memnoth_mcp_client::set_enabled(path, name, enabled)
         .with_context(|| format!("cannot switch `{name}` in {}", path.display()))
+}
+
+/// Remove one server from the agent's own list, case-insensitively.
+pub fn remove(ctx: &AppContext, name: &str) -> Result<PathBuf> {
+    remove_at(&path(ctx), name)?;
+    Ok(path(ctx))
+}
+
+/// Remove one server from an explicit agent list file, and forget its cached
+/// tools. Returns whether an entry was present.
+pub fn remove_at(path: &Path, name: &str) -> Result<bool> {
+    if !memnoth_mcp_client::remove_server(path, name)? {
+        return Ok(false);
+    }
+    if let Some(home) = path.parent() {
+        let _ = forget_tools_in(home, name);
+    }
+    Ok(true)
 }
 
 /// Where the tool names seen on each server are remembered.
@@ -227,7 +297,9 @@ pub fn forget_tools_in(home: &Path, server: &str) -> Result<()> {
         return Ok(());
     }
     let mut cache = load_tool_cache(home);
-    if cache.remove(server).is_none() {
+    let before = cache.len();
+    cache.retain(|key, _| !key.eq_ignore_ascii_case(server));
+    if cache.len() == before {
         return Ok(());
     }
     let text = serde_json::to_string_pretty(&cache)?;
@@ -272,6 +344,33 @@ pub fn record_call(ctx: &AppContext, server: &str, tool: &str, ok: bool) {
 
 static HOME_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Hard cap on the MCP prompt hint, in characters.
+///
+/// The per-server/server-count caps in [`prompt_hint_at`] bound how many
+/// names are listed, not how long those names are: a cached tool list with
+/// long names could otherwise blow the identity prompt slot the hint sits
+/// in. The cap is applied once, at the end of hint generation, so every
+/// branch of [`prompt_hint_at`] is bounded the same way.
+const PROMPT_HINT_MAX_CHARS: usize = 900;
+
+/// Appended when [`cap_prompt_hint`] truncates, so the model knows the rest
+/// is one `mcp_list` call away rather than missing.
+const PROMPT_HINT_TRUNCATION_MARKER: &str = "… (more available via mcp_list)";
+
+/// Bound `hint` to [`PROMPT_HINT_MAX_CHARS`] characters, replacing the tail
+/// with [`PROMPT_HINT_TRUNCATION_MARKER`] when it has to cut.
+fn cap_prompt_hint(hint: String) -> String {
+    if hint.chars().count() <= PROMPT_HINT_MAX_CHARS {
+        return hint;
+    }
+    let marker_len = PROMPT_HINT_TRUNCATION_MARKER.chars().count();
+    let keep = PROMPT_HINT_MAX_CHARS
+        .saturating_sub(marker_len)
+        .saturating_sub(1);
+    let kept: String = hint.chars().take(keep).collect();
+    format!("{} {}", kept.trim_end(), PROMPT_HINT_TRUNCATION_MARKER)
+}
+
 /// One line for the model's prompt: what is on, what it offers, and how many
 /// servers are off.
 ///
@@ -284,7 +383,7 @@ pub fn prompt_hint(ctx: &AppContext) -> String {
 /// The same hint when only the state directory is known, which is what the
 /// system prompt has.
 pub fn prompt_hint_at(home: &Path) -> String {
-    match load_from(&home.join("mcp_servers.json")) {
+    cap_prompt_hint(match load_from(&home.join("mcp_servers.json")) {
         Ok(servers) if servers.is_empty() => {
             "No MCP servers are enabled for this agent. If the person asks for one, add it with \
              `mcp_add` (stdio: `command` plus `args`; HTTP: `url`), then use `mcp_list` to see its \
@@ -339,7 +438,7 @@ pub fn prompt_hint_at(home: &Path) -> String {
             "The MCP server list could not be read ({error:#}). Report that plainly; do not claim a \
              server is connected."
         ),
-    }
+    })
 }
 
 /// `name` plus the tools last seen on it, capped so one large server cannot
@@ -490,6 +589,34 @@ mod tests {
     }
 
     #[test]
+    fn a_large_cached_tool_list_cannot_blow_the_prompt_hint_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        // Six servers (the per-hint server cap) each advertising six long
+        // tool names: without a character cap this alone is several
+        // thousand characters in the identity prompt slot.
+        for server in 0..6 {
+            let name = format!("server-{server}");
+            add(&ctx, &name, Some("npx"), Vec::new(), BTreeMap::new(), None).unwrap();
+        }
+        for server in 0..6 {
+            let name = format!("server-{server}");
+            let tools: Vec<String> = (0..6)
+                .map(|tool| format!("tool-{server}-{tool}-{}", "x".repeat(120)))
+                .collect();
+            remember_tools(&ctx, &name, &tools).unwrap();
+        }
+        let hint = prompt_hint(&ctx);
+        assert!(
+            hint.chars().count() <= PROMPT_HINT_MAX_CHARS,
+            "hint is {} chars: {hint}",
+            hint.chars().count()
+        );
+        assert!(hint.ends_with(PROMPT_HINT_TRUNCATION_MARKER), "{hint}");
+        assert!(hint.contains("more available via mcp_list"), "{hint}");
+    }
+
+    #[test]
     fn a_corrupt_tool_cache_is_ignored_instead_of_failing_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = config_at(dir.path());
@@ -618,6 +745,68 @@ mod tests {
         assert_eq!(row["ok"], true);
         assert!(row.get("arguments").is_none());
         assert!(row.get("result").is_none());
+    }
+
+    #[test]
+    fn server_identity_is_case_insensitive_for_add_toggle_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = config_at(dir.path());
+        add(
+            &ctx,
+            "Context7",
+            Some("npx"),
+            vec!["-y".into()],
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        add(
+            &ctx,
+            "context7",
+            Some("npx"),
+            vec!["-y".into(), "server".into()],
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(all(&ctx).unwrap().len(), 1, "one server, not two spellings");
+        set_enabled(&ctx, "CONTEXT7", false).unwrap();
+        assert!(enabled(&ctx).unwrap().is_empty());
+        assert!(remove(&ctx, "cOnTeXt7").unwrap().exists());
+        assert!(all(&ctx).unwrap().is_empty());
+    }
+
+    #[test]
+    fn private_and_reserved_addresses_are_forbidden_dns_answers() {
+        use std::net::IpAddr;
+        for forbidden in [
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "198.51.100.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                ip_is_forbidden(forbidden.parse::<IpAddr>().unwrap()),
+                "{forbidden}"
+            );
+        }
+        for allowed in [
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:2800:220:1:248:1893:25c8:1946",
+        ] {
+            assert!(
+                !ip_is_forbidden(allowed.parse::<IpAddr>().unwrap()),
+                "{allowed}"
+            );
+        }
     }
 
     #[test]
