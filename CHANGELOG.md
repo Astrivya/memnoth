@@ -11,6 +11,171 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Shift+Enter adds a line in Windows terminals too.** Windows terminals send `Enter` and `Shift+Enter` as the same bare carriage return, or send the literal `\n` a rebinding produces (which ConPTY hands back as `Ctrl+Enter`), so both submitted the message. The physical Shift key is sampled for the bare form and the `Ctrl+Enter` / newline forms are recognised as the same edit, so `Shift+Enter` inserts a newline under the cursor while `Enter` still sends.
 - **A Windows paste is an edit, not a send.** Windows has no bracketed paste, so a clipboard arrives as a burst of key events and its trailing newline used to submit the message. A run of keys faster than a person types is now inserted at the composer, the clipboard's final newline is dropped once the run stops, and `Enter` sends only when the person presses it.
+- **MCP server tests pass under plain `cargo test`.** Graph-tool tests now share one trusted workspace root with a private directory per test instead of repointing a process-global environment variable. The four `kg_*` tests that passed under `nextest` but failed when `cargo test -p memnoth-mcp` ran them in parallel now pass in both.
+- **Release provenance tolerates a transient Sigstore outage.** Both keyless attestation steps retry once after an upstream 5xx (a `502 Bad Gateway` from Rekor blocked the otherwise green v0.2.8 release), and the job still fails closed if neither attempt succeeds.
+
+## [0.2.8] - 2026-12-11
+
+### Fixed
+
+- **SLSA build provenance attestation.** The release workflow pinned `actions/attest-build-provenance@v1`, whose Sigstore transparency-log calls now fail with HTTP 500, blocking the release-ready gate after every other job passed. Pinned to v4.2.2 by commit SHA, matching the other pinned actions in the workflow.
+
+### Changed
+
+- **CI test partitioning.** Linux and macOS test jobs split three-way and the lint/generated cache keys split (`rust-lint`, `rust-generated`), shortening the critical path on the tagged commit.
+
+## [0.2.7] - 2026-12-10
+
+### Added
+
+- **OpenCode Console and OpenCode Go.** Two presets, one shared `OPENCODE_API_KEY`: Console (`https://opencode.ai/inference`, pay-as-you-go; `zen`/`opencode-zen` are aliases) and Go (`https://opencode.ai/inference/go`, subscription with included usage; Go/Go Plus/Go Teams are plan tiers on the one Go preset, not separate providers). Go requests carry a stable `x-opencode-session` header. Turn URLs resolve to `.../v1/chat/completions` without duplicating `/v1`.
+- **Mistral refresh.** Current model IDs (`mistral-large-4-0`, `mistral-small-latest`, `ministral-*`, `codestral-latest`), exact Large/Small pricing, and deprecated IDs filtered out of discovery.
+- **Command Code.** The `command-code` preset (`https://api.commandcode.ai/provider/v1`, `CMD_API_KEY` with `COMMAND_CODE_API_KEY` alias) with live model discovery filtered to Chat-Completions-capable routes and opt-in ZDR through the existing `[provider.headers]` map (`x-cmd-zdr: 1`).
+
+### Changed
+
+- **Provider identity is the preset.** Receipts, usage, `/connect`, `/models` and onboarding now distinguish `opencode-console` from `opencode-go` instead of collapsing both gateways to the OpenAI wire kind; `zen`/`opencode-zen` receipts resolve to Console. Keys still live in the keyring/`{env:VAR}` references, never in config.
+- **One provider list.** `memnoth-provider-config` no longer carries a second stale catalogue; it projects the registry, so there is one source of truth for presets, aliases, credential slots and billing.
+- Entitlement errors are explicit and host-only: 401 bad/revoked key, 402 enable billing or allowance exhausted, 403 plan/entitlement restriction, 429 back off. OpenCode Go is shown as included usage, never with an invented per-token price. Only models on supported OpenAI-compatible wires are offered; Anthropic-only and Google-native gateway models are filtered out rather than failing silently.
+
+### Fixed
+
+- Anthropic turn URLs no longer duplicate `/v1` (`/v1/v1/messages`); `mn config set provider.kind` accepts every supported kind via `Kind::parse`; `mn setup` can no longer write the rejected `memnoth` kind or mark an unwritten provider step complete.
+- Connect probe and turn URLs share one derivation from the preset models endpoint, so OpenCode, Mistral and Command Code all reach `.../chat/completions` correctly for both shell and streamed turns.
+- **`/cd` is faster, safer and easier to drive.** Preview and confirm now resolve the destination once, canonicalize each boundary root once, and read the trust store once per move; the target is rechecked (including symlink hops) before any trust grant is written. Windows drive-relative paths (`C:foo`, bare `C:`), rooted `\foo`, `~user` refusal, leading `%VAR%`/`$VAR` expansion, verbatim-local vs UNC handling, and a resume fallback that no longer re-adds the current root are all handled. Bare `/cd` and `/pwd` report trust state and the previous root; Tab completes directories in `/cd <fragment>`; Ctrl+C cancels a pending move decision.
+- **Question cards align.** Options share fixed number, label and description columns with hanging indents; only the selected label takes accent ink while its description stays muted; multi-select shows a picked mark inside the label column; the card chrome matches the approval card.
+- **Plan mode asks instead of forcing.** Open questions go through the `ask_user` card (including a chat-only, no-plan-file choice) rather than prose bullets, and writing a plan file is optional.
+- **Stale MCP tool names expire.** A server that fails to connect or list tools drops its cached tool names, so the next prompt hint never advertises tools that server no longer offers.
+
+## [0.2.6] - 2026-12-10
+
+### Added
+
+- **`/cd` and `/pwd`.** Move the session to another workspace without touching the process cwd. Absolute, relative, `~` and `-` paths; canonicalization with symlink-hop boundary checks; idle-only atomic moves; untrusted destinations show what would activate and offer *move & trust*, *move restricted* or *cancel*. The graph, sandbox config, MCP spawn, jobs, completions and mentions all follow the session root. Both verbs are user-only — never model tools.
+- **Compact question cards.** The agent's choice card is sized to its content, keeps every option numbered, and no longer fills the terminal with empty rows.
+
+### Changed
+
+- **A calmer transcript with room to breathe.** A user turn is one ash-toned card in white text: a single `❯` on the first row, a blank aligned gutter on wrapped rows, padded top/bottom rows and an unbanded gap before the next entry. The answer gets a blank row before its pace line. Reasoning in the default view no longer streams raw tails and repeated equal-duration headers collapse. A failed stream settles its thinking row and shows a two-line, host-only error with the next action.
+- **Robust scrolling.** Page/Home/End and the wheel use exact cached visual-line counts (including the new padding rows); a reader scrolled up keeps their place while new agent work lands, and only their own turn snaps to the bottom. Resize, `/clear`, session switches and `/cd` clamp and reset selection; the scrollbar thumb is proportional to the real content. Idle frames reuse wrapped rows through a revision-keyed cache.
+- **Flexible `/models` search.** Partial words, out-of-order tokens, provider names and single-character typos find models now; results are ranked exact → prefix → substring → subsequence → typo so a person who does not know a model's full name can still find it.
+- **Less agent overthinking.** Local writes are described as applied and receipted in Build/Debug with the approval card as the single confirmation in Ask; a direct request is consent, so the model no longer spends an `ask_user` card re-asking permission. Repository checks are required only for code changes, not for making a folder. Delegates no longer get "roughly 18 rounds" narration prompts.
+- **Truthful graph answers.** MCP graph tools stamp `lexical`, `kg_status` reports real stale counts and truncation/wrong-root, a single gitignore-aware walker drives indexing and staleness, `callees` are scoped to the declaration's container, and CLI explore/snippet output is bounded before the 4,000-character tool clip.
+- **Honest MCP compatibility.** The agent speaks standard `initialize`/`tools/list` to third-party servers as well as memnoth's fast `server/discover`, sends hosted bearer tokens and the CSRF proof, validates chat-supplied URLs before any config write, refreshes tool caches, and scopes `mcp restart` to recorded PIDs.
+
+### Fixed
+
+- **Vault decisions stay attributable and bi-temporal.** CLI history uses the engine's overlap-windowed facts; supersede copies keep provenance and recorded time and close+reopen edges instead of rewriting history; belief events are written in the same transaction; export/import preserves valid/recorded time; audit records the actor and verifies the chain on resume; both CLI and MCP `vault asof` walk the same lineage.
+- **MCP ledger and privacy.** Calls to external servers now appear in `mn mcp activity --json` with the `memnoth` caller and no arguments/results; team vault names are confined under `<home>/teams`; the ledger compacts by age.
+- **Graph correctness.** `kg_status` no longer reports zero stale files; wrong-root and truncated indexes are named in status, doctor and the TUI; an unindexed workspace returns `call kg_index` instead of an empty answer that reads as absence.
+- **Oversized project policy is no longer silently dropped** — it is bounded and marked with a truncation note.
+
+## [0.2.5] - 2026-12-10
+
+### Added
+
+- **Zero-friction install.** Both one-line installers now install into a writable directory that is already on PATH when one exists, so `mn` works immediately and in new shells with no profile edit or terminal restart. A shell profile / User PATH write remains only as a fallback. `--no-path` and `MEMNOTH_NO_PATH=1` still opt out, and checksum and signature verification are unchanged.
+- **Transcript user band.** User turns now render on the ash-toned surface band in the live transcript (including wrapped continuation rows). Tool activity stays grouped and long transcripts still build widgets only for the visible viewport.
+
+### Changed
+
+- **Faster startup.** The clap tree is built once, the harness handshake runs after argument parsing and is skipped for pure output verbs, and the first TUI frame no longer waits on vault preparation, graph status, onboarding, provider discovery, account/project lookups, reporting or the update thread. Those reads start immediately after the first draw. `mn --version` never constructs an AppContext.
+- **Honest update status.** `/update` names the manifest version, channel and release host it actually read. A package install is pointed at `npm install -g @astrivya/memnoth@latest` instead of being told "no update is available" when npm has a newer build. `dist.sh` and the npm assemblers refuse to publish a bundle whose manifest or vendored binary disagrees with the release version.
+- **The perf gate compares like with like.** The RSS baseline records its Cargo profile and platform; the 10% relative check only runs when both match the baseline. Absolute ceilings still bound every run. Evaluated against the release profile the CI job actually measures.
+
+### Fixed
+
+- **Windows self-update into an npm package no longer fails at the final move.** The new binary is staged beside the destination before the rename (so a different-volume `%TEMP%` cannot break it), a short retry absorbs transient antivirus or npm file locks, and a failed move restores the previous binary instead of leaving only `memnoth.exe.old`. The MCP server uses the same staged path.
+- **Install logs no longer disappear.** The PowerShell installer no longer calls `exit` under `irm … | iex`, which terminated the host shell and scrolled every line away; progress is now plain newline-terminated milestones on both platforms, and the final line gives the exact `mn --version` check.
+- **`mn` is reachable after a one-line install** on POSIX too: a single idempotent PATH export is written only when no existing PATH directory was usable.
+- **`/uninstall` no longer fails with `Access is denied`.** On Windows any binary a live process still holds (the MCP server, an `.old` copy, or the running CLI) is scheduled for deletion after this process exits, with retries, instead of failing the whole uninstall.
+- **`mn privacy show-data` matches the published inventory.** Local MCP call counts and opt-in web research are now enumerated in `OUTBOUND_PATHS`, and the guard requires both names.
+- **The first-run tour is on the first frame again.** Deferring it made a `/org` or `?` typed immediately after launch become a tour keypress; the tour is I/O-free and now opens before the draw, while every slower launch read still waits.
+- **A corrected 0.2.4 note:** the ash band and viewport windowing shipped; the answer frame and word labels mentioned in the previous release note did not and are not claimed here.
+
+## [0.2.4] - 2026-12-10
+
+### Added
+
+- **Web research tools.** `web_search` and `web_fetch` are available to memnoth's own agent and to MCP clients when `MEMNOTH_WEB_RESEARCH=1`: Exa when `MEMNOTH_EXA_API_KEY` is set, otherwise keyless DuckDuckGo HTML; Jina reader or a guarded direct GET for pages. Results are bounded, labelled by source, and private/loopback targets are refused.
+- **Mode switching during a turn.** `Shift+Tab` changes the mode while the model is generating; the running turn keeps its original contract and the new mode applies from the next prompt or follow-up.
+- **A calmer transcript.** Tool activity collapses into counted rows, turns are separated by whitespace, and long transcripts only build widgets for the visible viewport. An ash-toned user band and a structured answer/word-label treatment were planned here; the band landed in 0.2.5, the other two did not ship.
+- **A structured approval card** with an eyebrow, its own command band, the reason, the question and labelled `y` / `n` / `esc` chips. The Agent Deck now has section eyebrows, aligned counters and collapsed repeated tool/error rows.
+- **Delegation reliability.** Out-of-round turns return a bounded evidence summary instead of failing; one wrap-up nudge arrives late in the budget; a repeated failing tool call is named and then blocked; delegated agents receive a compact tool guide.
+
+### Changed
+
+- **First interactive launch in a workspace records trust** instead of asking for it. Headless runs still refuse without `--trust-folder`. Build / Debug / Review auto-approve local workspace operations; Ask / Plan stay read-only and refuse writes without a prompt. External MCP, cloud and team operations keep their consent gate.
+- **No command queue.** A line submitted while a turn is running steers it immediately: the previous answer is discarded and the new line starts now. The footer says `enter steer`.
+- Explorer, historian and librarian specs now answer by roughly 18 rounds and use file-discovery tools before `read_file`.
+
+### Fixed
+
+- A delegated agent that repeated the same invalid `read_file` call no longer burns 24 rounds on it; the failure is surfaced once and the agent is told to change approach.
+- Cancelling or steering a turn settles the thinking row: it stops ticking, keeps a final duration and stays visible as the record of the turn.
+
+## [0.2.3] - 2026-12-09
+
+### Added
+
+- **MCP usage is attributable to the calling agent.** The local activity ledger records the client name from `initialize`, a workspace hash, a call id and the outcome. TUI `/stats` shows a **BY CALLING AGENT** panel; `mn mcp activity --json` exposes the same numbers to scripts. No arguments, results or paths are recorded.
+- **`/mcps` now shows connection truth.** `d` runs `initialize` and `tools/list` against each registered host, showing protocol, server version, tool count and read-only state; `X` unregisters a host; duplicate `memnoth-*` entries are surfaced. `linked` no longer means "healthy" without a probe.
+- **`context_package`, `decision_review`, `maintenance` and a receipt-based `handoff` are MCP prompts.** Each is gated by the profile and read-only state it needs, so a host is never handed a recipe for tools the server refuses.
+- **`mn mcp add --token-env <VAR>` keeps a hosted bearer out of Codex's config.** The host reads the variable instead; other hosts refuse the flag rather than silently writing a token.
+
+### Changed
+
+- **Local MCP counts travel in every privacy mode.** They are content-free tool counts for the calling workspace, and session reports now filter calls by a workspace hash so a concurrent agent cannot be attributed to the wrong conversation. Activity retention is seven days (5,000 calls), not 500 lines.
+- **`MEMNOTH_MCP_STRICT_VERSION=1` refuses a mismatched server.** The updater swaps the CLI and `memnoth-mcp` together; an old server beside a new CLI is a fault, not a tolerated difference.
+- **`MEMNOTH_MCP_REQUIRE_CSRF=1` adds an opt-in same-origin header check to hosted HTTP POSTs.** Ordinary bearer-only MCP clients are unaffected.
+
+### Fixed
+
+- **Team-vault MCP tools now require `mcp:team-vault` and a per-user principal.** The scope helper existed but was never enforced; static bearers can no longer query shared memory.
+- **MCP prompts no longer recommend unavailable tools**; `mn mcp logs` reads the event fields the server actually emits, and support bundles carry content-free MCP counts.
+
+## [0.2.2] - 2026-12-09
+
+### Added
+
+- **Updates replace every shipped component.** `mn update` now unpacks and swaps the bundled `memnoth-mcp` server alongside the CLI; `kg` and `vault` travel inside the CLI binary. `--rollback` restores the server's `.old` slot with the CLI's, so a rollback cannot leave a new CLI talking to an old server.
+- **`mn version --components` names what is installed.** It reports `cli`, `kg`, `vault` and the MCP server with the version each one reports and where it was resolved. `--components --json` carries the same rows.
+- **Release notices reach shell users too.** An interactive `mn` command checks once a day and prints the notice on stderr; pipes, JSON and version/update verbs stay quiet. After an update the cache records the installed release so the notice does not repeat, and the TUI masthead clears it in the running session.
+- **`Alt+M` opens the model browser** from the composer; `Ctrl+M` still works, and both are named in the footer and help.
+- **The first-run model page lists the whole provider catalogue.** The ladder is searchable with `/`, scrolls with a rail, and includes the local routers; keyless presets activate without asking for a key. Hosted presets outside the original three can now take a pasted key.
+- **The tour's progress hairline carries the `memnoth` brand and uses short dashed station marks**, so the bar stays one quiet row.
+
+### Changed
+
+- **`mn update --check` and the update receipt name their components.** The check shows the current and target versions for the CLI/graph/vault binary and for the bundled server; the receipt says exactly which components moved.
+- **Windows rollback waits for the swap to land** before it reports success, instead of handing a deferred shell command a couple of seconds to finish.
+- **The selected row in `/models` is no longer underlined**; the `▸` glyph and bold ink carry the selection.
+
+### Fixed
+
+- **The update rehearsal and local-release test cover the server.** Both stage an archive with `memnoth-mcp` and assert its `.old` slot after the swap and its absence after a rollback; the old rehearsal only shipped the CLI and could not catch a stale server.
+- **Effort levels set in config are honoured by the model browser.** A model whose endpoint declares no levels can still be given `provider.reasoning_efforts`; the arrows and detail strip now read that override instead of reporting "no effort". A gateway-routed Claude model still reports no effort by design — sending `reasoning_effort` through an OpenAI-compatible gateway answers 400.
+
+## [0.2.1] - 2026-12-08
+
+### Added
+
+- **Turn modes and autonomy are separate axes.** `Shift+Tab` cycles Ask / Plan / Build / Debug / Review and `Ctrl+.` cycles ask / accept-edits / auto. Each mode is defined by what it refuses: Plan writes only `plans/*.md`, Debug needs a reproduction before a fix, Review cannot edit what it reviews. The mode and autonomy are stamped onto every approval record so an audit can tell what a turn was for.
+- **A standard provider catalogue with native local endpoints.** Twenty presets live in one registry, now shared by `connect`, `/connect`, `/models` and the first-run tour. Ollama, LM Studio, vLLM, LocalAI, LiteLLM and llama.cpp work without an API key; a custom router can set its auth style, extra headers, model-discovery path and a private-network endpoint behind an explicit opt-in. Headers never enter reports, receipts or errors.
+- **A first-run tour, a question card and a Vault surface.** The five-stage tour persists which stages were completed or skipped; `ask_user` offers multiple-choice questions with a recommended answer and a typed own answer; the Vault screen shows current beliefs with their windows and origin, never struck-through history.
+- **New agent tools.** `search_text` finds a literal string where `kg search` matches names only, `run_command` runs a policy-gated check with a timeout and process-tree kill, `create_dir` makes a folder, and `ask_user` asks the person instead of guessing.
+
+### Changed
+
+- **`vault asof` keeps its beliefs when a fact is remembered.** A summary is now attached only to a newly created entity; superseding an existing one left its accepted facts on the closed version and made `asof --name` answer with none.
+- **Theme palettes are contrast-checked.** Every ink is lifted to a measured WCAG ratio on both surfaces without changing a theme's hue, and transcript glyphs no longer share one mark for the user and the answer.
+- **Workspace edits tolerate real files.** Reads take a bounded prefix instead of failing on a large file, `old` snippets match across CRLF/LF, empty files are allowed, and missing parent directories are created after approval.
+
+### Fixed
+
+- **`vault remember` returns the belief on recall.** A first fact now becomes the entity's summary, so recall no longer shows a name and a score with a blank column.
+- **Unknown subagents are refused before a model call** instead of spawning a generic child under a role nobody described.
+- **Stale generated docs are held to the registry.** The command reference is regenerated rather than hand-edited, and the contract checks remain in CI.
 
 ## [0.2.0] - 2026-12-05
 

@@ -241,98 +241,34 @@ impl ProviderConfigManager {
     }
 }
 
-/// Get the list of known providers with default configurations
+/// Get the list of known providers with default configurations.
+///
+/// This used to be a second hand-maintained list beside
+/// `memnoth-provider-registry::KNOWN_PROVIDERS`, and it had already drifted
+/// (it called Anthropic `.../v1` while the runtime appended `/v1/messages`).
+/// The registry is now the only source; the custom endpoint is the one row that
+/// is not a preset, so it is appended here.
 pub fn known_providers() -> Vec<KnownProvider> {
-    vec![
-        KnownProvider {
-            id: "anthropic".to_string(),
-            name: "Anthropic".to_string(),
-            kind: "anthropic".to_string(),
-            base_url: "https://api.anthropic.com".to_string(),
-            models_endpoint: Some("/v1/models".to_string()),
+    let mut providers: Vec<KnownProvider> = memnoth_provider_registry::KNOWN_PROVIDERS
+        .iter()
+        .map(|preset| KnownProvider {
+            id: preset.name.to_string(),
+            name: preset.display_name.to_string(),
+            kind: preset.wire_format.name().to_string(),
+            base_url: preset.base_url.to_string(),
+            models_endpoint: Some(preset.models_endpoint.to_string()),
             is_custom: false,
-        },
-        KnownProvider {
-            id: "openai".to_string(),
-            name: "OpenAI".to_string(),
-            kind: "openai".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "azure".to_string(),
-            name: "Azure OpenAI".to_string(),
-            kind: "azure".to_string(),
-            base_url: "https://{resource}.openai.azure.com".to_string(),
-            models_endpoint: Some("/openai/models?api-version=2024-02-01".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "google".to_string(),
-            name: "Google AI Studio (Gemini)".to_string(),
-            kind: "google".to_string(),
-            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "kilo".to_string(),
-            name: "Kilo Gateway".to_string(),
-            kind: "openai".to_string(),
-            base_url: "https://ai-gateway.kilo.ai/api/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "groq".to_string(),
-            name: "Groq".to_string(),
-            kind: "openai".to_string(),
-            base_url: "https://api.groq.com/openai/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "together".to_string(),
-            name: "Together AI".to_string(),
-            kind: "openai".to_string(),
-            base_url: "https://api.together.xyz/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "deepseek".to_string(),
-            name: "DeepSeek".to_string(),
-            kind: "openai".to_string(),
-            base_url: "https://api.deepseek.com/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "ollama".to_string(),
-            name: "Ollama (Local)".to_string(),
-            kind: "ollama".to_string(),
-            base_url: "http://localhost:11434/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "lmstudio".to_string(),
-            name: "LM Studio (Local)".to_string(),
-            kind: "openai".to_string(),
-            base_url: "http://localhost:1234/v1".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: false,
-        },
-        KnownProvider {
-            id: "custom".to_string(),
-            name: "Custom OpenAI-Compatible".to_string(),
-            kind: "openai".to_string(),
-            base_url: "".to_string(),
-            models_endpoint: Some("/models".to_string()),
-            is_custom: true,
-        },
-    ]
+        })
+        .collect();
+    providers.push(KnownProvider {
+        id: "custom".to_string(),
+        name: "Custom OpenAI-Compatible".to_string(),
+        kind: "openai".to_string(),
+        base_url: String::new(),
+        models_endpoint: Some("/models".to_string()),
+        is_custom: true,
+    });
+    providers
 }
 
 /// Create a ProviderConfig from a KnownProvider
@@ -451,12 +387,43 @@ mod tests {
 
     #[test]
     fn test_create_provider_config() {
-        let known = &known_providers()[0]; // Anthropic
+        let providers = known_providers();
+        let known = providers
+            .iter()
+            .find(|provider| provider.id == "anthropic")
+            .expect("Anthropic is in the shared registry");
         let config = create_provider_config(known, Some("my-anthropic".to_string()));
         assert_eq!(config.name, "my-anthropic");
         assert_eq!(config.display_name, "Anthropic");
         assert_eq!(config.kind, "anthropic");
         assert!(config.enabled);
+    }
+
+    #[test]
+    fn known_providers_come_from_the_registry_without_drift() {
+        let providers = known_providers();
+        assert_eq!(
+            providers.len(),
+            memnoth_provider_registry::KNOWN_PROVIDERS.len() + 1
+        );
+        for preset in memnoth_provider_registry::KNOWN_PROVIDERS {
+            let known = providers
+                .iter()
+                .find(|provider| provider.id == preset.name)
+                .expect("every registry preset is projected");
+            assert_eq!(known.base_url, preset.base_url);
+            assert_eq!(known.kind, preset.wire_format.name());
+            assert_eq!(
+                known.models_endpoint.as_deref(),
+                Some(preset.models_endpoint)
+            );
+        }
+        let anthropic = providers.iter().find(|p| p.id == "anthropic").unwrap();
+        assert_eq!(anthropic.base_url, "https://api.anthropic.com");
+        assert_eq!(
+            chat_url(&create_provider_config(anthropic, None)),
+            "https://api.anthropic.com/v1/messages"
+        );
     }
 
     #[test]
@@ -482,12 +449,13 @@ mod tests {
             "https://api.example.com/v1/chat/completions".to_string()
         );
 
-        // Anthropic
+        // Anthropic's base is the origin, not an already-versioned `/v1`.
         let mut anthro = config.clone();
         anthro.kind = "anthropic".to_string();
+        anthro.base_url = "https://api.anthropic.com".to_string();
         assert_eq!(
             chat_url(&anthro),
-            "https://api.example.com/v1/v1/messages".to_string()
+            "https://api.anthropic.com/v1/messages".to_string()
         );
 
         // Ollama

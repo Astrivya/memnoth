@@ -10,9 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{Profile, handle_message_for_profile};
 use memnoth_coord::Coord;
 use memnoth_engine::MemoryEngine;
-use memnoth_mcp_auth::SharedAuthenticator;
 use memnoth_mcp_auth::config::AuthConfig;
 use memnoth_mcp_auth::metrics::{record_verify, render as render_metrics, set_jwks_cache_entries};
+use memnoth_mcp_auth::{SharedAuthenticator, TEAM_VAULT_SCOPE, team_vault_tenant_key};
 use serde_json::{Value, json};
 use sha2::Digest;
 
@@ -158,6 +158,20 @@ impl TenantVaults {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string)
+    }
+
+    /// The org+team-keyed vault a `mcp:team-vault` token routes to, instead
+    /// of the per-sub vault: teammates in one org share one hosted team vault.
+    ///
+    /// Requires tenancy on, a real principal, and an `org:` scope in the
+    /// token (see [`team_vault_tenant_key`]); the token carries no team id,
+    /// so routing is org-level until the mint adds one.
+    fn team_key_for(&self, principal: Option<&str>, scopes: &[String]) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        principal.map(str::trim).filter(|p| !p.is_empty())?;
+        team_vault_tenant_key(scopes)
     }
 
     /// Open (or create) one tenant's vault + coordination room.
@@ -341,6 +355,10 @@ struct HttpRequest {
     /// revision (SEP-2243), validated against the body in `handle_post`.
     mcp_method: Option<String>,
     mcp_name: Option<String>,
+    /// `X-Memnoth-Csrf`, required only when the operator opts in with
+    /// `MEMNOTH_MCP_REQUIRE_CSRF=1`. Bearer-only MCP clients are unaffected by
+    /// the default; browser-driven callers can be forced to prove same-origin.
+    csrf: Option<String>,
     body: Vec<u8>,
 }
 
@@ -528,7 +546,13 @@ async fn handle_connection(
     // its own vault *and* its own coordination room. Owned locally so the
     // borrow is for this request only, and opened per request so tenants never
     // contend for the shared store's lock.
-    let scoped = tenants.key_for(principal.as_deref());
+    //
+    // A token carrying `mcp:team-vault` routes to the org+team-keyed vault
+    // instead of the per-sub one, so hosted team tools read the shared vault
+    // the mint scoped them to — never the caller's personal tenant file.
+    let scoped = tenants
+        .team_key_for(principal.as_deref(), &scopes)
+        .or_else(|| tenants.key_for(principal.as_deref()));
     let mut tenant = match scoped.as_deref() {
         Some(key) => Some(tenants.open(key)?),
         None => None,
@@ -585,6 +609,17 @@ async fn dispatch(
     principal: Option<&str>,
     scopes: Option<&[String]>,
 ) -> Result<()> {
+    let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
+    if request.method == "POST" && !csrf_ok(require_csrf, request.csrf.as_deref()) {
+        return respond(
+            reader,
+            403,
+            "Forbidden",
+            &[],
+            b"missing X-Memnoth-Csrf: 1 (MEMNOTH_MCP_REQUIRE_CSRF=1)",
+        )
+        .await;
+    }
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/mcp") => {
             handle_post(
@@ -660,7 +695,7 @@ where
             .and_then(|params| params.get("name"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Some(required) = denied_scope(tool, scopes) {
+        if let Some(required) = denied_scope(tool, scopes, principal) {
             let resource = crate::oauth::canonical_resource(
                 std::env::var(crate::oauth::PUBLIC_URL_ENV).ok().as_deref(),
                 request.host.as_deref().unwrap_or("localhost"),
@@ -916,13 +951,32 @@ fn cloud_ingest_headers(
     Ok(headers)
 }
 
+/// Optional same-origin proof for browser-driven callers. Opt-in only: an
+/// ordinary MCP client authenticates with a bearer and never has a cookie to
+/// confuse, so requiring this by default would break every host for no gain.
+fn csrf_ok(required: bool, header: Option<&str>) -> bool {
+    !required || header == Some("1")
+}
+
 /// The scope that would allow this call, when the presented token lacks it.
 ///
 /// `None` covers two cases that both mean "nothing to enforce": a read-only
 /// tool, and a transport with no OAuth boundary (`scopes == None`, which is
 /// stdio and open loopback). `Some(scope)` is a refusal that names the smallest
 /// grant that fixes it.
-fn denied_scope(tool: &str, scopes: Option<&[String]>) -> Option<&'static str> {
+fn denied_scope(
+    tool: &str,
+    scopes: Option<&[String]>,
+    principal: Option<&str>,
+) -> Option<&'static str> {
+    // Team tools read a shared vault. A static bearer has no per-user identity,
+    // so "which teammate did this?" would be unanswerable; refuse fail-closed
+    // even when a long-lived token carries the scope.
+    if matches!(tool, "mem_search_team" | "vault_asof_team") {
+        let granted = scopes?;
+        return (principal.is_none() || !granted.iter().any(|scope| scope == TEAM_VAULT_SCOPE))
+            .then_some(TEAM_VAULT_SCOPE);
+    }
     let required = crate::required_scope(tool)?;
     let granted = scopes?;
     (!granted.iter().any(|scope| scope == required)).then_some(required)
@@ -960,6 +1014,7 @@ where
     let mut protocol_version = None;
     let mut mcp_method = None;
     let mut mcp_name = None;
+    let mut csrf = None;
     let mut content_length = 0usize;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -973,6 +1028,7 @@ where
             "mcp-protocol-version" => protocol_version = Some(value.to_string()),
             "mcp-method" => mcp_method = Some(value.to_string()),
             "mcp-name" => mcp_name = Some(value.to_string()),
+            "x-memnoth-csrf" => csrf = Some(value.to_string()),
             "content-length" => {
                 content_length = value.parse().unwrap_or(usize::MAX);
                 if content_length > 8 * 1024 * 1024 {
@@ -1001,6 +1057,7 @@ where
         protocol_version,
         mcp_method,
         mcp_name,
+        csrf,
         body,
     }))
 }
@@ -1144,29 +1201,60 @@ mod tests {
     }
 
     #[test]
+    fn csrf_is_opt_in_and_exact_when_required() {
+        assert!(csrf_ok(false, None));
+        assert!(!csrf_ok(true, None));
+        assert!(!csrf_ok(true, Some("0")));
+        assert!(csrf_ok(true, Some("1")));
+    }
+
+    #[test]
     fn an_authenticated_transport_requires_the_scope_the_tool_needs() {
         let none: &[String] = &[];
         let write = vec!["mcp:write".to_string()];
         assert_eq!(
-            denied_scope("mem_search", Some(none)),
+            denied_scope("mem_search", Some(none), Some("user-1")),
             None,
             "a read needs nothing beyond the profile"
         );
         assert_eq!(
-            denied_scope("mem_add_fact", None),
+            denied_scope("mem_add_fact", None, None),
             None,
             "stdio has no OAuth boundary to enforce"
         );
         assert_eq!(
-            denied_scope("mem_add_fact", Some(none)),
+            denied_scope("mem_add_fact", Some(none), Some("user-1")),
             Some("mcp:write"),
             "a write without scope fails closed and names the scope"
         );
-        assert_eq!(denied_scope("mem_add_fact", Some(&write)), None);
         assert_eq!(
-            denied_scope("not_a_tool", Some(none)),
+            denied_scope("mem_add_fact", Some(&write), Some("user-1")),
+            None
+        );
+        assert_eq!(
+            denied_scope("not_a_tool", Some(none), Some("user-1")),
             None,
             "unknown tools are the dispatcher's error, not a scope refusal"
+        );
+    }
+
+    #[test]
+    fn team_vault_tools_need_a_per_user_token_with_the_team_scope() {
+        let none: &[String] = &[];
+        let team = vec![TEAM_VAULT_SCOPE.to_string()];
+        assert_eq!(
+            denied_scope("mem_search_team", Some(&team), None),
+            Some(TEAM_VAULT_SCOPE),
+            "a static bearer has no attributable teammate"
+        );
+        assert_eq!(
+            denied_scope("mem_search_team", Some(none), Some("user-1")),
+            Some(TEAM_VAULT_SCOPE),
+            "a user token without the team scope is refused"
+        );
+        assert_eq!(
+            denied_scope("vault_asof_team", Some(&team), Some("user-1")),
+            None
         );
     }
 
@@ -1326,6 +1414,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_team_vault_token_routes_to_the_org_team_key_not_the_sub() {
+        let root = std::env::temp_dir().join(format!(
+            "memnoth-mcp-teamkey-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0)
+        ));
+        let base = root.join("vault.db");
+        let tenants = TenantVaults::new(Some(&base), true);
+        let team_scopes = vec![
+            "org:acme".to_string(),
+            "mcp:read".to_string(),
+            TEAM_VAULT_SCOPE.to_string(),
+        ];
+        // Same org, two different subs: one shared team vault key.
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-alice"), &team_scopes)
+                .as_deref(),
+            Some("org:acme+team")
+        );
+        assert_eq!(
+            tenants
+                .team_key_for(Some("user-bob"), &team_scopes)
+                .as_deref(),
+            Some("org:acme+team"),
+            "teammates share the org team vault, not a per-sub file"
+        );
+        assert_ne!(
+            tenants.path_for("org:acme+team"),
+            tenants.path_for("user-alice"),
+            "the team vault is a different file from the personal tenant vault"
+        );
+        // Without the team scope there is no team routing, and tenancy off
+        // routes nowhere.
+        assert_eq!(
+            tenants.team_key_for(Some("user-alice"), &["org:acme".to_string()]),
+            None
+        );
+        assert_eq!(
+            TenantVaults::new(Some(&base), false).team_key_for(Some("user-alice"), &team_scopes),
+            None
+        );
+        assert_eq!(tenants.team_key_for(None, &team_scopes), None);
     }
 
     /// `Some(token)` builds a static-bearer authenticator (closed mode);

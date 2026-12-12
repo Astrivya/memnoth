@@ -1197,3 +1197,75 @@ fn two_openers_of_a_fresh_vault_both_succeed() {
         }
     }
 }
+
+/// An expired-but-open row is not current. The pre-W1 unique index still
+/// blocked a fresh belief under the same name, so "remember after expiry"
+/// failed with a constraint error instead of opening the successor.
+#[test]
+fn an_expired_belief_does_not_block_a_fresh_one_with_the_same_name() {
+    use crate::model::EntityKind;
+    const T0: i64 = 1_760_000_000_000;
+    const DAY: i64 = 86_400_000;
+
+    let eng = MemoryEngine::open_in_memory().expect("vault");
+    let old = eng
+        .add_entity(EntityKind::Concept, "svc", 0.9, T0)
+        .expect("first belief");
+    eng.stage_expiry_entity(old, T0 + DAY, "stale", T0 + DAY)
+        .expect("stage expiry");
+    assert!(eng.entity_at(old, T0 + 2 * DAY).expect("as-of").is_none());
+
+    let fresh = eng
+        .add_entity(EntityKind::Concept, "svc", 0.95, T0 + DAY)
+        .expect("a fresh belief may reuse the name after expiry");
+    assert_ne!(fresh, old);
+    assert_eq!(
+        eng.entity_at(fresh, T0 + 2 * DAY)
+            .expect("as-of")
+            .unwrap()
+            .id,
+        fresh
+    );
+
+    // Two genuinely current rows with the same name are still refused.
+    assert!(
+        eng.add_entity(EntityKind::Concept, "svc", 0.9, T0 + 2 * DAY)
+            .is_err(),
+        "the unique open-belief index must still hold for live rows"
+    );
+}
+
+/// The stale-checksum fence is re-checked inside the write transaction. A
+/// caller that read a checksum before another writer moved the row must get
+/// 409, not a silent revoke of the newer state.
+#[test]
+fn a_stale_checksum_cannot_revoke_a_belief() {
+    use crate::model::EntityKind;
+    const T0: i64 = 1_760_000_000_000;
+    const DAY: i64 = 86_400_000;
+
+    let eng = MemoryEngine::open_in_memory().expect("vault");
+    let id = eng
+        .add_entity(EntityKind::Concept, "fenced", 0.9, T0)
+        .expect("entity");
+    let checksum = eng.entity_checksum(id).expect("checksum");
+    // Simulate another writer landing between the read and the revoke: the
+    // generation is part of the checksum, so this makes the captured value
+    // stale exactly the way a racing supersede would.
+    eng.connection()
+        .execute(
+            "UPDATE entities SET generation = generation + 1 WHERE id = ?1",
+            params![id],
+        )
+        .expect("concurrent write");
+    let error = eng
+        .revoke_entity_checked(id, "wrong", T0 + DAY, Some(&checksum), None)
+        .expect_err("stale checksum must refuse");
+    assert!(error.to_string().contains("409"), "{error}");
+    assert!(eng.entity_at(id, T0 + 2 * DAY).expect("as-of").is_some());
+
+    let current = eng.entity_checksum(id).expect("current checksum");
+    eng.revoke_entity_checked(id, "wrong", T0 + DAY, Some(&current), None)
+        .expect("a matching checksum still revokes");
+    assert!(eng.entity_at(id, T0 + 2 * DAY).expect("as-of").is_none());
+}

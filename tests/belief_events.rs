@@ -86,3 +86,78 @@ fn the_ledger_seals_with_the_engine_hash_and_verifies() {
         let _ = belief_events_where(&conn, column, 1, 10).unwrap();
     }
 }
+
+/// The ledger is only worth having if real vault writes append to it. Witness
+/// the whole chain from `MemoryEngine`, not from hand-built events: supersede →
+/// revoke → approve must advance one hash chain, keep every binding intact, and
+/// verify end to end.
+#[test]
+fn real_supersede_revoke_and_approve_advance_one_verifiable_chain() {
+    use memnoth_engine::{EntityKind, MemoryEngine, all_belief_events, verify_belief_chain};
+
+    const T0: i64 = 1_760_000_000_000;
+    const DAY: i64 = 86_400_000;
+    let eng = MemoryEngine::open_in_memory().expect("engine");
+
+    let old = eng
+        .add_entity(EntityKind::Concept, "acme", 0.9, T0)
+        .expect("add");
+    let new = eng
+        .supersede_entity(old, None, Some("acme-corp"), None, None, "rename", T0 + DAY)
+        .expect("supersede");
+    eng.revoke_entity(new, "wrong name", T0 + 2 * DAY)
+        .expect("revoke");
+    let (proposal, _) = eng
+        .propose_belief(
+            "beta",
+            EntityKind::Concept,
+            "bites",
+            "fact",
+            0.8,
+            r#"{"user":"dev"}"#,
+            T0,
+        )
+        .expect("propose");
+    eng.accept_proposal(proposal, "priya", T0 + 3 * DAY)
+        .expect("approve");
+
+    let events = all_belief_events(eng.connection(), 0).expect("read events");
+    assert_eq!(events.len(), 3, "one event per decision: {events:?}");
+    // `all_belief_events` is newest-first; the chain itself is 1,2,3.
+    assert_eq!(
+        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    for event in &events {
+        assert!(event.hash_matches(), "hash of {event:?}");
+        assert!(event.fields_agree(), "sealed bindings of {event:?}");
+    }
+
+    let supersede = events
+        .iter()
+        .find(|e| e.action == "belief.superseded")
+        .expect("supersede event");
+    assert_eq!(supersede.supersedes_id, Some(old));
+    assert_eq!(supersede.successor_id, Some(new));
+    assert_eq!(supersede.reason.as_deref(), Some("rename"));
+
+    let revoke = events
+        .iter()
+        .find(|e| e.action == "belief.revoked")
+        .expect("revoke event");
+    assert_eq!(revoke.entity_id, Some(new));
+    assert_eq!(revoke.reason.as_deref(), Some("wrong name"));
+
+    let approved = events
+        .iter()
+        .find(|e| e.action == "belief.approved")
+        .expect("approve event");
+    assert_eq!(approved.proposal_id, Some(proposal));
+    assert_eq!(approved.approved_by.as_deref(), Some("priya"));
+    assert!(approved.fields_agree());
+
+    let verdict = verify_belief_chain(eng.connection()).expect("verify");
+    assert!(verdict.ok, "{verdict:?}");
+    assert_eq!(verdict.events, 3);
+    assert_eq!(verdict.first_bad_seq, None);
+}

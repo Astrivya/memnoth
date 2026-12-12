@@ -925,8 +925,16 @@ pub fn credential_file_state() -> (bool, bool) {
 
 #[cfg(not(unix))]
 pub fn credential_file_state() -> (bool, bool) {
+    // Honest Windows answer: this build cannot verify or tighten NTFS ACLs
+    // from here (no ACL API in std, and shelling to `icacls` to *report* a
+    // mode it cannot fix would be theatre). An existing fallback file is
+    // therefore reported as not-verified (`false`), so `doctor` warns instead
+    // of claiming "0600" — a POSIX mode that means nothing on NTFS. The
+    // keyring is the primary store; the file should normally be absent.
+    // A missing file keeps the Unix convention: nothing exists to be too open.
     let path = memnoth_auth::default_credentials_path();
-    (path.exists(), true)
+    let exists = path.exists();
+    (exists, !exists)
 }
 
 /// Open a URL in the default browser.

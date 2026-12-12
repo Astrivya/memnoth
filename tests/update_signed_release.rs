@@ -663,7 +663,9 @@ fn rollback_refuses_a_missing_previous_artifact() {
 
     let error = rollback_to_version(&installed, &config, &version, true, false)
         .expect_err("a missing artifact must refuse the rollback");
-    assert!(error.to_string().contains("copying"), "{error:#}");
+    // The refusal names the missing archive it tried to read (the bounded
+    // download path reports `reading <path>: …` for a staged artifact).
+    assert!(error.to_string().contains(".zip"), "{error:#}");
     assert_eq!(
         fs::read(&installed).unwrap(),
         b"the newer build that should be replaced\n"

@@ -66,6 +66,45 @@ fn json_form_carries_version_target_and_commit() {
 }
 
 #[test]
+fn components_form_names_every_part_of_an_install() {
+    let out = run(&["version", "--components"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    for name in ["cli", "kg", "vault", "mcp"] {
+        assert!(text.contains(name), "missing {name}: {text}");
+    }
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "the CLI row must name the crate version: {text}"
+    );
+}
+
+#[test]
+fn components_json_describes_the_same_rows() {
+    let out = run(&["version", "--components", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("component output must be JSON");
+    let rows = envelope["data"]["components"]
+        .as_array()
+        .expect("components is an array");
+    let names = rows
+        .iter()
+        .map(|row| row["name"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["cli", "kg", "vault", "mcp"]);
+    assert_eq!(rows[0]["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
 fn the_clap_flag_still_works_and_agrees() {
     let out = run(&["--version"]);
     assert!(out.status.success());

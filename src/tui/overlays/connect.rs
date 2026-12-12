@@ -24,7 +24,9 @@
 //!   r          reload from disk
 //!   esc / q    close
 
-use crate::connect::{get_provider_key, known_providers, probe_provider, remove_provider_key};
+use crate::connect::{
+    get_provider_key, known_providers, probe_provider, remove_provider_key, stored_provider_keys,
+};
 use crate::output::ellipsize;
 use crate::provider::{Kind, Settings};
 use crate::tui::app::{App, ModelsLoaded, ProviderTestResult};
@@ -150,6 +152,8 @@ pub struct ConnectOverlay {
     /// Delete is two presses: the first arms, the second acts.
     delete_armed: Option<&'static str>,
     info: Option<&'static str>,
+    /// First visible info-popup line; arrows scroll it while it is up.
+    info_scroll: usize,
     note: Option<(Tone, String)>,
 }
 
@@ -163,6 +167,7 @@ impl ConnectOverlay {
             key: None,
             delete_armed: None,
             info: None,
+            info_scroll: 0,
             note: None,
         }
     }
@@ -183,6 +188,7 @@ impl ConnectOverlay {
             .map(|row| (row.name, (row.last.clone(), row.model_count)))
             .collect();
 
+        let stored_keys = stored_provider_keys();
         self.rows = known_providers()
             .into_iter()
             .map(|info| {
@@ -193,15 +199,12 @@ impl ConnectOverlay {
                             .map(|kind| kind.eq_ignore_ascii_case(info.kind.name()))
                             .unwrap_or(false));
 
-                let stored = get_provider_key(info.name)
-                    .ok()
-                    .flatten()
-                    .filter(|key| !key.trim().is_empty());
-                let env_set = !info.env_var.is_empty() && std::env::var(info.env_var).is_ok();
-                let (has_key, key_source) = match (&stored, env_set) {
+                let stored = stored_keys.get(info.name);
+                let env = info.env_key();
+                let (has_key, key_source) = match (&stored, &env) {
                     (Some(_), _) => (true, "stored".to_string()),
-                    (None, true) => (true, info.env_var.to_string()),
-                    (None, false) => (false, "—".to_string()),
+                    (None, Some((_, variable))) => (true, variable.clone()),
+                    (None, None) => (false, "—".to_string()),
                 };
 
                 // Only the active provider's endpoint and model are in the
@@ -297,6 +300,32 @@ impl ConnectOverlay {
 
     fn preset(name: &str) -> Option<crate::connect::ProviderInfo> {
         known_providers().into_iter().find(|info| info.name == name)
+    }
+
+    /// Billing lane for hosted presets, from the registry projection:
+    /// `included usage` only for the included-allowance lane, `payg` for a
+    /// hosted key, nothing for a local/keyless row.
+    fn billing_label(name: &str) -> Option<&'static str> {
+        let info = memnoth_provider_registry::provider_by_name(name)?;
+        if info.is_local {
+            return None;
+        }
+        Some(match memnoth_provider_registry::billing_for(name) {
+            memnoth_provider_registry::Billing::IncludedUsage => "included usage",
+            memnoth_provider_registry::Billing::Payg => "payg",
+        })
+    }
+
+    /// Primary env var plus its alias spelling, e.g.
+    /// `CMD_API_KEY (or COMMAND_CODE_API_KEY)`.
+    fn env_label(name: &str) -> String {
+        match Self::preset(name) {
+            Some(info) if !info.env_var.is_empty() && !info.alt_env_var.is_empty() => {
+                format!("{} (or {})", info.env_var, info.alt_env_var)
+            }
+            Some(info) if !info.env_var.is_empty() => info.env_var.to_string(),
+            _ => "—".to_string(),
+        }
     }
 
     fn say(&mut self, tone: Tone, text: impl Into<String>) {
@@ -435,9 +464,8 @@ impl ConnectOverlay {
         {
             Some(key) => key,
             None => {
-                let from_env = Self::preset(row.name)
-                    .filter(|info| !info.env_var.is_empty())
-                    .and_then(|info| std::env::var(info.env_var).ok());
+                let from_env =
+                    Self::preset(row.name).and_then(|info| info.env_key().map(|(key, _)| key));
                 match from_env {
                     Some(key) => key,
                     // Memnoth can hold a token in the account store instead.
@@ -475,7 +503,7 @@ impl ConnectOverlay {
         let display = row.display;
         let tx = app.provider_test_tx.clone();
         std::thread::spawn(move || {
-            let result = probe_provider(kind, &base_url, &model, &key);
+            let result = probe_provider(kind, &base_url, &model, &key, Some(provider));
             let (success, message, model_count) = match result {
                 Ok(probe) => (
                     true,
@@ -514,6 +542,7 @@ impl ConnectOverlay {
         self.delete_armed = None;
         match remove_provider_key(row.name) {
             Ok(()) => {
+                app.invalidate_models(row.name);
                 self.reload(app);
                 self.ok(format!(
                     "deleted the stored key for {} — press k to set a new one",
@@ -700,7 +729,30 @@ impl Overlay for ConnectOverlay {
             return OverlayAction::None;
         }
 
-        if self.info.take().is_some() {
+        // The info popup owns the keyboard while it is up: Esc/i/q dismiss
+        // only the popup, arrows scroll it, and no other key reaches the
+        // table behind it (Enter must not save a provider from under a
+        // popup that is supposedly just showing details).
+        if self.info.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('i' | 'q') => {
+                    self.info = None;
+                    self.info_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('K') => {
+                    self.info_scroll = self.info_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('J') => {
+                    self.info_scroll = self.info_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    self.info_scroll = self.info_scroll.saturating_sub(5);
+                }
+                KeyCode::PageDown => {
+                    self.info_scroll = self.info_scroll.saturating_add(5);
+                }
+                _ => {}
+            }
             return OverlayAction::None;
         }
         if let Some(mut form) = self.key.take() {
@@ -716,8 +768,14 @@ impl Overlay for ConnectOverlay {
                     self.key = Some(form);
                 }
                 KeyInput::Stored => {
+                    let provider = form.provider().to_string();
                     let display = form.display().to_string();
                     self.reload(app);
+                    // Warm the model browser for the provider that just got a
+                    // key. `/models` may not be open, and waiting until it is
+                    // would bring back the "restart to see its models" delay.
+                    app.invalidate_models(&provider);
+                    app.request_provider_models(&provider, true);
                     self.ok(format!(
                         "key stored for {display} — press enter to use it, t to test it"
                     ));
@@ -748,7 +806,10 @@ impl Overlay for ConnectOverlay {
             KeyCode::Char('x') => self.delete_key(app),
             KeyCode::Char('t') => self.start_test(app),
             KeyCode::Char('d') => self.disconnect(app),
-            KeyCode::Char('i') => self.info = self.row().map(|row| row.name),
+            KeyCode::Char('i') => {
+                self.info = self.row().map(|row| row.name);
+                self.info_scroll = 0;
+            }
             KeyCode::Char('r') => {
                 self.reload(app);
                 self.ok("reloaded from the config and the credential store");
@@ -857,7 +918,7 @@ impl Overlay for ConnectOverlay {
         // Reset; BOLD survives colour stripping. The `★` in the name column
         // marks the *active* provider, which is not always the selected row.
         .row_highlight_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD))
-        .highlight_symbol("›");
+        .highlight_symbol("› ");
 
         let mut state = self.table.clone();
         state.select(if self.rows.is_empty() {
@@ -885,7 +946,7 @@ impl Overlay for ConnectOverlay {
         if let Some(name) = self.info
             && let Some(row) = self.rows.iter().find(|row| row.name == name)
         {
-            self.render_info(frame, area, row);
+            Self::render_info(frame, area, row, &mut self.info_scroll);
         }
     }
 
@@ -910,10 +971,12 @@ impl Overlay for ConnectOverlay {
 }
 
 impl ConnectOverlay {
-    fn render_info(&self, frame: &mut Frame, area: Rect, row: &ProviderRow) {
+    fn render_info(frame: &mut Frame, area: Rect, row: &ProviderRow, info_scroll: &mut usize) {
         let t = tokens();
         let width = ((area.width as u32 * 2 / 3) as u16).clamp(52, area.width);
-        let height = 15.min(area.height);
+        // One row taller than the body: the pinned key row (scroll · esc/i/q)
+        // gets its own line instead of squeezing the last body line out.
+        let height = 16.min(area.height);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -927,7 +990,7 @@ impl ConnectOverlay {
             Some((false, message)) => format!("failed · {message}"),
             None => "never tested".to_string(),
         };
-        let lines = vec![
+        let mut lines = vec![
             format!("preset        {}", row.name),
             format!("wire shape    {}", row.kind.name()),
             format!("endpoint      {}", row.base_url),
@@ -936,16 +999,32 @@ impl ConnectOverlay {
             format!("last test     {last}"),
             format!("active        {}", if row.active { "yes" } else { "no" }),
             String::new(),
-            format!(
-                "env var       {}",
-                Self::preset(row.name)
-                    .map(|info| info.env_var)
-                    .unwrap_or("—")
-            ),
+            format!("env var       {}", Self::env_label(row.name)),
             "keys live in the credential store (keyring, then file),".to_string(),
             "never in config.toml; the same store `mn connect` uses.".to_string(),
         ];
-        let text: Vec<Line> = lines.into_iter().map(Line::from).collect();
+        if let Some(billing) = Self::billing_label(row.name) {
+            lines.insert(8, format!("billing       {billing}"));
+        }
+        if let Some(billing) = Self::billing_label(row.name) {
+            lines.insert(3, format!("billing       {billing}"));
+        }
+        // Arrows scroll the body; the key row stays pinned at the bottom.
+        let footer = "↑↓ scroll · esc/i/q close".to_string();
+        let visible = popup.height.saturating_sub(2) as usize;
+        let body_room = visible.saturating_sub(1).max(1);
+        *info_scroll = (*info_scroll).min(lines.len().saturating_sub(body_room));
+        let start = *info_scroll;
+        let end = (start + body_room).min(lines.len());
+        let mut shown: Vec<Line> = lines[start..end]
+            .iter()
+            .map(|line| Line::from(line.clone()))
+            .collect();
+        shown.push(Line::from(Span::styled(
+            footer,
+            Style::default().fg(t.muted),
+        )));
+        let text: Vec<Line> = shown;
         frame.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(
                 Block::default()
@@ -1289,6 +1368,29 @@ mod tests {
         assert!(modifier.contains(Modifier::BOLD), "BOLD survives NO_COLOR");
     }
 
+    /// D16: the info popup dismisses only on Esc/i/q; arrows scroll it and
+    /// no key acts on the table behind it.
+    #[test]
+    fn the_info_popup_dismisses_only_on_esc_i_q_and_arrows_scroll() {
+        let mut app = App::new("t", false);
+        let mut overlay = sample();
+        overlay.info = Some("kilo");
+        let selected_before = overlay.selected;
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Down), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert!(
+            overlay.info.is_some(),
+            "an arrow scrolls, it does not dismiss"
+        );
+        assert_eq!(overlay.info_scroll, 1);
+        assert_eq!(overlay.selected, selected_before, "the table does not move");
+        overlay.handle_key(KeyEvent::from(KeyCode::Enter), &mut app);
+        assert!(overlay.info.is_some(), "enter does not dismiss or act");
+        overlay.handle_key(KeyEvent::from(KeyCode::Esc), &mut app);
+        assert!(overlay.info.is_none(), "esc dismisses only the popup");
+        assert!(overlay.visible, "the connect screen itself stays open");
+    }
+
     #[test]
     fn info_keeps_the_key_source_and_credential_store_wording_literal() {
         let app = App::new("t", false);
@@ -1310,5 +1412,59 @@ mod tests {
             !text.contains("no key"),
             "a keyed provider is never called keyless: {text}"
         );
+    }
+
+    #[test]
+    fn the_new_presets_have_distinct_rows_env_vars_and_billing() {
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                ConnectOverlay::preset(name).is_some(),
+                "{name} must be a /connect row"
+            );
+        }
+        let console = ConnectOverlay::preset("opencode-console").unwrap();
+        let go = ConnectOverlay::preset("opencode-go").unwrap();
+        assert_ne!(console.display_name, go.display_name);
+        assert!(console.display_name.contains("pay as you go"));
+        assert!(go.display_name.contains("included usage"));
+        // Both OpenCode lanes share one key; the other two name their own.
+        assert_eq!(
+            ConnectOverlay::env_label("opencode-console"),
+            "OPENCODE_API_KEY"
+        );
+        assert_eq!(ConnectOverlay::env_label("opencode-go"), "OPENCODE_API_KEY");
+        assert_eq!(ConnectOverlay::env_label("mistral"), "MISTRAL_API_KEY");
+        let command_code = ConnectOverlay::env_label("command-code");
+        assert!(command_code.contains("CMD_API_KEY"), "{command_code}");
+        assert!(
+            command_code.contains("COMMAND_CODE_API_KEY"),
+            "{command_code}"
+        );
+        // Included allowance is not a per-token price; the rest are payg.
+        assert_eq!(
+            ConnectOverlay::billing_label("opencode-go"),
+            Some("included usage")
+        );
+        for name in ["opencode-console", "command-code", "mistral"] {
+            assert_eq!(ConnectOverlay::billing_label(name), Some("payg"), "{name}");
+        }
+        assert_eq!(ConnectOverlay::billing_label("custom"), None);
+    }
+
+    #[test]
+    fn info_shows_the_billing_lane_for_the_included_usage_preset() {
+        let app = App::new("t", false);
+        let mut overlay = sample();
+        overlay.rows[0].name = "opencode-go";
+        overlay.rows[0].display = "OpenCode Go (included usage)";
+        overlay.info = Some("opencode-go");
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .unwrap();
+        let text = frame_text(&terminal);
+        assert!(text.contains("billing       included usage"), "{text}");
+        assert!(text.contains("OPENCODE_API_KEY"), "{text}");
     }
 }

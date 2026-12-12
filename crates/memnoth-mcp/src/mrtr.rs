@@ -29,12 +29,12 @@
 //! confirm when the write is bulk and hard to reverse, not when it is small and
 //! cheap.
 //!
-//! Deliberately postponed as `L-MCP-22`:
+//! Two boundaries worth stating plainly:
 //!
-//! * **Per-tool scope enforcement.** `AuthContext.scopes` exists and the auth
-//!   spec's `insufficient_scope` (403) challenge is not emitted, because no tool
-//!   declares a required scope yet. Emitting a challenge for a scope nothing
-//!   checks would be a lie.
+//! * **Scope enforcement is transport-bound.** `AuthContext.scopes` is checked
+//!   in the HTTP dispatcher and write tools answer a real
+//!   `insufficient_scope` 403; on stdio there is no bearer, so the process is
+//!   the user by construction.
 //! * **Principal binding is only as good as the transport.** We bind the state
 //!   to the authenticated `sub` when there is one (HTTP bearer). On stdio there
 //!   is no principal to bind — the process *is* the user — so the claim is

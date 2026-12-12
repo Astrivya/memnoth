@@ -48,13 +48,17 @@ pub enum OverlayKind {
     /// `/mcps`: recommended MCP services and Memnoth host registrations.
     Mcps,
     Permissions,
+    /// The agent's clarifying questions, as a card of choices.
+    Questions,
+    /// `/vault`: beliefs you can see, with their windows and origin.
+    Vault,
     Help,
     Feedback,
     /// `/issue` and `/bug`: the feedback card, pointed at the public tracker.
     Issue,
     Palette,
-    /// `/onboarding`: the four-move capability card, replayable without
-    /// changing the first-run flag.
+    /// `/onboarding`: the five-stage tour, replayable without changing the
+    /// first-run flag.
     Onboarding,
     /// `/commands`: the whole registry, grouped, with no row limit.
     Commands,
@@ -141,6 +145,15 @@ pub trait Overlay: Debug + Send {
         OverlayAction::None
     }
 
+    /// A line this overlay wants written in the composer as an editable draft.
+    ///
+    /// The surface does not write for the person: it hands over the command its
+    /// action would run, and the host puts it where it can be read and edited.
+    /// Drained after the key is handled, before the overlay is popped.
+    fn take_prompt(&mut self) -> Option<String> {
+        None
+    }
+
     /// Text that arrived in one piece (bracketed paste).
     ///
     /// Returns true when the overlay took it. An API key is always pasted, so
@@ -156,6 +169,14 @@ pub trait Overlay: Debug + Send {
     /// Get help text for this overlay's keybindings.
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![]
+    }
+
+    /// Rows this overlay needs at `width`, when it knows before drawing.
+    ///
+    /// Docked surfaces (the question card) use this to size their band to
+    /// content instead of a fixed tall band with dead space above the card.
+    fn desired_height(&self, _width: u16) -> Option<u16> {
+        None
     }
 }
 
@@ -193,6 +214,16 @@ impl OverlayStack {
         self.overlays
             .last_mut()
             .is_some_and(|overlay| overlay.handle_paste(text))
+    }
+
+    /// Drain the draft the top overlay just asked for, if any.
+    ///
+    /// Top only: the overlay that owns the keyboard is the one whose action
+    /// produced the line.
+    pub fn take_prompt(&mut self) -> Option<String> {
+        self.overlays
+            .last_mut()
+            .and_then(|overlay| overlay.take_prompt())
     }
 
     /// Offer a finished provider test to every open overlay.
@@ -235,6 +266,13 @@ impl OverlayStack {
     /// Check if any overlay is visible.
     pub fn has_overlay(&self) -> bool {
         !self.overlays.is_empty()
+    }
+
+    /// The top overlay's self-reported height at `width`, if it has one.
+    pub fn top_desired_height(&self, width: u16) -> Option<u16> {
+        self.overlays
+            .last()
+            .and_then(|overlay| overlay.desired_height(width))
     }
 
     /// Whether the top overlay is `kind`. The footer reads this to name the
@@ -334,6 +372,11 @@ pub fn create_overlay(kind: OverlayKind) -> Box<dyn Overlay> {
         OverlayKind::Focus => Box::new(crate::tui::agents::focus::AgentFocus::new()),
         OverlayKind::Trace => Box::new(crate::tui::agents::trace::AgentTrace::new()),
         OverlayKind::Checkpoints => Box::new(checkpoints::CheckpointsOverlay::new()),
+        // Usually opened with a request and a reply channel, which is why it
+        // has its own constructor; a bare one says there is nothing to ask
+        // rather than rendering an empty card.
+        OverlayKind::Questions => Box::new(QuestionOverlay::empty()),
+        OverlayKind::Vault => Box::new(VaultOverlay::new()),
         OverlayKind::Goal => Box::new(crate::tui::agents::goal::GoalOverlay::new()),
         OverlayKind::Plan => Box::new(crate::tui::agents::plan::PlanOverlay::new()),
         OverlayKind::Evidence => Box::new(EvidenceOverlay::new()),
@@ -376,6 +419,10 @@ mod organization;
 mod checkpoints;
 pub(crate) mod palette;
 mod permissions;
+mod questions;
+pub use questions::QuestionOverlay;
+mod vault;
+pub use vault::VaultOverlay;
 pub(crate) mod popover;
 /// Bespoke windows for the verb families whose rows are worth more than their
 /// fields: one file per family, dispatched from `spec_for`.

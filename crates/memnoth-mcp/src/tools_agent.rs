@@ -19,7 +19,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use memnoth_engine::MemoryEngine;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{READ_ONLY, WRITE, arg_str, arg_usize, opt, output_object, req, tool, typed_tool};
@@ -584,160 +584,11 @@ pub(crate) fn git_log(args: &Value) -> Result<Value> {
 // temporal vault (the moat)
 // -------------------------------------------------------------------------
 
-/// How far a `supersedes` chain is followed. A revision chain longer than this is
-/// an editing accident, not a history, and an unbounded walk on a corrupted graph
-/// is a hang.
-const SUPERSEDE_CHAIN_HOPS: usize = 16;
-
-/// All entities that ever carried this name (chain across renames): current
-/// row + every journaled snapshot + every revision reachable by a `supersedes`
-/// edge, so a rename is reachable from *either* name.
-fn entity_chain(engine: &MemoryEngine, name: &str) -> Result<Vec<Value>> {
-    let conn = engine.connection();
-    // current/live rows with this name
-    let mut live = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, canonical_name, valid_from, valid_to \
-                 FROM entities WHERE name = ?1 OR canonical_name = ?1 ORDER BY valid_from",
-            )
-            .context("prepare live entity query")?;
-        let rows = stmt.query_map(params![name], |r| {
-            Ok(json!({
-                "entity_id": r.get::<_, i64>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "canonical_name": r.get::<_, Option<String>>(2)?,
-                "valid_from": r.get::<_, i64>(3)?,
-                "valid_to": r.get::<_, Option<i64>>(4)?,
-            }))
-        })?;
-        for row in rows {
-            live.push(row?);
-        }
-    }
-    if live.is_empty() {
-        return Ok(live);
-    }
-    // One name is not a chain. A revision is linked by the `supersedes` relation
-    // `mem_supersede` writes, so follow it in both directions until the chain stops
-    // growing — otherwise `vault_history` on a *renamed* entity listed exactly one
-    // version, the successor, because the predecessor's row carries the old name and
-    // nothing else connected them. The link is an edge in the graph, not an
-    // inference from two rows that happen to share a name.
-    let mut ids: Vec<i64> = live
-        .iter()
-        .filter_map(|e| e["entity_id"].as_i64())
-        .collect();
-    for _ in 0..SUPERSEDE_CHAIN_HOPS {
-        let mut grew = false;
-        for id in ids.clone() {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT source_id, target_id FROM relations \
-                     WHERE kind = 'supersedes' AND (source_id = ?1 OR target_id = ?1)",
-                )
-                .context("prepare supersede chain query")?;
-            let linked: Vec<i64> = stmt
-                .query_map(params![id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })?
-                .filter_map(|x| x.ok())
-                .flat_map(|(s, t)| [s, t])
-                .collect();
-            for other in linked {
-                if other == id || ids.contains(&other) {
-                    continue;
-                }
-                // Read the row without the validity filter: the point of a chain is
-                // to include revisions that are *closed* at the current instant.
-                let mut row_stmt = conn.prepare(
-                    "SELECT id, name, canonical_name, valid_from, valid_to \
-                     FROM entities WHERE id = ?1",
-                )?;
-                let fetched: Vec<Value> = row_stmt
-                    .query_map(params![other], |r| {
-                        Ok(json!({
-                            "entity_id": r.get::<_, i64>(0)?,
-                            "name": r.get::<_, String>(1)?,
-                            "canonical_name": r.get::<_, Option<String>>(2)?,
-                            "valid_from": r.get::<_, i64>(3)?,
-                            "valid_to": r.get::<_, Option<i64>>(4)?,
-                        }))
-                    })?
-                    .filter_map(|x| x.ok())
-                    .collect();
-                ids.push(other);
-                live.extend(fetched);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    live.sort_by_key(|e| e["valid_from"].as_i64().unwrap_or(0));
-    let mut versions = Vec::new();
-    for id in ids {
-        let mut stmt = conn
-            .prepare(
-                "SELECT entity_id, snapshot, valid_from, valid_to, change_reason \
-                 FROM entity_versions WHERE entity_id = ?1 ORDER BY valid_from",
-            )
-            .context("prepare version query")?;
-        let rows = stmt.query_map(params![id], |r| {
-            let snapshot: String = r.get(1)?;
-            let parsed: Value = serde_json::from_str(&snapshot).unwrap_or(Value::Null);
-            Ok(json!({
-                "entity_id": r.get::<_, i64>(0)?,
-                "snapshot": parsed,
-                "valid_from": r.get::<_, i64>(2)?,
-                "valid_to": r.get::<_, Option<i64>>(3)?,
-                "change_reason": r.get::<_, Option<String>>(4)?,
-            }))
-        })?;
-        for row in rows {
-            versions.push(row?);
-        }
-    }
-    versions.extend(live);
-    versions.sort_by_key(|v| v["valid_from"].as_i64().unwrap_or(0));
-
-    // The journal writes a snapshot when a revision is created, and the live row
-    // already is that revision: without folding, a belief revised once was listed
-    // twice (once as its row, once as its snapshot) and `count` said four versions
-    // for a two-step history. Fold on identity + validity window, and let the copy
-    // being dropped fill any field the kept copy lacks — the row carries the name,
-    // the snapshot carries `change_reason`. The CLI's `vault history` folds the
-    // same way in memnoth-engine's `vault_history`; the two must agree, because a
-    // caller reading one and then the other is reading the same verb.
-    let mut folded: Vec<Value> = Vec::new();
-    for row in versions {
-        let entity_id = row["entity_id"].as_i64();
-        let valid_from = row["valid_from"].as_i64();
-        let valid_to = row["valid_to"].as_i64();
-        let existing = folded.iter_mut().find(|kept| {
-            kept["entity_id"].as_i64() == entity_id
-                && kept["valid_from"].as_i64() == valid_from
-                && kept["valid_to"].as_i64() == valid_to
-        });
-        match existing {
-            Some(kept) => {
-                for field in ["change_reason", "name", "canonical_name", "snapshot"] {
-                    let missing = match kept.get(field) {
-                        None | Some(Value::Null) => true,
-                        Some(_) => false,
-                    };
-                    if missing && row.get(field).is_some_and(|value| !value.is_null()) {
-                        kept[field] = row[field].clone();
-                    }
-                }
-            }
-            None => folded.push(row),
-        }
-    }
-    Ok(folded)
-}
+// Lineage is owned by `memnoth-engine::vault_history::lineage_ids`. This tool
+// used to follow `supersedes` *relation rows* instead of the metadata stamps the
+// writer actually puts down. A CLI correction writes metadata only — no
+// relation — so the two surfaces disagreed about which entities belonged to one
+// belief. Every temporal tool now resolves names through the one engine helper.
 
 pub(crate) fn vault_history(engine: &MemoryEngine, args: &Value) -> Result<Value> {
     let name = arg_str(args, "name")?;
@@ -786,21 +637,44 @@ pub(crate) fn vault_asof(engine: &MemoryEngine, args: &Value, now: i64) -> Resul
         );
     }
     let as_of = arg_usize(args, "as_of_ms", 0) as i64;
-    let chain = entity_chain(engine, &name)?;
-    // the live row believed at as_of
-    let believed: Vec<Value> = chain
-        .iter()
-        .filter(|v| {
-            let from = v["valid_from"].as_i64().unwrap_or(0);
-            let to = v["valid_to"].as_i64();
-            from <= as_of && to.is_none_or(|t| t > as_of)
-        })
-        .cloned()
-        .collect();
+    // Resolve the name through the engine's lineage closure, not through
+    // `supersedes` relation rows. CLI corrections write lineage as metadata;
+    // a relation-based walk could not see them, so this tool and `mn vault
+    // asof --name` answered differently for the same renamed belief.
+    let ids = memnoth_engine::vault_history::lineage_ids(engine, &name)?;
+    let conn = engine.connection();
+    let mut believed: Vec<Value> = Vec::new();
+    for id in &ids {
+        let row = conn
+            .query_row(
+                "SELECT id, name, canonical_name, valid_from, valid_to \
+                   FROM entities WHERE id = ?1 AND valid_from <= ?2 \
+                     AND (valid_to IS NULL OR valid_to > ?2) \
+                     AND (invalid_at IS NULL OR invalid_at > ?2)",
+                params![id, as_of],
+                |r| {
+                    Ok(json!({
+                        "entity_id": r.get::<_, i64>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "canonical_name": r.get::<_, Option<String>>(2)?,
+                        "valid_from": r.get::<_, i64>(3)?,
+                        "valid_to": r.get::<_, Option<i64>>(4)?,
+                    }))
+                },
+            )
+            .optional()?;
+        if let Some(row) = row {
+            believed.push(row);
+        }
+    }
+    believed.sort_by_key(|v| v["valid_from"].as_i64().unwrap_or(0));
+    // The newest open generation is the one whose facts the caller wants; when
+    // every generation is closed, fall back to the oldest id so the answer can
+    // still say which lineage was inspected.
     let entity_id = believed
-        .first()
+        .last()
         .and_then(|v| v["entity_id"].as_i64())
-        .or_else(|| chain.first().and_then(|v| v["entity_id"].as_i64()))
+        .or_else(|| ids.first().copied())
         .unwrap_or(0);
     // facts + relations believed at as_of
     // The second clock. `recorded_at <= known` is a separate question from
@@ -1527,6 +1401,37 @@ mod tests {
         let facts = known["facts"].as_array().unwrap();
         assert_eq!(facts.len(), 1, "a fact learned later was not known then");
         assert_eq!(facts[0]["content"], "early");
+    }
+
+    /// A CLI correction writes lineage as metadata (`supersedes` /
+    /// `superseded_by`) and no relation. The old relation-walking chain could
+    /// not see it, so `vault_asof` and `mn vault asof --name` disagreed about
+    /// which generation was current after a rename. Both now use the engine's
+    /// lineage closure.
+    #[test]
+    fn vault_asof_follows_a_correction_written_as_metadata() {
+        const T0: i64 = 1_700_000_000_000;
+        const DAY: i64 = 86_400_000;
+        let engine = MemoryEngine::open_in_memory().expect("in-memory vault");
+        let old = engine
+            .add_entity(EntityKind::Concept, "svc", 0.9, T0)
+            .expect("first belief");
+        let new = engine
+            .supersede_entity(old, None, Some("svc-v2"), None, None, "renamed", T0 + DAY)
+            .expect("correction");
+
+        for name in ["svc", "svc-v2"] {
+            let answer = vault_asof(
+                &engine,
+                &json!({"name": name, "as_of_ms": T0 + 2 * DAY}),
+                T0 + 2 * DAY,
+            )
+            .unwrap();
+            let believed = answer["believed_at"].as_array().unwrap();
+            assert_eq!(believed.len(), 1, "one current generation: {answer}");
+            assert_eq!(believed[0]["entity_id"], new, "asked by {name:?}");
+            assert_eq!(believed[0]["name"], "svc-v2");
+        }
     }
 
     #[test]

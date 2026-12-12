@@ -279,7 +279,33 @@ pub enum Verb {
     /// Compose the evidence chain for one subject: belief, author, approval, commit, impact.
     #[command(hide = true)]
     Evidence(EvidenceArgs),
+    /// Change this session's working directory (user-only, never a tool).
+    #[command(hide = true)]
+    Cd(CdArgs),
+    /// Print this session's working directory.
+    #[command(hide = true)]
+    Pwd(PwdArgs),
 }
+
+/// Arguments for `mn cd` / `/cd`.
+///
+/// A bare `/cd` reports the current root, its trust state and the usage line;
+/// it never means "go home". Paths are resolved against the session root,
+/// never the process cwd.
+#[derive(Debug, Args, Default)]
+pub struct CdArgs {
+    /// Directory: absolute, relative to the session root, `~`, a leading
+    /// `%VAR%`/`$VAR`, or `-` for the previous directory. On Windows a
+    /// drive-relative path (`C:foo`) resolves against the session root when
+    /// it is on that drive.
+    #[arg(value_name = "DIRECTORY")]
+    pub path: Option<String>,
+}
+
+/// Arguments for `mn pwd` / `/pwd` (prints the root, its trust state, and the
+/// previous directory when there is one).
+#[derive(Debug, Args, Default)]
+pub struct PwdArgs {}
 
 /// Arguments for `mn drift`.
 #[derive(Debug, Args)]
@@ -516,6 +542,23 @@ pub struct ConnectAddArgs {
     /// Model ID to use with this provider.
     #[arg(long, value_name = "ID")]
     pub model: Option<String>,
+    /// Connect without a credential (local servers and routers that need none).
+    #[arg(long)]
+    pub no_key: bool,
+    /// How the credential is sent: bearer, token, x-api-key, api-key, none,
+    /// or header:<name>. Defaults to the preset's own style.
+    #[arg(long, value_name = "STYLE")]
+    pub auth_style: Option<String>,
+    /// Extra request header as NAME=VALUE; repeat for more than one.
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub header: Vec<String>,
+    /// Model discovery path, relative to the base URL (default /models).
+    #[arg(long, value_name = "PATH")]
+    pub models_endpoint: Option<String>,
+    /// Allow a private-network endpoint you control (LAN, Tailscale). Loopback
+    /// needs no flag. Off by default.
+    #[arg(long)]
+    pub allow_local_network: bool,
     /// Run in non-interactive mode (requires --provider and --api-key).
     #[arg(long)]
     pub non_interactive: bool,
@@ -1121,6 +1164,18 @@ pub enum TeamsCommand {
     /// Show one team: its people and the projects it reaches.
     #[command(name = "members")]
     Members(TeamsMembersArgs),
+    /// Rename a team you manage.
+    #[command(name = "rename")]
+    Rename(TeamsRenameArgs),
+    /// Delete a team you manage. Its projects are untouched.
+    #[command(name = "delete")]
+    Delete(TeamsDeleteArgs),
+    /// Add an org member to a team by email.
+    #[command(name = "add-member")]
+    AddMember(TeamsAddMemberArgs),
+    /// Remove a member from a team, or leave it yourself.
+    #[command(name = "remove-member")]
+    RemoveMember(TeamsRemoveMemberArgs),
     /// Claim a task from the shared board.
     Claim(TeamClaimArgs),
     /// Release a claimed task.
@@ -1259,6 +1314,74 @@ pub struct TeamsMembersArgs {
     /// Team id, as `mn teams list` reports it.
     #[arg(value_name = "ID")]
     pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams rename`.
+#[derive(Debug, Args)]
+pub struct TeamsRenameArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// The new name.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams delete`.
+#[derive(Debug, Args)]
+pub struct TeamsDeleteArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Delete without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Report what would be deleted; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams add-member`.
+#[derive(Debug, Args)]
+pub struct TeamsAddMemberArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Email of an account that is already a member of the org.
+    #[arg(value_name = "EMAIL")]
+    pub email: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn teams remove-member`.
+#[derive(Debug, Args)]
+pub struct TeamsRemoveMemberArgs {
+    /// Team id, as `mn teams list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// User id of the member to remove, as `mn teams members` reports it.
+    #[arg(value_name = "USER_ID")]
+    pub user_id: String,
 
     /// Output as JSON.
     #[arg(long, global = true)]
@@ -1741,6 +1864,105 @@ pub enum ProjectsCommand {
     /// File one already-recorded session under the current project.
     #[command(name = "file")]
     File(ProjectsFileArgs),
+    /// Who can reach a project, and at what effective level.
+    #[command(name = "access")]
+    Access(ProjectsAccessArgs),
+    /// Change who can see a project without a grant: `org` or `restricted`.
+    #[command(name = "set-visibility")]
+    SetVisibility(ProjectsSetVisibilityArgs),
+}
+
+/// `mn projects access …` — grants on one project.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessArgs {
+    #[command(subcommand)]
+    pub action: ProjectsAccessCommand,
+}
+
+/// Project access subcommands.
+#[derive(Debug, Subcommand)]
+pub enum ProjectsAccessCommand {
+    /// List grants and effective levels for one project.
+    #[command(name = "list")]
+    List(ProjectsAccessListArgs),
+    /// Grant a person or a team one level on a project.
+    #[command(name = "grant")]
+    Grant(ProjectsAccessGrantArgs),
+    /// Revoke a person's or a team's grant on a project.
+    #[command(name = "revoke")]
+    Revoke(ProjectsAccessRevokeArgs),
+}
+
+/// Arguments for `mn projects access list`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessListArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects access grant`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessGrantArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Grant to this user id (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "USER_ID")]
+    pub user: Option<String>,
+
+    /// Grant to this team id (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "TEAM_ID")]
+    pub team: Option<String>,
+
+    /// Level to grant: viewer, developer or admin.
+    #[arg(long, value_name = "LEVEL")]
+    pub level: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects access revoke`.
+#[derive(Debug, Args)]
+pub struct ProjectsAccessRevokeArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Revoke this user id's grant (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "USER_ID")]
+    pub user: Option<String>,
+
+    /// Revoke this team id's grant (exactly one of `--user` / `--team`).
+    #[arg(long, value_name = "TEAM_ID")]
+    pub team: Option<String>,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn projects set-visibility`.
+#[derive(Debug, Args)]
+pub struct ProjectsSetVisibilityArgs {
+    /// Project id, as `mn projects list` reports it.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// New visibility: `org` or `restricted`.
+    #[arg(value_name = "VISIBILITY")]
+    pub visibility: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 /// Arguments for `mn projects list`.
@@ -1994,6 +2216,15 @@ pub enum OrgCommand {
     /// Show or set the vault namespace.
     #[command(name = "namespace")]
     Namespace(OrgNamespaceArgs),
+    /// Read this org's audit trail (owner or admin).
+    #[command(name = "audit")]
+    Audit(OrgAuditArgs),
+    /// List the organizations this credential belongs to.
+    #[command(name = "orgs")]
+    Orgs(OrgOrgsArgs),
+    /// Switch a browser session to another organization.
+    #[command(name = "switch-org")]
+    SwitchOrg(OrgSwitchArgs),
 }
 
 /// Arguments for `mn org sso`.
@@ -2149,6 +2380,15 @@ pub struct OrgInviteArgs {
     #[arg(long, value_name = "ROLE")]
     pub role: Option<String>,
 
+    /// Guest invite: the one project it reaches. Requires `--access-level`
+    /// and makes the invite a guest invite regardless of `--role`.
+    #[arg(long, value_name = "ID")]
+    pub project: Option<String>,
+
+    /// Guest invite: the level on that project (viewer, developer or admin).
+    #[arg(long, value_name = "LEVEL")]
+    pub access_level: Option<String>,
+
     /// Output as JSON. The link and code are in the envelope.
     #[arg(long, global = true)]
     pub json: bool,
@@ -2160,6 +2400,42 @@ pub struct OrgWithdrawArgs {
     /// Invite id, as `mn org invites` reports it.
     #[arg(value_name = "ID")]
     pub id: String,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org audit`.
+#[derive(Debug, Args)]
+pub struct OrgAuditArgs {
+    /// Maximum entries to return (server clamps to 1–500).
+    #[arg(long, value_name = "LIMIT")]
+    pub limit: Option<i64>,
+
+    /// Only entries whose action matches exactly, e.g. `project.created`.
+    #[arg(long, value_name = "ACTION")]
+    pub action: Option<String>,
+
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org orgs`.
+#[derive(Debug, Args)]
+pub struct OrgOrgsArgs {
+    /// Output as JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Arguments for `mn org switch-org`.
+#[derive(Debug, Args)]
+pub struct OrgSwitchArgs {
+    /// The organization slug, as `mn org orgs` reports it.
+    #[arg(value_name = "SLUG")]
+    pub slug: String,
 
     /// Output as JSON.
     #[arg(long, global = true)]
@@ -3074,6 +3350,11 @@ pub enum McpCommand {
         /// Never written to memnoth's own config.
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
+        /// Name of an env var the host should read the token from, for hosts
+        /// with a documented indirection (Codex). Avoids writing the token into
+        /// the client's config file.
+        #[arg(long, value_name = "ENV", requires = "url")]
+        token_env: Option<String>,
         /// Register a local stdio server against this vault instead of the
         /// cloud endpoint. No account or token is needed.
         #[arg(long)]
@@ -3103,12 +3384,16 @@ pub enum McpCommand {
         /// Profile that gates the call.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
+        /// Allow a mutating tool against a read-only registration. Without
+        /// this, a known-mutating tool is refused before it is called.
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Run the server's own server/discover/tools/list/resources/list probe.
     Selftest,
     /// Remove a client's MCP registration.
     Remove {
-        /// Clients to remove: claude, cursor, codex, zed, opencode. Comma-separated, or
+        /// Clients to remove: claude, cursor, codex, zed, opencode, vscode. Comma-separated, or
         /// repeat the flag. Omit to remove from every detected client.
         #[arg(long, value_delimiter = ',', value_name = "CLIENT")]
         clients: Vec<String>,
@@ -3122,11 +3407,22 @@ pub enum McpCommand {
     /// List all registered MCP clients.
     #[command(alias = "clients")]
     List,
+    /// Show local MCP tool calls recorded by this machine's servers.
+    Activity {
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Run tools/list and a real call to verify the server works.
     Test {
-        /// Tool to call for the real test (default: vault_status).
+        /// Tool to call for the real test (default: a no-argument read-only
+        /// status tool the profile advertises, such as `mem_stats`).
         #[arg(long, value_name = "TOOL")]
         tool: Option<String>,
+        /// Allow a mutating probe tool against a read-only registration.
+        /// Without this, a mutating probe is refused without being called.
+        #[arg(long)]
+        allow_writes: bool,
         /// Profile to use for the test.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
@@ -3696,6 +3992,10 @@ pub struct VersionArgs {
     /// Output as JSON.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Include every installed component: cli, kg, vault and the MCP server.
+    #[arg(long)]
+    pub components: bool,
 }
 
 /// Arguments for `mn help`.

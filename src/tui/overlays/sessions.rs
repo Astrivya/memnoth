@@ -732,22 +732,21 @@ impl SessionsOverlay {
                 } else {
                     Style::default()
                 };
-                // `›` is the row Enter acts on; `●` marks the conversation
-                // being recorded. Both are the current actionable marker, the
-                // one thing accent is reserved for.
-                let marker = if selected {
-                    "› "
-                } else if row.is_current {
-                    "● "
-                } else {
-                    "  "
-                };
+                // Two columns, never one shared glyph: `›` is the row Enter
+                // acts on, `●` marks the conversation being recorded. When
+                // both are true the row shows both, in their own columns,
+                // instead of one fact hiding the other.
+                let marker = if selected { "› " } else { "  " };
+                let badge = if row.is_current { "● " } else { "  " };
                 let marker_style = if selected {
                     selected_style.fg(t.accent)
-                } else if row.is_current {
-                    Style::default().fg(t.accent)
                 } else {
                     Style::default().fg(t.muted)
+                };
+                let badge_style = if row.is_current {
+                    Style::default().fg(t.accent)
+                } else {
+                    Style::default()
                 };
                 // The tail is the first thing to go in a narrow window: a title
                 // cut to three characters so a timestamp can keep its column is
@@ -757,13 +756,14 @@ impl SessionsOverlay {
                 } else {
                     String::new()
                 };
-                let room = width.saturating_sub(2 + tail.chars().count() + 1);
+                let room = width.saturating_sub(4 + tail.chars().count() + 1);
                 let label = ellipsize(&row.label(), room.max(8));
                 let pad = width
-                    .saturating_sub(2 + label.chars().count() + tail.chars().count())
+                    .saturating_sub(4 + label.chars().count() + tail.chars().count())
                     .max(1);
                 let line = Line::from(vec![
                     Span::styled(marker, marker_style),
+                    Span::styled(badge, badge_style),
                     Span::styled(
                         label,
                         if selected {

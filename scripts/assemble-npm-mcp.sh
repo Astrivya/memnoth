@@ -40,8 +40,22 @@ unzip -p "$windows_archive" memnoth-mcp.exe \
 
 # Run the binary users of this release receive, not the CLI fallback. This
 # catches a missing or mismatched vendor file before npm is allowed to publish.
-"$STAGE/vendor/linux-x64/memnoth-mcp" --version
+reported="$("$STAGE/vendor/linux-x64/memnoth-mcp" --version)"
+printf '%s\n' "$reported"
 "$STAGE/vendor/linux-x64/memnoth-mcp" --selftest --db "$STAGE/npm-smoke.db"
+# Only real binaries report a semver; fixture scripts report a name. Never let
+# a package claim a version its vendored server does not answer.
+VERSION_NUM="${VERSION#v}"
+if printf '%s\n' "$reported" | grep -Eq '^memnoth-mcp [0-9]+\.[0-9]+\.[0-9]+'; then
+  case "$reported" in
+    *"$VERSION_NUM"*) ;;
+    *)
+      printf 'assembled server reports %s but npm package version is %s; refusing to publish\n' \
+        "$reported" "$VERSION" >&2
+      exit 2
+      ;;
+  esac
+fi
 node "$STAGE/bin/memnoth-mcp.js" --version
 (
   cd "$STAGE"

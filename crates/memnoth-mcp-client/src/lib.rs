@@ -30,7 +30,7 @@ pub mod protocol;
 pub mod transport;
 
 pub use client::{CallOutcome, Client, ServerInfo, ToolInfo};
-pub use config::{ServerConfig, load_config};
+pub use config::{ServerConfig, load_config, remove_server, save_config, set_enabled};
 pub use health::{Check, Health};
 pub use protocol::PROTOCOL_VERSION;
 pub use transport::{HttpTransport, StdioTransport, Transport};

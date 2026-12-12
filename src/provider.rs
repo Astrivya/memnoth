@@ -27,20 +27,25 @@
 //!
 //! Two tools change state: `vault_remember` records a belief and `edit_file`
 //! changes a file. Neither can run silently. [`Toolbox`] carries an
-//! [`Approver`] — the screen — and a tool that writes stops there until a person
-//! says yes; with no approver the write is refused. That is deliberately not
-//! something the model can talk its way around: the gate lives in the tool, not
-//! in the instructions.
+//! [`Approver`] — the screen, or a mode's standing rule — and the turn's mode
+//! decides how much reaches the screen. A build-capable mode lets local
+//! workspace operations through without a prompt; a read-only mode refuses them
+//! with the mode's reason, before any question is shown. External systems (MCP,
+//! cloud, team) keep their prompt in every mode. With no approver at all the
+//! write is refused. That is deliberately not something the model can talk its
+//! way around: the gate lives in the tool, not in the instructions.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use memnoth_agent::ToolPattern;
 use memnoth_context::assemble::{Assembly, Layer, Piece, Receipt, assemble};
 use memnoth_context::budget::{Budget, DropReason, Slot};
 use memnoth_context::compact::{Fact, FactKind, Selection, retention_ok, select};
-use memnoth_engine::hooks::{HookCommand, run_hooks};
+use memnoth_engine::hooks::{HookCommand, run_hooks_with_detail};
 use memnoth_engine::workflow::HookPoint;
 use memnoth_harness_api::ApiEvent;
 use memnoth_session::{Role, WriteReceipt, now_ms as session_now_ms};
@@ -49,7 +54,7 @@ use serde_json::{Value, json};
 
 use crate::cli::{KgArgs, KgCommand, VaultArgs, VaultCommand, Verb};
 use crate::context::Config;
-use memnoth_auth::{account_key_sync, get_credential_sync};
+use memnoth_auth::{KeyringCredentialStore, account_key_sync, get_credential_sync};
 
 /// Tokens a single reply may spend. Enough for a real answer, small enough that
 /// a runaway turn is cheap. Reasoning tokens count against this budget, so the
@@ -62,6 +67,22 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// looping, not investigating. Stopping is honest; the alternative is a session
 /// that burns tokens until the user notices.
 pub const MAX_ROUNDS: usize = 24;
+
+/// The round at which the model gets one explicit wrap-up instruction.
+///
+/// Six rounds before the hard stop is late enough that real evidence exists and
+/// early enough that the model still has room to answer. The instruction is
+/// appended to the conversation once; it is not a tool round.
+const WRAP_UP_ROUND: usize = MAX_ROUNDS - 6;
+
+/// Bounds for the deterministic answer used when the model never speaks.
+///
+/// A turn that spent 24 rounds scraping a workspace can have thousands of
+/// clipped results; the transcript must stay readable, so only a few
+/// informative lines are kept and the rest are counted, not printed.
+const FALLBACK_MAX_ITEMS: usize = 12;
+const FALLBACK_ITEM_CHARS: usize = 200;
+const FALLBACK_MAX_CHARS: usize = 6000;
 
 /// Characters of one tool result the model is allowed to see.
 ///
@@ -181,6 +202,71 @@ impl std::fmt::Display for Kind {
     }
 }
 
+/// How the credential is placed on an outbound request.
+///
+/// Every OpenAI-compatible gateway takes a Bearer token, but a surprising
+/// number take `x-api-key` or `api-key` instead, and a local server often takes
+/// none. This is config, not a wire shape: it changes the header, not the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthStyle {
+    Bearer,
+    Token,
+    XApiKey,
+    ApiKey,
+    None,
+    /// A named header, written in config as `header:<name>`.
+    Custom(String),
+}
+
+impl AuthStyle {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        // The keyword is case-insensitive; the header name after `header:` is
+        // kept as written, because that is what the person will see in a proxy
+        // log and what a case-sensitive gateway may compare against.
+        match raw.to_ascii_lowercase().as_str() {
+            "bearer" | "authorization" => Ok(AuthStyle::Bearer),
+            "token" => Ok(AuthStyle::Token),
+            "x-api-key" | "xapikey" => Ok(AuthStyle::XApiKey),
+            "api-key" | "apikey" => Ok(AuthStyle::ApiKey),
+            "none" | "off" | "keyless" => Ok(AuthStyle::None),
+            _ => match raw
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("header:"))
+                .map(|_| &raw[7..])
+            {
+                Some(name)
+                    if !name.trim().is_empty()
+                        && !name.trim().eq_ignore_ascii_case("authorization") =>
+                {
+                    Ok(AuthStyle::Custom(name.trim().to_string()))
+                }
+                _ => bail!(
+                    "unknown auth style {raw:?}; use bearer, token, x-api-key, api-key, none, or header:<name>"
+                ),
+            },
+        }
+    }
+
+    pub fn header_name(&self) -> Option<&str> {
+        match self {
+            AuthStyle::Bearer | AuthStyle::Token => Some("authorization"),
+            AuthStyle::XApiKey => Some("x-api-key"),
+            AuthStyle::ApiKey => Some("api-key"),
+            AuthStyle::None => None,
+            AuthStyle::Custom(name) => Some(name),
+        }
+    }
+
+    pub fn value_prefix(&self) -> &'static str {
+        match self {
+            AuthStyle::Bearer => "Bearer ",
+            AuthStyle::Token => "Token ",
+            _ => "",
+        }
+    }
+}
+
 /// Whether a model's API accepts `reasoning_effort`.
 ///
 /// The wire shape says nothing about the model: a gateway (Kilo, OpenRouter)
@@ -273,6 +359,20 @@ pub struct ProviderConfig {
     /// Endpoint base; a gateway or a local server goes here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// How the credential is sent. `none` makes a local server keyless.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_style: Option<String>,
+    /// Extra headers for a gateway that needs its own routing metadata.
+    /// Values are written to the request only; they are never printed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Model discovery path, when a gateway does not serve `/models`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_endpoint: Option<String>,
+    /// Explicit consent to reach a private-network endpoint (LAN, Tailscale).
+    /// Off by default; loopback never needs it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_local_network: Option<bool>,
     /// Reply budget, in tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
@@ -362,6 +462,19 @@ impl Pricing {
 /// Fireworks is three different prices for one model name, so a table keyed by
 /// the model alone would print a number the host did not charge.
 pub(crate) fn builtin_price(model: &str) -> Option<Pricing> {
+    // OpenCode Go spends an included allowance with its own rolling caps.
+    // There is no per-token rate to print, and guessing one from a model name
+    // would make `/models` and `session status` disagree with the plan. This
+    // must be checked on the full id: stripping the prefix first would turn
+    // `opencode-go/gpt-4.1` into the bare family name and price it.
+    if model
+        .trim()
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+        .starts_with("opencode-go/")
+    {
+        return None;
+    }
     // A gateway names the model `vendor/model`; the vendor prefix is routing,
     // not part of the price. `anthropic/claude-sonnet-4.5` is a Sonnet. Dots
     // become dashes so `gpt-4.1-mini` and `gpt-4-1-mini` are one family.
@@ -419,8 +532,12 @@ pub(crate) fn builtin_price(model: &str) -> Option<Pricing> {
         ("deepseek-chat", 0.27, 1.1),
         ("deepseek-coder", 0.27, 1.1),
         ("deepseek-reasoner", 0.55, 2.19),
+        // Mistral Large 4 / Small first-party list (source-backed); the older
+        // Mistral Large keeps its own rate. Ministral stays unpriced until a
+        // reliable first-party rate is recorded rather than guessed.
+        ("mistral-large-4", 0.7, 2.1),
         ("mistral-large", 2.0, 6.0),
-        ("mistral-small", 0.2, 0.6),
+        ("mistral-small", 0.15, 0.6),
         ("codestral", 0.3, 0.9),
         ("pixtral-12b", 0.15, 0.15),
         ("command-r-plus", 2.5, 10.0),
@@ -480,6 +597,16 @@ pub struct Settings {
     /// `MEMNOTH_API_KEY`, then the provider's own variable. `None` means the
     /// session keeps answering from the stores and says why.
     pub api_key: Option<String>,
+    /// How the credential is sent, and whether there is one at all.
+    pub auth_style: AuthStyle,
+    /// No credential is needed: a local server with `auth_style = "none"`.
+    pub keyless: bool,
+    /// Extra headers in addition to the auth header.
+    pub headers: BTreeMap<String, String>,
+    /// Model discovery path override.
+    pub models_endpoint: Option<String>,
+    /// Explicit consent to reach a private-network endpoint.
+    pub allow_local_network: bool,
     /// Rates for the cost estimate, when the model is priced.
     pub pricing: Option<Pricing>,
     /// The preset the key is stored under, when the config names one.
@@ -545,7 +672,9 @@ impl Settings {
                     Kind::Anthropic
                 } else if std::env::var_os("OPENAI_API_KEY").is_some() {
                     Kind::OpenAi
-                } else if std::env::var_os("KILO_API_KEY").is_some() {
+                } else if std::env::var_os("KILO_API_KEY").is_some()
+                    || std::env::var_os("KILOCODE_API_KEY").is_some()
+                {
                     Kind::Kilo
                 } else {
                     Kind::Anthropic
@@ -553,12 +682,36 @@ impl Settings {
             }
         };
 
+        // The preset is the identity for defaults the wire kind cannot carry:
+        // auth style and whether a credential is needed at all. An environment
+        // override names a wire shape, not a preset, so it gets plain defaults.
+        let preset_name = if env_kind.is_some() {
+            None
+        } else {
+            section.name.clone()
+        };
+        let preset = preset_name
+            .as_deref()
+            .and_then(memnoth_provider_registry::resolve_alias);
+        let auth_style = match section.auth_style.as_deref() {
+            Some(raw) => AuthStyle::parse(raw)?,
+            None => match preset {
+                Some(p) => AuthStyle::parse(p.auth_header_format.style_name())?,
+                None => AuthStyle::Bearer,
+            },
+        };
+        let keyless = auth_style == AuthStyle::None || preset.is_some_and(|p| !p.requires_api_key);
+        let allow_local_network = section.allow_local_network.unwrap_or(false);
+        let headers = section.headers.clone();
+        let models_endpoint = section.models_endpoint.clone();
+
         let base_url = env_string("MEMNOTH_PROVIDER_BASE_URL")
             .or(section.base_url)
             .unwrap_or_else(|| kind.default_base_url().to_string());
         // The endpoint receives the prompt. Refuse an unsafe shape or literal
-        // address here; a domain is re-checked immediately before a request.
-        crate::net_guard::validate_configured_url(&base_url)
+        // address here; a private-network host is allowed only when the person
+        // explicitly opted in. A domain is re-checked before every request.
+        crate::net_guard::validate_provider_url(&base_url, allow_local_network)
             .map_err(|error| anyhow::anyhow!("provider.base_url is not allowed: {error}"))?;
         let model = env_string("MEMNOTH_MODEL")
             .or(section.model)
@@ -594,11 +747,7 @@ impl Settings {
         // connection reports the same one a turn would use. An environment
         // override means "not the configured preset", so its stored key is not
         // the one this turn should use.
-        let provider_name = if env_kind.is_some() {
-            None
-        } else {
-            section.name.clone()
-        };
+        let provider_name = preset_name;
         let (api_key, key_source) = resolve_api_key(kind, provider_name.as_deref());
 
         // An explicit pair of rates is a statement about what this deployment
@@ -619,6 +768,11 @@ impl Settings {
             max_tokens,
             context_window_override,
             api_key,
+            auth_style,
+            keyless,
+            headers,
+            models_endpoint,
+            allow_local_network,
             pricing,
             provider_name,
             temperature: section.temperature,
@@ -641,7 +795,8 @@ impl Settings {
         // and will give a helpful error if credits are exhausted.
         match self.kind {
             Kind::Memnoth => true,
-            _ => self.api_key.is_some(),
+            // A local server that needs no credential is ready with no key.
+            _ => self.keyless || self.api_key.is_some(),
         }
     }
 
@@ -695,18 +850,43 @@ impl Settings {
 /// collapsed `kind` — every OpenAI-compatible gateway is `openai` — cannot tell
 /// them apart. After that the account token and the environment, then the key
 /// stored under the kind's own name.
+/// Credential accounts a preset may read, in priority order.
+///
+/// The two OpenCode lanes share the `opencode` slot by design. The older
+/// Go-only slot is accepted by Go alone, so a key saved for a subscription lane
+/// can never silently answer a pay-as-you-go Console turn.
+pub(crate) fn credential_candidates(name: &str) -> Vec<&str> {
+    let mut candidates = vec![memnoth_provider_registry::credential_slot(name)];
+    if name.eq_ignore_ascii_case("opencode-go") {
+        candidates.push("opencode-go");
+    }
+    candidates.dedup();
+    candidates
+}
+
 fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, Option<String>) {
     let stored = |name: &str| {
-        get_credential_sync(&format!("provider_api_key_{name}"))
+        let credential = format!("provider_api_key_{name}");
+        get_credential_sync(&credential)
             .ok()
             .flatten()
-            .filter(|key| !key.trim().is_empty())
+            .and_then(|key| (!key.trim().is_empty()).then_some(key))
+            // The file is the fallback store; a key can be in the OS keychain
+            // only when the file write failed. `/models` already counted that
+            // key as present, so the turn path must see it too.
+            .or_else(|| {
+                KeyringCredentialStore::memnoth()
+                    .get_blocking(&credential)
+                    .and_then(|key| (!key.trim().is_empty()).then_some(key))
+            })
     };
 
-    if let Some(name) = provider_name
-        && let Some(key) = stored(name)
-    {
-        return (Some(key), Some(format!("stored for {name}")));
+    if let Some(name) = provider_name {
+        for account in credential_candidates(name) {
+            if let Some(key) = stored(account) {
+                return (Some(key), Some(format!("stored for {account}")));
+            }
+        }
     }
 
     if matches!(kind, Kind::Memnoth)
@@ -717,6 +897,16 @@ fn resolve_api_key(kind: Kind, provider_name: Option<&str>) -> (Option<String>, 
 
     if let Some(key) = env_string("MEMNOTH_API_KEY") {
         return (Some(key), Some("MEMNOTH_API_KEY".to_string()));
+    }
+
+    // A preset may have its own variable even when the wire shape collapses
+    // several gateways into one `Kind` (OpenRouter, DeepSeek and OpenAI are all
+    // `openai` on the wire). Reading the preset's variable here is what keeps
+    // the rail's "ready" and the turn path's key the same key.
+    if let Some(name) = provider_name
+        && let Some((key, source)) = crate::connect::provider_env_key(name)
+    {
+        return (Some(key), Some(source));
     }
 
     if matches!(kind, Kind::Kilo) {
@@ -758,36 +948,29 @@ pub fn fetch_memnoth_models(base_url: &str, api_key: Option<&str>) -> Result<Vec
     {
         request = request.header("authorization", format!("Bearer {}", key));
     }
+    let host = endpoint_host(&url);
     let response = request
         .send()
-        .with_context(|| format!("cannot reach {}", url))?;
+        .with_context(|| format!("cannot reach {host}"))?;
     let status = response.status();
     let text = response
         .text()
-        .with_context(|| format!("cannot read the reply from {}", url))?;
+        .with_context(|| format!("cannot read the reply from {host}"))?;
 
     if !status.is_success() {
-        if status.as_u16() == 402 {
-            bail!(
-                "out of credits — run `mn billing` to check balance, top up at {}",
-                crate::context::console_url("usage")
-            );
-        }
-        bail!(
-            "{} answered {}: {}",
-            url,
-            status,
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 600)),
-                api_key
-            )
-        );
+        return Err(provider_status_error(
+            status.as_u16(),
+            &text,
+            Kind::Memnoth,
+            None,
+            api_key,
+            &url,
+        ));
     }
 
     let value: Value = serde_json::from_str(&text).with_context(|| {
         format!(
-            "{} did not answer with JSON: {}",
-            url,
+            "{host} did not answer with JSON: {}",
             scrub_secrets(&clip(&text, 400), api_key)
         )
     })?;
@@ -841,6 +1024,9 @@ pub fn fetch_provider_models(
     kind: Kind,
     base_url: &str,
     api_key: Option<&str>,
+    models_endpoint: Option<&str>,
+    allow_local_network: bool,
+    provider_name: Option<&str>,
 ) -> Result<Vec<ProviderModel>> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -850,14 +1036,19 @@ pub fn fetch_provider_models(
         .build()
         .context("cannot build the HTTP client")?;
 
-    // Anthropic serves `/v1/models`, the OpenAI shape serves `/models` on the
-    // base URL that already ends in `/v1` for most gateways.
-    let url = match kind {
-        Kind::Anthropic => format!("{}/v1/models", base_url.trim_end_matches('/')),
-        _ => format!("{}/models", base_url.trim_end_matches('/')),
-    };
+    // Explicit config wins; otherwise the preset's own catalogue path wins
+    // (OpenCode serves `/v1/models` under an unversioned base), and only then
+    // the wire-shape default. Anthropic's override is the fixed drift case.
+    let preset = provider_name.and_then(memnoth_provider_registry::resolve_alias);
+    let path = models_endpoint
+        .or(preset.map(|entry| entry.models_endpoint))
+        .unwrap_or(match kind {
+            Kind::Anthropic => "/v1/models",
+            _ => "/models",
+        });
+    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
 
-    crate::net_guard::validate_configured_url(&url)
+    crate::net_guard::validate_provider_url(&url, allow_local_network)
         .map_err(|error| anyhow::anyhow!("refusing the model request: {error}"))?;
     let mut request = client.get(&url);
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
@@ -869,28 +1060,28 @@ pub fn fetch_provider_models(
         };
     }
 
+    let host = endpoint_host(&url);
     let response = request
         .send()
-        .with_context(|| format!("cannot reach {}", url))?;
+        .with_context(|| format!("cannot reach {host}"))?;
     let status = response.status();
     let text = response
         .text()
-        .with_context(|| format!("cannot read the reply from {}", url))?;
+        .with_context(|| format!("cannot read the reply from {host}"))?;
 
     if !status.is_success() {
-        bail!(
-            "{} answered {}: {}",
-            url,
-            status,
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 300)),
-                api_key
-            )
-        );
+        return Err(provider_status_error(
+            status.as_u16(),
+            &text,
+            kind,
+            provider_name,
+            api_key,
+            &url,
+        ));
     }
 
     let value: Value =
-        serde_json::from_str(&text).with_context(|| format!("{} did not answer with JSON", url))?;
+        serde_json::from_str(&text).with_context(|| format!("{host} did not answer with JSON"))?;
     let entries = value["data"]
         .as_array()
         .or_else(|| value["models"].as_array())
@@ -901,6 +1092,14 @@ pub fn fetch_provider_models(
             let id = ["id", "name", "modelId"]
                 .iter()
                 .find_map(|key| model[*key].as_str())?;
+            // A gateway may advertise a model it can only serve on a wire we
+            // do not speak. Offering that id would produce a 404 on the first
+            // turn, so it is filtered here and named nowhere in the UI.
+            if !model_speaks_chat_completions(model)
+                || memnoth_provider_registry::is_deprecated_model(id)
+            {
+                return None;
+            }
             Some(ProviderModel {
                 id: id.to_string(),
                 context_window: provider_model_context_window(model),
@@ -909,6 +1108,33 @@ pub fn fetch_provider_models(
         })
         .collect();
     Ok(models)
+}
+
+/// Whether a catalogue entry has a route this build can actually use.
+///
+/// An absent `supported_endpoints` field means the provider did not constrain
+/// the model, so the OpenAI-compatible route stays available. A present field
+/// is authority: entries that only list `/messages` or Google's
+/// `generateContent` are excluded instead of being offered as broken rows.
+pub(crate) fn model_speaks_chat_completions(model: &Value) -> bool {
+    let Some(endpoints) = model["supported_endpoints"].as_array() else {
+        return true;
+    };
+    endpoints.iter().any(|endpoint| {
+        let text = endpoint.as_str().map(str::to_string).or_else(|| {
+            ["path", "endpoint", "url", "name"]
+                .iter()
+                .find_map(|key| endpoint[key].as_str().map(str::to_string))
+        });
+        let Some(endpoint) = text else { return false };
+        let endpoint = endpoint.trim().to_ascii_lowercase();
+        // Only the Chat Completions wire this build speaks counts. A bare
+        // `openai`/`responses` label or an Anthropic/Google route is not it.
+        endpoint.contains("chat/completions")
+            || endpoint.contains("chat_completion")
+            || endpoint == "chat"
+            || endpoint.ends_with("/chat")
+    })
 }
 
 fn provider_model_reasoning_efforts(model: &Value, id: &str) -> Option<Vec<String>> {
@@ -1053,6 +1279,47 @@ fn add_reported(total: &mut Option<u64>, value: Option<u64>) {
     }
 }
 
+/// A stable signature for one tool call: name plus arguments with object keys
+/// sorted, so the same request spelled in a different key order is one call.
+///
+/// This is what the repeated-failure guard compares. A path is never expanded
+/// or guessed here; two different paths are two different calls.
+fn call_signature(name: &str, input: &Value) -> String {
+    fn canonical(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|left, right| left.0.cmp(right.0));
+                let body = entries
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}:{}", canonical(value)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{{{body}}}")
+            }
+            Value::Array(items) => format!(
+                "[{}]",
+                items.iter().map(canonical).collect::<Vec<_>>().join(",")
+            ),
+            other => other.to_string(),
+        }
+    }
+    format!("{name}:{}", canonical(input))
+}
+
+/// The shared cancellation flag for one turn: `memnoth-agent`'s own scoped
+/// token, threaded through the turn loop, the stream reader and the toolbox.
+///
+/// Cloning shares the flag: the host cancels from its own thread, and the
+/// turn checks it before a request is sent, per streamed chunk, before each
+/// tool dispatch, and in the toolbox before a tool runs. Cancellation is
+/// checked at those boundaries only — never mid-tool, because a tool already
+/// in flight finishes and reports — and a cancelled turn is an error, never
+/// a partial answer persisted as final. The TUI wires its Esc/`/stop`
+/// gesture to this token; until it does, a turn runs with a fresh token
+/// nobody cancels, exactly as it did before the token existed.
+pub type CancelToken = memnoth_agent::CancelToken;
+
 /// Give event consumers a stable identity even when a compatible provider
 /// omitted its own call ID. The model response still uses the provider ID.
 fn lifecycle_call_id(call_id: &str, round: usize, call_index: usize) -> String {
@@ -1060,6 +1327,33 @@ fn lifecycle_call_id(call_id: &str, round: usize, call_index: usize) -> String {
         format!("missing-{round}-{call_index}")
     } else {
         call_id.to_string()
+    }
+}
+
+/// Coerce one tool call's arguments into the object every tool expects.
+///
+/// Returns `(input, malformed)`. An object passes through; `null` becomes
+/// `{}`; any other *valid* JSON value is wrapped as `{"value": …}` so the
+/// tool's own argument validation refuses it by name. A string that does not
+/// parse is `malformed`: the caller must not dispatch it (see
+/// [`Call::malformed`]), because executing a guessed prefix of a call is how
+/// a truncated reply becomes a real change.
+fn coerce_tool_input(value: &Value) -> (Value, bool) {
+    match value {
+        Value::Object(_) => (value.clone(), false),
+        Value::Null => (json!({}), false),
+        Value::String(raw) => {
+            if raw.trim().is_empty() {
+                return (json!({}), false);
+            }
+            match serde_json::from_str::<Value>(raw) {
+                Ok(object @ Value::Object(_)) => (object, false),
+                Ok(Value::Null) => (json!({}), false),
+                Ok(other) => (json!({ "value": other }), false),
+                Err(_) => (json!({}), true),
+            }
+        }
+        other => (json!({ "value": other.clone() }), false),
     }
 }
 
@@ -1098,14 +1392,152 @@ pub struct ApprovalRequest {
 /// Implemented by the session, which has a screen and a keyboard. A caller
 /// without one supplies no approver — and then every write is refused rather
 /// than performed silently, because "no one could be asked" is not consent.
+/// One choice a question offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    /// The trade-off, in one line. Never a restatement of the label.
+    pub description: String,
+    /// The model's own preference, shown so the person is not made to re-derive
+    /// an opinion the model already holds.
+    pub recommended: bool,
+}
+
+/// One question, with the answers it accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// A two-word chip: `Scope`, `Format`.
+    pub header: String,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    /// Whether several options may be picked at once.
+    pub multi_select: bool,
+}
+
+/// A set of questions the agent needs answered before it can continue.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuestionRequest {
+    pub questions: Vec<Question>,
+}
+
+/// The person's answers, in question order. An empty string means skipped.
+pub type Answers = Vec<String>;
+
+/// Something that can show questions to the person and come back with answers.
+///
+/// `None` means nobody could be asked: a headless session, a script. That is a
+/// refusal, not a default answer — the agent must then state its assumptions
+/// instead of inventing a preference and calling it the person's.
+pub trait Questioner {
+    fn ask(&mut self, request: &QuestionRequest) -> Option<Answers>;
+}
+
+/// The shape a tool call must have to be a question set.
+///
+/// Validated here rather than in the overlay: a model that sends one option, or
+/// six questions, gets a message it can act on instead of a card that cannot be
+/// answered.
+pub fn parse_questions(input: &Value) -> Result<QuestionRequest> {
+    let Some(items) = input.get("questions").and_then(Value::as_array) else {
+        bail!("ask_user needs a `questions` array of one to four questions");
+    };
+    if items.is_empty() || items.len() > 4 {
+        bail!(
+            "ask_user takes one to four questions; this call had {} — ask the most important ones",
+            items.len()
+        );
+    }
+    let mut questions = Vec::new();
+    for (at, item) in items.iter().enumerate() {
+        let question = item["question"].as_str().unwrap_or("").trim().to_string();
+        if question.is_empty() {
+            bail!("question {} has no text", at + 1);
+        }
+        let header = item["header"]
+            .as_str()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Q{}", at + 1));
+        let Some(options) = item.get("options").and_then(Value::as_array) else {
+            bail!(
+                "question {} needs an `options` array; a question with no choices is prose, not a choice",
+                at + 1
+            )
+        };
+        if options.len() < 2 || options.len() > 6 {
+            bail!(
+                "question {} offers {} option(s); give two to six",
+                at + 1,
+                options.len()
+            );
+        }
+        let mut parsed = Vec::new();
+        for option in options {
+            let label = option["label"].as_str().unwrap_or("").trim().to_string();
+            if label.is_empty() {
+                bail!(
+                    "question {} has an option with no label; options must be objects like {{\"label\": \"Yes\", \"description\": \"trade-off\" }}, not bare strings",
+                    at + 1
+                );
+            }
+            parsed.push(QuestionOption {
+                label,
+                description: option["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                recommended: option["recommended"].as_bool().unwrap_or(false),
+            });
+        }
+        questions.push(Question {
+            header,
+            question,
+            options: parsed,
+            multi_select: item["multi_select"].as_bool().unwrap_or(false),
+        });
+    }
+    Ok(QuestionRequest { questions })
+}
+
 pub trait Approver {
     /// `true` to perform the change, `false` to refuse it.
     fn approve(&mut self, request: &ApprovalRequest) -> bool;
+
+    /// The standing rule behind this decision, when no person answered.
+    ///
+    /// A mode that auto-approves local writes is a rule, not a person's yes;
+    /// recording it keeps the audit row honest. `None` means a screen answer.
+    fn decision_rule(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Why a refusal came from a rule rather than from the person.
+    ///
+    /// The model is told this instead of a generic "the user declined", so it
+    /// can switch modes rather than retry the same write.
+    fn refusal_reason(&self) -> Option<String> {
+        None
+    }
 }
 
-/// Tools that change something, and therefore always ask first.
+/// Tools gated by consent: local writes and external/egress calls (web and
+/// MCP) ask first in the tool layer, subject to the mode/autonomy matrix the
+/// approver applies. The permissions screen reads this as its "asks first"
+/// column, so web egress must be listed here to be shown honestly.
 pub fn requires_approval(name: &str) -> bool {
-    matches!(name, "vault_remember" | "edit_file")
+    matches!(
+        name,
+        "vault_remember"
+            | "edit_file"
+            | "create_dir"
+            | "run_command"
+            | "mcp_add"
+            | "mcp_call"
+            | "web_search"
+            | "web_fetch"
+    )
 }
 
 /// Lifecycle of a child the main agent delegated to.
@@ -1152,6 +1584,37 @@ pub struct SubagentEvent {
 /// it unset; the run still completes, it is just not displayed.
 type SubagentObserver<'a> = Box<dyn FnMut(SubagentEvent) + Send + 'a>;
 
+/// How long a discovered tool list is trusted before `mcp_list` re-reads it.
+const MCP_LIST_TTL: Duration = Duration::from_secs(60);
+/// Character budget for one `mcp_list` result, before the caller is told how
+/// to narrow the view by server.
+const MCP_LIST_MAX_CHARS: usize = 4000;
+
+/// Whether a server's tools need re-reading. Pure so the TTL and the
+/// error-triggered retry are pinned without a real server.
+fn should_refresh_mcp(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(at) => now.saturating_duration_since(at) >= MCP_LIST_TTL,
+    }
+}
+
+/// Whether `root`'s project config may activate, judged from the root
+/// alone: a persisted trust grant on this machine. `--trust-folder` cannot
+/// be seen from a bare path, so surfaces that hold an [`AppContext`] use
+/// [`ctx_activatable`] and this stays the fail-closed fallback.
+fn root_activatable(root: &Path) -> bool {
+    crate::trust::is_trusted(root)
+}
+
+/// [`root_activatable`] with the invocation's one-run `--trust-folder`
+/// escape included. Either source of trust activates; neither means the
+/// folder was entered restricted (or never trusted) and its hooks, specs
+/// and policy stay inert.
+fn ctx_activatable(ctx: &crate::context::AppContext) -> bool {
+    ctx.trust_folder || crate::trust::is_trusted(&ctx.root)
+}
+
 /// The vault, the code graph and the workspace, as the model sees them.
 pub struct Toolbox<'a> {
     ctx: &'a crate::context::AppContext,
@@ -1171,11 +1634,54 @@ pub struct Toolbox<'a> {
     /// a running child can report each tool call while it still holds the
     /// toolbox.
     subagent_observer: Option<Arc<Mutex<SubagentObserver<'a>>>>,
+    /// Live MCP clients for this turn, keyed by server name, with the config
+    /// fingerprint they were opened for.
+    ///
+    /// A call used to connect, handshake and spawn a process for every single
+    /// `tools/call`, so `mcp_list` followed by one call paid the startup twice
+    /// and a stateful server was cold on every turn. The connection is dropped
+    /// — and the child process killed — when the turn's toolbox is dropped, or
+    /// when the server's config entry changes underneath it.
+    mcp_clients: std::collections::BTreeMap<String, (String, memnoth_mcp_client::Client)>,
+    /// When each server's tool list was last re-read. A connection caches its
+    /// list for its lifetime, which is correct for a session but wrong for a
+    /// long-running TUI: a server upgraded between turns would otherwise stay
+    /// frozen for the life of the process.
+    mcp_refreshed_at: BTreeMap<String, Instant>,
+    /// Servers whose last `tools/list` failed. The next read retries even if
+    /// the TTL has not elapsed: a transient failure must not freeze the list.
+    mcp_failed: BTreeSet<String>,
+    /// What this turn is for. The mode gates the tool itself, so a refusal
+    /// reads as the mode's rule rather than as a person's mood.
+    mode: crate::mode::Mode,
+    /// How much runs unasked. The approver is built from this.
+    autonomy: crate::mode::Autonomy,
+    /// Whether this turn has already seen a command fail. Debug mode refuses a
+    /// fix before a reproduction, and this is the only evidence of one.
+    debug_reproduced: bool,
+    /// How the turn asks the person a structured question, when it can.
+    questioner: Option<Box<dyn Questioner + 'a>>,
+    /// Whether this root's project config may activate at all: the folder is
+    /// trusted (persisted grant) or this run carries `--trust-folder`. An
+    /// untrusted root entered restricted activates nothing — no project
+    /// hooks, no project agent specs, no project policy — because reading
+    /// those files is exactly what trust gates (SECURITY C1).
+    activatable: bool,
+    /// Shared cancellation flag for the turn, when the host supplied one.
+    cancel: Option<CancelToken>,
 }
 impl<'a> Toolbox<'a> {
     /// Bind the tools to this invocation's workspace and vault.
     pub fn new(ctx: &'a crate::context::AppContext) -> Self {
-        let (hooks, hooks_error) = load_hooks(&ctx.root);
+        let activatable = ctx_activatable(ctx);
+        // Project hooks are shell commands from the folder being opened:
+        // loading (let alone running) them for an untrusted root is the
+        // code-execution path restricted entry exists to close.
+        let (hooks, hooks_error) = if activatable {
+            load_hooks(&ctx.root)
+        } else {
+            (Vec::new(), None)
+        };
         Self {
             ctx,
             approver: None,
@@ -1185,7 +1691,66 @@ impl<'a> Toolbox<'a> {
             hooks,
             hooks_error,
             subagent_observer: None,
+            mcp_clients: std::collections::BTreeMap::new(),
+            mcp_refreshed_at: BTreeMap::new(),
+            mcp_failed: BTreeSet::new(),
+            mode: crate::mode::Mode::default(),
+            autonomy: crate::mode::Autonomy::default(),
+            debug_reproduced: false,
+            questioner: None,
+            activatable,
+            cancel: None,
         }
+    }
+
+    /// Whether this toolbox's root may activate project config (hooks,
+    /// specs, policy). See the `activatable` field.
+    pub fn activatable(&self) -> bool {
+        self.activatable
+    }
+
+    /// Override the activation decision, for a host that entered the folder
+    /// restricted after this toolbox was built (e.g. a `/cd` move). Hooks
+    /// already loaded are dropped when activation is turned off.
+    pub fn with_activatable(mut self, activatable: bool) -> Self {
+        self.activatable = activatable;
+        if !activatable {
+            self.hooks.clear();
+            self.hooks_error = None;
+        }
+        self
+    }
+
+    /// Give this turn a shared cancellation flag. A cancelled toolbox
+    /// refuses every further tool call before it runs.
+    pub fn with_cancel_token(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Refuse work once the host has cancelled the turn.
+    fn check_cancelled(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            bail!("cancelled; the tool call was not run and nothing was changed by it");
+        }
+        Ok(())
+    }
+
+    /// Give the toolbox a way to ask structured questions.
+    pub fn with_questioner(mut self, questioner: Box<dyn Questioner + 'a>) -> Self {
+        self.questioner = Some(questioner);
+        self
+    }
+
+    /// Bind the turn's mode and autonomy.
+    pub fn with_mode(mut self, mode: crate::mode::Mode, autonomy: crate::mode::Autonomy) -> Self {
+        self.mode = mode;
+        self.autonomy = autonomy;
+        self
     }
 
     /// Report delegated child lifecycle to the host that owns the Deck.
@@ -1222,18 +1787,34 @@ impl<'a> Toolbox<'a> {
     fn confirm(&mut self, request: &ApprovalRequest) -> Result<()> {
         let Some(approver) = self.approver.as_mut() else {
             // No approver is a refusal by policy, not by absence of evidence.
-            self.approvals
-                .push(self.approval_record(request, false, "no-approver"));
+            self.approvals.push(self.approval_record(
+                request,
+                false,
+                "no-approver",
+                &approver_identity(),
+            ));
             bail!(
                 "this change needs the user's confirmation, and this session has no one to ask, \
                  so nothing was written"
             );
         };
         let approved = approver.approve(request);
-        self.approvals
-            .push(self.approval_record(request, approved, "user"));
+        let rule = approver.decision_rule();
+        let reason = approver.refusal_reason();
+        let actor = rule
+            .map(|name| name.to_string())
+            .unwrap_or_else(approver_identity);
+        self.approvals.push(self.approval_record(
+            request,
+            approved,
+            rule.unwrap_or("user"),
+            &actor,
+        ));
         if approved {
             return Ok(());
+        }
+        if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+            bail!("{reason}");
         }
         bail!(
             "the user declined this change. Do not retry it; say what you would have changed and \
@@ -1247,21 +1828,369 @@ impl<'a> Toolbox<'a> {
         request: &ApprovalRequest,
         approved: bool,
         rule: &str,
+        actor: &str,
     ) -> memnoth_session::ApprovalRecord {
+        // The record persists what was approved, not only its clipped title:
+        // a receipt that says "run cargo test …" cannot answer what actually
+        // ran. `ApprovalRecord` has no detail field this build may add (it
+        // lives in `memnoth-session`, outside this change's owned files), so
+        // the body rides in `subject` after the title until that field lands.
+        let subject = if request.body.trim().is_empty() {
+            request.title.clone()
+        } else {
+            format!("{}\n\n{}", request.title, clip(&request.body, 2000))
+        };
         let mut record = memnoth_session::ApprovalRecord {
-            approved_by: approver_identity(),
-            ..memnoth_session::ApprovalRecord::user(
-                request.tool,
-                &request.title,
-                approved,
-                &approver_identity(),
-            )
+            approved_by: actor.to_string(),
+            ..memnoth_session::ApprovalRecord::user(request.tool, &subject, approved, actor)
         };
         record.rule = rule.to_string();
+        // What the turn was for, and how much it could do unasked. Recorded at
+        // the decision, because that is the only moment both are true.
+        record.mode = Some(self.mode.as_str().to_string());
+        record.autonomy = Some(self.autonomy.as_str().to_string());
         if let Some(turn_id) = self.turn_id {
             record = record.at_turn(turn_id);
         }
         record
+    }
+
+    /// Every tool on every enabled MCP server, with enough schema for the model
+    /// to form a call.
+    ///
+    /// The list comes from the servers themselves, not from a cached catalogue:
+    /// a tool added by a server upgrade is visible on the next call, and a
+    /// server that fails to start is reported by name instead of looking like a
+    /// server with no tools.
+    fn mcp_list(&mut self, input: &Value) -> Result<String> {
+        // Copied out before the client borrow: the cache write below needs the
+        // context while a client is still checked out of the pool.
+        let ctx = self.ctx;
+        let filter = input
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut servers = crate::agent_mcp::all(ctx)?;
+        if let Some(filter) = filter {
+            servers.retain(|server| server.name == filter);
+            if servers.is_empty() {
+                return Ok(format!(
+                    "No MCP server named `{filter}` is configured; call `mcp_list` without a filter \
+                     to see the names."
+                ));
+            }
+        }
+        if servers.is_empty() {
+            return Ok(
+                "No MCP servers are configured for this agent. Use `mcp_add` to connect one from \
+                 chat (stdio: `command` + `args`; HTTP: `url`)."
+                    .to_string(),
+            );
+        }
+        let mut out = String::new();
+        let mut shown = Vec::new();
+        for server in &servers {
+            let label = server
+                .command
+                .as_deref()
+                .or(server.url.as_deref())
+                .unwrap_or("no endpoint");
+            if !server.enabled {
+                out.push_str(&format!(
+                    "{} [off] — disabled in /mcps; space there or ask to enable it. {label}\n",
+                    server.name
+                ));
+                shown.push(server.name.clone());
+                continue;
+            }
+            // A connection caches its tool list for its lifetime. That is right
+            // for a single call but wrong for a long-running TUI, so re-read on
+            // a TTL or after a previous failure — whichever came first.
+            let failed = self.mcp_failed.remove(&server.name);
+            let refresh = failed
+                || should_refresh_mcp(
+                    self.mcp_refreshed_at.get(&server.name).copied(),
+                    Instant::now(),
+                );
+            let (listed, tail) = match self.mcp_client(server) {
+                Ok(client) => {
+                    let listed = if refresh {
+                        client.refresh_tools().map(|tools| tools.to_vec())
+                    } else {
+                        client.tools().map(|tools| tools.to_vec())
+                    };
+                    let tail = client.stderr_tail();
+                    (listed, tail)
+                }
+                Err(error) => {
+                    // Stale cached names must not be advertised next turn.
+                    let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
+                    out.push_str(&format!(
+                        "{} [error] - cannot connect via {label}: {error:#}\n",
+                        server.name
+                    ));
+                    shown.push(server.name.clone());
+                    continue;
+                }
+            };
+            match listed {
+                Ok(tools) if tools.is_empty() => {
+                    self.mcp_refreshed_at
+                        .insert(server.name.clone(), Instant::now());
+                    out.push_str(&format!(
+                        "{} — connected, but it offers no tools\n",
+                        server.name
+                    ));
+                    let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &[]);
+                }
+                Ok(tools) => {
+                    self.mcp_refreshed_at
+                        .insert(server.name.clone(), Instant::now());
+                    out.push_str(&format!(
+                        "{} — {} tool{}\n",
+                        server.name,
+                        tools.len(),
+                        if tools.len() == 1 { "" } else { "s" }
+                    ));
+                    for tool in &tools {
+                        // A signature, not the raw schema: a tool result is cut
+                        // at `TOOL_RESULT_CHARS`, and 500 characters of JSON per
+                        // tool used up the whole budget after four tools. The
+                        // names, types and requiredness are what a call needs.
+                        let signature = tool_signature(&tool.input_schema);
+                        let description = clip(tool.description.trim(), 200);
+                        out.push_str(&format!("  {}({signature}) — {description}\n", tool.name));
+                    }
+                    // The names feed the next turn's prompt, so the model
+                    // stops needing a discovery call to know what exists.
+                    let names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+                    let _ = crate::agent_mcp::remember_tools(ctx, &server.name, &names);
+                }
+                Err(error) => {
+                    // A failed list must be retried on the next call, and the
+                    // pooled child must not be reused while it is failing.
+                    // Forget cached names so the next prompt hint cannot
+                    // advertise tools this server no longer offers.
+                    let _ = crate::agent_mcp::forget_tools_in(&ctx.home, &server.name);
+                    self.mcp_failed.insert(server.name.clone());
+                    self.mcp_clients.remove(&server.name);
+                    out.push_str(&format!(
+                        "{} [error] — tools/list failed: {error:#}\n",
+                        server.name
+                    ));
+                    if let Some(line) = tail.last() {
+                        out.push_str(&format!("  stderr: {}\n", clip(line, 220)));
+                    }
+                }
+            }
+            shown.push(server.name.clone());
+        }
+        // A model with forty servers would otherwise spend its whole tool result
+        // on inventory and still be unable to name a tool. Keep every server's
+        // name visible and tell it how to narrow the view.
+        if out.len() > MCP_LIST_MAX_CHARS {
+            let mut cut = MCP_LIST_MAX_CHARS.min(out.len());
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str(&format!(
+                "\n… list truncated. Call `mcp_list` with server=<name> for one server. \
+                 Servers: {}.",
+                shown.join(", ")
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The live client for one server, connected on first use this turn.
+    ///
+    /// Keyed by name with the config fingerprint it was opened for: an entry
+    /// replaced between two calls (`mcp_add` replaces by name) must not be
+    /// served by a process started for the old command.
+    fn mcp_client(
+        &mut self,
+        server: &memnoth_mcp_client::ServerConfig,
+    ) -> Result<&mut memnoth_mcp_client::Client> {
+        use std::collections::btree_map::Entry;
+        let fingerprint = mcp_fingerprint(server);
+        let connect = || {
+            memnoth_mcp_client::Client::connect(server.transport()?, Duration::from_secs(20))
+                .with_context(|| format!("cannot connect to MCP server `{}`", server.name))
+        };
+        match self.mcp_clients.entry(server.name.clone()) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().0 != fingerprint {
+                    let client = connect()?;
+                    entry.insert((fingerprint, client));
+                }
+                Ok(&mut entry.into_mut().1)
+            }
+            Entry::Vacant(entry) => Ok(&mut entry.insert((fingerprint, connect()?)).1),
+        }
+    }
+
+    /// Run one tool on one enabled server. The caller has already asked the
+    /// person; this method only performs the call.
+    fn mcp_call(&mut self, input: &Value) -> Result<String> {
+        let server_name = text_arg("mcp_call", input, "server")?;
+        let tool = text_arg("mcp_call", input, "tool")?;
+        let arguments = match input.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(value) if value.is_object() => value.clone(),
+            Some(_) => bail!("mcp_call needs `arguments` to be a JSON object"),
+        };
+        let servers = crate::agent_mcp::all(self.ctx)?;
+        let Some(server) = servers
+            .into_iter()
+            .find(|server| server.name == server_name)
+        else {
+            bail!(
+                "no MCP server named `{server_name}`; call `mcp_list` to see the connected names"
+            );
+        };
+        if !server.enabled {
+            bail!(
+                "MCP server `{server_name}` is disabled in /mcps; ask the person to enable it there, \
+                 then retry"
+            );
+        }
+        let outcome = match self.mcp_client(&server) {
+            Ok(client) => client.call(&tool, arguments),
+            // A client that could not even be reached must not stay pooled: the
+            // next attempt should start a fresh process, not reuse a dead one.
+            Err(error) => Err(error),
+        }
+        .inspect_err(|_| {
+            self.mcp_clients.remove(&server_name);
+        })
+        .with_context(|| format!("MCP server `{server_name}` could not run `{tool}`"))?;
+        // The shared ledger answers "which clients called memnoth?"; the agent
+        // is one of those clients. Only the server, tool and verdict are
+        // recorded — arguments and results are the caller's content.
+        crate::agent_mcp::record_call(self.ctx, &server_name, &tool, !outcome.is_error);
+        if outcome.is_error {
+            let text = outcome.text();
+            bail!(
+                "MCP server `{server_name}` reported an error from `{tool}`: {}",
+                if text.trim().is_empty() {
+                    "(no text)".to_string()
+                } else {
+                    text
+                }
+            );
+        }
+        let text = outcome.text();
+        if text.trim().is_empty() {
+            Ok(serde_json::to_string_pretty(&outcome.content)?)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// Write a server into the agent's own list. The caller has already asked
+    /// the person; enabling it is the point of adding it.
+    fn mcp_add(&mut self, input: &Value) -> Result<String> {
+        let name = text_arg("mcp_add", input, "name")?;
+        let command = input.get("command").and_then(Value::as_str);
+        let url = input.get("url").and_then(Value::as_str);
+        let args = match input.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(values)) => values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .with_context(|| "mcp_add needs `args` to be an array of strings")
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => bail!("mcp_add needs `args` to be an array of strings"),
+        };
+        let env = match input.get("env") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(Value::Object(values)) => values
+                .iter()
+                .map(|(key, value)| {
+                    let value = value
+                        .as_str()
+                        .with_context(|| format!("mcp_add needs `env.{key}` to be a string"))?;
+                    Ok((key.clone(), value.to_string()))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
+            Some(_) => bail!("mcp_add needs `env` to be an object of strings"),
+        };
+        let headers = match input.get("headers") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(values)) => values
+                .iter()
+                .map(|(key, value)| {
+                    let value = value
+                        .as_str()
+                        .with_context(|| format!("mcp_add needs `headers.{key}` to be a string"))?;
+                    Ok((key.clone(), value.to_string()))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?,
+            Some(_) => bail!("mcp_add needs `headers` to be an object of strings"),
+        };
+        let token_env = input
+            .get("token_env")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        // For memnoth's hosted MCP, use the same token door the CLI exposes as
+        // `mn mcp token`. Only the env-var *name* goes into the config; the
+        // bearer itself lives in this process's environment, never in a file
+        // the model can read back or a prompt it can repeat.
+        let token_env = match url {
+            Some(url) if token_env.is_none() && !headers.contains_key("Authorization") => {
+                Self::hosted_token_env(self.ctx, url)
+            }
+            _ => token_env,
+        };
+        let server = crate::agent_mcp::add_with_auth(
+            self.ctx,
+            &name,
+            command,
+            args,
+            env,
+            url,
+            crate::agent_mcp::McpAuth { headers, token_env },
+        )?;
+        Ok(format!(
+            "Connected `{}` to this agent ({}). It is enabled. Call `mcp_list` to see its tools.",
+            server.name,
+            server
+                .command
+                .as_deref()
+                .or(server.url.as_deref())
+                .unwrap_or("no endpoint")
+        ))
+    }
+
+    /// Mint a hosted MCP bearer through `mn mcp token` and hand back only the
+    /// environment-variable name that carries it.
+    ///
+    /// A failure is not fatal here: a server that merely happens to be on the
+    /// hosted origin may still be reachable with a header the person supplied, and
+    /// a chat tool must not fail because a sign-in is missing. The transport fails
+    /// with a clear "token env unset" message when no token is actually present.
+    fn hosted_token_env(ctx: &crate::context::AppContext, url: &str) -> Option<String> {
+        let hosted = ctx.mcp_url();
+        if !url
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(hosted.trim().trim_end_matches('/'))
+        {
+            return None;
+        }
+        let minted = crate::mcp::token(ctx).ok()?;
+        // Edition 2024 marks environment mutation unsafe; this runs at a tool
+        // boundary before any MCP request, like the process-start proxy stripping.
+        unsafe { std::env::set_var("MEMNOTH_MCP_TOKEN", minted.token) };
+        Some("MEMNOTH_MCP_TOKEN".to_string())
     }
 
     /// Spawn one scoped subagent and run a real model/tool loop for it.
@@ -1274,7 +2203,17 @@ impl<'a> Toolbox<'a> {
     fn delegate_tool(&mut self, input: &Value) -> Result<String> {
         let name = text_arg("delegate", input, "name")?;
         let task = text_arg("delegate", input, "task")?;
-        let spec = self.delegate_spec(&name);
+        let set = self.delegate_set();
+        // An unknown name used to spawn a *generic* child: a real model call,
+        // under a role nobody described and with tool grants nobody chose, and
+        // the operator saw a provider error instead of "there is no such agent".
+        // Refuse before anything starts.
+        let Some(spec) = set.get(&name).cloned() else {
+            bail!(
+                "no subagent named `{name}`; this workspace offers {}. A project spec lives in .memnoth/agents.",
+                set.names().join(", ")
+            );
+        };
         let mut delegator = memnoth_agent::Delegator::new(self.ctx.home.join("agents"));
         let root = delegator.root(None, "memnoth", "session")?;
         let child = delegator.spawn(Some(&root.agent_id), None, &name, &task)?;
@@ -1306,7 +2245,7 @@ impl<'a> Toolbox<'a> {
                 bail!("{detail}");
             }
         };
-        if let Some(model) = spec.as_ref().and_then(|spec| spec.model.as_str()) {
+        if let Some(model) = spec.model.as_str() {
             settings.model = model.to_string();
         }
         if !settings.ready() {
@@ -1325,8 +2264,16 @@ impl<'a> Toolbox<'a> {
             });
             bail!("{error}");
         }
-        let allowed = self.delegate_tools(spec.as_ref());
-        let prompt = child_prompt(&name, spec.as_ref(), &task);
+        let (allowed, mcp, patterns, disallowed) = Self::delegate_tools(Some(&spec));
+        let prompt = child_prompt(
+            &name,
+            Some(&spec),
+            &task,
+            &mcp,
+            self.mode,
+            self.autonomy,
+            allowed.iter().any(|tool| tool == "ask_user"),
+        );
         self.observe_subagent(SubagentEvent {
             run_id: run_id.clone(),
             name: name.clone(),
@@ -1337,7 +2284,10 @@ impl<'a> Toolbox<'a> {
             at_ms: memnoth_engine::now_ms(),
         });
         let observer = self.subagent_observer.clone();
-        let max_calls = spec.as_ref().map(|spec| spec.max_tool_calls).unwrap_or(80);
+        // Captured before `child_tools` borrows self mutably.
+        let activatable = self.activatable;
+        let cancel = self.cancel.clone();
+        let max_calls = spec.max_tool_calls;
         let root = self.ctx.root.clone();
         let wire_tools = allowed.clone();
         let mut child_tools = ChildTools {
@@ -1346,12 +2296,15 @@ impl<'a> Toolbox<'a> {
             name: name.clone(),
             task: task.clone(),
             allowed,
+            patterns,
+            disallowed,
+            mcp,
             calls: 0,
             max_calls,
             observer,
         };
         let mut silent = |_line: &str| {};
-        let result = run_turn_scoped(
+        let result = run_turn_scoped_activatable(
             &settings,
             &root,
             &[],
@@ -1361,6 +2314,8 @@ impl<'a> Toolbox<'a> {
             &run_id,
             &mut |_event| {},
             &wire_tools,
+            activatable,
+            cancel,
         );
         let tool_calls = child_tools.calls;
         drop(child_tools);
@@ -1423,27 +2378,51 @@ impl<'a> Toolbox<'a> {
         }
     }
 
-    /// The resolved spec for a delegated name, if one exists. Built-ins are
-    /// always available; project and user specs override them by precedence.
-    fn delegate_spec(&self, name: &str) -> Option<memnoth_agent::AgentSpec> {
+    /// The agent specs this workspace resolves: built-ins first, then user, then
+    /// project, with the later layer winning a shared name.
+    fn delegate_set(&self) -> memnoth_agent::spec::SpecSet {
         use memnoth_agent::spec::SpecSet;
-        let mut set = SpecSet::discover(None, Some(&self.ctx.root))
-            .unwrap_or_else(|_| SpecSet::with_builtins());
+        // A project spec is project config: an untrusted root's specs (and
+        // its plugins) do not load, exactly like its hooks. Built-ins and
+        // the person's own user specs remain available.
+        let mut set = if self.activatable {
+            SpecSet::discover(None, Some(&self.ctx.root))
+                .unwrap_or_else(|_| SpecSet::with_builtins())
+        } else {
+            SpecSet::with_builtins()
+        };
         let _ = set.load_dir(&self.ctx.home.join("agents"), memnoth_agent::Layer::User);
-        set.get(name).cloned()
+        set
     }
 
     /// Resolve a spec's tool names onto the tools this runtime actually
     /// exposes. Specs speak the portable vocabulary (`fs_read`, `code_search`);
     /// the model sees the wire names (`read_file`, `kg_search`). Anything with
     /// no runtime equivalent is omitted rather than faked.
-    fn delegate_tools(&self, spec: Option<&memnoth_agent::AgentSpec>) -> Vec<String> {
+    /// The child's tool surface: provider tool names, plus the MCP grants its
+    /// spec declared.
+    ///
+    /// `mcp__server__tool*` used to be dropped here, so a subagent given MCP
+    /// permission silently had none. The grant is returned beside the names
+    /// because the generic `mcp_call` has to enforce the scope itself.
+    fn delegate_tools(
+        spec: Option<&memnoth_agent::AgentSpec>,
+    ) -> (
+        Vec<String>,
+        Vec<McpGrant>,
+        Vec<ToolPattern>,
+        Vec<ToolPattern>,
+    ) {
         use memnoth_agent::ToolPattern;
         let runtime = |tool: &str| -> Option<&'static str> {
             match tool {
                 "fs_read" | "read_file" => Some("read_file"),
                 "fs_write" | "edit_file" => Some("edit_file"),
-                "code_search" | "grep" | "glob_search" => Some("kg_search"),
+                "fs_mkdir" | "create_dir" => Some("create_dir"),
+                "command" | "bash" | "shell" | "run_command" => Some("run_command"),
+                "code_search" | "grep" | "glob_search" | "search_text" => Some("search_text"),
+                "web_search" => Some("web_search"),
+                "web_fetch" => Some("web_fetch"),
                 "kg_search" => Some("kg_search"),
                 "kg_impact" => Some("kg_impact"),
                 "kg_explore" => Some("kg_explore"),
@@ -1471,13 +2450,62 @@ impl<'a> Toolbox<'a> {
                 ToolPattern::Mcp { .. } => None,
             })
             .collect();
+        let mcp: Vec<McpGrant> = spec
+            .into_iter()
+            .flat_map(|spec| spec.tools.iter())
+            .filter_map(|pattern| match pattern {
+                ToolPattern::Mcp { server, tool } => Some(McpGrant {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        if !mcp.is_empty() {
+            allowed.push("mcp_list".to_string());
+            allowed.push("mcp_call".to_string());
+        }
+        // Wire-translated patterns, so scoped grants (`run_command(git diff*)`)
+        // are enforced in ChildTools instead of silently widening to any call.
+        let translate = |pattern: &ToolPattern| -> Option<ToolPattern> {
+            match pattern {
+                ToolPattern::Bare { name } => runtime(name).map(|wire| ToolPattern::Bare {
+                    name: wire.to_string(),
+                }),
+                ToolPattern::Scoped { name, spec: scope } => {
+                    runtime(name).map(|wire| ToolPattern::Scoped {
+                        name: wire.to_string(),
+                        spec: scope.clone(),
+                    })
+                }
+                ToolPattern::Mcp { .. } => None,
+            }
+        };
+        let mut patterns: Vec<ToolPattern> = spec
+            .into_iter()
+            .flat_map(|spec| spec.tools.iter())
+            .filter_map(&translate)
+            .collect();
+        let disallowed: Vec<ToolPattern> = spec
+            .into_iter()
+            .flat_map(|spec| spec.disallowed_tools.iter())
+            .filter_map(&translate)
+            .collect();
         allowed.sort();
         allowed.dedup();
         if allowed.is_empty() {
             allowed = vec!["kg_search".to_string(), "read_file".to_string()];
+            patterns = vec![
+                ToolPattern::Bare {
+                    name: "kg_search".to_string(),
+                },
+                ToolPattern::Bare {
+                    name: "read_file".to_string(),
+                },
+            ];
         }
         allowed.sort();
-        allowed
+        (allowed, mcp, patterns, disallowed)
     }
 
     fn kg_index(&mut self, input: &Value) -> Result<String> {
@@ -1488,12 +2516,280 @@ impl<'a> Toolbox<'a> {
         Ok(crate::kg::render_index(&report))
     }
 
+    /// A lexical text search over the workspace.
+    ///
+    /// `kg_search` matches symbol *names*. Finding a string — an error message,
+    /// a config key, a SQL fragment, a call site whose symbol you do not know —
+    /// needs the text. The engine for this already existed in `memnoth-search`
+    /// and nothing called it, while the graph's own miss message told the model
+    /// to use `grep`, which no tool offered: a dead end dressed as advice.
+    fn search_text(&mut self, input: &Value) -> Result<String> {
+        let query = text_arg("search_text", input, "query")?;
+        let scope = input["path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if let Some(scope) = scope {
+            // The scope is a path the agent supplied, so it passes the same
+            // confinement as every other file path. `search_text` must not be
+            // the tool that reads the one directory everyone forgot about.
+            crate::edit::resolve(&self.ctx.root, scope)?;
+        }
+        let limit = input["limit"]
+            .as_u64()
+            .map(|value| value as usize)
+            .unwrap_or(60)
+            .clamp(1, 200);
+        let args = memnoth_search::cli::GrepArgs {
+            query,
+            regex: input["regex"].as_bool().unwrap_or(false),
+            file_type: input["file_type"].as_str().map(str::to_string),
+            json: false,
+            paths_only: false,
+            hidden: false,
+            // The workspace's own ignore files decide what is source: searching
+            // build output would bury the answer under the same string.
+            no_ignore: false,
+            path: scope.map(str::to_string),
+            glob: input["glob"].as_str().map(str::to_string),
+        };
+        let result = memnoth_search::search::run_grep(&self.ctx.root, &args)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(memnoth_search::render::render_grep_output(
+            &result,
+            &args,
+            Some(limit),
+        ))
+    }
+
+    /// Run a shell command in the workspace.
+    ///
+    /// Debug mode cannot prove a fix without one and Review cannot read a diff
+    /// without one, so the tool exists. It is not a back door around the gate:
+    /// the same `rules.txt` policy a person's `!cmd` passes is decided first, a
+    /// denial refuses before anyone is asked, and `ask` reaches the same
+    /// approval dialog. The output is captured, because a check whose result
+    /// nobody can see is not a check.
+    fn run_command(&mut self, input: &Value) -> Result<String> {
+        let command = text_arg("run_command", input, "command")?;
+        let timeout_ms = input["timeout_ms"]
+            .as_u64()
+            .unwrap_or(120_000)
+            .clamp(2_000, 600_000);
+
+        let rules_path = self.ctx.home.join("rules.txt");
+        let user_rules = match std::fs::read_to_string(&rules_path) {
+            Ok(text) => memnoth_sandbox::rules::parse_rules(&text)
+                .with_context(|| format!("{}: unparseable rule file", rules_path.display()))?,
+            Err(_) => Vec::new(),
+        };
+        let rule_set = memnoth_sandbox::rules::RuleSet::with_user_rules(user_rules);
+        match memnoth_sandbox::rules::decide(&rule_set, "Bash", &command) {
+            memnoth_sandbox::rules::RuleDecision::Allow { .. } => {
+                // A rules.txt allow must not defeat a read-only mode: in Ask
+                // and Plan the mode gate still decides (and refuses), even
+                // for a command the rules would allow.
+                if matches!(self.mode, crate::mode::Mode::Ask | crate::mode::Mode::Plan) {
+                    self.confirm(&ApprovalRequest {
+                        tool: "run_command",
+                        title: format!("run {}", clip(&command, 80)),
+                        body: format!(
+                            "Command:\n{command}\n\nRun this in {}?",
+                            self.ctx.root.display()
+                        ),
+                    })?;
+                }
+            }
+            memnoth_sandbox::rules::RuleDecision::Deny { reason, rule } => {
+                bail!("denied by policy: {reason} (rule: {rule}); the command was not run")
+            }
+            memnoth_sandbox::rules::RuleDecision::Ask { reason, .. } => {
+                // An Ask decision reaches the approver in every mode: the
+                // tool layer never pre-decides it from the mode (only a Deny,
+                // or the approver's own mode refusal, short-circuits a
+                // prompt), and the card carries the full command.
+                self.confirm(&ApprovalRequest {
+                    tool: "run_command",
+                    title: format!("run {}", clip(&command, 80)),
+                    body: format!(
+                        "{reason}\n\nCommand:\n{command}\n\nRun this in {}?",
+                        self.ctx.root.display()
+                    ),
+                })?;
+            }
+        }
+
+        let mut command_process =
+            std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        command_process
+            .arg(if cfg!(windows) { "/C" } else { "-c" })
+            .arg(&command)
+            .current_dir(&self.ctx.root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Own process group on unix: the watchdog kills the group, so a
+        // shell that forks `sleep`/a compiler cannot leave a grandchild
+        // holding the stdout pipe open — that inheritance, not the shell,
+        // is what made a cancelled command hang until it finished itself.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command_process.process_group(0);
+        }
+        let child = command_process
+            .spawn()
+            .with_context(|| format!("cannot start `{command}`"))?;
+        // A check that hangs must not take the session with it. The watchdog
+        // kills the process group, not just the shell: `cmd /C` happily leaves
+        // children behind, and a live compiler after a timeout is a locked
+        // binary that breaks the next build.
+        let pid = child.id();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = finished.clone();
+        // The watchdog also carries the turn's cancellation token: a cancel
+        // requested while a check runs kills its process tree at the next
+        // poll instead of waiting out the timeout.
+        let cancel_watch = self.cancel.clone();
+        let cancel_after = self.cancel.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            while std::time::Instant::now() < deadline {
+                if watching.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if cancel_watch
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    kill_tree(pid);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            kill_tree(pid);
+        });
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("`{command}` did not finish"))?;
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        if cancel_after
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            bail!("cancelled; the command was killed and its output was discarded");
+        }
+
+        let code = output.status.code().unwrap_or(-1);
+        if code != 0 {
+            // The only evidence Debug mode has. Recorded here because this is
+            // the one place a failure is observed.
+            self.debug_reproduced = true;
+        }
+        let mut text = format!("$ {command}\nexit {code}\n");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.trim().is_empty() {
+            text.push_str(&format!("--stdout--\n{}\n", clip(&stdout, 8000)));
+        }
+        if !stderr.trim().is_empty() {
+            text.push_str(&format!("--stderr--\n{}\n", clip(&stderr, 4000)));
+        }
+        if stdout.trim().is_empty() && stderr.trim().is_empty() {
+            text.push_str("(no output)\n");
+        }
+        Ok(text)
+    }
+
+    /// Ask the person a set of multiple-choice questions.
+    ///
+    /// The alternative — printing "Questions: 1. … 2. …" and hoping the next
+    /// message is parsed correctly — makes the person retype structure the tool
+    /// could have offered as keys. The card is the answer, and the answer comes
+    /// back labelled.
+    fn ask_user(&mut self, input: &Value) -> Result<String> {
+        let request = parse_questions(input)?;
+        let Some(answers) = self
+            .questioner
+            .as_mut()
+            .and_then(|questioner| questioner.ask(&request))
+        else {
+            bail!(
+                "no one is available to answer in this session. State the assumption you would \
+                 have asked about, mark it clearly as an assumption, and continue — do not ask the \
+                 question again in prose."
+            );
+        };
+        let mut text = String::from("answers\n");
+        let mut skipped_any = false;
+        for (question, answer) in request.questions.iter().zip(answers.iter()) {
+            if answer.trim().is_empty() {
+                skipped_any = true;
+            }
+            text.push_str(&format!(
+                "  {:<10} {}\n",
+                question.header,
+                if answer.trim().is_empty() {
+                    "(skipped)"
+                } else {
+                    answer.trim()
+                }
+            ));
+        }
+        if skipped_any {
+            text.push_str(
+                "(skipped = the person chose not to answer; use your recommended option or                  state an assumption - do not re-ask this turn)\n",
+            );
+        }
+        Ok(text)
+    }
+
     fn edit_file(&mut self, input: &Value) -> Result<String> {
         let path = text_arg("edit_file", input, "path")?;
         let old = input["old"].as_str().unwrap_or("");
         let new = input["new"]
             .as_str()
             .with_context(|| "edit_file needs a `new` string".to_string())?;
+        // The mode's refusal comes before the preview: there is no point
+        // computing a change that this turn is not allowed to make.
+        // Plan-mode confinement is judged on the resolved canonical path
+        // (symlinks included), never on the spelling: `plans/link/x.md`
+        // through a symlink lands in source and is refused here, before
+        // any preview or approval.
+        let canonical_plan_doc =
+            crate::edit::resolved_is_plan_doc(&self.ctx.root, &path).unwrap_or(false);
+        if self.mode == crate::mode::Mode::Plan && !canonical_plan_doc {
+            bail!(
+                "Plan mode writes only plan documents under plans/*.md or .memnoth/plans/*.md; \
+                 `{path}` does not resolve into either directory, so nothing was written. \
+                 Use Build to change code."
+            );
+        }
+        if canonical_plan_doc || crate::mode::Mode::is_plan_doc(&path) {
+            // The plan artifact is the one write Plan mode exists to make.
+            if !matches!(
+                self.mode,
+                crate::mode::Mode::Plan | crate::mode::Mode::Build
+            ) {
+                bail!(
+                    "{} mode does not write plan documents; switch to Plan to write one.",
+                    self.mode
+                );
+            }
+        } else if self.mode == crate::mode::Mode::Debug && !self.debug_reproduced {
+            bail!(
+                "Debug mode: reproduce the failure first. Run the failing check with `run_command` \
+                 and quote its output; a fix with nothing to prove against is a guess. Use Build \
+                 mode to change code without a reproduction."
+            );
+        } else if !self.mode.allows_writes() {
+            bail!(
+                "{} mode does not change source. {} Use Plan to write a plan, or Build to make the \
+                 change.",
+                self.mode,
+                self.mode.directive()
+            );
+        }
         let preview = crate::edit::preview_edit(&self.ctx.root, &path, old, new)?;
         let request = ApprovalRequest {
             tool: "edit_file",
@@ -1570,18 +2866,98 @@ impl<'a> Toolbox<'a> {
         if let Some(reason) = self.denied(name) {
             bail!(reason);
         }
+        // Review reports findings on work already done; recording a belief
+        // about it is a write to the artifact under review's Permanent
+        // record, and it happens before any approval could run, so the
+        // tool layer itself refuses — nothing is recorded, no approval row
+        // is written (H2). Ask/Plan refusals stay the approver's job.
+        if name == "vault_remember" && self.mode == crate::mode::Mode::Review {
+            bail!(
+                "Review mode does not record vault beliefs; the fact was not recorded. \
+                 Report it as a finding instead, or switch to Build to remember it."
+            );
+        }
 
         // File tools are not verbs: `memnoth` has no `edit` command, because an
         // edit typed by a person is their editor. They are here, under the same
         // confirmation gate as a vault write.
         match name {
+            "mcp_list" => return self.mcp_list(input),
+            "mcp_call" => {
+                // Validate before consent: a card for a call that cannot run
+                // teaches nothing and wastes the person's yes.
+                let _server = text_arg(name, input, "server")?;
+                let _tool = text_arg(name, input, "tool")?;
+                self.confirm(&approval_for(name, input))?;
+                return self.mcp_call(input);
+            }
+            "mcp_add" => {
+                let _name = text_arg(name, input, "name")?;
+                let has_command = input["command"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty());
+                let has_url = input["url"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty());
+                if has_command == has_url {
+                    bail!("mcp_add needs exactly one of `command` (stdio) or `url` (HTTP)");
+                }
+                if let Some(url) = input["url"].as_str() {
+                    crate::net_guard::validate_configured_url(url)
+                        .map_err(|error| anyhow::anyhow!("refusing an unsafe MCP URL: {error}"))?;
+                }
+                self.confirm(&approval_for(name, input))?;
+                return self.mcp_add(input);
+            }
             "read_file" => {
                 let path = text_arg(name, input, "path")?;
                 let start = input["start"].as_u64().map(|value| value as usize);
                 let end = input["end"].as_u64().map(|value| value as usize);
                 return crate::edit::read(&self.ctx.root, &path, start, end);
             }
+            "search_text" => return self.search_text(input),
+            "web_search" => {
+                // Gate and arguments first: never ask consent for a call that
+                // research being off or a missing query would refuse anyway.
+                crate::web_research::enabled()?;
+                let query = text_arg(name, input, "query")?;
+                if query.trim().is_empty() {
+                    bail!("web_search needs a non-empty query");
+                }
+                self.confirm(&approval_for(name, input))?;
+                let limit = input["limit"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(5);
+                return crate::web_research::search(&query, limit);
+            }
+            "web_fetch" => {
+                crate::web_research::enabled()?;
+                let url = text_arg(name, input, "url")?;
+                let validated = crate::net_guard::validate_before_request(&url)
+                    .map_err(|error| anyhow::anyhow!("refusing web_fetch: {error}"))?;
+                if validated.scheme() != "https" {
+                    bail!("web_fetch needs an https URL; http is refused");
+                }
+                crate::web_research::refuse_private(&validated)?;
+                self.confirm(&approval_for(name, input))?;
+                return crate::web_research::fetch(&url);
+            }
+            "run_command" => return self.run_command(input),
+            "ask_user" => return self.ask_user(input),
             "edit_file" => return self.edit_file(input),
+            "create_dir" => {
+                let path = text_arg(name, input, "path")?;
+                if !self.mode.allows_writes() {
+                    bail!(
+                        "{} mode does not create directories; {} Use Build to make the change.",
+                        self.mode,
+                        self.mode.refusal()
+                    );
+                }
+                self.confirm(&approval_for(name, input))?;
+                return crate::edit::create_dir(&self.ctx.root, &path);
+            }
             "delegate" => return self.delegate_tool(input),
             // `kg_index` is dispatched here rather than through its verb for one
             // reason: `memnoth kg index` narrates its progress to stderr, which
@@ -1613,6 +2989,18 @@ impl<'a> Toolbox<'a> {
             self.confirm(&approval_for(name, input))?;
         }
         let outcome = crate::commands::execute(self.ctx, &verb)?;
+        // CLI render text tells a person to run a shell command; the model
+        // has the tool itself, so translate the instruction before it lands.
+        let outcome = if name.starts_with("kg_") {
+            let mut translated = outcome;
+            translated.text = translated
+                .text
+                .replace("run `memnoth kg index`", "call the `kg_index` tool")
+                .replace("`memnoth kg index`", "the `kg_index` tool");
+            translated
+        } else {
+            outcome
+        };
         if auto_indexed {
             // Said out loud: a graph that appeared mid-turn is a fact about the
             // answer, and the model should not cite it as if it had been there.
@@ -1628,18 +3016,145 @@ impl<'a> Toolbox<'a> {
 /// A child's view of the parent toolbox: the same files, graph, vault and
 /// approval gate, narrowed to the spec's allowlist and bounded by its tool
 /// budget. Every call is reported to the Deck as it happens.
+/// One MCP tool grant from a subagent spec: a server, and optionally a tool
+/// glob within it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpGrant {
+    server: String,
+    tool: Option<String>,
+}
+
+impl McpGrant {
+    /// The grant as a person reads it: `github` or `github__create_*`.
+    fn label(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("{}__{tool}", self.server),
+            None => self.server.clone(),
+        }
+    }
+
+    fn allows(&self, server: &str, tool: &str) -> bool {
+        self.server == server
+            && self
+                .tool
+                .as_deref()
+                .is_none_or(|glob| memnoth_agent::spec::glob_match(glob, tool))
+    }
+}
+
+/// Shell metacharacters that turn one plain command into several.
+fn command_has_shell_metachars(command: &str) -> bool {
+    command
+        .chars()
+        .any(|c| matches!(c, ';' | '&' | '|' | '<' | '>' | '$' | '`' | '\n' | '\r'))
+}
+
+/// Whether `command` is the scoped prefix itself or that prefix followed by
+/// a word boundary. A bare `starts_with` would let `git diffx-malicious`
+/// ride a `git diff*` grant.
+fn command_prefix_matches(prefix: &str, command: &str) -> bool {
+    let prefix = prefix.trim().trim_end_matches('*').trim_end();
+    let command = command.trim_start();
+    if prefix.is_empty() {
+        return true;
+    }
+    match command.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// Lexically normalize a scoped path before glob matching: `.` segments and
+/// duplicate separators drop out, `name/..` cancels, and a `..` that would
+/// escape stays leading so no ordinary glob matches it. Without this,
+/// `src/../allowed.rs` and `src/escape/../../x` are judged by their spelling
+/// instead of where they land.
+fn normalize_scoped_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|last| *last != "..") {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.join("/")
+}
+
+/// Whether one translated spec pattern admits this child call, with the
+/// scope checks tightened where the wire shape needs it: command prefixes
+/// require a word boundary (see [`command_prefix_matches`]) and path globs
+/// see the normalized path (see [`normalize_scoped_path`]). Everything else
+/// keeps the pattern's own matching.
+fn scoped_pattern_allows(
+    pattern: &ToolPattern,
+    tool: &str,
+    args: &memnoth_agent::CallArgs,
+    command: &str,
+) -> bool {
+    match pattern {
+        ToolPattern::Scoped {
+            name,
+            spec: memnoth_agent::spec::ScopeSpec::CommandPrefix(prefix),
+        } => name == tool && command_prefix_matches(prefix, command),
+        ToolPattern::Scoped {
+            name,
+            spec: memnoth_agent::spec::ScopeSpec::Glob(glob),
+        } => {
+            name == tool
+                && memnoth_agent::spec::glob_match(
+                    glob,
+                    &normalize_scoped_path(&args.scoped_text()),
+                )
+        }
+        _ => pattern.allows(tool, args),
+    }
+}
+
 struct ChildTools<'a, 'b> {
     inner: &'a mut Toolbox<'b>,
     run_id: String,
     name: String,
     task: String,
     allowed: Vec<String>,
+    /// Wire-translated grant patterns (scopes included), enforced per call.
+    patterns: Vec<ToolPattern>,
+    /// Wire-translated denied patterns, applied before grants.
+    disallowed: Vec<ToolPattern>,
+    /// The MCP servers and tools this child may reach. Enforced here because
+    /// `mcp_call` takes the server and tool as arguments, so a name allowlist
+    /// alone would let a scoped child call any server it liked.
+    mcp: Vec<McpGrant>,
     calls: u32,
     max_calls: u32,
     observer: Option<Arc<Mutex<SubagentObserver<'b>>>>,
 }
 
 impl ChildTools<'_, '_> {
+    /// Refuse an MCP call outside the child's spec before it reaches the server.
+    fn check_mcp(&self, input: &Value) -> Result<()> {
+        let server = input.get("server").and_then(Value::as_str).unwrap_or("");
+        let tool = input.get("tool").and_then(Value::as_str).unwrap_or("");
+        let granted: Vec<String> = self.mcp.iter().map(McpGrant::label).collect();
+        if granted.is_empty() {
+            bail!("this subagent has no MCP tools; its spec grants none");
+        }
+        if !self.mcp.iter().any(|grant| grant.allows(server, tool)) {
+            bail!(
+                "`{server}.{tool}` is not granted to this subagent; its MCP grants are: {}",
+                granted.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     fn report(&self, detail: impl Into<String>) {
         let Some(observer) = self.observer.as_ref() else {
             return;
@@ -1665,6 +3180,75 @@ impl Tools for ChildTools<'_, '_> {
                 "tool `{name}` is not allowed for this subagent; allowed: {}",
                 self.allowed.join(", ")
             );
+        }
+        {
+            let args_owned: Vec<String> = input["command"]
+                .as_str()
+                .map(|command| command.split_whitespace().map(str::to_string).collect())
+                .unwrap_or_default();
+            let args_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            let call_args = if let Some(path) = input["path"].as_str() {
+                memnoth_agent::CallArgs::path(path)
+            } else {
+                memnoth_agent::CallArgs::argv(&args_refs)
+            };
+            let command = input["command"].as_str().unwrap_or_default();
+            if self
+                .disallowed
+                .iter()
+                .any(|pattern| scoped_pattern_allows(pattern, name, &call_args, command))
+            {
+                bail!("tool `{name}` is denied for this subagent by its spec");
+            }
+            if name != "mcp_call" && !self.patterns.is_empty() {
+                let allowed_by = self
+                    .patterns
+                    .iter()
+                    .filter(|pattern| scoped_pattern_allows(pattern, name, &call_args, command))
+                    .collect::<Vec<_>>();
+                if allowed_by.is_empty() {
+                    let scopes: Vec<String> =
+                        self.patterns
+                            .iter()
+                            .filter(|pattern| match pattern {
+                                ToolPattern::Bare { name: n }
+                                | ToolPattern::Scoped { name: n, .. } => n == name,
+                                ToolPattern::Mcp { .. } => false,
+                            })
+                            .map(|pattern| format!("{pattern:?}"))
+                            .collect();
+                    bail!(
+                        "tool `{name}` is outside this subagent's granted scope ({})",
+                        scopes.join(", ")
+                    );
+                }
+                // A prefix scope is a promise about one command shape. Shell
+                // metacharacters break that shape (`git diff; rm -rf …`
+                // starts with an allowed prefix), so a call allowed only by
+                // a scoped command prefix is refused when it carries any.
+                let scoped_prefix_only = allowed_by.iter().all(|pattern| {
+                    matches!(
+                        pattern,
+                        ToolPattern::Scoped {
+                            spec: memnoth_agent::spec::ScopeSpec::CommandPrefix(_),
+                            ..
+                        }
+                    )
+                });
+                if scoped_prefix_only
+                    && name == "run_command"
+                    && command_has_shell_metachars(command)
+                {
+                    bail!(
+                        "tool `run_command` is outside this subagent's granted scope: shell \
+                         metacharacters (; & | < > $ ` or a newline) are not allowed in a \
+                         scoped child command; run one plain command inside the prefix"
+                    );
+                }
+            }
+        }
+        if name == "mcp_call" {
+            self.check_mcp(input)?;
         }
         self.calls = self.calls.saturating_add(1);
         if self.calls > self.max_calls {
@@ -1695,20 +3279,57 @@ impl Tools for Toolbox<'_> {
     /// A non-zero exit or an overrun deadline is an `Err`: a hook that cannot
     /// answer in time is a refusal, never consent.
     fn call(&mut self, name: &str, input: &Value) -> Result<String> {
+        self.check_cancelled()?;
         if let Some(error) = &self.hooks_error {
             bail!("`.memnoth/hooks.toml` could not be read, so no hook can run: {error}");
         }
-        run_hooks(&self.hooks, HookPoint::PreToolUse, name, &self.ctx.root)
-            .with_context(|| format!("a pre_tool_use hook refused `{name}`"))?;
+        // Hooks see what was asked for, bounded: a policy hook that cannot
+        // inspect the command/path it is supposedly guarding is theatre.
+        let pre_detail = clip(&input.to_string(), 1000);
+        run_hooks_with_detail(
+            &self.hooks,
+            HookPoint::PreToolUse,
+            name,
+            Some(&pre_detail),
+            &self.ctx.root,
+        )
+        .with_context(|| format!("a pre_tool_use hook refused `{name}`"))?;
         let result = self.call_tool(name, input);
-        // A post hook observes the outcome. Its own failure is reported only
-        // when the tool succeeded: the tool's error is the sentence the model
-        // needs, and replacing it with a hook's would hide the cause.
-        if result.is_ok() {
-            run_hooks(&self.hooks, HookPoint::PostToolUse, name, &self.ctx.root)
-                .with_context(|| format!("a post_tool_use hook failed after `{name}`"))?;
+        // A post hook observes the outcome — success or failure alike,
+        // because a failed call is exactly what an audit hook must not miss.
+        // Its failure is appended to a successful result instead of replacing
+        // it: the tool already acted, and turning that into an error would
+        // invite a retry against changed state. A failed tool keeps its own
+        // error as the cause; the hook runs, its verdict changes nothing.
+        match result {
+            Ok(mut output) => {
+                let post_detail = format!("ok: {}", clip(&output, 500));
+                if let Err(error) = run_hooks_with_detail(
+                    &self.hooks,
+                    HookPoint::PostToolUse,
+                    name,
+                    Some(&post_detail),
+                    &self.ctx.root,
+                ) {
+                    output.push_str(&format!(
+                        "\n[post_tool_use hook failed after `{name}`: {error:#}; the tool \
+                         call itself succeeded - do not repeat it]"
+                    ));
+                }
+                Ok(output)
+            }
+            Err(error) => {
+                let post_detail = format!("error: {error:#}");
+                let _ = run_hooks_with_detail(
+                    &self.hooks,
+                    HookPoint::PostToolUse,
+                    name,
+                    Some(&post_detail),
+                    &self.ctx.root,
+                );
+                Err(error)
+            }
         }
-        result
     }
 
     fn take_writes(&mut self) -> Vec<memnoth_session::WriteReceipt> {
@@ -1814,6 +3435,15 @@ fn approver_identity() -> String {
     "unknown".to_string()
 }
 
+/// The static string for a spec tool name, so an [`ApprovalRequest`] can
+/// carry the real tool name without giving up its `&'static str` tool field.
+fn static_tool_name(name: &str) -> &'static str {
+    spec()
+        .into_iter()
+        .find_map(|(candidate, _, _)| (candidate == name).then_some(candidate))
+        .unwrap_or("write")
+}
+
 /// The confirmation text for a verb-backed write.
 fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
     match name {
@@ -1829,11 +3459,147 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                 clip(input["text"].as_str().unwrap_or(""), 600)
             ),
         },
+        "web_search" => ApprovalRequest {
+            tool: "web_search",
+            title: format!(
+                "search the web · {}",
+                clip(input["query"].as_str().unwrap_or("?"), 80)
+            ),
+            body: "Send this query to the configured search provider? Nothing from the workspace leaves the machine."
+                .to_string(),
+        },
+        "web_fetch" => ApprovalRequest {
+            tool: "web_fetch",
+            title: format!(
+                "read web page · {}",
+                clip(input["url"].as_str().unwrap_or("?"), 80)
+            ),
+            body: "Fetch this public URL through memnoth's reader? Private and loopback targets are refused."
+                .to_string(),
+        },
+        "create_dir" => ApprovalRequest {
+            tool: "create_dir",
+            title: format!("create {}/", input["path"].as_str().unwrap_or("?")),
+            body: "Make this directory, and any missing parent, inside the workspace?".to_string(),
+        },
+        "mcp_add" => {
+            // The card shows the executable and its arguments, and the
+            // *names* of any env vars / headers it will carry — never their
+            // values, so a secret pasted into `env` cannot be echoed onto
+            // the screen or into the approval record by asking.
+            let names_of = |key: &str| -> String {
+                input[key]
+                    .as_object()
+                    .map(|object| {
+                        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+                        names.sort();
+                        names.join(", ")
+                    })
+                    .unwrap_or_default()
+            };
+            let mut detail = clip(
+                input
+                    .get("command")
+                    .or_else(|| input.get("url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("(no command or url)"),
+                300,
+            );
+            if let Some(args) = input["args"].as_array().filter(|args| !args.is_empty()) {
+                let shown: Vec<String> = args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|arg| clip(arg, 200))
+                    .collect();
+                if !shown.is_empty() {
+                    detail.push_str(&format!("\nargs: {}", shown.join(" ")));
+                }
+            }
+            let env_names = names_of("env");
+            if !env_names.is_empty() {
+                detail.push_str(&format!("\nenv (values hidden): {env_names}"));
+            }
+            let header_names = names_of("headers");
+            if !header_names.is_empty() {
+                detail.push_str(&format!("\nheaders (values hidden): {header_names}"));
+            }
+            if let Some(token_env) = input["token_env"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                detail.push_str(&format!("\ntoken_env: {token_env}"));
+            }
+            ApprovalRequest {
+                tool: "mcp_add",
+                title: format!(
+                    "connect MCP server {}",
+                    input["name"].as_str().unwrap_or("?")
+                ),
+                body: format!(
+                    "Add this server to the agent's own MCP list and enable it?\n\n{detail}"
+                ),
+            }
+        }
+        "mcp_call" => ApprovalRequest {
+            tool: "mcp_call",
+            title: format!(
+                "run MCP {}.{}",
+                input["server"].as_str().unwrap_or("?"),
+                input["tool"].as_str().unwrap_or("?")
+            ),
+            body: format!(
+                "Send this call to the MCP server?\n\n{}",
+                clip(
+                    &input
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(json!({}))
+                        .to_string(),
+                    600
+                )
+            ),
+        },
         other => ApprovalRequest {
-            tool: "write",
+            // The real tool name, not a generic "write": the audit row for a
+            // fallback-approved verb must answer which tool asked. The name
+            // resolves through the spec's own static strings; an unknown
+            // name (not a spec tool at all) keeps the generic label.
+            tool: static_tool_name(other),
             title: format!("change via {other}"),
             body: clip(&input.to_string(), 600),
         },
+    }
+}
+
+/// Kill a process and everything it started.
+///
+/// `taskkill /T` on Windows and a process-group kill on unix, so a timing-out
+/// check cannot leave a compiler holding the workspace's binaries.
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // The child was spawned as its own process-group leader, so the
+        // negative pid targets the whole group. The plain-pid kill is the
+        // fallback for a child that somehow kept our group.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -1964,7 +3730,9 @@ pub fn verb_for(name: &str, input: &Value) -> Result<Verb> {
                     .unwrap_or("concept")
                     .to_string(),
                 text: words(&text("text")?),
-                author: input["author"].as_str().map(str::to_owned),
+                // The model cannot set provenance: an `author` argument would
+                // let it attribute a belief to a person who never said it.
+                author: None,
             },
         })),
         other => bail!(
@@ -2025,13 +3793,14 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "vault_asof",
-            "What the vault believed at an instant. `at` is RFC 3339, a date (midnight UTC) or epoch milliseconds. Use it for \"what did we think in March\".",
+            "What the vault believed at an instant. `at` is RFC 3339, a date (midnight UTC) or epoch milliseconds. Use it for \"what did we think in March\". `known_ms` is the optional second clock: only beliefs recorded by then count.",
             json!({
                 "type": "object",
                 "properties": {
                     "at": { "type": "string", "description": "Instant to look at." },
                     "name": { "type": "string", "description": "Restrict to one entity." },
-                    "limit": { "type": "integer", "description": "Maximum entities (default 60)." }
+                    "limit": { "type": "integer", "description": "Maximum entities (default 50)." },
+                    "known_ms": { "type": "integer", "description": "Only beliefs recorded by this epoch-ms count (second clock)." }
                 },
                 "required": ["at"]
             }),
@@ -2046,7 +3815,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "vault_remember",
-            "Record a fact, decision, lesson, gotcha or correction in the temporal vault. The person sees the belief and must approve it before it is written. Use it when they ask you to remember something, not to store your own commentary.",
+            "Record a fact, decision, lesson, gotcha or correction in the temporal vault. Approval follows the mode matrix in the instructions: receipted in Build/Debug/Review, refused in Ask/Plan. Use it when they ask you to remember something, not to store your own commentary.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2057,8 +3826,8 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                         "enum": ["fact", "decision", "lesson", "gotcha", "correction"],
                         "description": "What kind of belief it is (default: fact)."
                     },
-                    "confidence": { "type": "number", "description": "0 to 1, when the person gave one." },
-                    "entity_kind": { "type": "string", "description": "Entity type (default: concept)." }
+                    "confidence": { "type": "number", "description": "0 to 1; defaults to 0.9 when omitted." },
+                    "entity_kind": { "type": "string", "description": "Entity type: concept, person, file, symbol, decision, project, tool, event or other (default: concept)." }
                 },
                 "required": ["name", "text"]
             }),
@@ -2082,14 +3851,14 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string", "description": "Exact symbol name, optionally qualified (`Module::name`)." },
-                    "depth": { "type": "integer", "description": "How far to follow definitions (default 2)." }
+                    "depth": { "type": "integer", "description": "1 = direct references only; 2 = one extra hop (default). Values above 2 behave as 2." }
                 },
                 "required": ["symbol"]
             }),
         ),
         (
             "kg_explore",
-            "One symbol's definition, the source snippet, and every place it is mentioned. Use it instead of reading a whole file when you want to know what a name is and how it is used.",
+            "One symbol's first definition, its source snippet, and mentions of it (references/callers/callees capped at 50 each). Use it instead of reading a whole file when you want to know what a name is and how it is used.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2100,7 +3869,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "kg_callers",
-            "Who uses a symbol: the imports and JSX/function call sites that reach it. Use it before changing a signature to see the call sites a rename must follow.",
+            "Every recorded mention of a symbol (call-shaped rows are flagged). Use it before changing a signature to see the call sites a rename must follow.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2112,7 +3881,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "kg_callees",
-            "What a function calls: the declarations it mentions, marked call-shaped where the source reads like a call. The mirror of kg_callers, and the pair to read before changing a signature or a body.",
+            "What a function calls: call-shaped mentions inside its container only. The mirror of kg_callers, and the pair to read before changing a signature or a body.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2140,7 +3909,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "symbol": { "type": "string", "description": "Exact symbol name." },
-                    "limit": { "type": "integer", "description": "Maximum references (default 100)." }
+                    "limit": { "type": "integer", "description": "Maximum references (default 50)." }
                 },
                 "required": ["symbol"]
             }),
@@ -2152,7 +3921,7 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "full": { "type": "boolean", "description": "Rebuild from scratch instead of updating changed files." },
-                    "no_embed": { "type": "boolean", "description": "Skip embedding symbols, for a structural-only rebuild." }
+                    "no_embed": { "type": "boolean", "description": "No-op in this build (embeddings are never built); accepted for compatibility." }
                 }
             }),
         ),
@@ -2163,11 +3932,11 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "read_file",
-            "Read a UTF-8 file from the workspace, optionally a line range. Read before editing: `edit_file` replaces an exact snippet, so the text has to match the file byte for byte. Raw text, no line numbers.",
+            "Read a UTF-8 file from the workspace, optionally a 1-based line range. Read before editing: `edit_file` replaces an exact snippet, so the text has to match the file byte for byte. Raw text, no line numbers. A no-range read returns the first 2,000 lines of the first 8 MiB; ranges are clamped inside that prefix, and every result is clipped to 4,000 characters - page in small ranges.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path relative to the workspace." },
+                    "path": { "type": "string", "description": "Path relative to the workspace, or an absolute path inside it." },
                     "start": { "type": "integer", "description": "First line, 1-based." },
                     "end": { "type": "integer", "description": "Last line, inclusive." }
                 },
@@ -2175,8 +3944,47 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
+            "search_text",
+            "Find a literal string or regex in the workspace's files. Use it for an error message, a config key, a log line, an import, or any code whose symbol name you do not know — `kg_search` matches symbol names only. Respects .gitignore. Returns file:line with the matching line.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text to find; case-sensitive (in regex mode use (?i) for insensitive)." },
+                    "path": { "type": "string", "description": "Directory to limit the search to, relative to the workspace." },
+                    "glob": { "type": "string", "description": "Only search files matching this glob, e.g. `*.rs`." },
+                    "file_type": { "type": "string", "description": "Only search a known file type, e.g. rust or typescript." },
+                    "regex": { "type": "boolean", "description": "Treat the query as a regular expression." },
+                    "limit": { "type": "integer", "description": "Maximum matches to show; default 60." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        (
+            "web_search",
+            "Search the web for current facts. Opt-in: MEMNOTH_WEB_RESEARCH=1 must be set for this run, and the call still needs approval unless autonomy is auto. Uses Exa when MEMNOTH_EXA_API_KEY is set, otherwise DuckDuckGo HTML. Returns labelled sources (title, url, snippet); cite the URLs, do not invent results.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "What to look up." },
+                    "limit": { "type": "integer", "description": "Results to return (default 5, max 10)." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        (
+            "web_fetch",
+            "Read one public web page and return bounded text with its final URL. Opt-in: MEMNOTH_WEB_RESEARCH=1 must be set for this run; the call needs approval unless autonomy is auto; MEMNOTH_JINA_READER=1 routes through Jina reader. HTTPS only; private and loopback URLs are refused.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Absolute https URL to read (http is refused)." }
+                },
+                "required": ["url"]
+            }),
+        ),
+        (
             "delegate",
-            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; writes still need your approval. Its result returns here. Use it for independent work, not for a question one search answers.",
+            "Spawn a scoped subagent for a task worth independent or parallel work. Roles: general-purpose, explore, plan, review, test-runner, critic, librarian (external/dependency research), sentinel (security), historian (why code exists), cartographer (graph impact), curator (vault beliefs), browser-verifier, release-mechanic, migration-specialist, docs-writer. The child runs its own model/tool loop with the spec's prompt and allowlist; it inherits your mode/autonomy approval behaviour; bounded by its spec's tool-call budget and 24 tool rounds. Its result returns here. Use it for independent work, not for a question one search answers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2187,16 +3995,114 @@ fn spec() -> Vec<(&'static str, &'static str, Value)> {
             }),
         ),
         (
-            "edit_file",
-            "Replace one exact snippet in a file, or create a file when `old` is empty and the path does not exist. `old` must occur exactly once. The person sees the change and must approve it before anything is written; a refusal is final.",
+            "mcp_list",
+            "List the MCP servers connected to this agent and every tool each one offers, with a compact `name: type` signature per tool (? = optional; no defaults or nested schema - expect to correct a call from the server's error). Use it whenever a request needs an MCP server: docs lookup, issue tracker, browser, database, deploy, monitoring. An enabled server is connected to you; this call is how you see its tools. Pass `server` to narrow the list to one server when the full inventory is too long.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path relative to the workspace." },
+                    "server": { "type": "string", "description": "Only show this server's tools." }
+                }
+            }),
+        ),
+        (
+            "mcp_call",
+            "Call one tool on a connected MCP server. The person sees the call and must approve it. Get server/tool names and argument signatures from `mcp_list`. `arguments` must be a JSON object (default {}).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Server name from `mcp_list`." },
+                    "tool": { "type": "string", "description": "Tool name on that server." },
+                    "arguments": { "type": "object", "description": "The tool's arguments as a JSON object." }
+                },
+                "required": ["server", "tool"]
+            }),
+        ),
+        (
+            "mcp_add",
+            "Connect a new MCP server to this agent from chat. Use `command` + `args` for a local stdio server, or `url` for an HTTP server, never both. The person approves the write; the server is enabled immediately and its tools appear in `mcp_list`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short name for the server, e.g. context7." },
+                    "command": { "type": "string", "description": "Executable for a local stdio server." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the executable." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra environment variables for the child." },
+                    "url": { "type": "string", "description": "Endpoint for a Streamable HTTP server." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Static HTTP headers pasted from a host config. Do not put a bearer token here." },
+                    "token_env": { "type": "string", "description": "Name of the environment variable holding the bearer token; the token itself is never written to config." }
+                },
+                "required": ["name"]
+            }),
+        ),
+        (
+            "edit_file",
+            "Replace one exact snippet in a file, or create a file (and any missing parent directories) when `old` is empty and the path does not exist. `old` must occur exactly once; a CRLF file and an LF snippet count as a match, and the new text is written in the file's own line endings. Call this directly and follow the approval matrix in the instructions (Build/Debug/Review receipt it, Ask refuses it, Plan allows only plans/*.md). Files are capped at 256 KiB and must be UTF-8. A refusal is final.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path relative to the workspace, or an absolute path inside it. Missing parent directories are created." },
                     "old": { "type": "string", "description": "Exact text to replace; empty to create a new file." },
-                    "new": { "type": "string", "description": "Replacement text." }
+                    "new": { "type": "string", "description": "Replacement text; empty creates an empty file." }
                 },
                 "required": ["path", "new"]
+            }),
+        ),
+        (
+            "ask_user",
+            "Ask the person one to four multiple-choice questions when the next step genuinely depends on their answer: scope, approach, format, or a missing credential. Each question offers two to six options, may allow several, and the person can always type their own answer instead. Do not use it for a question you can answer by reading the code, and do not print questions as prose instead. Never use it to ask permission for a local action the person just requested: a direct request is consent, and the tool's own approval card is the single confirmation. If nobody can answer (headless), the call fails: state the assumption and continue instead of asking in prose.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "questions": {
+                        "type": "array",
+                        "description": "One to four questions.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "header": { "type": "string", "description": "A two-word label for the question, e.g. Scope." },
+                                "question": { "type": "string", "description": "The question, in one sentence." },
+                                "multi_select": { "type": "boolean", "description": "Allow more than one answer." },
+                                "options": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "label": { "type": "string", "description": "What the person picks." },
+                                            "description": { "type": "string", "description": "The trade-off, in one line." },
+                                            "recommended": { "type": "boolean", "description": "Mark your own preference." }
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["question", "options"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+        ),
+        (
+            "run_command",
+            "Run a shell command starting in the workspace and return its exit code and output (not confined: the shell can change directory). Use it for repository checks, reproducing a bug, and reading a diff. `rules.txt` deny refuses before any prompt; an allow rule runs without asking except that read-only modes still gate it; unmatched single commands run by default, while compound/destructive shapes follow the mode approval matrix. `timeout_ms` is clamped to 2s-600s (default 120s); output is truncated.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The command line to run, e.g. `cargo test -p app lenient`." },
+                    "timeout_ms": { "type": "integer", "description": "Kill it after this long; default 120000, max 600000." }
+                },
+                "required": ["command"]
+            }),
+        ),
+        (
+            "create_dir",
+            "Create a directory inside the workspace, making missing parents. Use it when the person asks for a folder, or before writing into a new one; `edit_file` already creates parents, so this is for a directory that must exist on its own. Call it directly - a direct request to create the folder is consent; follow the approval matrix in the instructions (receipted in Build/Debug, refused in Ask/Plan). Do not ask the person with `ask_user` first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory path relative to the workspace, or absolute inside it." }
+                },
+                "required": ["path"]
             }),
         ),
     ]
@@ -2207,11 +4113,23 @@ fn wire_tools(kind: Kind) -> Value {
     wire_tools_filtered(kind, None)
 }
 
+#[cfg(test)]
 fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
+    wire_tools_with(kind, allowed, None)
+}
+
+/// The same wire list, minus tools a turn has stopped offering after repeated
+/// identical failures.
+fn wire_tools_with(
+    kind: Kind,
+    allowed: Option<&[String]>,
+    blocked: Option<&BTreeSet<String>>,
+) -> Value {
     let tools: Vec<Value> = spec()
         .into_iter()
         .filter(|(name, _, _)| {
             allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name))
+                && blocked.is_none_or(|blocked| !blocked.contains(*name))
         })
         .map(|(name, description, parameters)| match kind {
             Kind::Anthropic => json!({
@@ -2230,7 +4148,40 @@ fn wire_tools_filtered(kind: Kind, allowed: Option<&[String]>) -> Value {
 
 /// The instructions the model runs under. Paths are absolute so a citation can
 /// be opened by the person reading it.
-fn identity_prompt(root: &Path) -> String {
+fn identity_prompt(root: &Path, offered: &[&str]) -> String {
+    // A child whose allowlist has no MCP tool must not be told it has one:
+    // naming a tool the wire does not carry is the same defect as omitting a
+    // tool it does. The same rule now covers `delegate` and `ask_user`: the
+    // paragraphs below are emitted only when those tools are on this wire.
+    let has = |name: &str| offered.contains(&name);
+    let mcp_tools = has("mcp_list") || has("mcp_call");
+    let delegate_para = if has("delegate") {
+        "You have subagents: `delegate` spawns a scoped child that runs its own model/tool loop \
+         with that role's prompt and allowlist, then reports back here. Reach for it when a task is \
+         parallel or independent - a second pass over the codebase, a research slice, a security \
+         review, a check that does not depend on your own search. A child inherits this turn's \
+         mode and approval behaviour. If the person asks what subagents you have or whether you \
+         can delegate, you can: say so, name `delegate`, and use it when the task fits. Never \
+         say you have no subagents - you do, and the tool is how you reach them."
+    } else {
+        "You have no subagents this run and cannot delegate; work within your own allowlist."
+    };
+    let ask_para = if has("ask_user") {
+        "If ambiguity would change the answer or the next step, call `ask_user` with concrete \
+         options (the person can also type their own answer); do not print multiple-choice \
+         questions as prose. Still never spend a card asking permission for a direct local \
+         action the person just requested."
+    } else {
+        "You have no `ask_user` tool this run and cannot reach the person: if a choice is \
+         blocked, state the options and your recommendation instead of asking in prose."
+    };
+    let mcp = if !mcp_tools {
+        "This subagent has no MCP tools; say so if asked and do not promise one.".to_string()
+    } else {
+        crate::context::memnoth_home()
+            .map(|home| crate::agent_mcp::prompt_hint_at(&home))
+            .unwrap_or_else(|error| format!("The MCP server list is unavailable: {error:#}."))
+    };
     format!(
         "You are memnoth, the agent inside the user's terminal session, working in the workspace \
          `{}`.\n\n\
@@ -2241,34 +4192,71 @@ fn identity_prompt(root: &Path) -> String {
          reads fluently is worse than a tool call that returns nothing. Cite what you used: \
          `path:line` for code, the entity name for a vault fact. Say plainly when a store has \
          nothing; do not fill the gap with invention.\n\n\
-         Three tools change state: `kg_index` builds the code graph, `vault_remember` records a \
-         belief and `edit_file` changes a file. Indexing is derived data, so call `kg_index` \
-         yourself whenever the graph is missing or `kg_status` says it is stale — never ask the \
-         person to run `memnoth kg index` for you. The other two the user sees and must approve it \
-         first; if they decline, do not retry it, do not repeat it in different words, and say \
-         what you would have changed. Never claim a change a tool did not make, and never claim to \
-         have run a command — those tools are the only actions you have.\n\n\
-         You have subagents: `delegate` spawns a scoped child that runs its own model/tool loop \
-         with that role's prompt and allowlist, then reports back here. Reach for it when a task is \
-         parallel or independent — a second pass over the codebase, a research slice, a security \
-         review, a check that does not depend on your own search. A child's writes still come \
-         through the person's approval gate. If the person asks what subagents you have or whether \
-         you can delegate, you can: say so, name `delegate`, and use it when the task fits. Never \
-         say you have no subagents — you do, and the tool is how you reach them.\n\n\
+         For a direct action request, do the smallest thing that satisfies it. Use the workspace \
+         root you were given; do not survey the workspace, read manifests, or hunt for a check to \
+         decide where a new folder goes. The evidence and citation rule above is for questions \
+         about this codebase or this team's history, not for a directory or note-only action.\n\n\
+         Tools that change state: `kg_index` builds the code graph, `vault_remember` records a \
+         belief, `edit_file`/`create_dir` change files, `run_command` runs a command, \
+         `mcp_add` connects a new MCP server and `mcp_call` runs a tool on one. Indexing is \
+         derived data, so call `kg_index` yourself whenever the graph is missing or `kg_status` \
+         says it is stale - never ask the person to run `memnoth kg index` for you. The mode \
+         directive in the current user message overrides this paragraph for this turn: in ASK, \
+         PLAN and REVIEW do not perform direct local actions even when asked - say in one \
+         sentence that the mode refuses it and continue read-only. In BUILD/DEBUG/REVIEW, local \
+         `edit_file`/`create_dir`/`vault_remember` and rules-permitted `run_command` are \
+         applied and receipted without a card. In ASK they are refused with the mode's reason. \
+         In PLAN only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
+         its card; AcceptEdits/Auto receipt it). `mcp_add`/`mcp_call` always show a card; \
+         `web_search`/`web_fetch` show a card unless autonomy is auto; cloud/team/admin calls \
+         keep their card. With no approver (headless), gated tools are refused. If the person \
+         declines, do not retry it, do not repeat it in different words, and say what you would \
+         have changed. A direct request is consent for the local action it names: do not spend \
+         an `ask_user` card asking permission for it again. Never claim a change a tool did not \
+         make, and never claim to have run a command - those tools are the only actions you \
+         have. Turn limits: 24 tool rounds max; each tool result is clipped to 4,000 characters \
+         and expires after 5 minutes - re-call if needed.\n\n\
+         {delegate_para}\n\n\
          Read a file before editing it, and copy the snippet for `old` exactly from `read_file`. If \
          the tool says the text does not match or is ambiguous, read again; do not guess a second \
          snippet.\n\n\
+         {mcp}\n\n\
          Answer as terminal text: short paragraphs or dashed lists, no markdown headings, no \
-         preamble about what you are about to do. If the question is ambiguous in a way that \
-         changes the answer, ask one specific question.",
+         preamble about what you are about to do. {ask_para}",
         root.display()
     )
 }
 
+/// The tool families a delegated agent can reach for, injected once in its
+/// prompt. Availability is the spec's allowlist, not this text: every bullet is
+/// phrased as "when allowed by your spec" so no child is promised a tool it
+/// cannot call.
+const CHILD_TOOL_GUIDE: &str = "Tool guide (when allowed by your spec):\n\
+- Code graph: kg_search finds symbols; kg_explore reads source; kg_impact is blast radius; \
+  kg_callers and kg_callees list call sites; kg_def finds declarations; kg_refs lists mentions; \
+  kg_status checks index freshness; kg_index rebuilds it.\n\
+- Memory: vault_recall finds beliefs; vault_asof, vault_contradictions and vault_history give \
+  their history. vault_remember is a write, for curator roles only.\n\
+- Files: read_file reads one file (never a directory); search_text finds literal text or a \
+  regex. Prefer the graph before whole files.\n\
+- Shell: run_command verifies a check with a timeout; never for open-ended browsing.\n\
+- Web: web_search and web_fetch need MEMNOTH_WEB_RESEARCH=1 and may need approval; never use \
+  them for private or loopback URLs. If web research is off, say so from local evidence only.\n\
+- If a query turns into a broad sweep, stop and report what you found instead of calling more \
+  tools. The hard limits are your spec's tool-call budget and 24 tool rounds.";
+
 /// The task prompt for a scoped child. The spec's own instructions come first;
 /// the assignment and the runtime rules follow, so a specialist knows both its
 /// role and that it cannot delegate again.
-fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str) -> String {
+fn child_prompt(
+    name: &str,
+    spec: Option<&memnoth_agent::AgentSpec>,
+    task: &str,
+    mcp: &[McpGrant],
+    mode: crate::mode::Mode,
+    autonomy: crate::mode::Autonomy,
+    can_ask: bool,
+) -> String {
     let role = spec
         .map(|spec| spec.prompt.trim())
         .filter(|prompt| !prompt.is_empty())
@@ -2280,9 +4268,32 @@ fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str)
         .filter(|description| !description.is_empty())
         .map(|description| format!("Your role: {name} — {description}\n\n"))
         .unwrap_or_default();
+    let mcp_line = if mcp.is_empty() {
+        "You have no MCP tools this run; do not promise one.".to_string()
+    } else {
+        let grants: Vec<String> = mcp.iter().map(McpGrant::label).collect();
+        format!(
+            "MCP access: {}. Call `mcp_list` for the schemas, then `mcp_call` with the server and \
+             tool names; each call is shown to the person. A server or tool outside this list is \
+             refused.",
+            grants.join(", ")
+        )
+    };
+    let ask_line = if can_ask {
+        "If a blocking choice remains, call `ask_user` with concrete options."
+    } else {
+        "You have no `ask_user` tool this run and cannot reach the person: if a blocking choice \
+         remains, do not guess and do not ask in prose — return a section headed `OPEN QUESTION:` \
+         with the options; the parent agent will ask. Your return text is shown to the parent \
+         agent, not directly to the person."
+    };
     format!(
         "{description}{role}\n\n\
          Assignment from the main agent:\n{task}\n\n\
+         Parent turn mode: {mode} (autonomy {autonomy}) — apply its refusals as your own. \
+         {ask_line}\n\n\
+         {CHILD_TOOL_GUIDE}\n\n\
+         {mcp_line}\n\n\
          Work autonomously. Use tools before guessing; cite file paths and line numbers. You cannot \
          delegate to another agent, and tools outside your allowlist are refused. Return the result \
          itself, not a description of what you would do."
@@ -2290,10 +4301,11 @@ fn child_prompt(name: &str, spec: Option<&memnoth_agent::AgentSpec>, task: &str)
 }
 
 /// The prompt slots. Larger than `budget::default_slots` because these are the
-/// authored layers, not retrieved context: the identity contract is ~450 tokens
-/// and truncating it would drop the approval rule the agent depends on.
+/// authored layers, not retrieved context: the identity contract carries the
+/// approval rule, the consent clarification, the small-task rule and the
+/// workspace path. Dropping it whole would silently remove all four.
 const PROMPT_SLOTS: [(&str, usize); 5] = [
-    ("identity", 800),
+    ("identity", 1400),
     ("policy", 800),
     ("session", 400),
     ("vault", 240),
@@ -2304,12 +4316,22 @@ const PROMPT_SLOTS: [(&str, usize); 5] = [
 ///
 /// One discovery path, shared with `mn doctor`: the assembler decides precedence
 /// and reports lint leakage, so the prompt cannot disagree with the audit.
-fn project_policy(root: &Path) -> Option<String> {
-    let mut files: Vec<(memnoth_context::Scope, PathBuf)> = vec![
-        (memnoth_context::Scope::Project, root.join("AGENTS.md")),
-        (memnoth_context::Scope::Project, root.join("CLAUDE.md")),
-    ];
-    if let Some(home) = dirs::home_dir() {
+fn project_policy(root: &Path, activatable: bool) -> Option<String> {
+    project_policy_in(root, activatable, dirs::home_dir())
+}
+
+/// [`project_policy`] with the home directory named, so a test can prove an
+/// untrusted root contributes nothing while the person's own user policy
+/// still loads. Untrusted: the project files are not read at all — a
+/// restricted folder's `AGENTS.md` is project config, and project config is
+/// what trust gates.
+fn project_policy_in(root: &Path, activatable: bool, home: Option<PathBuf>) -> Option<String> {
+    let mut files: Vec<(memnoth_context::Scope, PathBuf)> = Vec::new();
+    if activatable {
+        files.push((memnoth_context::Scope::Project, root.join("AGENTS.md")));
+        files.push((memnoth_context::Scope::Project, root.join("CLAUDE.md")));
+    }
+    if let Some(home) = home {
         files.push((
             memnoth_context::Scope::User,
             home.join(".memnoth").join("AGENTS.md"),
@@ -2318,18 +4340,34 @@ fn project_policy(root: &Path) -> Option<String> {
     let set = memnoth_context::load_from(&files).ok()?;
     let rendered = set.render();
     if rendered.is_empty() {
-        None
-    } else {
-        Some(rendered)
+        return None;
     }
+    // The assembler drops a whole piece when it exceeds its slot, which used
+    // to make a large AGENTS.md vanish silently while the user assumed it was
+    // being obeyed. Keep a bounded, clearly-marked prefix instead: the model
+    // knows policy was truncated and where to find the rest.
+    const POLICY_TOKENS: usize = 800;
+    const TRUNCATED: &str = "\n\n[project policy truncated; read the workspace AGENTS.md / CLAUDE.md for the full rules]";
+    let limit = POLICY_TOKENS * 4;
+    if rendered.chars().count() <= limit {
+        return Some(rendered);
+    }
+    let keep = limit.saturating_sub(TRUNCATED.chars().count());
+    let mut kept: String = rendered.chars().take(keep).collect();
+    kept.push_str(TRUNCATED);
+    Some(kept)
 }
-fn prompt_pieces(root: &Path) -> Vec<Piece> {
+fn prompt_pieces(root: &Path, allowed: Option<&[String]>, activatable: bool) -> Vec<Piece> {
+    let tools = offered_tools(allowed);
+    // Identity is conditioned on the offered set: a paragraph naming a tool
+    // this wire does not carry (`delegate`, `ask_user`, MCP) is omitted, so a
+    // child is never promised a tool it cannot call.
     let mut pieces = vec![Piece {
         layer: Layer::Global,
         slot: "identity",
-        text: identity_prompt(root),
+        text: identity_prompt(root, &tools),
     }];
-    if let Some(policy) = project_policy(root) {
+    if let Some(policy) = project_policy(root, activatable) {
         pieces.push(Piece {
             layer: Layer::Project,
             slot: "policy",
@@ -2353,15 +4391,40 @@ fn prompt_pieces(root: &Path) -> Vec<Piece> {
             text: vault,
         });
     }
-    // Turn layer: mutable tail, changes per request. A tools hint tells the
-    // model what it can call this turn.
+    // Turn layer: mutable tail, changes per request. The hint is generated
+    // from the same spec the wire is built from: a hand-written list drifted,
+    // and a model that is told it has no MCP tools does not look for them.
     pieces.push(Piece {
         layer: Layer::Turn,
         slot: "tools_hint",
-        text: "Available tools this turn: kg_search, vault_recall, vault_remember, edit_file, delegate, and more. Call them to investigate and modify the workspace. `delegate` spawns a scoped subagent for independent or parallel work."
-            .to_string(),
+        text: tools_hint(&tools),
     });
     pieces
+}
+
+/// The tool names this request offers, in spec order, narrowed by a child's
+/// allowlist.
+fn offered_tools(allowed: Option<&[String]>) -> Vec<&'static str> {
+    spec()
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .filter(|name| allowed.is_none_or(|allowed| allowed.iter().any(|tool| tool == name)))
+        .collect()
+}
+
+/// The turn-layer sentence: exactly the tools on the wire, no more.
+fn tools_hint(tools: &[&str]) -> String {
+    if tools.is_empty() {
+        return "No tools are available this turn. Answer from the conversation and say what you \
+                could not check."
+            .to_string();
+    }
+    format!(
+        "Available tools this turn: {}. Call them to investigate; state-changing tools follow \
+         the approval matrix in the instructions above (mode refusals are final, external \
+         systems keep their card).",
+        tools.join(", ")
+    )
 }
 
 /// The vault as the model should see it: where it is, how much it holds, and
@@ -2420,13 +4483,26 @@ pub fn assemble_system_prompt(root: &Path) -> Assembly {
     assemble_system_prompt_for(root, None)
 }
 
-/// Assemble with an explicit request ceiling.
-///
-/// The authored layers keep their own slot caps; `ceiling` only decides when the
-/// request-level budget runs out. It is never allowed below the sum of the slot
-/// caps, because a ceiling that starves an authored layer would make the prefix
-/// depend on the model rather than on the workspace.
-pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assembly {
+/// Assemble for a request that carries an explicit tool allowlist (a
+/// subagent's), so the prompt and the wire describe the same tools.
+pub fn assemble_system_prompt_with(
+    root: &Path,
+    ceiling: Option<usize>,
+    allowed: Option<&[String]>,
+) -> Assembly {
+    assemble_system_prompt_activatable(root, ceiling, allowed, root_activatable(root))
+}
+
+/// [`assemble_system_prompt_with`] with the activation decision named by the
+/// caller — the turn path threads it from the invocation (a persisted grant
+/// or `--trust-folder`), so a one-run trusted folder still contributes its
+/// policy while a restricted one contributes none.
+pub(crate) fn assemble_system_prompt_activatable(
+    root: &Path,
+    ceiling: Option<usize>,
+    allowed: Option<&[String]>,
+    activatable: bool,
+) -> Assembly {
     let slots: Vec<Slot> = PROMPT_SLOTS
         .iter()
         .map(|(name, max_tokens)| Slot {
@@ -2436,7 +4512,21 @@ pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assemb
         .collect();
     let authored: usize = slots.iter().map(|slot| slot.max_tokens).sum();
     let total = ceiling.unwrap_or(authored).max(authored);
-    assemble(prompt_pieces(root), &slots, &Budget { total })
+    assemble(
+        prompt_pieces(root, allowed, activatable),
+        &slots,
+        &Budget { total },
+    )
+}
+
+/// Assemble with an explicit request ceiling.
+///
+/// The authored layers keep their own slot caps; `ceiling` only decides when the
+/// request-level budget runs out. It is never allowed below the sum of the slot
+/// caps, because a ceiling that starves an authored layer would make the prefix
+/// depend on the model rather than on the workspace.
+pub fn assemble_system_prompt_for(root: &Path, ceiling: Option<usize>) -> Assembly {
+    assemble_system_prompt_with(root, ceiling, None)
 }
 
 /// The system prompt as the provider receives it. Only the tests read this
@@ -2566,6 +4656,39 @@ pub fn run_turn_scoped(
     )
 }
 
+/// [`run_turn_scoped`] with the parent toolbox's activation and cancellation
+/// state threaded through, so a child of a restricted (untrusted) parent
+/// sees the same prompt surface and stops on the same token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_turn_scoped_activatable(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    allowed_tools: &[String],
+    activatable: bool,
+    cancel: Option<CancelToken>,
+) -> Result<Answer> {
+    run_turn_attached_activatable(
+        settings,
+        root,
+        history,
+        prompt,
+        &[],
+        Some(allowed_tools),
+        tools,
+        on_note,
+        session_id,
+        emit,
+        activatable,
+        cancel,
+    )
+}
+
 /// Run one turn, emitting the harness API's lifecycle events.
 ///
 /// The event stream is the contract every other surface reads — the TUI, the
@@ -2596,6 +4719,40 @@ pub fn run_turn_with(
     )
 }
 
+/// Fold one streamed outcome into a step: usage accounting plus the
+/// per-turn call normalization every wire shares (see
+/// [`Conversation::normalize_step`]).
+fn step_from_streamed(
+    conversation: &mut Conversation<'_>,
+    outcome: crate::provider_stream::StreamOutcome,
+) -> Step {
+    conversation.add_usage(ProviderUsage {
+        input: outcome.input_tokens,
+        output: outcome.output_tokens,
+        input_reported: outcome.input_reported,
+        output_reported: outcome.output_reported,
+        reasoning: outcome.reasoning_tokens,
+        cache_read: outcome.cache_read_tokens,
+        cache_write: outcome.cache_write_tokens,
+    });
+    let step = Step {
+        text: outcome.text,
+        calls: outcome
+            .calls
+            .into_iter()
+            .map(|call| Call {
+                id: call.id,
+                name: call.name,
+                input: call.input,
+                malformed: call.malformed,
+            })
+            .collect(),
+        raw_content: outcome.raw_content,
+        truncated: outcome.truncated,
+    };
+    conversation.normalize_step(step)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_turn_attached(
     settings: &Settings,
@@ -2609,12 +4766,87 @@ pub fn run_turn_attached(
     session_id: &str,
     emit: &mut dyn FnMut(ApiEvent),
 ) -> Result<Answer> {
-    match settings.api_key.as_deref() {
-        Some(key) if !key.trim().is_empty() => {}
-        _ => bail!(
+    run_turn_attached_activatable(
+        settings,
+        root,
+        history,
+        prompt,
+        attachments,
+        allowed_tools,
+        tools,
+        on_note,
+        session_id,
+        emit,
+        root_activatable(root),
+        None,
+    )
+}
+
+/// [`run_turn_attached`] with the turn's cancellation token named. The host
+/// cancels from its own thread; the turn stops at its next boundary (before
+/// a request, per streamed chunk, before a tool dispatch) with a cancelled
+/// error and no partial answer persisted.
+#[allow(clippy::too_many_arguments)]
+pub fn run_turn_attached_with_cancel(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    attachments: &[Attachment],
+    allowed_tools: Option<&[String]>,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    cancel: CancelToken,
+) -> Result<Answer> {
+    run_turn_attached_activatable(
+        settings,
+        root,
+        history,
+        prompt,
+        attachments,
+        allowed_tools,
+        tools,
+        on_note,
+        session_id,
+        emit,
+        root_activatable(root),
+        Some(cancel),
+    )
+}
+
+/// The turn body, with the activation decision and cancellation named by
+/// the caller. Public wrappers derive both (persisted trust, no token) so
+/// existing call sites keep their signatures; the toolbox's delegated
+/// children thread their own activatable/cancel state through here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_turn_attached_activatable(
+    settings: &Settings,
+    root: &Path,
+    history: &[Exchange],
+    prompt: &str,
+    attachments: &[Attachment],
+    allowed_tools: Option<&[String]>,
+    tools: &mut dyn Tools,
+    on_note: &mut dyn FnMut(&str),
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    activatable: bool,
+    cancel: Option<CancelToken>,
+) -> Result<Answer> {
+    // Readiness is the settings' own judgement: a keyless local server (or
+    // the Memnoth lane, which resolves its token at request time) is ready
+    // with no key in hand, and a keyed provider is ready with one. Gating
+    // on a non-empty key here refused every keyless turn before it started.
+    if !settings.ready() {
+        bail!(
             "no model configured: export {} (or MEMNOTH_API_KEY) and run again",
             settings.key_hint()
-        ),
+        );
+    }
+    if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+        bail!("cancelled before the turn started; nothing was requested or changed");
     }
     if settings.model.trim().is_empty() {
         bail!("provider.model is empty — set it in ~/.memnoth/config.toml or MEMNOTH_MODEL");
@@ -2640,17 +4872,45 @@ pub fn run_turn_attached(
         .build()
         .context("cannot build the HTTP client")?;
 
-    let mut conversation =
-        Conversation::new_with(settings, root, &history, prompt, attachments, allowed_tools);
+    let mut conversation = Conversation::new_with(
+        settings,
+        root,
+        &history,
+        prompt,
+        attachments,
+        allowed_tools,
+        session_id,
+        activatable,
+        cancel.clone(),
+    );
     // What the model has said so far. A turn that spends its whole tool budget
     // still owes the person anything the model already wrote, so this is kept
     // beside the loop rather than dropped when the loop runs out.
     let mut spoken = String::new();
+    // Every tool call and its clipped result, in order, across all rounds.
+    // This is the raw material for the deterministic answer at the hard stop:
+    // it is evidence the tools really returned, never a model conclusion.
+    let mut evidence: Vec<(String, String)> = Vec::new();
+    // Repeated-failure guard. A signature is the tool name plus normalised
+    // arguments; three identical failures in a row remove the tool from the
+    // wire for the rest of this turn.
+    let mut last_failure: Option<(String, String)> = None;
+    let mut failure_streak = 0usize;
+    let mut guard_notes: Vec<String> = Vec::new();
     for round in 0..MAX_ROUNDS {
+        if conversation.cancelled() {
+            bail!(
+                "cancelled; the turn stopped before round {} and nothing further was changed",
+                round + 1
+            );
+        }
+        if round == WRAP_UP_ROUND {
+            conversation.nudge_wrap_up();
+        }
         let (body, url, headers) = conversation.request();
         // The URL can carry a model-supplied endpoint; resolve it now, with the
         // network about to be used, and refuse a private answer.
-        crate::net_guard::validate_before_request(&url)
+        crate::net_guard::validate_provider_before_request(&url, settings.allow_local_network)
             .map_err(|error| anyhow::anyhow!("refusing the provider request: {error}"))?;
         conversation.provider_requests = conversation.provider_requests.saturating_add(1);
         // The stream is tried first; a gateway that never starts one falls
@@ -2664,6 +4924,8 @@ pub fn run_turn_attached(
             headers.clone(),
             &stream_body,
             settings.kind,
+            settings.provider_name.as_deref(),
+            cancel.as_ref(),
             &mut |delta| {
                 let event = match delta {
                     crate::provider_stream::Delta::Text(text) => ApiEvent::TextDelta {
@@ -2681,34 +4943,14 @@ pub fn run_turn_attached(
         let step = match streamed {
             Err(crate::provider_stream::StreamError::Fatal(error)) => return Err(error),
             Ok(outcome) => {
-                conversation.add_usage(ProviderUsage {
-                    input: outcome.input_tokens,
-                    output: outcome.output_tokens,
-                    input_reported: outcome.input_reported,
-                    output_reported: outcome.output_reported,
-                    reasoning: outcome.reasoning_tokens,
-                    cache_read: outcome.cache_read_tokens,
-                    cache_write: outcome.cache_write_tokens,
-                });
-                if !outcome.reasoning.is_empty() {
+                let has_reasoning = !outcome.reasoning.is_empty();
+                let step = step_from_streamed(&mut conversation, outcome);
+                if has_reasoning {
                     emit(ApiEvent::ReasoningDone {
                         session_id: session_id.clone(),
                     });
                 }
-                Step {
-                    text: outcome.text,
-                    calls: outcome
-                        .calls
-                        .into_iter()
-                        .map(|call| Call {
-                            id: call.id,
-                            name: call.name,
-                            input: call.input,
-                        })
-                        .collect(),
-                    raw_content: outcome.raw_content,
-                    truncated: outcome.truncated,
-                }
+                step
             }
             Err(crate::provider_stream::StreamError::Fallback(_)) => {
                 conversation.provider_requests = conversation.provider_requests.saturating_add(1);
@@ -2718,11 +4960,25 @@ pub fn run_turn_attached(
                     headers,
                     &body,
                     settings.kind,
+                    settings.provider_name.as_deref(),
                     settings.api_key.as_deref(),
                 )?;
                 conversation.absorb(&reply)?
             }
         };
+        if step.text.trim().is_empty() && step.calls.is_empty() {
+            // Normalization can empty a step (a truncated reply whose only
+            // content was an unfinished tool call). That is an error, never
+            // an empty final answer persisted as if the model had spoken.
+            bail!(
+                "the model connection ended before an answer{}; nothing was changed. Retry the turn, or check the provider in /connect.",
+                if step.truncated {
+                    " (the reply was cut off at the token budget)"
+                } else {
+                    ""
+                }
+            );
+        }
         if !step.text.trim().is_empty() {
             spoken = step.text.clone();
         }
@@ -2754,10 +5010,15 @@ pub fn run_turn_attached(
 
         let mut results = Vec::new();
         for (call_index, call) in step.calls.iter().enumerate() {
-            // Some compatible providers omit tool-call IDs. Give the UI
-            // lifecycle a deterministic ID for this round so parallel calls
-            // still settle independently. Keep the provider's original ID in
-            // the model response below: only the event stream needs this one.
+            if conversation.cancelled() {
+                bail!(
+                    "cancelled before `{}` ran; the turn stopped and nothing further was changed",
+                    call.name
+                );
+            }
+            // Step ingestion already normalized ids (empty/duplicate ids
+            // synthesized deterministically and rewritten into the raw
+            // echo), so the id events carry is the id the results answer.
             let event_call_id = lifecycle_call_id(&call.id, round, call_index);
             emit(ApiEvent::ToolStart {
                 session_id: session_id.to_string(),
@@ -2779,14 +5040,93 @@ pub fn run_turn_attached(
             });
             let label = describe_call(&call.name, &call.input);
             on_note(&label);
-            let outcome = tools.call(&call.name, &call.input);
-            let (output, error) = match outcome {
-                Ok(text) => (text, None),
-                // A failing tool is information, not a dead turn: the model can
-                // report it or try a narrower query.
-                Err(error) => (format!("tool error: {error:#}"), Some(format!("{error:#}"))),
+            let blocked = conversation.blocked_tools.contains(&call.name);
+            // The allowlist filters the wire, but enforcement belongs here: a
+            // model that emits an unlisted call anyway (headless read-only
+            // turns, scoped children) must be refused at dispatch, not merely
+            // hidden from the schema.
+            let not_allowed =
+                allowed_tools.is_some_and(|allowed| !allowed.iter().any(|tool| tool == &call.name));
+            let (output, error) = if not_allowed {
+                let available = allowed_tools
+                    .map(|allowed| {
+                        if allowed.is_empty() {
+                            "none".to_string()
+                        } else {
+                            allowed.join(", ")
+                        }
+                    })
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "tool `{}` is not available this turn; available tools: {available}",
+                        call.name
+                    ),
+                    Some("tool not available this turn".to_string()),
+                )
+            } else if call.malformed {
+                // Unparseable arguments (a reply cut off mid-call) are
+                // answered with an error, never executed: dispatching a
+                // guessed prefix as a real call is how truncation becomes
+                // a change nobody asked for in that shape.
+                (
+                    format!(
+                        "tool `{}` was not run: its arguments arrived truncated or unparseable. \
+                         Re-issue the call complete, or answer from the evidence already gathered.",
+                        call.name
+                    ),
+                    Some("tool call arguments were truncated or unparseable".to_string()),
+                )
+            } else if blocked {
+                (
+                    format!(
+                        "{} is no longer offered this turn after repeated identical failures; \
+                         answer from the evidence already gathered.",
+                        call.name
+                    ),
+                    Some("tool blocked after repeated identical failures".to_string()),
+                )
+            } else {
+                match tools.call(&call.name, &call.input) {
+                    Ok(text) => {
+                        last_failure = None;
+                        failure_streak = 0;
+                        (text, None)
+                    }
+                    // A failing tool is information, not a dead turn: the model
+                    // can report it or try a narrower query. The same failure
+                    // twice running is different — that is a loop.
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        let signature = call_signature(&call.name, &call.input);
+                        let repeats = last_failure
+                            .as_ref()
+                            .is_some_and(|(seen, old)| seen == &signature && old == &text);
+                        failure_streak = if repeats { failure_streak + 1 } else { 1 };
+                        last_failure = Some((signature, text.clone()));
+                        if failure_streak == 2
+                            && !guard_notes.iter().any(|note| note.contains("failed twice"))
+                        {
+                            guard_notes.push(
+                                "That call failed twice with the same error. Do not repeat it. \
+                                 Use a different tool or answer with the evidence you have."
+                                    .to_string(),
+                            );
+                        }
+                        if failure_streak >= 3 && conversation.block_tool(&call.name) {
+                            guard_notes.push(format!(
+                                "`{}` has failed three times in a row and is no longer offered \
+                                 this turn. Do not ask for it again; answer from the evidence you \
+                                 have.",
+                                call.name
+                            ));
+                        }
+                        (format!("tool error: {text}"), Some(text))
+                    }
+                }
             };
             let clipped = clip(&output, TOOL_RESULT_CHARS);
+            evidence.push((format!("{} — {label}", call.name), clipped.clone()));
             emit(ApiEvent::ToolDone {
                 session_id: session_id.to_string(),
                 call_id: event_call_id,
@@ -2797,94 +5137,254 @@ pub fn run_turn_attached(
             results.push((call.id.clone(), call.name.clone(), clipped));
         }
         conversation.record_round(step.raw_content, results);
+        // The notes belong after this round's tool results, not before them:
+        // Anthropic needs its `tool_result` block to follow the assistant call.
+        for note in guard_notes.drain(..) {
+            conversation.add_instruction(&note);
+        }
     }
 
-    // Out of rounds with tools still being called. If the model wrote anything
-    // along the way, that text is the turn's answer plus an honest note; only a
-    // model that never said a word is a failed turn. Ending in an error threw
-    // away work the person had already paid for and made a long question look
-    // like a crash.
-    if !spoken.trim().is_empty() {
-        emit(ApiEvent::TurnDone {
-            session_id: session_id.to_string(),
-        });
-        return Ok(Answer {
-            text: format!(
-                "{}\n\n(stopped after {MAX_ROUNDS} tool rounds; the answer above is what the \
-                 model had so far — ask a narrower question to keep going)",
-                spoken.trim_end()
-            ),
-            input_tokens: conversation.input_tokens,
-            context_window_used: conversation.context_window_used,
-            output_tokens: conversation.output_tokens,
-            input_usage_reported: conversation.input_usage_reported,
-            output_usage_reported: conversation.output_usage_reported,
-            provider_requests: conversation.provider_requests,
-            reasoning_tokens: conversation.reasoning_tokens,
-            cache_read_tokens: conversation.cache_read_tokens,
-            cache_write_tokens: conversation.cache_write_tokens,
-            rounds: MAX_ROUNDS,
-            prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
-            prefix_hash: conversation.receipt.prefix_hash,
-            context_tokens: conversation.receipt.total_tokens,
-            layer_tokens: conversation.receipt.layer_tokens,
-            pieces: conversation.receipt.pieces.len(),
-            dropped: conversation.receipt.dropped.clone(),
-            truncated: false,
-        });
-    }
-
-    // The model never said a word: only tool calls, for the whole budget. Ask
-    // once more with the tools removed. The results are already paid for, and a
-    // turn that dies here throws them away; if the model will not speak even
-    // with no tools on offer, the honest error below still stands.
+    // Out of rounds: one last request with the tools removed, through the
+    // same streaming-first path (and the same provider validation, local
+    // network flag included) as every other round. A delegated turn must end
+    // in an answer, so if the model still returns no text the evidence the
+    // tools actually gathered becomes the answer — plainly labelled
+    // incomplete, with no conclusion invented on its behalf. A failed final
+    // request is named in that answer instead of being swallowed silently.
+    let mut final_text: Option<String> = None;
+    let mut final_truncated = false;
+    let mut synthesis_failure: Option<String> = None;
     let (body, url, headers) = conversation.request_final();
-    crate::net_guard::validate_before_request(&url)
-        .map_err(|error| anyhow::anyhow!("refusing the provider request: {error}"))?;
-    conversation.provider_requests = conversation.provider_requests.saturating_add(1);
-    if let Ok(reply) = post_json(
-        &client,
-        &url,
-        headers,
-        &body,
-        settings.kind,
-        settings.api_key.as_deref(),
-    ) && let Ok(step) = conversation.absorb(&reply)
-        && !step.text.trim().is_empty()
+    if conversation.cancelled() {
+        synthesis_failure = Some("cancelled before the final request".to_string());
+    } else if let Err(error) =
+        crate::net_guard::validate_provider_before_request(&url, settings.allow_local_network)
     {
-        emit(ApiEvent::TurnDone {
-            session_id: session_id.to_string(),
-        });
-        return Ok(Answer {
-            text: format!(
-                "{}\n\n(stopped after {MAX_ROUNDS} tool rounds; the answer above is what the \
-                 model had so far — ask a narrower question to keep going)",
-                step.text.trim_end()
-            ),
-            input_tokens: conversation.input_tokens,
-            context_window_used: conversation.context_window_used,
-            output_tokens: conversation.output_tokens,
-            input_usage_reported: conversation.input_usage_reported,
-            output_usage_reported: conversation.output_usage_reported,
-            provider_requests: conversation.provider_requests,
-            reasoning_tokens: conversation.reasoning_tokens,
-            cache_read_tokens: conversation.cache_read_tokens,
-            cache_write_tokens: conversation.cache_write_tokens,
-            rounds: MAX_ROUNDS,
-            prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
-            prefix_hash: conversation.receipt.prefix_hash,
-            context_tokens: conversation.receipt.total_tokens,
-            layer_tokens: conversation.receipt.layer_tokens,
-            pieces: conversation.receipt.pieces.len(),
-            dropped: conversation.receipt.dropped.clone(),
-            truncated: false,
-        });
+        synthesis_failure = Some(format!("refusing the provider request: {error}"));
+    } else {
+        conversation.provider_requests = conversation.provider_requests.saturating_add(1);
+        let stream_body = streaming_body(&body, settings);
+        let final_session_id = session_id.to_string();
+        let streamed = crate::provider_stream::post_stream(
+            &client,
+            &url,
+            headers.clone(),
+            &stream_body,
+            settings.kind,
+            settings.provider_name.as_deref(),
+            cancel.as_ref(),
+            &mut |delta| {
+                let event = match delta {
+                    crate::provider_stream::Delta::Text(text) => ApiEvent::TextDelta {
+                        session_id: final_session_id.clone(),
+                        text,
+                    },
+                    crate::provider_stream::Delta::Reasoning(text) => ApiEvent::ReasoningDelta {
+                        session_id: final_session_id.clone(),
+                        delta: text,
+                    },
+                };
+                emit(event);
+            },
+        );
+        match streamed {
+            Ok(outcome) => {
+                let step = step_from_streamed(&mut conversation, outcome);
+                final_truncated = step.truncated;
+                if step.text.trim().is_empty() {
+                    synthesis_failure = Some("the final request returned no text".to_string());
+                } else {
+                    final_text = Some(step.text);
+                }
+            }
+            Err(crate::provider_stream::StreamError::Fatal(error)) => {
+                synthesis_failure = Some(clip(&format!("{error:#}"), 300));
+            }
+            Err(crate::provider_stream::StreamError::Fallback(_)) => {
+                conversation.provider_requests = conversation.provider_requests.saturating_add(1);
+                match post_json(
+                    &client,
+                    &url,
+                    headers,
+                    &body,
+                    settings.kind,
+                    settings.provider_name.as_deref(),
+                    settings.api_key.as_deref(),
+                ) {
+                    Ok(reply) => match conversation.absorb(&reply) {
+                        Ok(step) => {
+                            final_truncated = step.truncated;
+                            if step.text.trim().is_empty() {
+                                synthesis_failure =
+                                    Some("the final request returned no text".to_string());
+                            } else {
+                                final_text = Some(step.text);
+                            }
+                        }
+                        Err(error) => {
+                            synthesis_failure = Some(clip(&format!("{error:#}"), 300));
+                        }
+                    },
+                    Err(error) => {
+                        synthesis_failure = Some(clip(&format!("{error:#}"), 300));
+                    }
+                }
+            }
+        }
     }
+    Ok(finish_out_of_rounds(
+        &conversation,
+        session_id,
+        emit,
+        OutOfRoundsInputs {
+            final_text,
+            spoken: &spoken,
+            evidence: &evidence,
+            truncated: final_truncated,
+            synthesis_failure: synthesis_failure.as_deref(),
+        },
+    ))
+}
 
-    bail!(
-        "the model called tools for {MAX_ROUNDS} rounds without answering — stopping the turn \
-         (ask a narrower question, or start the session again)"
-    )
+/// A turn that spent its whole tool budget always produces an `Answer`.
+///
+/// `final_text` is the model's own last answer when `request_final` got one;
+/// otherwise the deterministic evidence summary stands in. Both paths carry
+/// the same accounting as a normal out-of-rounds answer, so a fallback is a
+/// real turn receipt, not an error the session has to explain.
+/// What the out-of-rounds fallback has to work with: the model's own final
+/// words when synthesis produced some, else the gathered evidence.
+struct OutOfRoundsInputs<'a> {
+    final_text: Option<String>,
+    spoken: &'a str,
+    evidence: &'a [(String, String)],
+    truncated: bool,
+    synthesis_failure: Option<&'a str>,
+}
+
+fn finish_out_of_rounds(
+    conversation: &Conversation<'_>,
+    session_id: &str,
+    emit: &mut dyn FnMut(ApiEvent),
+    inputs: OutOfRoundsInputs<'_>,
+) -> Answer {
+    let OutOfRoundsInputs {
+        final_text,
+        spoken,
+        evidence,
+        truncated,
+        synthesis_failure,
+    } = inputs;
+    let note = format!(
+        "(stopped after {MAX_ROUNDS} tool rounds; the work is incomplete — ask a narrower \
+         follow-up to keep going)"
+    );
+    let text = match final_text {
+        Some(text) => format!("{}\n\n{note}", text.trim_end()),
+        None => {
+            let summary = out_of_rounds_summary(spoken, evidence);
+            match synthesis_failure {
+                // The final synthesis request failed and the summary is
+                // standing in for it: say so in the answer, instead of
+                // letting the summary read as the model's conclusion.
+                Some(reason) => format!(
+                    "{summary}\n(final synthesis request failed: {reason}; the summary above \
+                     is from tool results already gathered, not a model conclusion)"
+                ),
+                None => summary,
+            }
+        }
+    };
+    emit(ApiEvent::TurnDone {
+        session_id: session_id.to_string(),
+    });
+    Answer {
+        text,
+        input_tokens: conversation.input_tokens,
+        context_window_used: conversation.context_window_used,
+        output_tokens: conversation.output_tokens,
+        input_usage_reported: conversation.input_usage_reported,
+        output_usage_reported: conversation.output_usage_reported,
+        provider_requests: conversation.provider_requests,
+        reasoning_tokens: conversation.reasoning_tokens,
+        cache_read_tokens: conversation.cache_read_tokens,
+        cache_write_tokens: conversation.cache_write_tokens,
+        rounds: MAX_ROUNDS,
+        prompt: format!("{}\n\n{}", conversation.prefix, conversation.tail),
+        prefix_hash: conversation.receipt.prefix_hash,
+        context_tokens: conversation.receipt.total_tokens,
+        layer_tokens: conversation.receipt.layer_tokens,
+        pieces: conversation.receipt.pieces.len(),
+        dropped: conversation.receipt.dropped.clone(),
+        truncated,
+    }
+}
+
+/// The most informative line of one tool result, clipped to one row.
+///
+/// Shell output starts with the command and its exit code, and graph tools
+/// start with headings; neither says what was found. The longest real line in
+/// the clipped result usually does.
+fn evidence_line(output: &str) -> String {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !matches!(*line, "--stdout--" | "--stderr--"))
+        .filter(|line| !line.starts_with("$ ") && !line.starts_with("exit "))
+        .max_by_key(|line| line.chars().count().min(FALLBACK_ITEM_CHARS))
+        .unwrap_or("(no output)")
+        .chars()
+        .take(FALLBACK_ITEM_CHARS)
+        .collect()
+}
+
+/// The deterministic answer when the model never finished a turn.
+///
+/// It lists tool calls and short, real outputs, includes anything the model
+/// did say along the way, and says in so many words that no conclusion is
+/// claimed. Nothing here infers a result the tools did not return.
+fn out_of_rounds_summary(spoken: &str, evidence: &[(String, String)]) -> String {
+    let mut out = String::new();
+    if !spoken.trim().is_empty() {
+        out.push_str(spoken.trim_end());
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "Stopped after {MAX_ROUNDS} tool rounds. Here is what the tools returned so far:\n"
+    ));
+    out.push_str(
+        "The work is incomplete — no conclusion is claimed here. Ask a narrower follow-up to finish it.\n\n",
+    );
+    let mut used = out.chars().count();
+    let mut shown = 0usize;
+    for (index, (label, output)) in evidence.iter().enumerate() {
+        if shown >= FALLBACK_MAX_ITEMS {
+            break;
+        }
+        let short_label: String = label.chars().take(90).collect();
+        let item = format!(
+            "{}. {} — {}\n",
+            index + 1,
+            short_label,
+            evidence_line(output)
+        );
+        if used + item.chars().count() > FALLBACK_MAX_CHARS {
+            break;
+        }
+        out.push_str(&item);
+        used += item.chars().count();
+        shown += 1;
+    }
+    if evidence.is_empty() {
+        out.push_str("(no tool results were recorded)\n");
+    } else if shown < evidence.len() {
+        out.push_str(&format!(
+            "… {} more tool calls omitted to keep this readable.\n",
+            evidence.len() - shown
+        ));
+    }
+    out
 }
 
 /// One tool call the model asked for.
@@ -2892,6 +5392,10 @@ struct Call {
     id: String,
     name: String,
     input: Value,
+    /// Arguments arrived unparseable (a truncated reply, typically). The
+    /// call stays on the record so its error result can answer it, but it
+    /// is never dispatched to a tool.
+    malformed: bool,
 }
 
 /// What one response contained.
@@ -3075,6 +5579,138 @@ struct ProviderUsage {
     cache_write: Option<u64>,
 }
 
+/// Join a base URL and a path fragment without duplicating the fragment's
+/// first segment (`.../v1` + `/v1/messages` -> `.../v1/messages`). Mirrors the
+/// connect probe, so a turn and a probe can never disagree about the URL.
+fn join_url_fragment(base: &str, fragment: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let fragment = if fragment.starts_with('/') {
+        fragment.to_string()
+    } else {
+        format!("/{fragment}")
+    };
+    if let Some(first) = fragment.trim_start_matches('/').split('/').next()
+        && !first.is_empty()
+        && base
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{first}").to_ascii_lowercase())
+    {
+        return format!("{}{}", base, &fragment[first.len() + 1..]);
+    }
+    format!("{base}{fragment}")
+}
+
+/// Chat path implied by a models path (`/v1/models` -> `/v1/chat/completions`,
+/// `/models` -> `/chat/completions`). Query strings on the models path (e.g.
+/// Azure's `api-version`) do not carry over to a turn.
+fn chat_fragment_for_models_endpoint(models_endpoint: &str) -> String {
+    let path = models_endpoint.split('?').next().unwrap_or(models_endpoint);
+    match path.trim_end_matches('/').strip_suffix("/models") {
+        Some(prefix) => format!("{prefix}/chat/completions"),
+        None => "/chat/completions".to_string(),
+    }
+}
+
+/// The URL a turn is POSTed to, derived the same way model discovery is:
+/// explicit `models_endpoint` config wins, then the preset's own path, then
+/// the wire default. OpenCode presets serve `/v1/models` under an unversioned
+/// base, so their turns go to `/v1/chat/completions`; Mistral/Command Code
+/// bases already end in `/v1` with a `/models` path, so theirs stay plain
+/// `/chat/completions`. `join_url_fragment` refuses to duplicate a `/v1` a
+/// user-overridden base already carries.
+pub(crate) fn turn_url(settings: &Settings) -> String {
+    match settings.kind {
+        Kind::Anthropic => join_url_fragment(&settings.base_url, "/v1/messages"),
+        Kind::OpenAi | Kind::Memnoth | Kind::Kilo => {
+            let preset = settings
+                .provider_name
+                .as_deref()
+                .and_then(memnoth_provider_registry::resolve_alias);
+            let models_endpoint = settings
+                .models_endpoint
+                .as_deref()
+                .or_else(|| preset.map(|entry| entry.models_endpoint))
+                .unwrap_or("/models");
+            let fragment = chat_fragment_for_models_endpoint(models_endpoint);
+            join_url_fragment(&settings.base_url, &fragment)
+        }
+    }
+}
+
+/// The credential header plus any configured extras.
+///
+/// One place, so a turn and the one final request after the tool budget cannot
+/// disagree about how a gateway authenticates. A keyless local server sends no
+/// auth header at all rather than an empty `Bearer `.
+///
+/// A preset's derived headers are applied here too: OpenCode Go needs the
+/// session id on every request, so it cannot be left to a config field that a
+/// person might copy between sessions.
+fn request_headers(settings: &Settings, session_id: &str) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if !settings.keyless
+        && let Some(key) = settings
+            .api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+        && let Some(name) = settings.auth_style.header_name()
+    {
+        headers.push((
+            name.to_string(),
+            format!("{}{}", settings.auth_style.value_prefix(), key),
+        ));
+    }
+    for (name, value) in &settings.headers {
+        // A session-derived header is never taken from config: the current
+        // preset gets the live value below, and every other preset gets none
+        // (a stale Go header must not leak into a Console request).
+        let session_header = memnoth_provider_registry::KNOWN_PROVIDERS
+            .iter()
+            .flat_map(|provider| memnoth_provider_registry::required_headers(provider.name))
+            .any(|required| required.from_session_id && required.name.eq_ignore_ascii_case(name));
+        if session_header {
+            continue;
+        }
+        headers.push((name.clone(), value.clone()));
+    }
+    for required in settings
+        .provider_name
+        .as_deref()
+        .into_iter()
+        .flat_map(memnoth_provider_registry::required_headers)
+        .filter(|required| required.from_session_id && !session_id.trim().is_empty())
+    {
+        headers.push((required.name.to_string(), session_id.to_string()));
+    }
+    headers
+}
+
+/// Put one instruction into the conversation without starting a tool round.
+///
+/// Anthropic rejects two consecutive user turns, so when the last message is
+/// already a user turn (the tool results) the instruction is appended to it.
+/// OpenAI's `tool` messages cannot carry it, so there it is one short user
+/// message. Either way it is one instruction, never a new round of calls.
+fn append_instruction(messages: &mut Vec<Value>, note: &str) {
+    let append_here = messages.last().is_some_and(|message| {
+        message["role"] == "user"
+            && matches!(message["content"], Value::String(_) | Value::Array(_))
+    });
+    if append_here {
+        let index = messages.len() - 1;
+        match &mut messages[index]["content"] {
+            Value::String(text) => {
+                text.push_str("\n\n");
+                text.push_str(note);
+            }
+            Value::Array(parts) => parts.push(json!({ "type": "text", "text": note })),
+            _ => unreachable!("the role check admitted only string or array content"),
+        }
+    } else {
+        messages.push(json!({ "role": "user", "content": note }));
+    }
+}
+
 struct Conversation<'a> {
     settings: &'a Settings,
     history: &'a [Exchange],
@@ -3109,6 +5745,24 @@ struct Conversation<'a> {
     attachments: &'a [Attachment],
     /// A child's allowlist. `None` is the parent's complete tool surface.
     allowed_tools: Option<Vec<String>>,
+    /// Whether the late wrap-up instruction has already been given. It is one
+    /// message in one turn: a model that ignores it must not be nagged again.
+    wrap_up_nudged: bool,
+    /// Tools removed from the wire after three consecutive identical failures.
+    /// A child that keeps asking for one is told to answer from evidence.
+    blocked_tools: BTreeSet<String>,
+    /// The session id a derived header (OpenCode Go) is built from. It is a
+    /// turn fact, not config, so it cannot be pasted or persisted by mistake.
+    session_id: String,
+    /// Tool-call ids this turn has already used, so a later empty or
+    /// duplicated id is re-synthesized instead of colliding with the result
+    /// an earlier round is still carrying.
+    seen_call_ids: BTreeSet<String>,
+    /// Deterministic counter behind synthesized ids: the nth synthesized id
+    /// of a turn is always the same string for the same provider replies.
+    call_seq: usize,
+    /// Shared cancellation flag checked between rounds and tool calls.
+    cancel: Option<CancelToken>,
 }
 
 impl<'a> Conversation<'a> {
@@ -3119,9 +5773,10 @@ impl<'a> Conversation<'a> {
         history: &'a [Exchange],
         prompt: &'a str,
     ) -> Self {
-        Self::new_with(settings, root, history, prompt, &[], None)
+        Self::new_with(settings, root, history, prompt, &[], None, "", true, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with(
         settings: &'a Settings,
         root: &'a Path,
@@ -3129,8 +5784,16 @@ impl<'a> Conversation<'a> {
         prompt: &'a str,
         attachments: &'a [Attachment],
         allowed_tools: Option<&[String]>,
+        session_id: &str,
+        activatable: bool,
+        cancel: Option<CancelToken>,
     ) -> Self {
-        let assembly = assemble_system_prompt_for(root, Some(settings.prompt_budget()));
+        let assembly = assemble_system_prompt_activatable(
+            root,
+            Some(settings.prompt_budget()),
+            allowed_tools,
+            activatable,
+        );
         let receipt = assembly.receipt.clone();
         let mut conversation = Self {
             settings,
@@ -3152,6 +5815,12 @@ impl<'a> Conversation<'a> {
             receipt,
             attachments,
             allowed_tools: allowed_tools.map(<[String]>::to_vec),
+            wrap_up_nudged: false,
+            blocked_tools: BTreeSet::new(),
+            session_id: session_id.to_string(),
+            seen_call_ids: BTreeSet::new(),
+            call_seq: 0,
+            cancel,
         };
         conversation.seed();
         conversation
@@ -3219,19 +5888,26 @@ impl<'a> Conversation<'a> {
     /// level, so an OpenAI-shaped key is never sent there.
     fn sampled(&self, mut body: Value) -> Value {
         if let Some(object) = body.as_object_mut() {
-            if let Some(temperature) = self.settings.temperature {
-                object.insert("temperature".into(), json!(temperature));
-            }
-            if let Some(top_p) = self.settings.top_p {
-                object.insert("top_p".into(), json!(top_p));
-            }
-            if let Some(effort) = self.settings.reasoning_effort.as_deref()
-                && self
-                    .settings
+            let effort = self.settings.reasoning_effort.as_deref().filter(|effort| {
+                self.settings
                     .reasoning_efforts
                     .iter()
                     .any(|value| value == effort)
-            {
+            });
+            // Anthropic refuses temperature/top_p alongside an enabled
+            // thinking block, so a thinking turn sends neither (whether the
+            // block is the adaptive one added here or one already present).
+            let thinking = self.settings.kind == Kind::Anthropic
+                && (effort.is_some() || object.contains_key("thinking"));
+            if !thinking {
+                if let Some(temperature) = self.settings.temperature {
+                    object.insert("temperature".into(), json!(temperature));
+                }
+                if let Some(top_p) = self.settings.top_p {
+                    object.insert("top_p".into(), json!(top_p));
+                }
+            }
+            if let Some(effort) = effort {
                 if self.settings.kind == Kind::Anthropic {
                     object.insert("thinking".into(), json!({ "type": "adaptive" }));
                     object.insert("output_config".into(), json!({ "effort": effort }));
@@ -3243,7 +5919,7 @@ impl<'a> Conversation<'a> {
         body
     }
 
-    fn request(&self) -> (Value, String, Vec<(&'static str, String)>) {
+    fn request(&self) -> (Value, String, Vec<(String, String)>) {
         match self.settings.kind {
             Kind::Anthropic => {
                 let body = self.sampled(json!({
@@ -3251,55 +5927,84 @@ impl<'a> Conversation<'a> {
                     "max_tokens": self.settings.max_tokens,
                     "system": format!("{}\n\n{}", self.prefix, self.tail),
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::Anthropic, self.allowed_tools.as_deref()),
-                }));
-                let url = format!("{}/v1/messages", self.settings.base_url);
-                let headers = vec![
-                    ("anthropic-version", "2023-06-01".to_string()),
-                    (
-                        "x-api-key",
-                        self.settings.api_key.clone().unwrap_or_default(),
+                    "tools": wire_tools_with(
+                        Kind::Anthropic,
+                        self.allowed_tools.as_deref(),
+                        Some(&self.blocked_tools),
                     ),
-                ];
+                }));
+                let url = turn_url(self.settings);
+                let mut headers = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+                // Anthropic's messages API takes the credential in `x-api-key`,
+                // not the OpenAI-style Authorization header. A configurable
+                // auth style is for OpenAI-compatible gateways, not this wire.
+                if !self.settings.keyless
+                    && let Some(key) = self
+                        .settings
+                        .api_key
+                        .as_deref()
+                        .filter(|key| !key.trim().is_empty())
+                {
+                    headers.push(("x-api-key".to_string(), key.to_string()));
+                }
+                for (name, value) in &self.settings.headers {
+                    headers.push((name.clone(), value.clone()));
+                }
                 (body, url, headers)
             }
-            Kind::OpenAi | Kind::Kilo => {
-                let body = self.sampled(json!({
+            Kind::OpenAi | Kind::Kilo | Kind::Memnoth => {
+                // An empty tool list sends no `tools`/`tool_choice` at all:
+                // several gateways 400 on an explicit empty array (and on a
+                // tool_choice naming tools that are not there), while the
+                // no-tools reading is exactly what this turn means.
+                let tools = wire_tools_with(
+                    Kind::OpenAi,
+                    self.allowed_tools.as_deref(),
+                    Some(&self.blocked_tools),
+                );
+                let mut body = json!({
                     "model": self.settings.model,
                     "max_tokens": self.settings.max_tokens,
                     "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
-                    "tool_choice": "auto",
-                }));
-                let url = format!("{}/chat/completions", self.settings.base_url);
-                let headers = vec![(
-                    "authorization",
-                    format!(
-                        "Bearer {}",
-                        self.settings.api_key.clone().unwrap_or_default()
-                    ),
-                )];
-                (body, url, headers)
-            }
-            Kind::Memnoth => {
-                let body = self.sampled(json!({
-                    "model": self.settings.model,
-                    "max_tokens": self.settings.max_tokens,
-                    "messages": self.messages,
-                    "tools": wire_tools_filtered(Kind::OpenAi, self.allowed_tools.as_deref()),
-                    "tool_choice": "auto",
-                }));
-                let url = format!("{}/chat/completions", self.settings.base_url);
-                let headers = vec![(
-                    "authorization",
-                    format!(
-                        "Bearer {}",
-                        self.settings.api_key.clone().unwrap_or_default()
-                    ),
-                )];
-                (body, url, headers)
+                });
+                if tools.as_array().is_some_and(|list| !list.is_empty()) {
+                    body["tools"] = tools;
+                    body["tool_choice"] = json!("auto");
+                }
+                let body = self.sampled(body);
+                let url = turn_url(self.settings);
+                (body, url, request_headers(self.settings, &self.session_id))
             }
         }
+    }
+
+    /// One instruction late in the turn, before the hard stop.
+    ///
+    /// A breadth-first agent can spend its whole budget listing files. This is
+    /// a single message in the existing conversation — not another tool round —
+    /// so the model has a last chance to answer from what it already has. It is
+    /// sent once; a model that keeps calling tools still gets the deterministic
+    /// fallback at the stop.
+    fn nudge_wrap_up(&mut self) {
+        if self.wrap_up_nudged {
+            return;
+        }
+        self.wrap_up_nudged = true;
+        const NOTE: &str = "Only six tool rounds remain in this turn. Stop calling tools now \
+             and answer with the evidence you have already gathered. Do not start a new line of \
+             exploration; a partial answer from real results is better than another tool call.";
+        self.add_instruction(NOTE);
+    }
+
+    /// One instruction in the existing conversation, never a new tool round.
+    fn add_instruction(&mut self, note: &str) {
+        append_instruction(&mut self.messages, note);
+    }
+
+    /// Stop offering a tool that has failed identically three times running.
+    /// Returns `true` only the first time, so the note is injected once.
+    fn block_tool(&mut self, name: &str) -> bool {
+        self.blocked_tools.insert(name.to_string())
     }
 
     /// The request that ends a turn with no tool rounds left.
@@ -3310,7 +6015,7 @@ impl<'a> Conversation<'a> {
     /// the user turn rather than a new system prompt, so it cannot rewrite the
     /// cached prefix, and it does not add a second consecutive message the way
     /// Anthropic refuses.
-    fn request_final(&self) -> (Value, String, Vec<(&'static str, String)>) {
+    fn request_final(&self) -> (Value, String, Vec<(String, String)>) {
         const NOTE: &str = "You have no tool calls left in this turn. Answer the question from \
              the tool results already in this conversation. Do not ask for another tool.";
         let (mut body, url, headers) = self.request();
@@ -3318,19 +6023,7 @@ impl<'a> Conversation<'a> {
             object.remove("tools");
             object.remove("tool_choice");
             if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
-                match messages.last_mut() {
-                    Some(last) if last["role"] == "user" => match &mut last["content"] {
-                        Value::String(text) => {
-                            text.push_str("\n\n");
-                            text.push_str(NOTE);
-                        }
-                        Value::Array(parts) => {
-                            parts.push(json!({ "type": "text", "text": NOTE }));
-                        }
-                        _ => {}
-                    },
-                    _ => messages.push(json!({ "role": "user", "content": NOTE })),
-                }
+                append_instruction(messages, NOTE);
             }
         }
         (body, url, headers)
@@ -3348,6 +6041,155 @@ impl<'a> Conversation<'a> {
         add_reported(&mut self.reasoning_tokens, usage.reasoning);
         add_reported(&mut self.cache_read_tokens, usage.cache_read);
         add_reported(&mut self.cache_write_tokens, usage.cache_write);
+    }
+
+    /// Whether the host has cancelled this turn.
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    /// One synthesized id for a call whose provider id is empty or already
+    /// used this turn. Deterministic in turn order (`call-0`, `call-1`, …,
+    /// skipping any the provider itself used), so the assistant echo, the
+    /// tool results and the lifecycle events all name the same call.
+    fn synthesize_call_id(&mut self) -> String {
+        loop {
+            let candidate = format!("call-{}", self.call_seq);
+            self.call_seq += 1;
+            if !self.seen_call_ids.contains(&candidate) {
+                self.seen_call_ids.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+
+    /// Normalize one provider step before anything is dispatched or echoed.
+    ///
+    /// Both wires and both transports (streamed, whole-reply) land here:
+    ///
+    /// * nameless calls are dropped, on the record and in the raw echo;
+    /// * a truncated step (`length` / `max_tokens`) loses every call — its
+    ///   arguments are a prefix, not a call — while its text survives,
+    ///   marked truncated by the caller;
+    /// * empty or duplicate ids (per-turn seen set) are replaced with a
+    ///   synthesized deterministic id, rewritten into the raw echo so the
+    ///   assistant message, the tool results and the events agree;
+    /// * non-object arguments were coerced at ingestion; unparseable ones
+    ///   ride along flagged [`Call::malformed`] and are answered, never run.
+    fn normalize_step(&mut self, mut step: Step) -> Step {
+        let survivors: Vec<Call> = if step.truncated {
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            for mut call in step.calls {
+                if call.name.trim().is_empty() {
+                    continue;
+                }
+                call.name = call.name.trim().to_string();
+                let id = call.id.trim().to_string();
+                call.id = if !id.is_empty() && !self.seen_call_ids.contains(&id) {
+                    self.seen_call_ids.insert(id.clone());
+                    self.call_seq += 1;
+                    id
+                } else {
+                    self.synthesize_call_id()
+                };
+                if call.malformed {
+                    call.input = json!({});
+                }
+                out.push(call);
+            }
+            out
+        };
+        step.raw_content = self.rewrite_raw_echo(step.raw_content, &survivors);
+        step.calls = survivors;
+        step
+    }
+
+    /// Patch the raw assistant echo so it carries exactly the surviving
+    /// calls, with their normalized ids and inputs, in order. Non-tool
+    /// blocks (text, signed thinking) keep their places; an unsigned
+    /// thinking block beside surviving calls is dropped, because the
+    /// provider rejects that echo on the next round.
+    fn rewrite_raw_echo(&self, raw: Value, survivors: &[Call]) -> Value {
+        match self.settings.kind {
+            Kind::Anthropic => {
+                let Some(blocks) = raw.as_array() else {
+                    return raw;
+                };
+                let mut next = survivors.iter();
+                let mut out: Vec<Value> = Vec::new();
+                for block in blocks {
+                    match block["type"].as_str().unwrap_or_default() {
+                        "tool_use" => {
+                            if let Some(call) = next.next() {
+                                let mut block = block.clone();
+                                block["id"] = json!(call.id);
+                                block["name"] = json!(call.name);
+                                block["input"] = call.input.clone();
+                                out.push(block);
+                            }
+                            // No survivor left for this block: it was a
+                            // dropped (nameless or truncated) call.
+                        }
+                        "thinking" => {
+                            let signed = block["signature"]
+                                .as_str()
+                                .is_some_and(|signature| !signature.trim().is_empty());
+                            if signed || survivors.is_empty() {
+                                out.push(block.clone());
+                            }
+                        }
+                        _ => out.push(block.clone()),
+                    }
+                }
+                for call in next {
+                    out.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.input,
+                    }));
+                }
+                Value::Array(out)
+            }
+            Kind::OpenAi | Kind::Memnoth | Kind::Kilo => {
+                let mut raw = raw;
+                let mut entries: Vec<Value> = Vec::new();
+                if let Some(existing) = raw["tool_calls"].as_array() {
+                    let mut next = survivors.iter();
+                    for entry in existing {
+                        if let Some(call) = next.next() {
+                            let mut entry = entry.clone();
+                            entry["id"] = json!(call.id);
+                            entry["type"] = json!("function");
+                            entry["function"]["name"] = json!(call.name);
+                            entry["function"]["arguments"] = json!(call.input.to_string());
+                            entries.push(entry);
+                        }
+                    }
+                    for call in next {
+                        entries.push(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": { "name": call.name, "arguments": call.input.to_string() },
+                        }));
+                    }
+                } else {
+                    for call in survivors {
+                        entries.push(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": { "name": call.name, "arguments": call.input.to_string() },
+                        }));
+                    }
+                }
+                raw["tool_calls"] = Value::Array(entries);
+                raw
+            }
+        }
     }
 
     fn record_usage(&mut self, usage: &Value, anthropic: bool) {
@@ -3408,11 +6250,15 @@ impl<'a> Conversation<'a> {
                             }
                             text.push_str(block["text"].as_str().unwrap_or_default());
                         }
-                        "tool_use" => calls.push(Call {
-                            id: block["id"].as_str().unwrap_or_default().to_string(),
-                            name: block["name"].as_str().unwrap_or_default().to_string(),
-                            input: block["input"].clone(),
-                        }),
+                        "tool_use" => {
+                            let (input, malformed) = coerce_tool_input(&block["input"]);
+                            calls.push(Call {
+                                id: block["id"].as_str().unwrap_or_default().to_string(),
+                                name: block["name"].as_str().unwrap_or_default().to_string(),
+                                input,
+                                malformed,
+                            })
+                        }
                         _ => {}
                     }
                 }
@@ -3422,12 +6268,19 @@ impl<'a> Conversation<'a> {
                         reply["stop_reason"].as_str().unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: reply["content"].clone(),
                     truncated: reply["stop_reason"].as_str() == Some("max_tokens"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (stop_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["stop_reason"].as_str().unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
             Kind::OpenAi | Kind::Kilo => {
                 let usage = &reply["usage"];
@@ -3447,16 +6300,11 @@ impl<'a> Conversation<'a> {
                 let text = message["content"].as_str().unwrap_or_default().to_string();
                 let mut calls = Vec::new();
                 for call in message["tool_calls"].as_array().into_iter().flatten() {
-                    let arguments = &call["function"]["arguments"];
                     // OpenAI sends arguments as a JSON string; a gateway that
                     // sends an object is accepted rather than punished.
-                    let input = match arguments {
-                        Value::String(raw) => {
-                            serde_json::from_str(raw).unwrap_or_else(|_| json!({ "_raw": raw }))
-                        }
-                        Value::Null => json!({}),
-                        other => other.clone(),
-                    };
+                    // Unparseable arguments are flagged malformed, never
+                    // wrapped as `_raw` and executed.
+                    let (input, malformed) = coerce_tool_input(&call["function"]["arguments"]);
                     calls.push(Call {
                         id: call["id"].as_str().unwrap_or_default().to_string(),
                         name: call["function"]["name"]
@@ -3464,6 +6312,7 @@ impl<'a> Conversation<'a> {
                             .unwrap_or_default()
                             .to_string(),
                         input,
+                        malformed,
                     });
                 }
                 if text.trim().is_empty() && calls.is_empty() {
@@ -3474,12 +6323,21 @@ impl<'a> Conversation<'a> {
                             .unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
                     truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (finish_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
             Kind::Memnoth => {
                 let usage = &reply["usage"];
@@ -3499,14 +6357,7 @@ impl<'a> Conversation<'a> {
                 let text = message["content"].as_str().unwrap_or_default().to_string();
                 let mut calls = Vec::new();
                 for call in message["tool_calls"].as_array().into_iter().flatten() {
-                    let arguments = &call["function"]["arguments"];
-                    let input = match arguments {
-                        Value::String(raw) => {
-                            serde_json::from_str(raw).unwrap_or_else(|_| json!({ "_raw": raw }))
-                        }
-                        Value::Null => json!({}),
-                        other => other.clone(),
-                    };
+                    let (input, malformed) = coerce_tool_input(&call["function"]["arguments"]);
                     calls.push(Call {
                         id: call["id"].as_str().unwrap_or_default().to_string(),
                         name: call["function"]["name"]
@@ -3514,6 +6365,7 @@ impl<'a> Conversation<'a> {
                             .unwrap_or_default()
                             .to_string(),
                         input,
+                        malformed,
                     });
                 }
                 if text.trim().is_empty() && calls.is_empty() {
@@ -3524,12 +6376,21 @@ impl<'a> Conversation<'a> {
                             .unwrap_or("unknown")
                     );
                 }
-                Ok(Step {
+                let step = self.normalize_step(Step {
                     text: text.trim().to_string(),
                     calls,
                     raw_content: message.clone(),
                     truncated: reply["choices"][0]["finish_reason"].as_str() == Some("length"),
-                })
+                });
+                if step.text.trim().is_empty() && step.calls.is_empty() {
+                    bail!(
+                        "the model returned nothing usable (finish_reason {:?}); a truncated or nameless tool call was not run",
+                        reply["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                    );
+                }
+                Ok(step)
             }
         }
     }
@@ -3612,7 +6473,13 @@ impl<'a> Conversation<'a> {
             .tool_results
             .iter()
             .enumerate()
-            .filter(|(_, result)| !result.evicted && now - result.at_ms > TOOL_RESULT_MAX_AGE_MS)
+            .filter(|(_, result)| {
+                // Answers are not re-callable evidence: evicting an `ask_user`
+                // or `delegate` result would tell the model to re-ask/re-spawn.
+                !result.evicted
+                    && now - result.at_ms > TOOL_RESULT_MAX_AGE_MS
+                    && !matches!(result.name.as_str(), "ask_user" | "delegate")
+            })
             .map(|(index, result)| (index, Self::re_call_hint(&result.name)))
             .collect();
         for (index, hint) in stale {
@@ -3678,6 +6545,20 @@ impl<'a> Conversation<'a> {
     }
 }
 
+/// The host a person can act on, without the endpoint's path or query.
+///
+/// Transport errors name where to look (the configured provider), never the
+/// raw gateway URL: paths and queries can carry routing or token material
+/// into the transcript, and neither helps the person fix a connection.
+fn endpoint_host(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+}
+
 /// Remove the credential from text a provider sent back.
 ///
 /// A rejected request often quotes the key it rejected, and the reply body is
@@ -3727,6 +6608,11 @@ fn streaming_body(body: &Value, settings: &Settings) -> Value {
                         "thinking".into(),
                         json!({ "type": "enabled", "budget_tokens": budget }),
                     );
+                    // Anthropic refuses sampling knobs beside a thinking
+                    // block; `sampled` already omits them, and this keeps
+                    // the streaming body honest if that ever changes.
+                    object.remove("temperature");
+                    object.remove("top_p");
                 }
             }
         }
@@ -3737,41 +6623,42 @@ fn streaming_body(body: &Value, settings: &Settings) -> Value {
 fn post_json(
     client: &reqwest::blocking::Client,
     url: &str,
-    headers: Vec<(&'static str, String)>,
+    headers: Vec<(String, String)>,
     body: &Value,
     kind: Kind,
+    provider_name: Option<&str>,
     secret: Option<&str>,
 ) -> Result<Value> {
     let mut request = client.post(url).json(body);
     for (name, value) in headers {
         request = request.header(name, value);
     }
+    let host = endpoint_host(url);
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let response = request
         .send()
-        .with_context(|| format!("cannot reach {url}"))?;
+        .with_context(|| format!("cannot reach {host}"))?;
     let status = response.status();
     let text = response
         .text()
-        .with_context(|| format!("cannot read the reply from {url}"))?;
+        .with_context(|| format!("cannot read the reply from {host}"))?;
     if !status.is_success() {
-        // Handle 402 (out of credits) specially for Memnoth provider
-        if status.as_u16() == 402 && matches!(kind, Kind::Memnoth) {
-            bail!(
-                "out of credits — run `mn billing` to check balance, top up at {}",
-                crate::context::console_url("usage")
-            );
-        }
-        bail!(
-            "{url} answered {status}: {}",
-            scrub_secrets(
-                &provider_error(&text).unwrap_or_else(|| clip(&text, 600)),
-                secret
-            )
-        );
+        return Err(provider_status_error_for_model(
+            status.as_u16(),
+            &text,
+            kind,
+            provider_name,
+            secret,
+            url,
+            model.as_deref(),
+        ));
     }
     serde_json::from_str(&text).with_context(|| {
         format!(
-            "{url} did not answer with JSON: {}",
+            "{host} did not answer with JSON: {}",
             scrub_secrets(&clip(&text, 400), secret)
         )
     })
@@ -3787,8 +6674,172 @@ fn provider_error(body: &str) -> Option<String> {
         .or_else(|| value["error"]["message"].as_str().map(str::to_string))
 }
 
+/// One error mapping for every BYOK lane, streaming or not.
+///
+/// 401, 402, 403 and 429 mean four different things and only the provider can
+/// decide them: a key problem must not be reported as a billing problem, and a
+/// plan restriction must not look like a rate limit. The wording is explicit
+/// that memnoth does not resell inference — a PAYG vendor's bill and the cloud
+/// credit ledger are separate things.
+pub(crate) fn provider_status_error(
+    status: u16,
+    body: &str,
+    kind: Kind,
+    provider_name: Option<&str>,
+    secret: Option<&str>,
+    url: &str,
+) -> anyhow::Error {
+    provider_status_error_for_model(status, body, kind, provider_name, secret, url, None)
+}
+
+/// [`provider_status_error`] with the requested model named, for lanes that
+/// know it. A 404 then reads as "check this model id" instead of a bare
+/// gateway refusal; lanes without a model (model discovery) keep the
+/// generic hint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn provider_status_error_for_model(
+    status: u16,
+    body: &str,
+    kind: Kind,
+    provider_name: Option<&str>,
+    secret: Option<&str>,
+    url: &str,
+    model: Option<&str>,
+) -> anyhow::Error {
+    let detail = scrub_secrets(
+        &provider_error(body).unwrap_or_else(|| clip(body, 300)),
+        secret,
+    );
+    let preset = provider_name.and_then(memnoth_provider_registry::resolve_alias);
+    let label = preset
+        .map(|entry| entry.display_name)
+        .unwrap_or_else(|| kind.display_name());
+    let lane = provider_name.unwrap_or_else(|| kind.name());
+    let key_var = preset
+        .filter(|entry| !entry.api_key_env_var.is_empty())
+        .map(|entry| match entry.alt_key_env_var {
+            Some(alt) if !alt.is_empty() => {
+                format!("{} (or {})", entry.api_key_env_var, alt)
+            }
+            _ => entry.api_key_env_var.to_string(),
+        })
+        .unwrap_or_else(|| kind.key_env().to_string());
+
+    let message = match status {
+        402 if kind == Kind::Memnoth => {
+            return anyhow::anyhow!(
+                "out of credits — run `mn billing` to check balance, top up at {}",
+                crate::context::console_url("usage")
+            );
+        }
+        401 => format!(
+            "bad or revoked API key for {label} — export {key_var} or run `mn connect add {lane}` ({detail})"
+        ),
+        402 => {
+            let reason = match provider_name.map(memnoth_provider_registry::billing_for) {
+                Some(memnoth_provider_registry::Billing::IncludedUsage) => {
+                    "the included allowance is exhausted or the plan is not active"
+                }
+                _ => "billing is not enabled for this key, or its balance is exhausted",
+            };
+            format!(
+                "{label} refused the turn: {reason} ({detail}); memnoth does not resell inference"
+            )
+        }
+        403 => format!(
+            "{label} refused this request (403) — it may be an entitlement or plan restriction, a region restriction, or an account-verification requirement ({detail}); check the account's model access and region, and pick a model it allows"
+        ),
+        404 => {
+            let model_hint = model
+                .map(|model| scrub_secrets(model, secret))
+                .filter(|model| !model.trim().is_empty())
+                .map(|model| format!(" `{model}`"))
+                .unwrap_or_default();
+            format!(
+                "{label} answered 404 — the model or endpoint was not found; check the model id{model_hint} and the endpoint for this provider ({detail})"
+            )
+        }
+        429 => {
+            let caps = if provider_name
+                .map(memnoth_provider_registry::billing_for)
+                .is_some_and(|billing| billing == memnoth_provider_registry::Billing::IncludedUsage)
+            {
+                " Go plans also have rolling 5-hour and weekly caps."
+            } else {
+                ""
+            };
+            format!("{label} rate limited the request ({detail}). Back off and retry.{caps}")
+        }
+        _ => detail.to_string(),
+    };
+    // Name the host, never the raw gateway path: paths can carry routing or
+    // token material and add nothing a person can act on.
+    let host = endpoint_host(url);
+    anyhow::anyhow!("{host} answered {status}: {message}")
+}
+
 /// One line describing a tool call, for the transcript.
 pub fn describe_call(name: &str, input: &Value) -> String {
+    // A question card is not a search query. Show the question the person was
+    // actually asked instead of a clipped JSON blob with a "narrow the query"
+    // note that makes no sense for this tool.
+    if name == "ask_user" {
+        let questions = input["questions"].as_array();
+        let first = questions.and_then(|items| items.first());
+        let question = first
+            .and_then(|item| {
+                item["question"]
+                    .as_str()
+                    .or_else(|| item["header"].as_str())
+            })
+            .unwrap_or("");
+        let more = questions.map_or(0, |items| items.len().saturating_sub(1));
+        let shown: String = question.chars().take(72).collect();
+        let shown = if question.chars().count() > 72 {
+            format!("{shown}\u{2026}")
+        } else {
+            shown
+        };
+        let suffix = if more > 0 {
+            format!(" +{more} more")
+        } else {
+            String::new()
+        };
+        return if shown.is_empty() {
+            format!("Ask user{suffix}")
+        } else {
+            format!("Ask user {shown}{suffix}")
+        };
+    }
+    // One human label per tool family, so activity rows never fall back to
+    // clipped raw JSON for the calls people actually make.
+    let specific: Option<String> = match name {
+        "read_file" | "edit_file" | "create_dir" => input["path"].as_str().map(str::to_string),
+        "run_command" => input["command"].as_str().map(|c| clip(c, 60)),
+        "web_fetch" => input["url"].as_str().map(|u| {
+            u.split("://")
+                .nth(1)
+                .unwrap_or(u)
+                .split('/')
+                .next()
+                .unwrap_or(u)
+                .to_string()
+        }),
+        "mcp_call" => {
+            let server = input["server"].as_str().unwrap_or("");
+            let tool = input["tool"].as_str().unwrap_or("");
+            if server.is_empty() && tool.is_empty() {
+                None
+            } else {
+                Some(format!("{server}.{tool}"))
+            }
+        }
+        "delegate" => input["task"].as_str().map(|t| clip(t, 60)),
+        _ => None,
+    };
+    if let Some(arg) = specific {
+        return format!("{} {arg}", name.replace('_', " "));
+    }
     let arg = ["query", "symbol", "name", "at"]
         .iter()
         .find_map(|key| input[*key].as_str())
@@ -3819,7 +6870,7 @@ pub fn clip(text: &str, limit: usize) -> String {
     if total <= limit {
         return text.to_string();
     }
-    const NOTE: &str = "\n… truncated; narrow the query";
+    const NOTE: &str = "\n… truncated; re-call with a narrower request";
     let note_len = NOTE.chars().count();
     if limit <= note_len {
         return text.chars().take(limit).collect();
@@ -3827,6 +6878,65 @@ pub fn clip(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit - note_len).collect();
     out.push_str(NOTE);
     out
+}
+
+/// One tool's arguments as `name: type` pairs, marking optional ones with `?`.
+///
+/// Read from the server's JSON schema and rendered as text because the tool
+/// result budget is counted in characters: a nested schema document per tool
+/// crowds out the other servers' tools.
+fn tool_signature(schema: &Value) -> String {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for (name, property) in properties {
+        let kind = match property.get("type") {
+            Some(Value::String(kind)) => kind.clone(),
+            Some(Value::Array(kinds)) => kinds
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("|"),
+            _ => "any".to_string(),
+        };
+        let values = property
+            .get("enum")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .filter(|values| !values.is_empty());
+        let kind = match values {
+            Some(values) => format!("{kind}: {values}"),
+            None => kind,
+        };
+        parts.push(if required.iter().any(|required| required == name) {
+            format!("{name}: {kind}")
+        } else {
+            format!("{name}?: {kind}")
+        });
+    }
+    clip(&parts.join(", "), 400)
+}
+
+/// What a pooled MCP connection was opened for. A change to any of these means
+/// the next call must start a new process.
+fn mcp_fingerprint(server: &memnoth_mcp_client::ServerConfig) -> String {
+    format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        server.command, server.args, server.env, server.url, server.headers, server.token_env
+    )
 }
 
 fn env_string(key: &str) -> Option<String> {
@@ -3848,7 +6958,42 @@ mod tests {
         assert_ne!(lifecycle_call_id("", 0, 0), lifecycle_call_id("", 1, 0));
     }
 
-    fn settings(kind: Kind) -> Settings {
+    #[test]
+    fn a_failure_signature_ignores_argument_order_but_not_the_path() {
+        let left = json!({"path": "E:\\GLS_Marketing", "start": 1});
+        let right = json!({"start": 1, "path": "E:\\GLS_Marketing"});
+        assert_eq!(
+            call_signature("read_file", &left),
+            call_signature("read_file", &right)
+        );
+        assert_ne!(
+            call_signature("read_file", &left),
+            call_signature("read_file", &json!({"path": "", "start": 1}))
+        );
+        assert_ne!(
+            call_signature("read_file", &left),
+            call_signature("fs_list", &left)
+        );
+    }
+
+    #[test]
+    fn a_blocked_tool_disappears_from_the_wire_list() {
+        let before = wire_tools(Kind::OpenAi);
+        let mut blocked = BTreeSet::new();
+        blocked.insert("read_file".to_string());
+        let after = wire_tools_with(Kind::OpenAi, None, Some(&blocked));
+        let names = |list: &Value| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&before).contains(&"read_file".to_string()));
+        assert!(!names(&after).contains(&"read_file".to_string()));
+    }
+
+    pub(super) fn settings(kind: Kind) -> Settings {
         Settings {
             kind,
             model: "test-model".into(),
@@ -3856,6 +7001,11 @@ mod tests {
             max_tokens: 512,
             context_window_override: None,
             api_key: Some("k".into()),
+            auth_style: AuthStyle::Bearer,
+            keyless: false,
+            headers: BTreeMap::new(),
+            models_endpoint: None,
+            allow_local_network: false,
             pricing: None,
             provider_name: None,
             temperature: None,
@@ -3864,6 +7014,49 @@ mod tests {
             reasoning_efforts: Vec::new(),
             key_source: Some("test".into()),
         }
+    }
+
+    #[test]
+    fn auth_styles_parse_to_the_header_they_send() {
+        assert_eq!(
+            AuthStyle::parse("bearer").unwrap().header_name(),
+            Some("authorization")
+        );
+        assert_eq!(AuthStyle::parse("x-api-key").unwrap().value_prefix(), "");
+        assert_eq!(AuthStyle::parse("none").unwrap().header_name(), None);
+        assert_eq!(
+            AuthStyle::parse("header:X-Router-Key")
+                .unwrap()
+                .header_name(),
+            Some("X-Router-Key")
+        );
+        assert!(AuthStyle::parse("turbo").is_err());
+    }
+
+    #[test]
+    fn a_keyless_local_server_is_ready_without_a_credential() {
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.keyless = true;
+        settings.api_key = None;
+        assert!(settings.ready());
+        assert!(request_headers(&settings, "").is_empty());
+
+        settings.keyless = false;
+        assert!(!settings.ready());
+
+        settings.api_key = Some("a-key".into());
+        settings.headers.insert("X-Router".into(), "main".into());
+        let headers = request_headers(&settings, "");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "authorization" && value == "Bearer a-key")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "X-Router" && value == "main")
+        );
     }
 
     #[test]
@@ -4034,8 +7227,22 @@ mod tests {
             "text": "t", "path": "p", "new": "n"
         });
         for name in tool_names() {
-            let implemented = matches!(name, "read_file" | "edit_file" | "kg_index" | "delegate")
-                || verb_for(name, &input).is_ok();
+            let implemented = matches!(
+                name,
+                "read_file"
+                    | "edit_file"
+                    | "create_dir"
+                    | "search_text"
+                    | "run_command"
+                    | "ask_user"
+                    | "kg_index"
+                    | "delegate"
+                    | "mcp_list"
+                    | "mcp_call"
+                    | "mcp_add"
+                    | "web_search"
+                    | "web_fetch"
+            ) || verb_for(name, &input).is_ok();
             assert!(
                 implemented,
                 "{name} is advertised without an implementation"
@@ -4047,6 +7254,10 @@ mod tests {
     fn only_the_write_tools_ask_the_person_first() {
         assert!(requires_approval("vault_remember"));
         assert!(requires_approval("edit_file"));
+        assert!(requires_approval("mcp_add"));
+        assert!(requires_approval("mcp_call"));
+        assert!(requires_approval("web_search"));
+        assert!(requires_approval("web_fetch"));
         for read_only in [
             "vault_recall",
             "vault_history",
@@ -4060,7 +7271,7 @@ mod tests {
         }
     }
 
-    fn write_hook(dir: &Path, body: &str) {
+    pub(super) fn write_hook(dir: &Path, body: &str) {
         std::fs::create_dir_all(dir.join(".memnoth")).unwrap();
         std::fs::write(dir.join(".memnoth/hooks.toml"), body).unwrap();
     }
@@ -4220,6 +7431,303 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nthree\n");
     }
 
+    /// The reported failure, end to end: "create a folder at the root" reached
+    /// `edit_file` on `mem-temp/.keep`, which answered "does not exist", because
+    /// no tool could make the directory. Both spellings work now.
+    #[test]
+    fn a_folder_is_created_by_either_the_directory_tool_or_a_file_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+
+        struct Decline;
+        impl Approver for Decline {
+            fn approve(&mut self, request: &ApprovalRequest) -> bool {
+                assert_eq!(request.title, "create mem-temp/");
+                false
+            }
+        }
+        let mut refused = Toolbox::new(&ctx).with_approver(Box::new(Decline));
+        let error = refused
+            .call("create_dir", &json!({"path": "mem-temp"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declined"), "{error}");
+        assert!(!ctx.root.join("mem-temp").exists(), "nothing was made");
+
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let result = tools
+            .call("create_dir", &json!({"path": "mem-temp"}))
+            .unwrap();
+        assert!(result.contains("created mem-temp/"), "{result}");
+        assert!(ctx.root.join("mem-temp").is_dir());
+
+        // And a file in a directory that does not exist yet makes it.
+        let created = tools
+            .call(
+                "edit_file",
+                &json!({"path": "nested/deep/.keep", "old": "", "new": ""}),
+            )
+            .unwrap();
+        assert!(created.contains("created nested/deep/.keep"), "{created}");
+        assert!(ctx.root.join("nested/deep/.keep").is_file());
+    }
+
+    /// Each mode is defined by what it refuses. A mode whose refusal does not
+    /// hold is a label, and a label is what this design exists to avoid.
+    #[test]
+    fn each_mode_refuses_what_it_is_not_for() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let edit = json!({ "path": "a.txt", "old": "one", "new": "two" });
+
+        for mode in [crate::mode::Mode::Ask, crate::mode::Mode::Review] {
+            let mut tools = Toolbox::new(&ctx)
+                .with_approver(Box::new(Approve))
+                .with_mode(mode, crate::mode::Autonomy::Ask);
+            let error = tools.call("edit_file", &edit).unwrap_err().to_string();
+            assert!(error.contains(&format!("{} mode", mode)), "{mode}: {error}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+                "one\n",
+                "{mode} changed the file"
+            );
+            let error = tools
+                .call("create_dir", &json!({ "path": "made-by-{mode}" }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("directories"), "{mode}: {error}");
+        }
+
+        // Plan mode writes its artifact and nothing else.
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/01-x.md", "old": "", "new": "# Plan\n" }),
+            )
+            .expect("the plan document is the one write plan mode permits");
+        assert!(ctx.root.join("plans/01-x.md").is_file());
+        assert!(
+            tools.call("edit_file", &edit).is_err(),
+            "plan mode must not touch source"
+        );
+    }
+
+    #[test]
+    fn debug_mode_needs_a_failure_before_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Debug, crate::mode::Autonomy::Ask);
+        let edit = json!({ "path": "a.txt", "old": "one", "new": "two" });
+
+        let error = tools.call("edit_file", &edit).unwrap_err().to_string();
+        assert!(error.contains("reproduce"), "{error}");
+
+        // A reproduction is a command that fails for the reported reason.
+        let failing = if cfg!(windows) { "exit /B 3" } else { "exit 3" };
+        let run = tools
+            .call("run_command", &json!({ "command": failing }))
+            .unwrap();
+        assert!(run.contains("exit 3"), "{run}");
+
+        tools
+            .call("edit_file", &edit)
+            .expect("after a failing check the fix is allowed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    #[test]
+    fn ask_user_comes_back_labelled_and_refuses_when_nobody_can_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Stub;
+        impl Questioner for Stub {
+            fn ask(&mut self, request: &QuestionRequest) -> Option<Answers> {
+                assert_eq!(request.questions.len(), 2);
+                assert!(request.questions[1].multi_select);
+                Some(vec!["Broad".to_string(), "Table, chart".to_string()])
+            }
+        }
+        let input = json!({"questions": [
+            {"header": "Scope", "question": "What topics?", "options": [
+                {"label": "Broad", "recommended": true}, {"label": "Deep"}
+            ]},
+            {"header": "Format", "question": "Which outputs?", "multi_select": true, "options": [
+                {"label": "Table"}, {"label": "Chart"}
+            ]}
+        ]});
+        let mut tools = Toolbox::new(&ctx).with_questioner(Box::new(Stub));
+        let answer = tools.call("ask_user", &input).unwrap();
+        assert!(answer.contains("Scope"), "{answer}");
+        assert!(answer.contains("Broad"), "{answer}");
+        assert!(answer.contains("Table, chart"), "{answer}");
+
+        // No screen: refuse with a next step instead of inventing a preference.
+        let mut alone = Toolbox::new(&ctx);
+        let error = alone.call("ask_user", &input).unwrap_err().to_string();
+        assert!(error.contains("assumption"), "{error}");
+
+        // A set the card could not render is refused before it opens.
+        let unanswerable = json!({"questions": [
+            {"question": "Q?", "options": [{"label": "only"}]}
+        ]});
+        let mut tools = Toolbox::new(&ctx).with_questioner(Box::new(Stub));
+        let error = tools
+            .call("ask_user", &unanswerable)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("two to six"), "{error}");
+    }
+
+    #[test]
+    fn run_command_returns_its_exit_code_and_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let ok = tools
+            .call(
+                "run_command",
+                &json!({ "command": "echo hello-from-check" }),
+            )
+            .unwrap();
+        assert!(ok.contains("exit 0"), "{ok}");
+        assert!(ok.contains("hello-from-check"), "{ok}");
+
+        let missing = tools
+            .call(
+                "run_command",
+                &json!({ "command": "this-command-does-not-exist-xyz" }),
+            )
+            .unwrap();
+        assert!(
+            !missing.contains("exit 0"),
+            "a failure is reported: {missing}"
+        );
+    }
+
+    #[test]
+    fn a_remembered_fact_is_readable_back_by_recall() {
+        // Recall used to return a name, a kind and a score with a blank column
+        // where the belief should be, so the agent could "remember" an entity
+        // and learn nothing from it.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        tools
+            .call(
+                "vault_remember",
+                &json!({ "name": "pg_pool", "text": "the writer pool is capped at eight" }),
+            )
+            .unwrap();
+        let recalled = tools
+            .call("vault_recall", &json!({ "query": "writer pool" }))
+            .unwrap();
+        assert!(
+            recalled.contains("capped at eight"),
+            "recall must return the belief, not only its name: {recalled}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_subagent_is_refused_before_a_model_call() {
+        // It used to spawn a generic child: a real network call under a role
+        // nobody described, failing with a provider error instead of an answer
+        // the model could act on.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+        let error = tools
+            .call("delegate", &json!({ "name": "ghost", "task": "look" }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no subagent named `ghost`"), "{error}");
+        assert!(
+            error.contains("explore"),
+            "the answer names what exists: {error}"
+        );
+    }
+
+    #[test]
+    fn search_text_finds_a_string_and_stays_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn a() {\n    let pool = 8; // writer pool\n}\n",
+        )
+        .unwrap();
+        let ctx = test_context(dir.path());
+        let mut tools = Toolbox::new(&ctx);
+
+        let found = tools
+            .call("search_text", &json!({ "query": "writer pool" }))
+            .unwrap();
+        assert!(found.contains("src/lib.rs"), "{found}");
+        assert!(found.contains("writer pool"), "{found}");
+
+        let outside = dir.path().parent().unwrap().to_str().unwrap();
+        let error = tools
+            .call("search_text", &json!({ "query": "x", "path": outside }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("outside this session's workspace"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_read_takes_an_absolute_path_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let ctx = test_context(dir.path());
+        let absolute = ctx.root.join("a.txt");
+        let mut tools = Toolbox::new(&ctx);
+        let text = tools
+            .call("read_file", &json!({ "path": absolute.to_str().unwrap() }))
+            .unwrap();
+        assert_eq!(text, "hello\n");
+    }
+
     #[test]
     fn a_read_is_not_gated_and_returns_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -4315,9 +7823,15 @@ mod tests {
         );
     }
 
-    fn test_context(root: &Path) -> crate::context::AppContext {
+    pub(super) fn test_context(root: &Path) -> crate::context::AppContext {
         crate::context::AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            // Test workspaces are the person's own folders: trust them for
+            // the run, as an interactive launch would, unless a test says
+            // otherwise by flipping this back to false.
+            trust_folder: true,
             home: root.join(".memnoth"),
             vault_path: root.join(".memnoth").join("vault.db"),
             namespace: "default".into(),
@@ -4352,6 +7866,27 @@ mod tests {
     }
 
     #[test]
+    fn web_research_tools_are_advertised_as_opt_in_reads() {
+        let names = tool_names();
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"web_fetch"));
+        for (name, description, _) in spec() {
+            if matches!(name, "web_search" | "web_fetch") {
+                assert!(
+                    description.contains("MEMNOTH_WEB_RESEARCH=1"),
+                    "{name} must say how to opt in"
+                );
+            }
+        }
+        let request = approval_for(
+            "web_search",
+            &json!({ "query": "latest rust release", "limit": 3 }),
+        );
+        assert_eq!(request.tool, "web_search");
+        assert!(request.title.contains("latest rust release"));
+    }
+
+    #[test]
     fn a_child_turn_only_advertises_its_allowlist() {
         let allowed = vec!["read_file".to_string(), "kg_search".to_string()];
         for kind in [Kind::Anthropic, Kind::OpenAi] {
@@ -4375,22 +7910,149 @@ mod tests {
     }
 
     #[test]
+    fn a_pooled_mcp_client_is_invalidated_when_its_entry_changes() {
+        let server = |args: Vec<String>| memnoth_mcp_client::ServerConfig {
+            name: "context7".into(),
+            enabled: true,
+            command: Some("npx".into()),
+            args,
+            env: std::collections::BTreeMap::new(),
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            token_env: None,
+        };
+        assert_eq!(
+            mcp_fingerprint(&server(vec!["-y".into()])),
+            mcp_fingerprint(&server(vec!["-y".into()]))
+        );
+        // `mcp_add` replaces an entry by name, so a different command must not
+        // be served by the process started for the old one.
+        assert_ne!(
+            mcp_fingerprint(&server(vec!["-y".into()])),
+            mcp_fingerprint(&server(vec!["--yes".into()]))
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_list_is_re_read_after_its_ttl_or_a_failure() {
+        let now = Instant::now();
+        assert!(
+            should_refresh_mcp(None, now),
+            "a first read is always needed"
+        );
+        assert!(!should_refresh_mcp(Some(now), now));
+        assert!(should_refresh_mcp(Some(now - MCP_LIST_TTL), now));
+        assert!(!should_refresh_mcp(
+            Some(now - MCP_LIST_TTL + Duration::from_millis(1)),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_token_env_change_invalidates_a_pooled_mcp_connection() {
+        let server = |token_env: Option<String>| memnoth_mcp_client::ServerConfig {
+            name: "hosted".into(),
+            enabled: true,
+            command: None,
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: Some("https://mcp.example.com/mcp".into()),
+            headers: std::collections::BTreeMap::new(),
+            token_env,
+        };
+        assert_ne!(
+            mcp_fingerprint(&server(Some("OLD_TOKEN".into()))),
+            mcp_fingerprint(&server(Some("NEW_TOKEN".into())))
+        );
+    }
+
+    #[test]
+    fn an_mcp_tool_signature_names_arguments_and_marks_the_optional_ones() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "owner": { "type": "string" },
+                "state": { "type": "string", "enum": ["open", "closed"] },
+                "limit": { "type": "integer" }
+            },
+            "required": ["owner"]
+        });
+        // Object keys come back sorted, so the order is stable between runs.
+        assert_eq!(
+            tool_signature(&schema),
+            "limit?: integer, owner: string, state?: string: open|closed"
+        );
+        assert_eq!(tool_signature(&json!({ "type": "object" })), "");
+    }
+
+    #[test]
     fn a_child_spec_maps_portable_tools_onto_runtime_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = test_context(dir.path());
-        let toolbox = Toolbox::new(&ctx);
         let sentinel = memnoth_agent::builtin_specs()
             .into_iter()
             .find(|spec| spec.name == "sentinel")
             .expect("sentinel spec");
-        let allowed = toolbox.delegate_tools(Some(&sentinel));
+        let (allowed, mcp, ..) = Toolbox::delegate_tools(Some(&sentinel));
         assert!(allowed.contains(&"read_file".to_string()), "{allowed:?}");
         assert!(allowed.contains(&"kg_search".to_string()), "{allowed:?}");
         assert!(!allowed.contains(&"delegate".to_string()), "{allowed:?}");
         assert!(!allowed.contains(&"edit_file".to_string()), "{allowed:?}");
+        assert!(
+            mcp.is_empty(),
+            "a spec with no MCP grant gets none: {mcp:?}"
+        );
+        assert!(!allowed.contains(&"mcp_call".to_string()), "{allowed:?}");
 
-        let generic = toolbox.delegate_tools(None);
+        let (generic, mcp, ..) = Toolbox::delegate_tools(None);
         assert_eq!(generic, vec!["kg_search", "read_file"]);
+        assert!(mcp.is_empty());
+    }
+
+    #[test]
+    fn a_child_spec_mcp_grant_reaches_the_child_and_is_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let mut toolbox = Toolbox::new(&ctx);
+        let mut spec = memnoth_agent::builtin_specs()
+            .into_iter()
+            .find(|spec| spec.name == "sentinel")
+            .expect("sentinel spec");
+        spec.tools = vec![memnoth_agent::ToolPattern::Mcp {
+            server: "github".into(),
+            tool: Some("create_*".into()),
+        }];
+        let (allowed, mcp, ..) = Toolbox::delegate_tools(Some(&spec));
+        assert!(allowed.contains(&"mcp_call".to_string()), "{allowed:?}");
+        assert!(allowed.contains(&"mcp_list".to_string()), "{allowed:?}");
+        assert_eq!(mcp.len(), 1);
+
+        let child = ChildTools {
+            inner: &mut toolbox,
+            run_id: "run-2".into(),
+            name: "sentinel".into(),
+            task: "open the issue".into(),
+            allowed,
+            patterns: Vec::new(),
+            disallowed: Vec::new(),
+            mcp,
+            calls: 0,
+            max_calls: 4,
+            observer: None,
+        };
+        // The granted server and glob pass the scope check; the call itself
+        // then fails on approval or connection, not on the grant.
+        assert!(
+            child
+                .check_mcp(&json!({ "server": "github", "tool": "create_issue" }))
+                .is_ok()
+        );
+        let denied = child
+            .check_mcp(&json!({ "server": "github", "tool": "delete_repo" }))
+            .unwrap_err();
+        assert!(format!("{denied:#}").contains("not granted"), "{denied:#}");
+        let other = child
+            .check_mcp(&json!({ "server": "linear", "tool": "create_issue" }))
+            .unwrap_err();
+        assert!(format!("{other:#}").contains("not granted"), "{other:#}");
     }
 
     #[test]
@@ -4404,6 +8066,9 @@ mod tests {
             name: "sentinel".into(),
             task: "audit auth".into(),
             allowed: vec!["read_file".into()],
+            patterns: Vec::new(),
+            disallowed: Vec::new(),
+            mcp: Vec::new(),
             calls: 0,
             max_calls: 4,
             observer: None,
@@ -4421,10 +8086,107 @@ mod tests {
             .into_iter()
             .find(|spec| spec.name == "sentinel")
             .expect("sentinel spec");
-        let prompt = child_prompt("sentinel", Some(&spec), "audit the auth middleware");
+        let prompt = child_prompt(
+            "sentinel",
+            Some(&spec),
+            "audit the auth middleware",
+            &[],
+            crate::mode::Mode::Build,
+            crate::mode::Autonomy::Ask,
+            false,
+        );
         assert!(prompt.contains("security reviewer"), "{prompt}");
         assert!(prompt.contains("audit the auth middleware"), "{prompt}");
         assert!(prompt.contains("cannot delegate"), "{prompt}");
+        assert!(prompt.contains("no MCP tools"), "{prompt}");
+
+        let grants = vec![McpGrant {
+            server: "github".into(),
+            tool: None,
+        }];
+        let prompt = child_prompt(
+            "sentinel",
+            Some(&spec),
+            "open an issue",
+            &grants,
+            crate::mode::Mode::Build,
+            crate::mode::Autonomy::Ask,
+            false,
+        );
+        assert!(prompt.contains("MCP access: github"), "{prompt}");
+    }
+
+    #[test]
+    fn a_delegated_child_gets_one_short_guide_to_the_tool_families() {
+        let prompt = child_prompt(
+            "explore",
+            None,
+            "list the assets folder",
+            &[],
+            crate::mode::Mode::Build,
+            crate::mode::Autonomy::Ask,
+            false,
+        );
+        for tool in [
+            "kg_search",
+            "kg_explore",
+            "kg_impact",
+            "kg_callers",
+            "kg_callees",
+            "kg_def",
+            "kg_refs",
+            "kg_status",
+            "kg_index",
+            "vault_recall",
+            "vault_asof",
+            "vault_contradictions",
+            "vault_history",
+            "vault_remember",
+            "read_file",
+            "search_text",
+            "run_command",
+            "web_search",
+            "web_fetch",
+        ] {
+            assert!(
+                prompt.contains(tool),
+                "{tool} missing from the guide: {prompt}"
+            );
+        }
+        // The guide must never name a tool that is not on any wire: a child
+        // following a phantom name burns rounds on refused calls.
+        for phantom in [
+            "kg_trace",
+            "mem_search",
+            "mem_find_facts",
+            "mem_add_fact",
+            "mem_supersede",
+            "fs_list",
+            "fs_read",
+            "coord_status",
+            "coord_task_list",
+            "coord_inbox",
+            "coord_claim",
+        ] {
+            assert!(
+                !prompt.contains(phantom),
+                "{phantom} is not a wire tool but the guide names it: {prompt}"
+            );
+        }
+        assert!(prompt.contains("when allowed by your spec"), "{prompt}");
+        assert!(prompt.contains("OPEN QUESTION"), "{prompt}");
+        assert!(prompt.contains("24 tool rounds"), "{prompt}");
+        assert!(!prompt.contains("roughly 18 rounds"), "{prompt}");
+        assert!(
+            prompt.contains("reads one file (never a directory)"),
+            "{prompt}"
+        );
+        assert_eq!(
+            prompt.matches("Tool guide").count(),
+            1,
+            "injected once, not repeated per round"
+        );
+        assert!(CHILD_TOOL_GUIDE.lines().count() <= 18);
     }
 
     #[test]
@@ -4545,8 +8307,78 @@ mod tests {
     fn the_system_prompt_names_the_workspace_and_the_confirmation_rule() {
         let prompt = system_prompt(Path::new("/work/thing"));
         assert!(prompt.contains("/work/thing"));
-        assert!(prompt.contains("must approve it first"));
+        assert!(prompt.contains("always show a card"));
+        assert!(prompt.contains("mode directive in the current user message overrides"));
+        assert!(prompt.contains("A direct request is consent"));
+        assert!(prompt.contains("do not survey the workspace"));
         assert!(prompt.contains("Never claim a change"));
+        // The tools hint is generated, so it names the MCP tools the wire
+        // carries instead of the stale hand-written list it used to show.
+        assert!(prompt.contains("mcp_list"), "{prompt}");
+        assert!(prompt.contains("mcp_call"), "{prompt}");
+        assert!(!prompt.contains("Available tools this turn: kg_search, vault_recall"));
+    }
+
+    #[test]
+    fn an_oversized_project_policy_is_bounded_and_marked_as_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unique lines: the instruction parser deduplicates repeated rules,
+        // so repeating one line would not actually exceed the slot.
+        let long: String = (0..400)
+            .map(|i| format!("rule {i}: keep the vault durable and the transcript calm\n"))
+            .collect();
+        std::fs::write(dir.path().join("AGENTS.md"), long).unwrap();
+        let assembly = assemble_system_prompt_activatable(dir.path(), None, None, true);
+        let prompt = format!("{}{}", assembly.prefix, assembly.tail);
+        assert!(
+            prompt.contains("project policy truncated"),
+            "an oversized policy must not vanish silently"
+        );
+        assert!(
+            prompt.contains("keep the vault durable"),
+            "a prefix must survive"
+        );
+    }
+
+    #[test]
+    fn local_write_specs_do_not_ask_for_a_second_confirmation() {
+        for (name, description, _) in spec() {
+            match name {
+                "create_dir" => {
+                    assert!(description.contains("is consent"), "{name}");
+                    assert!(!description.contains("approves it first"), "{name}");
+                }
+                "edit_file" => {
+                    assert!(description.contains("Call this directly"), "{name}");
+                    assert!(!description.contains("must approve it before"), "{name}");
+                }
+                "ask_user" => {
+                    assert!(
+                        description.contains("Never use it to ask permission"),
+                        "{name}"
+                    );
+                }
+                "mcp_add" | "mcp_call" => {
+                    assert!(description.contains("approve"), "{name} must stay gated");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_activity_row_shows_the_question_not_a_json_blob() {
+        let input = json!({
+            "questions": [{
+                "header": "Filename",
+                "question": "What should the HTML file be called?",
+                "options": [{"label": "index.html"}]
+            }]
+        });
+        let row = describe_call("ask_user", &input);
+        assert_eq!(row, "Ask user What should the HTML file be called?");
+        assert!(!row.contains("multi_select"), "{row}");
+        assert!(!row.contains("truncated"), "{row}");
     }
 
     #[test]
@@ -4576,7 +8408,7 @@ mod tests {
             "- Never force-push to main\n- Cite the file you read\n",
         )
         .unwrap();
-        let policy = project_policy(root.path()).expect("rules were discovered");
+        let policy = project_policy(root.path(), true).expect("rules were discovered");
         assert!(policy.contains("Never force-push to main"));
         assert!(policy.contains("Cite the file you read"));
     }
@@ -4615,6 +8447,160 @@ mod tests {
         assert!(error.contains("MEMNOTH_API_KEY") || error.contains("ANTHROPIC_API_KEY"));
     }
 
+    /// A loopback provider that answers a fixed list of requests in order.
+    struct RepeatMock {
+        base_url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RepeatMock {
+        fn start(responses: Vec<Value>) -> Self {
+            use std::io::{BufRead, BufReader, Read as _, Write as _};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&seen);
+            let handle = std::thread::spawn(move || {
+                for body in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let done = line == "\r\n" || line == "\n";
+                        head.push_str(&line);
+                        if done {
+                            break;
+                        }
+                    }
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    let mut bytes = vec![0u8; length];
+                    let _ = reader.read_exact(&mut bytes);
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("{head}{}", String::from_utf8_lossy(&bytes)));
+                    let payload = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}"),
+                seen,
+                handle: Some(handle),
+            }
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|raw| {
+                    let start = raw.find('{')?;
+                    serde_json::from_str(&raw[start..]).ok()
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for RepeatMock {
+        fn drop(&mut self) {
+            // Detached on purpose: if the turn ended before every canned reply
+            // was used, joining would wait on an `accept` nobody will make.
+            drop(self.handle.take());
+        }
+    }
+
+    struct FailTools {
+        calls: Vec<String>,
+    }
+    impl Tools for FailTools {
+        fn call(&mut self, name: &str, _input: &Value) -> Result<String> {
+            self.calls.push(name.to_string());
+            bail!("path is not a file")
+        }
+    }
+
+    #[test]
+    fn a_repeated_failing_call_is_guarded_and_the_turn_still_answers() {
+        let args = json!({"path": "E:\\GLS_Marketing"}).to_string();
+        let failing = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let closing = json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": "Here is what I found." },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+        });
+        let mock = RepeatMock::start(vec![failing.clone(), failing.clone(), failing, closing]);
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = mock.base_url.clone();
+        let mut tools = FailTools { calls: Vec::new() };
+        let answer = run_turn(
+            &settings,
+            Path::new("/ws"),
+            &[],
+            "list the assets folder",
+            &mut tools,
+            &mut |_| {},
+        )
+        .expect("a repeated failure must not fail the turn");
+        assert!(answer.text.contains("Here is what I found."), "{answer:?}");
+        assert_eq!(
+            tools.calls.len(),
+            3,
+            "the blocked fourth call was not replayed"
+        );
+        let bodies = mock.bodies();
+        assert!(bodies.len() >= 4, "{} requests", bodies.len());
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.to_string().contains("That call failed twice")),
+            "the guard instruction reached the model"
+        );
+        let offered: Vec<&str> = bodies[3]["tools"]
+            .as_array()
+            .expect("the fourth request offers tools")
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap_or(""))
+            .collect();
+        assert!(!offered.contains(&"read_file"), "{offered:?}");
+    }
+
     #[derive(Default)]
     struct FakeTools;
     impl Tools for FakeTools {
@@ -4622,10 +8608,105 @@ mod tests {
             Ok("nothing".into())
         }
     }
+
+    #[test]
+    fn the_wrap_up_nudge_is_one_instruction_and_never_repeats() {
+        let settings = settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "list assets");
+        conversation.nudge_wrap_up();
+        conversation.nudge_wrap_up();
+        let notes: Vec<&str> = conversation
+            .messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.contains("Stop calling tools now"))
+            .collect();
+        assert_eq!(notes.len(), 1, "one nudge, not two");
+        assert!(notes[0].contains("six tool rounds remain"), "{:?}", notes);
+
+        let before = conversation.messages.len();
+        conversation.record_round(
+            json!({ "content": null, "tool_calls": [] }),
+            vec![("c1".into(), "search_text".into(), "hit".into())],
+        );
+        conversation.nudge_wrap_up();
+        assert_eq!(
+            conversation.messages.len(),
+            before + 2,
+            "one assistant row and one tool result; the nudge is not repeated"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_turn_reports_real_tool_evidence_without_a_conclusion() {
+        let evidence = vec![
+            (
+                "read_file — assets/logo.svg".into(),
+                "$ cat assets/logo.svg\nexit 0\n--stdout--\n<svg width=\"64\" height=\"64\">\n"
+                    .into(),
+            ),
+            (
+                "search_text — icon".into(),
+                "src/ui.rs:12: use_icon()\nsrc/ui.rs:40: render()\n".into(),
+            ),
+        ];
+        let text = out_of_rounds_summary("", &evidence);
+        assert!(
+            text.contains(&format!("Stopped after {MAX_ROUNDS} tool rounds")),
+            "{text}"
+        );
+        assert!(text.contains("1. read_file — assets/logo.svg"), "{text}");
+        assert!(text.contains("<svg width=\"64\""), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
+        assert!(text.contains("narrower follow-up"), "{text}");
+        assert!(!text.contains("$ cat"), "shell preamble is not evidence");
+    }
+
+    #[test]
+    fn the_evidence_summary_is_bounded_and_keeps_what_the_model_said() {
+        let evidence: Vec<(String, String)> = (0..100)
+            .map(|at| (format!("search_text — q{at}"), "x".repeat(400)))
+            .collect();
+        let text = out_of_rounds_summary("I found a clue.", &evidence);
+        assert!(text.starts_with("I found a clue."), "{text}");
+        assert!(
+            text.chars().count() <= FALLBACK_MAX_CHARS + 200,
+            "{} chars",
+            text.chars().count()
+        );
+        assert!(text.contains("more tool calls omitted"), "{text}");
+        assert!(out_of_rounds_summary("", &[]).contains("no tool results were recorded"));
+    }
+
+    #[test]
+    fn a_silent_model_still_produces_an_answer_with_full_turn_accounting() {
+        let settings = settings(Kind::OpenAi);
+        let conversation = Conversation::new(&settings, Path::new("/ws"), &[], "list assets");
+        let evidence = vec![(
+            "search_text — icon".into(),
+            "src/ui.rs:12: use_icon()".into(),
+        )];
+        let answer = finish_out_of_rounds(
+            &conversation,
+            "s",
+            &mut |_| {},
+            OutOfRoundsInputs {
+                final_text: None,
+                spoken: "",
+                evidence: &evidence,
+                truncated: false,
+                synthesis_failure: None,
+            },
+        );
+        assert_eq!(answer.rounds, MAX_ROUNDS);
+        assert!(answer.text.contains("1. search_text — icon"), "{answer:?}");
+        assert_eq!(answer.provider_requests, conversation.provider_requests);
+    }
 }
 
 #[cfg(test)]
 mod attachment_tests {
+    use super::tests::{test_context, write_hook};
     use super::*;
 
     fn file(mime: &'static str, path: &str) -> Attachment {
@@ -4707,5 +8788,922 @@ mod attachment_tests {
         let text = blocks[0]["text"].as_str().unwrap();
         assert!(text.contains("Hello from a PDF"), "{text}");
         assert!(!text.contains("base64"), "the bytes are not sent");
+    }
+
+    #[test]
+    fn the_anthropic_default_model_matches_the_registry_preset() {
+        let preset = memnoth_provider_registry::provider_by_name("anthropic").unwrap();
+        assert_eq!(Kind::Anthropic.default_model(), preset.default_models[0]);
+    }
+
+    #[test]
+    fn a_go_only_credential_never_answers_a_console_turn() {
+        assert_eq!(
+            credential_candidates("opencode-console"),
+            vec!["opencode"],
+            "the pay-as-you-go lane reads only the shared slot"
+        );
+        assert_eq!(
+            credential_candidates("opencode-go"),
+            vec!["opencode", "opencode-go"],
+            "Go accepts the shared slot and its own legacy slot"
+        );
+        assert!(!credential_candidates("opencode-console").contains(&"opencode-go"));
+        assert_eq!(credential_candidates("command-code"), vec!["command_code"]);
+    }
+
+    #[test]
+    fn opencode_go_requests_carry_the_session_header() {
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.provider_name = Some("opencode-go".to_string());
+        settings
+            .headers
+            .insert("x-opencode-session".into(), "stale".into());
+        let headers = request_headers(&settings, "session-42");
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["session-42"],
+            "a copied config value must not override the live session id"
+        );
+
+        let mut console = settings.clone();
+        console.provider_name = Some("opencode-console".to_string());
+        assert!(
+            !request_headers(&console, "session-42")
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
+        );
+    }
+
+    #[test]
+    fn turn_urls_follow_the_preset_models_path_without_duplicating_v1() {
+        let url_for = |kind: Kind, provider: Option<&str>, base: &str| {
+            let mut settings = super::tests::settings(kind);
+            settings.provider_name = provider.map(str::to_string);
+            settings.base_url = base.to_string();
+            turn_url(&settings)
+        };
+        // OpenCode: unversioned base, `/v1/models` preset -> `/v1/chat/completions`.
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-console"),
+                "https://opencode.ai/inference"
+            ),
+            "https://opencode.ai/inference/v1/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-go"),
+                "https://opencode.ai/inference/go"
+            ),
+            "https://opencode.ai/inference/go/v1/chat/completions"
+        );
+        // Alias resolves to the Console lane.
+        assert_eq!(
+            url_for(Kind::OpenAi, Some("zen"), "https://opencode.ai/inference"),
+            "https://opencode.ai/inference/v1/chat/completions"
+        );
+        // Mistral / Command Code: `/v1`-suffixed base, `/models` preset.
+        assert_eq!(
+            url_for(Kind::OpenAi, Some("mistral"), "https://api.mistral.ai/v1"),
+            "https://api.mistral.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("command-code"),
+                "https://api.commandcode.ai/provider/v1"
+            ),
+            "https://api.commandcode.ai/provider/v1/chat/completions"
+        );
+        // Anthropic wire, with and without a user-supplied `/v1` base.
+        assert_eq!(
+            url_for(
+                Kind::Anthropic,
+                Some("anthropic"),
+                "https://api.anthropic.com"
+            ),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            url_for(
+                Kind::Anthropic,
+                Some("anthropic"),
+                "https://api.anthropic.com/v1"
+            ),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Custom/no-preset bases keep the plain append; an already-versioned
+        // user base under a `/v1` preset must not gain a second `/v1`.
+        assert_eq!(
+            url_for(Kind::OpenAi, None, "https://example.com/gateway"),
+            "https://example.com/gateway/chat/completions"
+        );
+        assert_eq!(
+            url_for(
+                Kind::OpenAi,
+                Some("opencode-go"),
+                "https://example.com/inference/go/v1"
+            ),
+            "https://example.com/inference/go/v1/chat/completions"
+        );
+        // An explicit models-endpoint override drives the derivation too.
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.base_url = "https://example.com/gateway".to_string();
+        settings.models_endpoint = Some("/v1/models".to_string());
+        assert_eq!(
+            turn_url(&settings),
+            "https://example.com/gateway/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn status_errors_name_the_lane_and_the_remedy() {
+        let body = r#"{"error":{"message":"no active plan"}}"#;
+        let key_errors = provider_status_error(
+            401,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            Some("secret-123"),
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{key_errors:#}");
+        assert!(text.contains("401"), "{text}");
+        assert!(text.contains("OpenCode Go"), "{text}");
+        assert!(text.contains("OPENCODE_API_KEY"), "{text}");
+        assert!(!text.contains("secret-123"), "a key is never echoed");
+        assert!(
+            !text.contains("/chat/completions"),
+            "raw gateway path must not be displayed: {text}"
+        );
+
+        let billing = provider_status_error(
+            402,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{billing:#}");
+        assert!(text.contains("402"), "{text}");
+        assert!(text.contains("included allowance"), "{text}");
+        assert!(text.contains("does not resell inference"), "{text}");
+
+        let entitlement = provider_status_error(
+            403,
+            body,
+            Kind::OpenAi,
+            Some("command-code"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{entitlement:#}");
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("may be an entitlement"), "{text}");
+        assert!(text.contains("region"), "{text}");
+        assert!(text.contains("verification"), "{text}");
+
+        let limited = provider_status_error(
+            429,
+            body,
+            Kind::OpenAi,
+            Some("opencode-go"),
+            None,
+            "https://example.test/chat/completions",
+        );
+        let text = format!("{limited:#}");
+        assert!(text.contains("429"), "{text}");
+        assert!(text.contains("Back off and retry"), "{text}");
+        assert!(text.contains("5-hour"), "{text}");
+
+        let credits = provider_status_error(
+            402,
+            body,
+            Kind::Memnoth,
+            None,
+            None,
+            "https://example.test/chat/completions",
+        );
+        assert!(
+            format!("{credits:#}").contains("out of credits"),
+            "the cloud's own 402 keeps its billing wording"
+        );
+
+        let missing = provider_status_error_for_model(
+            404,
+            body,
+            Kind::OpenAi,
+            None,
+            None,
+            "https://example.test/v1/chat/completions?api-version=secret-path",
+            Some("no-such-model"),
+        );
+        let text = format!("{missing:#}");
+        assert!(text.contains("404"), "{text}");
+        assert!(text.contains("check the model id"), "{text}");
+        assert!(text.contains("no-such-model"), "{text}");
+        assert!(
+            !text.contains("/v1/chat/completions"),
+            "the gateway path must not leak: {text}"
+        );
+        assert!(
+            !text.contains("api-version"),
+            "the query must not leak: {text}"
+        );
+    }
+
+    #[test]
+    fn a_fallback_approval_names_the_real_tool_and_mcp_add_hides_values() {
+        let fallback = approval_for("kg_index", &json!({ "full": true }));
+        assert_eq!(fallback.tool, "kg_index", "never the generic `write`");
+
+        let request = approval_for(
+            "mcp_add",
+            &json!({
+                "name": "srv",
+                "command": "srv-bin",
+                "args": ["--port", "9"],
+                "env": { "TOKEN": "supersecretvalue" },
+                "headers": { "Authorization": "Bearer abc123" },
+                "token_env": "MY_TOKEN",
+            }),
+        );
+        assert!(request.body.contains("--port"), "{}", request.body);
+        assert!(
+            request.body.contains("TOKEN"),
+            "env names show: {}",
+            request.body
+        );
+        assert!(
+            request.body.contains("Authorization"),
+            "header names show: {}",
+            request.body
+        );
+        assert!(request.body.contains("MY_TOKEN"), "{}", request.body);
+        assert!(
+            !request.body.contains("supersecretvalue"),
+            "env values never show: {}",
+            request.body
+        );
+        assert!(
+            !request.body.contains("abc123"),
+            "header values never show: {}",
+            request.body
+        );
+    }
+
+    #[test]
+    fn an_ask_rule_reaches_the_approver_in_every_mode_with_the_full_command() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Recording {
+            seen: Arc<Mutex<Vec<(String, String, String)>>>,
+            approve: bool,
+        }
+        impl Approver for Recording {
+            fn approve(&mut self, request: &ApprovalRequest) -> bool {
+                self.seen.lock().unwrap().push((
+                    request.tool.to_string(),
+                    request.title.clone(),
+                    request.body.clone(),
+                ));
+                self.approve
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        std::fs::create_dir_all(&ctx.home).unwrap();
+        std::fs::write(
+            ctx.home.join("rules.txt"),
+            "Bash(echo ask-marker *) => ask\n",
+        )
+        .unwrap();
+        let command =
+            "echo ask-marker a-command-that-keeps-going-well-past-the-clipped-title-length";
+        for mode in crate::mode::Mode::ALL {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut tools = Toolbox::new(&ctx)
+                .with_approver(Box::new(Recording {
+                    seen: Arc::clone(&seen),
+                    approve: true,
+                }))
+                .with_mode(mode, crate::mode::Autonomy::Ask);
+            let out = tools
+                .call("run_command", &json!({ "command": command }))
+                .unwrap_or_else(|error| panic!("{mode}: {error:#}"));
+            assert!(out.contains("exit 0"), "{mode}: {out}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                1,
+                "{mode} must reach the approver once: {seen:?}"
+            );
+            assert_eq!(seen[0].0, "run_command");
+            assert!(
+                seen[0].2.contains(command),
+                "{mode}: the card carries the full command, not the clipped title: {}",
+                seen[0].2
+            );
+            // And the persisted approval row carries the same full detail.
+            let approvals = tools.take_approvals();
+            assert_eq!(approvals.len(), 1, "{mode}");
+            assert!(
+                approvals[0].subject.contains(command),
+                "{mode}: persisted subject lost the command tail: {}",
+                approvals[0].subject
+            );
+        }
+    }
+
+    #[test]
+    fn review_mode_refuses_vault_remember_and_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Review, crate::mode::Autonomy::Ask);
+        let error = tools
+            .call(
+                "vault_remember",
+                &json!({ "name": "auth", "text": "uses httpOnly cookies" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Review"), "{error}");
+        assert!(!ctx.vault_path.exists(), "nothing was recorded");
+        assert!(
+            tools.take_approvals().is_empty(),
+            "no approval row for a write the tool layer refused"
+        );
+    }
+
+    #[test]
+    fn an_untrusted_root_loads_no_project_hooks_but_a_trusted_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let exit_three = if cfg!(windows) { "exit /B 3" } else { "exit 3" };
+        write_hook(
+            dir.path(),
+            &format!(
+                "[[hooks]]\nevent = \"pre_tool_use\"\nmatcher = \"read_file\"\ncommand = \"{exit_three}\"\n"
+            ),
+        );
+        // Untrusted: trust_folder off and no persisted grant for a fresh
+        // tempdir, so the project hook file is never loaded.
+        let mut untrusted = test_context(dir.path());
+        untrusted.trust_folder = false;
+        let mut tools = Toolbox::new(&untrusted);
+        assert!(!tools.activatable());
+        let read = tools.call("read_file", &json!({"path": "a.txt"})).unwrap();
+        assert!(read.contains("hello"), "{read}");
+
+        // Trusted for this run: the same hook refuses the call.
+        let trusted = test_context(dir.path());
+        let mut tools = Toolbox::new(&trusted);
+        assert!(tools.activatable());
+        let error = tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pre_tool_use"), "{error}");
+    }
+
+    #[test]
+    fn an_untrusted_root_contributes_no_project_policy_but_user_policy_remains() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), "- project-secret-rule\n").unwrap();
+        std::fs::write(root.path().join("CLAUDE.md"), "- project-claude-rule\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".memnoth")).unwrap();
+        std::fs::write(home.path().join(".memnoth/AGENTS.md"), "- user-rule\n").unwrap();
+
+        let restricted = project_policy_in(root.path(), false, Some(home.path().to_path_buf()))
+            .expect("user policy remains");
+        assert!(restricted.contains("user-rule"), "{restricted}");
+        assert!(
+            !restricted.contains("project-secret-rule"),
+            "project policy must be omitted for an untrusted root: {restricted}"
+        );
+        assert!(!restricted.contains("project-claude-rule"), "{restricted}");
+
+        let trusted = project_policy_in(root.path(), true, Some(home.path().to_path_buf()))
+            .expect("project policy loads when trusted");
+        assert!(trusted.contains("project-secret-rule"), "{trusted}");
+    }
+
+    #[test]
+    fn an_untrusted_root_loads_no_project_agent_specs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".memnoth/agents")).unwrap();
+        std::fs::write(
+            dir.path().join(".memnoth/agents/projonly.md"),
+            "---\nname: projonly\ndescription: Project only agent\n---\nYou are projonly.\n",
+        )
+        .unwrap();
+
+        let mut untrusted = test_context(dir.path());
+        untrusted.trust_folder = false;
+        // The test context homes the vault inside the workspace; a real
+        // invocation's home is the per-machine ~/.memnoth, so point the
+        // user layer at an empty directory distinct from the project.
+        untrusted.home = dir.path().join("user-home");
+        let names: Vec<String> = Toolbox::new(&untrusted)
+            .delegate_set()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(names.iter().any(|name| name == "explore"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "projonly"),
+            "project layer must not load for an untrusted root: {names:?}"
+        );
+
+        let trusted_ctx = test_context(dir.path());
+        let trusted = Toolbox::new(&trusted_ctx);
+        let names: Vec<String> = trusted
+            .delegate_set()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "projonly"),
+            "a trusted root's project spec loads: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_token_refuses_tool_calls_at_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let ctx = test_context(dir.path());
+        let token = CancelToken::new();
+        let clone = token.clone();
+        let mut tools = Toolbox::new(&ctx).with_cancel_token(token);
+        tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .expect("an un-cancelled token lets the call run");
+        clone.cancel();
+        let error = tools
+            .call("read_file", &json!({"path": "a.txt"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    fn cancelling_during_a_command_kills_it_instead_of_waiting_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct CancelOnApprove(CancelToken);
+        impl Approver for CancelOnApprove {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                self.0.cancel();
+                true
+            }
+        }
+        let token = CancelToken::new();
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(CancelOnApprove(token.clone())))
+            .with_cancel_token(token)
+            .with_mode(crate::mode::Mode::Ask, crate::mode::Autonomy::Ask);
+        let command = if cfg!(windows) {
+            "ping -n 30 127.0.0.1"
+        } else {
+            "sleep 30"
+        };
+        let started = std::time::Instant::now();
+        let error = tools
+            .call("run_command", &json!({ "command": command }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the watchdog killed the command instead of waiting out its 120s timeout"
+        );
+    }
+
+    #[test]
+    fn scoped_prefixes_need_a_word_boundary_and_path_globs_see_normalized_paths() {
+        assert!(command_prefix_matches("git diff", "git diff HEAD"));
+        assert!(command_prefix_matches("git diff", "git diff"));
+        assert!(!command_prefix_matches("git diff", "git diffx"));
+        assert!(!command_prefix_matches("git diff", "git status"));
+        assert!(command_has_shell_metachars("git diff; rm -rf /"));
+        assert!(command_has_shell_metachars("echo $(whoami)"));
+        assert!(!command_has_shell_metachars("cargo test -p app"));
+        assert_eq!(normalize_scoped_path("src/sub/../a.rs"), "src/a.rs");
+        assert_eq!(normalize_scoped_path("./src//a.rs"), "src/a.rs");
+        assert_eq!(normalize_scoped_path("a/b/../../c.rs"), "c.rs");
+        assert_eq!(
+            normalize_scoped_path("src/../../etc/passwd"),
+            "../etc/passwd"
+        );
+        assert_eq!(normalize_scoped_path("../x.rs"), "../x.rs");
+        assert_eq!(normalize_scoped_path("src\\a.rs"), "src/a.rs");
+    }
+
+    #[test]
+    fn a_scoped_child_cannot_smuggle_metachars_or_escape_its_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut toolbox = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+        let mut child = ChildTools {
+            inner: &mut toolbox,
+            run_id: "run-scope".into(),
+            name: "scoped".into(),
+            task: "check the diff".into(),
+            allowed: vec!["run_command".into(), "read_file".into()],
+            patterns: vec![
+                ToolPattern::Scoped {
+                    name: "run_command".into(),
+                    spec: memnoth_agent::spec::ScopeSpec::CommandPrefix("git diff".into()),
+                },
+                ToolPattern::Scoped {
+                    name: "read_file".into(),
+                    spec: memnoth_agent::spec::ScopeSpec::Glob("src/**".into()),
+                },
+            ],
+            disallowed: Vec::new(),
+            mcp: Vec::new(),
+            calls: 0,
+            max_calls: 8,
+            observer: None,
+        };
+        let smuggled = child
+            .call(
+                "run_command",
+                &json!({ "command": "git diff HEAD; echo pwned" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(smuggled.contains("metacharacters"), "{smuggled}");
+        let glued = child
+            .call("run_command", &json!({ "command": "git diffx --stat" }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            glued.contains("outside this subagent's granted scope"),
+            "{glued}"
+        );
+        // `./` is normalized away before the glob sees the path.
+        let read = child
+            .call("read_file", &json!({ "path": "./src/a.rs" }))
+            .unwrap();
+        assert!(read.contains("fn a()"), "{read}");
+        // A `..` that cancels inside the glob passes the scope check (it is
+        // judged where it lands), but the inner resolver still refuses any
+        // traversal spelling outright — defense in depth, never a read.
+        let traversed = child
+            .call("read_file", &json!({ "path": "src/sub/../a.rs" }))
+            .unwrap_err()
+            .to_string();
+        assert!(traversed.contains(".."), "{traversed}");
+        // `..` that escapes the glob does not match it any more.
+        let escaped = child
+            .call("read_file", &json!({ "path": "src/../../etc-passwd" }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            escaped.contains("outside this subagent's granted scope"),
+            "{escaped}"
+        );
+    }
+
+    #[test]
+    fn plan_mode_accepts_only_canonical_plan_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        // `.memnoth/plans/*.md` is a plan document too.
+        tools
+            .call(
+                "edit_file",
+                &json!({ "path": ".memnoth/plans/01-x.md", "old": "", "new": "# Plan\n" }),
+            )
+            .expect("the hidden plans directory is a plan location");
+        assert!(ctx.root.join(".memnoth/plans/01-x.md").is_file());
+        // A `..` spelling that lands back in plans is still not a plain
+        // plan path: resolution refuses `..` outright.
+        let escaped = tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/../a.txt", "old": "one", "new": "two" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(escaped.contains("Plan mode"), "{escaped}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_mode_refuses_a_plan_path_that_symlinks_into_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("plans")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("plans/link")).unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(Approve))
+            .with_mode(crate::mode::Mode::Plan, crate::mode::Autonomy::Ask);
+        let error = tools
+            .call(
+                "edit_file",
+                &json!({ "path": "plans/link/evil.md", "old": "", "new": "evil\n" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Plan mode writes only"), "{error}");
+        assert!(
+            !dir.path().join("src/evil.md").exists(),
+            "a symlinked plan path must not write into source"
+        );
+        assert!(
+            tools.take_approvals().is_empty(),
+            "refused before any approval"
+        );
+    }
+
+    #[test]
+    fn step_normalization_synthesizes_ids_drops_nameless_and_rewrites_the_echo() {
+        let settings = super::tests::settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "q");
+        let raw = |calls: Vec<Value>| json!({ "role": "assistant", "content": null, "tool_calls": calls });
+        let step = Step {
+            text: String::new(),
+            calls: vec![
+                Call {
+                    id: "dup".into(),
+                    name: "kg_search".into(),
+                    input: json!({"q": 1}),
+                    malformed: false,
+                },
+                Call {
+                    id: "dup".into(),
+                    name: "kg_search".into(),
+                    input: json!({"q": 2}),
+                    malformed: false,
+                },
+                Call {
+                    id: String::new(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.rs"}),
+                    malformed: false,
+                },
+                Call {
+                    id: "nameless".into(),
+                    name: String::new(),
+                    input: json!({}),
+                    malformed: false,
+                },
+            ],
+            raw_content: raw(vec![
+                json!({"id": "dup", "type": "function", "function": {"name": "kg_search", "arguments": "{\"q\":1}"}}),
+                json!({"id": "dup", "type": "function", "function": {"name": "kg_search", "arguments": "{\"q\":2}"}}),
+                json!({"id": "", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}),
+                json!({"id": "nameless", "type": "function", "function": {"name": "", "arguments": "{}"}}),
+            ]),
+            truncated: false,
+        };
+        let step = conversation.normalize_step(step);
+        assert_eq!(step.calls.len(), 3, "the nameless call is dropped");
+        let ids: Vec<&str> = step.calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids[0], "dup");
+        assert_ne!(ids[1], "dup", "a duplicate id is re-synthesized: {ids:?}");
+        assert!(!ids[2].is_empty(), "an empty id is synthesized: {ids:?}");
+        let echo_ids: Vec<&str> = step.raw_content["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(echo_ids, ids, "the echo carries the normalized ids");
+
+        // The seen set is per-turn: the same provider id next round is new.
+        let again = conversation.normalize_step(Step {
+            text: String::new(),
+            calls: vec![Call {
+                id: "dup".into(),
+                name: "kg_search".into(),
+                input: json!({"q": 3}),
+                malformed: false,
+            }],
+            raw_content: raw(vec![json!({
+                "id": "dup", "type": "function",
+                "function": {"name": "kg_search", "arguments": "{\"q\":3}"}
+            })]),
+            truncated: false,
+        });
+        assert_ne!(
+            again.calls[0].id, "dup",
+            "a repeat id in a later round is synthesized"
+        );
+
+        // A truncated step loses every call, on the record and in the echo.
+        let truncated = conversation.normalize_step(Step {
+            text: "half".into(),
+            calls: vec![Call {
+                id: "t1".into(),
+                name: "kg_search".into(),
+                input: json!({"q": 1}),
+                malformed: false,
+            }],
+            raw_content: raw(vec![json!({
+                "id": "t1", "type": "function",
+                "function": {"name": "kg_search", "arguments": "{\"q\":1}"}
+            })]),
+            truncated: true,
+        });
+        assert!(truncated.calls.is_empty());
+        assert!(truncated.text == "half");
+        assert_eq!(
+            truncated.raw_content["tool_calls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "the echo cannot carry a call that will not be answered"
+        );
+    }
+
+    #[test]
+    fn absorb_flags_unparseable_arguments_and_coerces_non_objects() {
+        let settings = super::tests::settings(Kind::OpenAi);
+        let mut conversation = Conversation::new(&settings, Path::new("/ws"), &[], "q");
+        let reply = |arguments: &str| {
+            json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "c1",
+                            "function": { "name": "kg_search", "arguments": arguments }
+                        }]
+                    }
+                }]
+            })
+        };
+        let broken = conversation.absorb(&reply("{not json")).unwrap();
+        assert!(
+            broken.calls[0].malformed,
+            "unparseable args are flagged, never _raw"
+        );
+        assert_eq!(broken.calls[0].input, json!({}));
+        let listed = conversation.absorb(&reply("[1, 2]")).unwrap();
+        assert!(!listed.calls[0].malformed);
+        assert_eq!(listed.calls[0].input, json!({ "value": [1, 2] }));
+    }
+
+    #[test]
+    fn anthropic_thinking_omits_sampling_and_openai_omits_empty_tools() {
+        let mut anthropic = super::tests::settings(Kind::Anthropic);
+        anthropic.model = "claude-opus-4-6".into();
+        anthropic.temperature = Some(0.7);
+        anthropic.top_p = Some(0.9);
+        anthropic.reasoning_efforts = vec!["high".into()];
+        anthropic.reasoning_effort = Some("high".into());
+        let conversation = Conversation::new(&anthropic, Path::new("/ws"), &[], "q");
+        let (body, _, _) = conversation.request();
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("top_p").is_none(), "{body}");
+        let streamed = streaming_body(&body, &anthropic);
+        assert!(streamed.get("temperature").is_none(), "{streamed}");
+        assert!(streamed.get("top_p").is_none(), "{streamed}");
+
+        let openai = super::tests::settings(Kind::OpenAi);
+        let conversation = Conversation::new_with(
+            &openai,
+            Path::new("/ws"),
+            &[],
+            "q",
+            &[],
+            Some(&[] as &[String]),
+            "",
+            true,
+            None,
+        );
+        let (body, _, _) = conversation.request();
+        assert!(
+            body.get("tools").is_none(),
+            "no tools key when empty: {body}"
+        );
+        assert!(
+            body.get("tool_choice").is_none(),
+            "no tool_choice without tools: {body}"
+        );
+    }
+
+    #[test]
+    fn included_usage_has_no_invented_per_token_price() {
+        assert!(builtin_price("opencode-go/gpt-4.1").is_none());
+        assert!(builtin_price("OpenCode-Go/gpt-4.1").is_none());
+        assert!(builtin_price("opencode-go/mistral-large-4-0").is_none());
+        assert!(builtin_price("opencode-go/some-free").is_none());
+        assert!(builtin_price("opencode/gpt-4.1").is_some());
+        assert!(builtin_price("command-code/gpt-4.1-mini").is_some());
+        let large = builtin_price("mistral-large-4-0").expect("Large 4 is priced");
+        assert_eq!(large.input_per_mtok, 0.7);
+        assert_eq!(large.output_per_mtok, 2.1);
+        let small = builtin_price("mistral-small-latest").expect("Small is priced");
+        assert_eq!(small.input_per_mtok, 0.15);
+        assert_eq!(small.output_per_mtok, 0.6);
+        // No source-backed rate recorded: stay unknown rather than guess.
+        assert!(builtin_price("ministral-8b-latest").is_none());
+    }
+
+    #[test]
+    fn command_code_zdr_is_opt_in_via_configured_headers_only() {
+        // The existing `[provider.headers]` map is the opt-in mechanism: a
+        // configured `x-cmd-zdr` passes through, and nothing is added by
+        // default (no broad config schema, no invented value).
+        let mut settings = super::tests::settings(Kind::OpenAi);
+        settings.provider_name = Some("command-code".to_string());
+        assert!(
+            !request_headers(&settings, "session-42")
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-cmd-zdr")),
+            "ZDR must not be sent unless the person opted in via headers"
+        );
+        settings.headers.insert("x-cmd-zdr".into(), "true".into());
+        let headers = request_headers(&settings, "session-42");
+        assert_eq!(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-cmd-zdr"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["true"]
+        );
+    }
+
+    #[test]
+    fn only_chat_completion_routes_are_offered_from_a_live_catalogue() {
+        assert!(model_speaks_chat_completions(&json!({ "id": "x" })));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["chat/completions", "responses"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["/messages"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["generateContent"] })
+        ));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["/v1/chat/completions"] })
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": ["openai/responses"] }),
+        ));
+        assert!(!model_speaks_chat_completions(
+            &json!({ "supported_endpoints": [] })
+        ));
+        assert!(model_speaks_chat_completions(
+            &json!({ "supported_endpoints": [{ "path": "/chat/completions" }] })
+        ));
     }
 }

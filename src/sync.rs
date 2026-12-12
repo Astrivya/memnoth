@@ -579,9 +579,15 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
     // local edit is merged additively, never overwritten without `restore --force`.
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, false)?;
     let pushed = crate::sync_engine::push(&paths, &client, &phrase, &org, &device)?;
-    let project_graph = crate::report::project_id(ctx)
+    // The bound project, named in the answer: graph sync follows the stored
+    // `mn projects use` choice (or `MEMNOTH_PROJECT_ID`), and a reader should
+    // not have to guess which project's graph this run touched. No bound
+    // project means no graph lane ran — said in the text, not implied.
+    let bound_project_id = crate::report::project_id(ctx);
+    let project_graph = bound_project_id
+        .as_deref()
         .map(|project| {
-            crate::project_graph_sync::sync_project(ctx, &client, &phrase, &org, &project)
+            crate::project_graph_sync::sync_project(ctx, &client, &phrase, &org, project)
         })
         .transpose()?;
 
@@ -595,10 +601,22 @@ fn sync_now(ctx: &AppContext, phrase: Option<&str>) -> Result<Outcome> {
             pushed.generation,
             project_graph
                 .as_ref()
-                .map(|graph| format!("; graph {} v{}", graph.note, graph.version))
-                .unwrap_or_default()
+                .map(|graph| format!(
+                    "; graph for project {} {} v{}",
+                    bound_project_id.as_deref().unwrap_or("?"),
+                    graph.note,
+                    graph.version
+                ))
+                .unwrap_or_else(|| {
+                    if bound_project_id.is_some() {
+                        String::new()
+                    } else {
+                        "; no project bound (mn projects use <id>), graph sync skipped".to_string()
+                    }
+                })
         ),
         json!({
+            "project_id": bound_project_id,
             "pulled": pulled.changed,
             "merged_events": pulled.merged_events,
             "conflicts": pulled.conflicts,
@@ -622,9 +640,11 @@ fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<O
     let (client, org) = sync_identity(ctx)?;
     let paths = crate::sync_engine::SyncPaths::from_context(ctx);
     let pulled = crate::sync_engine::pull(&paths, &client, &phrase, &org, force)?;
-    let project_graph = crate::report::project_id(ctx)
+    let bound_project_id = crate::report::project_id(ctx);
+    let project_graph = bound_project_id
+        .as_deref()
         .map(|project| {
-            crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, &project)
+            crate::project_graph_sync::restore_project(ctx, &client, &phrase, &org, project)
         })
         .transpose()?;
     Ok(Outcome::new(
@@ -635,6 +655,7 @@ fn sync_restore(ctx: &AppContext, phrase: Option<&str>, force: bool) -> Result<O
             "already at the newest generation".to_string()
         },
         json!({
+            "project_id": bound_project_id,
             "changed": pulled.changed,
             "generation": pulled.generation,
             "bytes_written": pulled.bytes_written,
@@ -1082,6 +1103,29 @@ const OUTBOUND_PATHS: &[OutboundPath] = &[
         gate: "the uninstall confirmation; it fails open so an offline uninstall continues",
         fields: &["nothing but the request itself (the manifest is public)"],
     },
+    OutboundPath {
+        name: "local MCP call counts",
+        endpoint: "POST /api/v1/sessions",
+        when: "TUI session lifecycle, with the session row",
+        gate: "same gate as the session report; these counts are sent in every privacy mode",
+        fields: &[
+            "call count for this workspace",
+            "error count",
+            "ranked tool names",
+            "no arguments, results, paths or client identities",
+        ],
+    },
+    OutboundPath {
+        name: "web research",
+        endpoint: "POST https://api.exa.ai/search, GET https://html.duckduckgo.com/html/, GET https://r.jina.ai/<url> or the fetched URL",
+        when: "only when the model calls web_search or web_fetch",
+        gate: "MEMNOTH_WEB_RESEARCH=1; Ask asks first and Auto may allow; private and loopback targets are refused",
+        fields: &[
+            "search query or fetched URL",
+            "bounded result titles, URLs and snippets, or page text",
+            "never local vault content, tokens or file paths",
+        ],
+    },
     // Informational rows. Neither is a Cloud sender: they are listed so this
     // command enumerates every path `docs/cli/privacy.md` describes. Privacy
     // mode governs field detail below, never whether a sender exists.
@@ -1289,6 +1333,8 @@ mod tests {
             "project graph sync",
             "hosted MCP request",
             "update check",
+            "local MCP call counts",
+            "web research",
             "model provider",
             "MCP registration",
         ] {

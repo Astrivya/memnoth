@@ -71,7 +71,7 @@ Then ask in plain language, or run a question directly:
 | Why did this decision change? | `memnoth vault history auth` |
 | What breaks if I change `PaymentRetrier`? | `memnoth kg impact PaymentRetrier` |
 
-No API key is required: answers come from the vault and the graph, and the session says which store answered. Add `MEMNOTH_API_KEY` (or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KILO_API_KEY`) and a model can drive the same tools.
+No API key is required: answers come from the vault and the graph, and the session says which store answered. Add `MEMNOTH_API_KEY` (or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KILO_API_KEY`, `OPENCODE_API_KEY`, `MISTRAL_API_KEY`, `CMD_API_KEY`) and a model can drive the same tools. Providers are bring-your-own-key: you pay the provider directly and memnoth does not resell inference; the `opencode-console` and `opencode-go` presets share the one `OPENCODE_API_KEY`, with Go spending an included-usage allowance instead of per-token billing.
 
 ## How it works
 
@@ -141,6 +141,9 @@ model = "claude-sonnet-4-5"
 | Variable | Overrides |
 | --- | --- |
 | `MEMNOTH_API_KEY` | the key (falls back to the provider's own variable) |
+| `OPENCODE_API_KEY` | shared key for the `opencode-console` and `opencode-go` presets |
+| `MISTRAL_API_KEY` | key for the `mistral` preset |
+| `CMD_API_KEY` / `COMMAND_CODE_API_KEY` | key for the `command-code` preset |
 | `MEMNOTH_PROVIDER` | `provider.kind` |
 | `MEMNOTH_MODEL` | `provider.model` |
 | `MEMNOTH_MCP_TOKEN` | bearer token for the HTTP MCP transport; never stored |

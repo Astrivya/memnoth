@@ -9,7 +9,7 @@
 //! whitespace, understands `--flag value` / `--flag=value`, and refuses
 //! everything else by name. A line that does not parse becomes an error entry in
 //! the transcript, never a panic and never a silent no-op.
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -18,7 +18,7 @@ use crate::cli::{
     AgentUnpackArgs, AgentsArgs, AgentsCommand, AskArgs, AuditArgs, AuditCommand, AuditExportArgs,
     AuditShowArgs, AuditVerifyArgs, AuthArgs, AuthCommand, AuthLoginArgs, AuthLogoutArgs,
     AuthStatusArgs, AutomationArgs, AutomationCommand, BatchCmdArgs, BillingCommand,
-    BillingCommands, BillingInvoicesArgs, BillingLimitsArgs, BillingPlanArgs, BtwArgs,
+    BillingCommands, BillingInvoicesArgs, BillingLimitsArgs, BillingPlanArgs, BtwArgs, CdArgs,
     CheckpointArgs, CiArgs, CiCommand, CiDetectArgs, CiIndexArgs, CloudArgs, CloudCommand,
     CompactArgs, CompletionArgs, CompletionCommand, CompletionInstallArgs, CompletionShowArgs,
     CompletionUninstallArgs, ConfigArgs, ConfigCommand, ConfigEditArgs, ConfigExplainArgs,
@@ -26,24 +26,27 @@ use crate::cli::{
     DriftArgs, ExportArgs, GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs,
     ImpactArgs, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs, KeysRevokeAllArgs,
     KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, McpArgs, McpCommand, MergeArgs, OpenArgs,
-    OrgAddMemberArgs, OrgArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
+    OrgAddMemberArgs, OrgArgs, OrgAuditArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
     OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs, OrgMembersArgs, OrgNamespaceAction,
-    OrgNamespaceArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgSsoArgs,
-    OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs,
-    PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs,
-    ProfileCommand, ProfileSetArgs, ProfileShowArgs, ProjectsArgs, ProjectsCommand,
-    ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
-    ProjectsUnassignedArgs, ProjectsUseArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs,
-    ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs, ServeArgs, SessionArgs,
-    SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs,
-    SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs, SyncArgs, TeamAuditArgs,
-    TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs, TeamPresenceArgs, TeamReleaseArgs,
-    TeamReviewArgs, TeamTasksArgs, TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDisputedArgs,
-    TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs,
-    TeamsNamespaceArgs, TeamsProvenanceArgs, TelemetryArgs, TelemetryCommand, TelemetryOffArgs,
-    TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand, Verb,
-    VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs, WorktreeCommand,
-    WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
+    OrgNamespaceArgs, OrgOrgsArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs,
+    OrgSsoArgs, OrgSwitchArgs, OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs,
+    PrivacyCommand, PrivacyModeArgs, PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs,
+    PrivacyStatusArgs, ProfileArgs, ProfileCommand, ProfileSetArgs, ProfileShowArgs,
+    ProjectsAccessArgs, ProjectsAccessCommand, ProjectsAccessGrantArgs, ProjectsAccessListArgs,
+    ProjectsAccessRevokeArgs, ProjectsArgs, ProjectsCommand, ProjectsCreateArgs,
+    ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
+    ProjectsSetVisibilityArgs, ProjectsUnassignedArgs, ProjectsUseArgs, PwdArgs, ReceiptArgs,
+    ReceiptCommand, ReceiptShowArgs, ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs,
+    ServeArgs, SessionArgs, SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs,
+    SkillCommand, SkillEditArgs, SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs,
+    SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs,
+    TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs, TeamsAddMemberArgs,
+    TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDeleteArgs, TeamsDisputedArgs, TeamsEnforceArgs,
+    TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs, TeamsNamespaceArgs,
+    TeamsProvenanceArgs, TeamsRemoveMemberArgs, TeamsRenameArgs, TelemetryArgs, TelemetryCommand,
+    TelemetryOffArgs, TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand,
+    Verb, VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs,
+    WorktreeCommand, WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
 };
 use crate::tui::jobs::{JobStatus, Jobs};
 use crate::tui::panes::{DiffPane, TasksPane, TranscriptPane};
@@ -67,6 +70,65 @@ pub enum ScreenReaderMode {
     #[default]
     Off,
     Plain, // Plain text output for mn ask
+}
+
+/// How much of the model's reasoning the transcript shows.
+///
+/// `Auto` is the temporal rule the field has settled on: the block is worth
+/// screen space while it is happening, and noise once the answer exists. The
+/// other two are the honest extremes, and both are persisted, because a display
+/// preference that resets every launch is not a preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinkingView {
+    /// Tail while it streams; one header once the answer starts.
+    #[default]
+    Auto,
+    /// The body stays under the header, in the same fixed three-line tail.
+    Always,
+    /// The header alone, until the person opens it with `ctrl-r` or a click.
+    Never,
+}
+
+impl ThinkingView {
+    /// The spelling `[ui] thinking` and `/thinking` accept.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Parse a display mode, naming the valid set on a miss.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "auto" => Ok(Self::Auto),
+            "always" | "show" => Ok(Self::Always),
+            "never" | "hide" => Ok(Self::Never),
+            other => Err(format!(
+                "unknown thinking display `{other}`; use auto, always or never"
+            )),
+        }
+    }
+
+    /// The next mode, for a bare `/thinking`.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::Always,
+            Self::Always => Self::Never,
+            Self::Never => Self::Auto,
+        }
+    }
+
+    /// The sentence the confirmation row prints: what the mode actually does,
+    /// not its name twice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto — tail while it streams, one row once the answer starts",
+            Self::Always => "always — the reasoning stays under its header",
+            Self::Never => "never — the header alone, unless you open it",
+        }
+    }
 }
 
 impl Theme {
@@ -358,6 +420,11 @@ pub enum Parsed {
     Empty,
     /// `/new [name]`: a fresh conversation, in this process.
     NewChat(Option<String>),
+    /// `/mode [ask|plan|build|debug|review]`: what the next turn is for.
+    /// `None` cycles, so one command walks the whole surface.
+    Mode(Option<crate::mode::Mode>),
+    /// `/autonomy [ask|accept-edits|auto]`: how much runs unasked.
+    Autonomy(Option<crate::mode::Autonomy>),
     /// Leave the session.
     Quit,
     /// Open the help overlay (the command list and the keybindings).
@@ -377,6 +444,9 @@ pub enum Parsed {
     ThemePicker,
     /// `/theme <id>`: apply one palette directly and save it.
     ThemePalette(crate::tui::theme::Palette),
+    /// `/thinking [auto|always|never]`: how much reasoning the transcript
+    /// shows. `None` cycles, so the bare command is one keystroke.
+    Thinking(Option<ThinkingView>),
     /// `/tasks`: the background-task rail and the jobs behind it.
     Tasks(TasksCommand),
     /// `/connect`: open provider connections overlay.
@@ -407,6 +477,12 @@ pub enum Parsed {
     },
     /// `/stats`: vault, graph and MCP activity on one page.
     StatsOverlay,
+    /// `/vault` and `/vault <subject>`: the browse surface, focused on the
+    /// subject when one was named. A bare `/vault` is the surface, not a list
+    /// of subcommands; `/vault help` is the list.
+    VaultOpen {
+        subject: Option<String>,
+    },
     /// `/diff`: open the diff overlay.
     DiffOverlay,
     /// `/rewind`: open the checkpoint picker.
@@ -415,8 +491,8 @@ pub enum Parsed {
     CheckpointsOverlay,
     /// `/palette`: the same command list as ctrl-k, opened by name.
     PaletteOverlay,
-    /// `/onboarding`: the four-move capability card, replayed with the current
-    /// state and without changing the first-run flag.
+    /// `/onboarding`: the five-stage tour, replayed with the current state and
+    /// without changing the first-run flag.
     Onboarding,
     /// `/commands`: the whole registry, grouped, with no row limit.
     CommandsOverlay,
@@ -496,11 +572,11 @@ pub enum TurnPhase {
 impl TurnPhase {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "Waiting for model",
+            Self::Waiting => "Reaching the model",
             Self::Thinking => "Thinking",
-            Self::Streaming => "Streaming",
+            Self::Streaming => "Writing",
             Self::RunningTools => "Running tools",
-            Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForApproval => "Waiting on you",
         }
     }
 }
@@ -781,6 +857,9 @@ type VisualLine = (
     Option<usize>,
 );
 
+/// Wrapped rows cached across frames: `(fingerprint, width, rows)`.
+type VisualCache = std::cell::RefCell<Option<(u64, usize, std::rc::Rc<Vec<VisualLine>>)>>;
+
 /// One entry in the transcript. Wrapped lines still belong to one entry.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -890,6 +969,13 @@ pub enum SessionSwitch {
     Rename { from: String, to: String },
 }
 
+/// An untrusted `/cd` destination awaiting an explicit decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCd {
+    /// The path exactly as typed, so spaces survive.
+    pub raw: String,
+}
+
 /// The session screen's state.
 #[derive(Debug)]
 pub struct App {
@@ -953,9 +1039,16 @@ pub struct App {
     pub follow_up_line_indices: Vec<(usize, usize)>,
     /// Short-lived footer status, such as a clipboard confirmation.
     pub notification: Option<(String, std::time::Instant)>,
-    /// Visual transcript lines being selected by a mouse drag.
+    /// Visual transcript lines being selected by a mouse drag. These are the
+    /// current screen coordinates, refreshed from the keys below on every draw.
     pub selection_anchor: Option<usize>,
     pub selection: Option<(usize, usize)>,
+    /// Stable identity of the drag endpoints: `(entry index, wrapped row within
+    /// that entry)`. Visual indices change when text re-wraps on a resize or a
+    /// new turn lands; these do not, so a selection never drifts to a different
+    /// passage when the viewport changes.
+    selection_anchor_key: Option<(usize, usize)>,
+    selection_key: Option<((usize, usize), (usize, usize))>,
     /// Rendered home rows and their selection state, indexed from the top row.
     pub home_selection_anchor: Option<usize>,
     pub home_selection: Option<(usize, usize)>,
@@ -968,6 +1061,10 @@ pub struct App {
     pub rail_selection_lines: Vec<String>,
     pub rail_selection_origin: (u16, u16),
     pub rail_selection_width: u16,
+    /// An untrusted `/cd` destination awaiting an explicit decision. The
+    /// chosen mode is applied by the run loop, which has the context and the
+    /// session store; the pure state only holds what the person typed.
+    pub pending_cd: Option<PendingCd>,
     /// Set when Enter was pressed; the run loop performs the dispatch so the
     /// pure state never needs an `AppContext`.
     pub pending_submit: bool,
@@ -989,6 +1086,15 @@ pub struct App {
     pub stream_reasoning_boundary: Option<usize>,
     /// When the turn in flight started, for the busy line's elapsed time.
     pub turn_started_ms: i64,
+    /// Characters that arrived in each of the last eight half-seconds, oldest
+    /// first: the live output waveform. Fixed width, so a long turn cannot
+    /// grow it; the newest bucket is always the last one.
+    pub stream_wave: [u32; crate::motion::WAVE_BUCKETS],
+    /// When the newest waveform bucket opened.
+    pub stream_wave_at: i64,
+    /// When the last delta landed, for the stall read. Zero when the turn has
+    /// produced nothing yet.
+    pub stream_last_ms: i64,
     /// A write waiting for the person's yes, rendered as a modal.
     pub approval: Option<String>,
     /// The rendered context pane (legacy string).
@@ -1010,7 +1116,10 @@ pub struct App {
     /// Reasoning budget currently configured for the selected model.
     pub reasoning_effort: Option<String>,
     /// Plan mode asks for a read-only plan and refuses every proposed write.
-    pub plan_mode: bool,
+    /// What the next turn is for. Five modes, each refusing something.
+    pub mode: crate::mode::Mode,
+    /// How much of it runs unasked.
+    pub autonomy: crate::mode::Autonomy,
     /// The graph's state when it needs a person, with the verb that fixes it.
     ///
     /// `None` when the graph is indexed and current — the header shows nothing
@@ -1019,6 +1128,25 @@ pub struct App {
     /// The background graph index, when launch started one. The home row reads
     /// its stage every frame; see [`crate::tui::graph_index`].
     pub(crate) graph_index: crate::tui::graph_index::GraphIndex,
+    /// A graph-status read running off the UI thread (after `/cd`), landed
+    /// on the next pass of the loop. The status walk compares every file in
+    /// the new root against the index; doing it inline froze the frame
+    /// after a move for as long as the new tree took to walk.
+    pub(crate) graph_status_rx: Option<std::sync::mpsc::Receiver<crate::tui::GraphStatus>>,
+    /// Deferred-launch compute (vault prepare, brief facts, settings,
+    /// account) running off the UI thread; landed by the loop drain in
+    /// `run_inner`. Launch used to run all of it inline after the first
+    /// frame — on a slow or large machine the brief froze with every key
+    /// queued unread, Ctrl-C included.
+    pub(crate) launch_rx: Option<std::sync::mpsc::Receiver<crate::tui::LaunchCompute>>,
+    /// Last graph status actually read. `refresh` reuses it instead of
+    /// re-walking the workspace per submit; a fresh read lands off-thread
+    /// through `graph_status_rx` and replaces this.
+    pub(crate) graph_status: Option<crate::tui::GraphStatus>,
+    /// Last resolved provider settings, keyed by a hash of the config they
+    /// were resolved from. Resolution walks the credential store; the brief
+    /// rebuild after every command paid that walk every time.
+    pub(crate) settings_cache: Option<(u64, Result<crate::provider::Settings, String>)>,
     /// The row a running verb is working on, when that verb has one.
     pub(crate) verb_row: Option<crate::tui::graph_index::VerbRow>,
     /// Workspace root, shortened for the header.
@@ -1028,6 +1156,15 @@ pub struct App {
     /// Last transcript viewport, in characters/lines, for scrolling.
     view_width: usize,
     view_height: usize,
+    /// First screen row of the transcript. The composer and header move it; a
+    /// mouse drag has to map a terminal row through it, not assume row zero.
+    transcript_origin_y: u16,
+    /// Bumped whenever the rendered transcript changes. Paired with the width
+    /// this is the cache key for the wrapped rows, so an idle frame reuses them.
+    visual_revision: u64,
+    /// The last wrapped transcript. `Rc` keeps a cache hit O(1): the drawer gets
+    /// a cheap handle instead of re-wrapping the whole history every frame.
+    visual_cache: VisualCache,
     /// Set by the run loop; quitting is read after the draw.
     pub quit: bool,
     /// First ctrl-c while a turn is running cancels; the second quits. Reset by
@@ -1039,10 +1176,9 @@ pub struct App {
     pub completion: CompletionState,
     /// The unified `@` picker: skills, agents and file paths in one list.
     pub mentions: MentionState,
-    /// Commands typed while a turn is in flight (queued instead of rejected).
-    pub command_queue: VecDeque<String>,
     /// The next submitted line should interrupt the running turn and start
-    /// immediately instead of waiting behind the answer.
+    /// immediately instead of waiting behind the answer. Plain Enter steers too;
+    /// this only remembers an explicit request until the run loop sees it.
     pub steer_next: bool,
     /// Pending shell command (`!cmd`) awaiting sandbox policy confirmation.
     pub pending_shell: Option<PendingShell>,
@@ -1056,6 +1192,8 @@ pub struct App {
     pub theme: Theme,
     /// Screen reader mode
     pub screen_reader: ScreenReaderMode,
+    /// How much reasoning the transcript shows: the `[ui] thinking` key.
+    pub thinking_view: ThinkingView,
     /// Motion policy for live rows. Resolved from the terminal and the stored
     /// accessibility preferences, then read by every draw; no spinner is
     /// advanced by a timer of its own.
@@ -1136,6 +1274,18 @@ pub struct App {
     /// freeze for the length of an eight-second timeout.
     pub models_tx: mpsc::Sender<ModelsLoaded>,
     pub models_rx: mpsc::Receiver<ModelsLoaded>,
+    /// The last list each provider published, shared by every surface that
+    /// needs it. The overlay used to own the only copy, so opening it again
+    /// threw the list away and asked the network a second time.
+    pub model_cache: BTreeMap<String, CachedModels>,
+    /// Providers with a list request in flight, so a keypress cannot spawn a
+    /// second request for the same list.
+    pub models_inflight: BTreeSet<String>,
+    /// Monotonic request id, and the newest id issued per provider. A response
+    /// older than the newest request is stale: invalidating a cache on a key
+    /// change must not let the pre-key 401 overwrite the post-key list.
+    model_request_seq: u64,
+    model_latest: BTreeMap<String, u64>,
     /// Verbs run off the UI thread, and their answers come back here.
     ///
     /// `/stats` makes two cloud calls with a 30-second timeout each. On the UI
@@ -1182,9 +1332,27 @@ pub struct ProviderTestResult {
     pub timestamp: String,
 }
 
+/// How long a fetched model list stays authoritative before the next open
+/// refreshes it. Long enough that browsing does not hit the network each time,
+/// short enough that a changed catalogue is seen the same day.
+pub const MODEL_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One provider's last model list, including the failure that replaced it.
+#[derive(Debug, Clone)]
+pub struct CachedModels {
+    pub models: Vec<crate::provider::ProviderModel>,
+    /// `Some` when the last request failed; `models` is then the previous
+    /// successful answer, not an empty list that reads as "no models".
+    pub error: Option<String>,
+    pub fetched_at: std::time::Instant,
+}
+
 /// One provider's own `GET /models`, as it came back.
 #[derive(Debug, Clone)]
 pub struct ModelsLoaded {
+    /// Request that produced this answer, so a superseded request cannot write
+    /// over a newer one.
+    pub request_id: u64,
     /// Preset name the list belongs to (`kilo`, `anthropic`, …).
     pub provider: String,
     pub models: Vec<crate::provider::ProviderModel>,
@@ -1207,10 +1375,139 @@ pub struct VerbDone {
     pub(crate) directory: Option<crate::tui::overlays::DirectoryTab>,
 }
 
+/// What a call was for, read from the provider's tool name.
+///
+/// The fold counts by this instead of by the words at the front of a row: the
+/// label producer once changed vocabulary and silently zeroed a counter, and a
+/// grammar that can drift from its own count is not a grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallKind {
+    Read,
+    Edit,
+    Search,
+    Graph,
+    Memory,
+    Shell,
+    Delegate,
+    Other,
+}
+
+impl CallKind {
+    pub(crate) fn of(entry: &Entry) -> Self {
+        if let Some(name) = entry.tool_name.as_deref().filter(|name| !name.is_empty()) {
+            return Self::from_name(name);
+        }
+        // A row recorded before the provider name was kept still starts with
+        // the verb the reader was given.
+        let text = entry.text.as_str();
+        if text.starts_with("Read ") || text.starts_with("read file ") {
+            Self::Read
+        } else if text.starts_with("Edit ") {
+            Self::Edit
+        } else if text.starts_with("Search ") || text.contains(" search") {
+            // `kg search`, `vault search`, `mem search`: a search is a search
+            // whichever store it reads.
+            Self::Search
+        } else if text.starts_with("Run ") || text.starts_with("bash ") {
+            Self::Shell
+        } else if text.starts_with("kg ") {
+            Self::Graph
+        } else if text.starts_with("vault ") || text.starts_with("mem ") {
+            Self::Memory
+        } else {
+            Self::Other
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        match name {
+            "read_file" | "read" => Self::Read,
+            "edit_file" | "write_file" | "apply_patch" | "edit" | "write" | "create_dir"
+            | "mkdir" => Self::Edit,
+            "delegate" => Self::Delegate,
+            "bash" | "shell" | "run_command" | "exec" => Self::Shell,
+            other if other.contains("search") || other.contains("grep") => Self::Search,
+            other if other.starts_with("kg_") => Self::Graph,
+            other if other.starts_with("vault_") || other.starts_with("mem_") => Self::Memory,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// The counts a finished run earned, in one order for every fold path.
+fn fold_parts(run: &[Entry]) -> Vec<String> {
+    let count = |kind: CallKind| {
+        run.iter()
+            .filter(|entry| CallKind::of(entry) == kind)
+            .count()
+    };
+    let mut parts = Vec::new();
+    for (kind, one, many) in [
+        (CallKind::Read, "read", "reads"),
+        (CallKind::Edit, "edit", "edits"),
+        (CallKind::Search, "search", "searches"),
+        (CallKind::Graph, "graph query", "graph queries"),
+        (CallKind::Memory, "memory lookup", "memory lookups"),
+        (CallKind::Shell, "command", "commands"),
+        (CallKind::Delegate, "child", "children"),
+    ] {
+        let count = count(kind);
+        if count > 0 {
+            parts.push(format!("{count} {}", if count == 1 { one } else { many }));
+        }
+    }
+    parts
+}
+
+/// The text after a verb, when the row carries one.
+fn after_verb<'a>(text: &'a str, verb: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(verb)?;
+    let rest = rest.strip_prefix(' ').unwrap_or(rest).trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// The row for a call that is still running, in the present tense: `Reading
+/// src/tui/app.rs`. Present tense for live work and counts for finished work,
+/// so the tense itself says whether the row is still moving.
+fn live_call_label(entry: &Entry) -> String {
+    let text = entry.text.as_str();
+    let verb = match CallKind::of(entry) {
+        CallKind::Read => Some(("Read", "Reading")),
+        CallKind::Edit => Some(("Edit", "Editing")),
+        CallKind::Search => Some(("Search", "Searching")),
+        CallKind::Shell => Some(("Run", "Running")),
+        _ => None,
+    };
+    if let Some((done, doing)) = verb
+        && let Some(target) = after_verb(text, done)
+    {
+        return format!("{doing} {}", clip_plain(target, 60));
+    }
+    // A row that still holds raw provider arguments names the file it is on.
+    if let Some((_, rest)) = text.split_once("{\"path\":\"")
+        && let Some(path) = rest.split('"').next()
+        && !path.is_empty()
+    {
+        return format!("Reading {path}");
+    }
+    match CallKind::of(entry) {
+        CallKind::Graph => "Querying the code graph".to_string(),
+        CallKind::Memory => "Searching memory".to_string(),
+        CallKind::Delegate => "Delegating".to_string(),
+        _ => text.to_string(),
+    }
+}
+
 /// Render a burst of tool activity as one calm transcript row. Individual
 /// calls remain available in the trace overlay; the conversation keeps its
 /// attention on the answer.
+///
+/// One function for both providers: a call with a correlation id and a call
+/// without one describe the same event, so they must not read differently.
 fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
+    if run.is_empty() {
+        return String::new();
+    }
     let calls = run.len();
     if running {
         let current = run
@@ -1224,15 +1521,7 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
         } else {
             format!("{}m {:02}s", elapsed / 60, elapsed % 60)
         };
-        let label = if let Some((_, rest)) = current.text.split_once("{\"path\":\"") {
-            format!("reading {}", rest.split('"').next().unwrap_or("file"))
-        } else if current.text.starts_with("kg ") {
-            "searching code graph".to_string()
-        } else if current.text.starts_with("vault ") {
-            "searching memory".to_string()
-        } else {
-            current.text.clone()
-        };
+        let label = live_call_label(current);
         let more = calls.saturating_sub(1);
         let activity = if more == 0 {
             format!("{label} · {age}")
@@ -1242,22 +1531,8 @@ fn tool_run_summary(run: &[Entry], width: usize, running: bool) -> String {
         return crate::output::ellipsize(&activity, width);
     }
 
-    let files = run
-        .iter()
-        .filter(|entry| entry.text.starts_with("read file "))
-        .count();
-    let graph = run.iter().any(|entry| entry.text.starts_with("kg "));
-    let memory = run.iter().any(|entry| entry.text.starts_with("vault "));
     let mut parts = vec![format!("{calls} {}", plural(calls, "step"))];
-    if files > 0 {
-        parts.push(format!("{files} {}", plural(files, "file")));
-    }
-    if graph {
-        parts.push("code graph".to_string());
-    }
-    if memory {
-        parts.push("memory".to_string());
-    }
+    parts.extend(fold_parts(run));
     crate::output::ellipsize(&parts.join(" · "), width)
 }
 
@@ -1290,6 +1565,9 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
         "edit_file" if !text("path").is_empty() => {
             format!("Edit {}", clip_plain(text("path"), 72))
         }
+        "create_dir" if !text("path").is_empty() => {
+            format!("Create {}/", clip_plain(text("path"), 72))
+        }
         "delegate" if !text("task").is_empty() => {
             let name = text("name");
             if name.is_empty() {
@@ -1306,7 +1584,33 @@ fn tool_label(name: &str, input: &serde_json::Value) -> String {
         "vault_remember" if !text("name").is_empty() => {
             format!("Remember {}", clip_plain(text("name"), 64))
         }
-        _ => crate::provider::describe_call(name, input),
+        "kg_search" if !text("query").is_empty() => {
+            format!("Search code graph for {}", clip_plain(text("query"), 56))
+        }
+        "kg_refs" | "kg_references" if !text("symbol").is_empty() => {
+            format!("Find references to {}", clip_plain(text("symbol"), 56))
+        }
+        "kg_impact" if !text("symbol").is_empty() => {
+            format!("Impact of {}", clip_plain(text("symbol"), 56))
+        }
+        "mem_search" | "vault_search" if !text("query").is_empty() => {
+            format!("Search memory for {}", clip_plain(text("query"), 56))
+        }
+        "bash" | "shell" | "run_command" if !text("command").is_empty() => {
+            format!("Run {}", clip_plain(text("command"), 64))
+        }
+        _ => capitalise(crate::provider::describe_call(name, input)),
+    }
+}
+
+/// A fallback label still has to read as a row rather than as a function
+/// name: the first letter is the only thing a provider's own vocabulary
+/// cannot supply.
+fn capitalise(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => text,
     }
 }
 
@@ -1353,39 +1657,15 @@ fn tool_result_summary(output: &str, failed: bool) -> String {
 
 /// The one row a finished run of calls folds into. It counts what happened,
 /// not how many lines each tool happened to print.
-fn finished_tool_summary(run: &[Entry]) -> String {
-    let count = |prefix: &str| {
-        run.iter()
-            .filter(|entry| entry.text.starts_with(prefix))
-            .count()
-    };
-    let reads = count("Read ");
-    let edits = count("Edit ");
-    let searches = count("Search ");
-    let mut parts = vec![format!("{} steps", run.len())];
-    if reads > 0 {
-        parts.push(if reads == 1 {
-            "1 read".to_string()
-        } else {
-            format!("{reads} reads")
-        });
-    }
-    if edits > 0 {
-        parts.push(if edits == 1 {
-            "1 edit".to_string()
-        } else {
-            format!("{edits} edits")
-        });
-    }
-    if searches > 0 {
-        parts.push(if searches == 1 {
-            "1 search".to_string()
-        } else {
-            format!("{searches} searches")
-        });
-    }
-    parts.join(" · ")
+/// One waveform bucket in milliseconds. The width itself is defined once, in
+/// [`crate::motion::WAVE_BUCKET`]; this is only the arithmetic form.
+fn bucket_ms() -> i64 {
+    (crate::motion::WAVE_BUCKET.as_millis() as i64).max(1)
 }
+
+/// How long a live turn may be silent before the status row says it is
+/// waiting on the model instead of implying progress.
+pub const STALL_AFTER_MS: i64 = 6_000;
 
 fn clip_plain(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -1394,6 +1674,95 @@ fn clip_plain(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// The one line of reasoning a collapsed header can afford.
+///
+/// The first sentence that actually says something: markdown markers and code
+/// fences stripped, the opening connective kept (it is how thought reads), and
+/// cut at the first sentence boundary. `None` for a block with nothing usable,
+/// so the header falls back to its duration instead of printing a stray dash.
+fn reasoning_gist(text: &str) -> Option<String> {
+    let body = text
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_start_matches(['#', '-', '*', '>', '`', ' ']))
+        .find(|line| line.chars().count() >= 12)?;
+    let end = body
+        .find(['.', '!', '?', ':'])
+        .map_or(body.len(), |at| at + 1);
+    let gist = body[..end].trim();
+    (!gist.is_empty()).then(|| gist.to_string())
+}
+
+/// The rounded duration a settled reasoning header prints. Shared with the
+/// duplicate key, so two headers that show the same time compare equal.
+fn thinking_duration(elapsed: i64) -> String {
+    if elapsed < 1_000 {
+        "<1s".to_string()
+    } else if elapsed < 10_000 {
+        format!("{:.1}s", elapsed as f64 / 1000.0)
+    } else if elapsed < 60_000 {
+        format!("{}s", elapsed / 1000)
+    } else {
+        format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
+    }
+}
+
+/// Display-only key for a settled reasoning header: rounded duration plus the
+/// opening clause it quotes. A new reasoning phase after every tool used to
+/// print the same `Thought for 6.6s · …` again and again; consecutive headers
+/// with this key collapse to one row. Live headers are progress and are never
+/// deduped — they change every frame. Nothing here touches the stored entries.
+fn thinking_signature(entry: &Entry) -> Option<String> {
+    if entry.live {
+        return None;
+    }
+    let elapsed = entry.duration_ms?;
+    let gist = reasoning_gist(&entry.text).unwrap_or_default();
+    Some(format!("{}\u{1f}{gist}", thinking_duration(elapsed)))
+}
+
+/// A failure row names the host, not an API path. A URL is an endpoint to copy
+/// by mistake and a string that tells a person nothing about what to do next;
+/// the host alone still says which provider failed.
+fn error_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let start = rest[..scheme]
+            .rfind(char::is_whitespace)
+            .map_or(0, |at| at + 1);
+        out.push_str(&rest[..start]);
+        let after = &rest[scheme + 3..];
+        let host_end = after
+            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
+            .unwrap_or(after.len());
+        out.push_str(&after[..host_end]);
+        // Drop the whole path, not just its scheme: the rest of the notice
+        // resumes at the first space after the endpoint.
+        let tail = &after[host_end..];
+        let skip = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        rest = &tail[skip..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The compact notice: what happened on one line, what to do on the next.
+/// Both are wrapped to the pane, so neither is cut at the frame edge.
+fn error_display_lines(text: &str, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    let plain = error_display_text(text);
+    let parts: Vec<&str> = if let Some(at) = plain.find(". ") {
+        vec![&plain[..at + 1], &plain[at + 2..]]
+    } else {
+        vec![&plain]
+    };
+    parts
+        .into_iter()
+        .flat_map(|part| wrap_text(part, width))
+        .map(ratatui::text::Line::from)
+        .collect()
 }
 
 fn bounded_tool_detail(text: &str) -> String {
@@ -1416,11 +1785,14 @@ impl App {
     /// While a rebuild runs, the manual `/kg index` step is not offered — it is
     /// already happening.
     pub fn sync_live(&mut self, room: usize) {
-        let graph = self.graph_index.live().map(|live| live.value(room));
+        let graph = self
+            .graph_index
+            .live()
+            .map(|live| live.value(room, &self.motion));
         let row = self
             .verb_row
             .as_ref()
-            .map(|row| (row.label(), row.value(room)));
+            .map(|row| (row.label(), row.value(room, &self.motion)));
         let Some(home) = &mut self.home else {
             return;
         };
@@ -1511,6 +1883,46 @@ impl App {
             .filter(|name| !name.is_empty())
     }
 
+    /// Set the reasoning display and persist it.
+    ///
+    /// One place writes the preference, so the slash command, the palette row
+    /// and `mn config set ui.thinking` cannot end up with three answers. The
+    /// return value says whether it outlived the session.
+    pub fn set_thinking(&mut self, view: ThinkingView) -> bool {
+        self.thinking_view = view;
+        self.touch_visual();
+        self.config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Set the mode and persist it, so a restart does not silently drop the
+    /// person back into Build while they believe they are in Review.
+    pub fn set_mode(&mut self, mode: crate::mode::Mode) -> bool {
+        self.mode = mode;
+        self.config.ui.get_or_insert_default().mode = Some(mode.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// Set the autonomy level and persist it.
+    pub fn set_autonomy(&mut self, autonomy: crate::mode::Autonomy) -> bool {
+        self.autonomy = autonomy;
+        self.config.ui.get_or_insert_default().autonomy = Some(autonomy.as_str().to_string());
+        self.config.save(&self.config_path).is_ok()
+    }
+
+    /// The present-tense label of the call the turn is waiting on, when there
+    /// is one: the status row names the work, not the tool's function. This is
+    /// the same producer the folded transcript row uses, so the two can never
+    /// describe one call in two tenses.
+    pub fn live_tool_label(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.live && entry.role == EntryRole::Tool)
+            .map(live_call_label)
+            .filter(|label| !label.is_empty())
+    }
+
     /// Approximate output tokens for the turn in flight: streamed answer and
     /// reasoning characters divided by four. It is labelled with `~` where it
     /// is shown, because a character count is not a provider token count.
@@ -1553,6 +1965,9 @@ impl App {
             scroll: 0,
             follow: true,
             mouse_row: None,
+            transcript_origin_y: 0,
+            visual_revision: 0,
+            visual_cache: std::cell::RefCell::new(None),
             follow_ups: Vec::new(),
             follow_up_focus: None,
             follow_up_rows: Vec::new(),
@@ -1561,6 +1976,8 @@ impl App {
             notification: None,
             selection_anchor: None,
             selection: None,
+            selection_anchor_key: None,
+            selection_key: None,
             home_selection_anchor: None,
             home_selection: None,
             home_selection_lines: Vec::new(),
@@ -1571,12 +1988,16 @@ impl App {
             rail_selection_lines: Vec::new(),
             rail_selection_origin: (0, 0),
             rail_selection_width: 0,
+            pending_cd: None,
             pending_submit: false,
             busy: false,
             stream_answer: None,
             stream_answer_first: None,
             stream_think: None,
             stream_reasoning_boundary: None,
+            stream_wave: [0; crate::motion::WAVE_BUCKETS],
+            stream_wave_at: 0,
+            stream_last_ms: 0,
             turn_started_ms: 0,
             approval: None,
             context: String::new(),
@@ -1595,9 +2016,14 @@ impl App {
             context_discovery_key: None,
             context_window_cache: std::collections::HashMap::new(),
             reasoning_effort: None,
-            plan_mode: false,
+            mode: crate::mode::Mode::default(),
+            autonomy: crate::mode::Autonomy::default(),
             graph_attention: None,
             graph_index: crate::tui::graph_index::GraphIndex::idle(),
+            graph_status_rx: None,
+            launch_rx: None,
+            graph_status: None,
+            settings_cache: None,
             verb_row: None,
             root: String::new(),
             vault: String::new(),
@@ -1608,7 +2034,6 @@ impl App {
             cancel_turn: false,
             completion: CompletionState::default(),
             mentions: MentionState::default(),
-            command_queue: VecDeque::new(),
             steer_next: false,
             pending_shell: None,
             pending_consent: None,
@@ -1619,6 +2044,7 @@ impl App {
             surface_keymap: crate::tui::keymap::Keymap::new(),
             theme: Theme::Default,
             screen_reader: ScreenReaderMode::Off,
+            thinking_view: ThinkingView::Auto,
             motion: crate::motion::MotionPolicy::default(),
             transcript_pane: TranscriptPane::new(),
             tasks_pane: TasksPane::new(),
@@ -1656,6 +2082,10 @@ impl App {
             provider_test_rx,
             models_tx,
             models_rx,
+            model_cache: BTreeMap::new(),
+            models_inflight: BTreeSet::new(),
+            model_request_seq: 0,
+            model_latest: BTreeMap::new(),
             back_stack: Vec::new(),
             focus_owner: "chat".to_string(),
             keymap: None,
@@ -1699,6 +2129,7 @@ impl App {
                 follow_ups: Vec::new(),
             });
         }
+        self.touch_visual();
         self.follow = true;
     }
 
@@ -1798,6 +2229,7 @@ impl App {
                 );
                 if let Some(row) = self.entries.len().checked_sub(1) {
                     self.entries[row].tool_call_id = Some(event.run_id.clone());
+                    self.touch_visual();
                 }
             }
         }
@@ -1869,7 +2301,14 @@ impl App {
         });
         self.home_visible = false;
         self.home_reset_cursor();
-        self.follow = true;
+        self.touch_visual();
+        // The person's own turn is an explicit request to look at it, so it
+        // snaps the view. Work the agent does afterwards (a tool row, a card,
+        // an info notice) must not yank someone who scrolled up to read — that
+        // is what `follow` is for.
+        if role == EntryRole::User {
+            self.follow = true;
+        }
     }
 
     /// One streamed text piece: appended to the turn's live answer entry,
@@ -1905,6 +2344,8 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.touch_visual();
+        self.note_stream(piece.chars().count());
         // Deliberately no `follow = true` here: a token is not a request to
         // look at it. Forcing the view back to the bottom on every delta
         // yanked the viewport out from under anyone who had scrolled up to
@@ -1966,6 +2407,70 @@ impl App {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.text.push_str(piece);
         }
+        self.touch_visual();
+        self.note_stream(piece.chars().count());
+    }
+
+    /// Record arrival for the waveform and the stall read.
+    ///
+    /// Buckets are half a second wide: fast enough to show a burst, slow
+    /// enough that the waveform reads as cadence instead of as a flicker. A
+    /// gap longer than the window empties it, which is the honest picture of
+    /// a model that has stopped producing.
+    fn note_stream(&mut self, chars: usize) {
+        let now = crate::session::now_ms();
+        if self.stream_wave_at == 0 {
+            self.stream_wave_at = now;
+        }
+        let step = bucket_ms();
+        let missed = ((now - self.stream_wave_at) / step).clamp(0, self.stream_wave.len() as i64);
+        for _ in 0..missed {
+            self.stream_wave.rotate_left(1);
+            self.stream_wave[self.stream_wave.len() - 1] = 0;
+            self.stream_wave_at += step;
+        }
+        let last = self.stream_wave.len() - 1;
+        self.stream_wave[last] =
+            self.stream_wave[last].saturating_add(chars.min(u32::MAX as usize) as u32);
+        self.stream_last_ms = now;
+    }
+
+    /// The waveform for the live output, shifted to the present so a paused
+    /// stream visibly decays instead of freezing on its last frame.
+    pub fn live_wave(&self) -> String {
+        if self.stream_wave_at == 0 {
+            return String::new();
+        }
+        let now = crate::session::now_ms();
+        let step = bucket_ms();
+        let since = (now - self.stream_wave_at).max(0);
+        let gap = (since / step).clamp(0, self.stream_wave.len() as i64);
+        let mut shifted = self.stream_wave;
+        for _ in 0..gap {
+            shifted.rotate_left(1);
+            let last = shifted.len() - 1;
+            shifted[last] = 0;
+        }
+        // The bucket the clock is inside has already begun to age: decay is
+        // continuous, so the bar falls between frames instead of stepping down
+        // only when the next bucket opens.
+        let newest_age = std::time::Duration::from_millis(since.rem_euclid(step) as u64);
+        crate::motion::waveform_aged(&shifted, newest_age, self.motion.enabled)
+    }
+
+    /// The model has gone quiet mid-turn, long enough that "still working"
+    /// would be a guess. The status row says what is actually true instead of
+    /// letting a spinner imply progress that is not happening.
+    pub fn stream_stalled(&self) -> bool {
+        self.stream_last_ms != 0
+            && (self.stream_answer.is_some() || self.stream_think.is_some())
+            && crate::session::now_ms().saturating_sub(self.stream_last_ms) >= STALL_AFTER_MS
+    }
+
+    /// Whether anything on screen is moving, so the run loop can poll at the
+    /// frame cadence instead of the idle one.
+    pub fn animating(&self) -> bool {
+        self.busy || self.graph_index.live().is_some() || self.running_verb.is_some()
     }
 
     /// Whether an entry has a detail body the transcript can open.
@@ -2012,6 +2517,7 @@ impl App {
         if self.finished_group_len(index) > 1 {
             if let Some(entry) = self.entries.get_mut(index) {
                 entry.group_expanded = !entry.group_expanded;
+                self.touch_visual();
                 return true;
             }
             return false;
@@ -2024,6 +2530,7 @@ impl App {
             return false;
         };
         entry.expanded = !entry.expanded;
+        self.touch_visual();
         true
     }
 
@@ -2058,11 +2565,18 @@ impl App {
                 entry.group_expanded = !open;
             }
         }
+        self.touch_visual();
     }
 
-    /// Reasoning has stopped. Freeze its real duration before the block is
-    /// tucked away; a header that says “Thought for 4s” must not read the
-    /// clock again on every later frame.
+    /// Reasoning has stopped. Freeze its real duration and stop the live tail;
+    /// a header that says “Thought for 4s” must not read the clock again on
+    /// every later frame.
+    ///
+    /// It deliberately does **not** clear `expanded`. The block is born
+    /// collapsed, so the default needs no enforcement — and forcing it here
+    /// meant a person who opened the reasoning mid-turn had it slammed shut by
+    /// the next token. A default that fights the one gesture meant to override
+    /// it is not a default, it is a bug.
     pub fn finish_reasoning(&mut self) {
         if let Some(index) = self.stream_think
             && let Some(entry) = self.entries.get_mut(index)
@@ -2070,15 +2584,36 @@ impl App {
             if entry.live && entry.duration_ms.is_none() {
                 entry.duration_ms = Some(crate::session::now_ms().saturating_sub(entry.at_ms));
             }
-            entry.expanded = false;
             entry.live = false;
+            self.touch_visual();
         }
     }
 
-    /// When the first answer piece lands, the thinking that produced it tucks
-    /// itself away: one row until the person asks for it.
+    /// When the answer begins, the thinking that produced it tucks away: one
+    /// row until the person asks for it. Called once per answer segment, not
+    /// once per token.
     pub fn collapse_thinking(&mut self) {
         self.finish_reasoning();
+    }
+
+    /// Leave the reasoning of this turn open.
+    ///
+    /// A turn that ended without an answer — failed, stopped, cancelled — has
+    /// no artifact to explain it, and the reasoning is then the only record of
+    /// what the model was doing. Collapsing it would hide the one piece of
+    /// evidence the person needs, which is exactly where an auditable agent
+    /// differs from a chat window.
+    pub fn reveal_reasoning(&mut self) {
+        let from = self.turn_started_ms;
+        if let Some(index) = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::Thinking && entry.at_ms >= from)
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.expanded = true;
+            self.touch_visual();
+        }
     }
 
     /// End the turn's streaming: the live answer and thinking entries stop
@@ -2090,10 +2625,34 @@ impl App {
             entry.live = false;
         }
         self.collapse_thinking();
+        // A turn can open several reasoning phases around its tool calls, and
+        // only the last one is `stream_think`. Settle every thinking row this
+        // turn opened so none keeps a live duration ticking after the stream
+        // ended — including a stream that ended without an answer.
+        let now = crate::session::now_ms();
+        for entry in self.entries.iter_mut() {
+            if entry.at_ms >= self.turn_started_ms {
+                if entry.role == EntryRole::Thinking && entry.live && entry.duration_ms.is_none() {
+                    entry.duration_ms = Some(now.saturating_sub(entry.at_ms).max(0));
+                }
+                // Every live flag from this turn ends here, whatever role
+                // carried it, so no entry can keep ticking or drawing a
+                // streaming marker after the turn is over.
+                entry.live = false;
+            }
+        }
         self.stream_answer = None;
         self.stream_answer_first = None;
         self.stream_think = None;
         self.stream_reasoning_boundary = None;
+        self.stream_wave = [0; crate::motion::WAVE_BUCKETS];
+        self.stream_wave_at = 0;
+        self.stream_last_ms = 0;
+        self.touch_visual();
+        // A failed turn keeps every word of its reasoning in the entry. It is
+        // no longer spilled raw under a still-live header: the compact settled
+        // header is clickable, and ctrl-r / the detail path opens the block.
+        // Nothing is deleted, so the turn remains auditable.
     }
 
     /// Attach concrete follow-ups to a finished answer, stamped to this entry.
@@ -2108,6 +2667,7 @@ impl App {
             _ => Vec::new(),
         };
         self.follow_up_focus = None;
+        self.touch_visual();
     }
 
     /// Drop all follow-ups. Called whenever the answer they belonged to stops
@@ -2116,6 +2676,7 @@ impl App {
         self.follow_ups.clear();
         self.follow_up_focus = None;
         self.follow_up_rows.clear();
+        self.touch_visual();
     }
 
     /// True while a new turn is being composed: any draft is kept, but offers
@@ -2171,6 +2732,7 @@ impl App {
             .unwrap_or(if delta > 0 { -1 } else { 0 });
         let next = (current + delta).rem_euclid(len as isize) as usize;
         self.follow_up_focus = Some(next);
+        self.touch_visual();
     }
 
     /// Append a child's card to the parent timeline: the delegation row a person
@@ -2221,6 +2783,7 @@ impl App {
                 entry.live = false;
             }
         }
+        self.touch_visual();
     }
 
     /// Start one provider-identified call. Duplicate starts do not create a
@@ -2239,6 +2802,7 @@ impl App {
         if let Some(entry) = self.entries.last_mut() {
             entry.tool_call_id = Some(call_id.to_string());
             entry.tool_name = Some(name.to_string());
+            self.touch_visual();
         }
     }
 
@@ -2257,6 +2821,7 @@ impl App {
             return;
         };
         entry.text = tool_label(&name, &input);
+        self.touch_visual();
     }
 
     /// Settle only the row identified by the provider's call ID. An orphan,
@@ -2278,6 +2843,7 @@ impl App {
             entry.tool_detail = Some(bounded_tool_detail(output));
         }
         entry.live = false;
+        self.touch_visual();
     }
 
     /// Mark calls with no observed terminal event as interrupted. Used for
@@ -2290,6 +2856,7 @@ impl App {
                 entry.live = false;
             }
         }
+        self.touch_visual();
     }
 
     /// Empty the transcript, which brings the startup screen back (this is
@@ -2300,7 +2867,9 @@ impl App {
         self.follow = true;
         self.home_visible = false;
         self.home_reset_cursor();
+        self.reset_selection();
         self.clear_follow_ups();
+        self.touch_visual();
     }
 
     /// Whether the brief owns the transcript area: on an empty session, or
@@ -2497,6 +3066,146 @@ impl App {
         self.models_rx.try_recv().ok()
     }
 
+    /// The last list for a provider, fresh or stale.
+    pub fn cached_models(&self, provider: &str) -> Option<&CachedModels> {
+        self.model_cache.get(provider)
+    }
+
+    /// Whether a provider's list is recent enough to open without a request.
+    pub fn models_are_fresh(&self, provider: &str) -> bool {
+        self.model_cache
+            .get(provider)
+            .is_some_and(|cached| cached.fetched_at.elapsed() < MODEL_LIST_TTL)
+    }
+
+    /// Forget one provider's list. Called when its key changes, because the
+    /// list a keyless request could see is not the list that key can see.
+    ///
+    /// Any request already in flight is superseded, not merely forgotten: its
+    /// answer may have been produced with the old key, so it must not land.
+    pub fn invalidate_models(&mut self, provider: &str) {
+        self.model_cache.remove(provider);
+        self.models_inflight.remove(provider);
+        self.model_request_seq = self.model_request_seq.saturating_add(1);
+        self.model_latest
+            .insert(provider.to_string(), self.model_request_seq);
+    }
+
+    /// Store a finished request and clear its in-flight mark. An answer older
+    /// than the newest request for that provider is discarded.
+    pub fn record_models(&mut self, result: &ModelsLoaded) {
+        let latest = self
+            .model_latest
+            .get(&result.provider)
+            .copied()
+            .unwrap_or(0);
+        if result.request_id < latest {
+            return;
+        }
+        self.models_inflight.remove(&result.provider);
+        // A failed refresh keeps the last successful list: replacing it with an
+        // empty vector would turn "the endpoint is down" into "this provider
+        // has no models" on the very next draw.
+        let previous = self
+            .model_cache
+            .get(&result.provider)
+            .map(|cached| cached.models.clone())
+            .unwrap_or_default();
+        let models = if result.error.is_some() && result.models.is_empty() {
+            previous
+        } else {
+            result.models.clone()
+        };
+        self.model_cache.insert(
+            result.provider.clone(),
+            CachedModels {
+                models,
+                error: result.error.clone(),
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// Ask one provider for its list, unless a request is already in flight or
+    /// the cached answer is still fresh. Returns whether a thread was started.
+    pub fn request_models(
+        &mut self,
+        provider: String,
+        kind: crate::provider::Kind,
+        base_url: String,
+        key: Option<String>,
+    ) -> bool {
+        if self.models_inflight.contains(&provider) || self.models_are_fresh(&provider) {
+            return false;
+        }
+        self.models_inflight.insert(provider.clone());
+        self.model_request_seq = self.model_request_seq.saturating_add(1);
+        let request_id = self.model_request_seq;
+        self.model_latest.insert(provider.clone(), request_id);
+        let tx = self.models_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::provider::fetch_provider_models(
+                kind,
+                &base_url,
+                key.as_deref(),
+                None,
+                false,
+                Some(&provider),
+            );
+            let (models, error) = match result {
+                Ok(models) => (crate::provider::deduplicate_provider_models(models), None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let _ = tx.send(ModelsLoaded {
+                request_id,
+                provider,
+                models,
+                error,
+            });
+        });
+        true
+    }
+
+    /// Ask for a preset's list by name. Used by the rail and by the key form,
+    /// where the provider being connected is not necessarily the configured one.
+    /// `force` discards a fresh cache first (an explicit refresh, or a new key).
+    pub fn request_provider_models(&mut self, provider: &str, force: bool) -> bool {
+        let Some(info) = crate::connect::known_providers()
+            .into_iter()
+            .find(|info| info.name == provider)
+        else {
+            return false;
+        };
+        let configured = self
+            .config
+            .provider
+            .as_ref()
+            .filter(|section| section.name.as_deref() == Some(provider));
+        let base_url = configured
+            .and_then(|section| section.base_url.clone())
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                (!info.default_base_url.is_empty()).then(|| info.default_base_url.to_string())
+            });
+        let Some(base_url) = base_url else {
+            return false;
+        };
+        let key = configured
+            .and_then(|_| crate::provider::Settings::load(&self.config).ok())
+            .and_then(|settings| settings.api_key)
+            .or_else(|| {
+                crate::connect::get_provider_key(provider)
+                    .ok()
+                    .flatten()
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .or_else(|| crate::connect::provider_env_key(provider).map(|(key, _)| key));
+        if force {
+            self.invalidate_models(provider);
+        }
+        self.request_models(provider.to_string(), info.kind, base_url, key)
+    }
+
     /// Try to receive a finished verb without blocking.
     pub fn try_recv_verb(&mut self) -> Option<VerbDone> {
         self.verb_rx.try_recv().ok()
@@ -2520,6 +3229,18 @@ impl App {
         self.history_pos = None;
         self.draft.clear();
         line
+    }
+
+    /// Put a line in the composer as an editable draft. Never sends it.
+    ///
+    /// The Vault surface acts by handing over the command its action would run;
+    /// this is where that line lands. The offers under the last answer no
+    /// longer describe a draft being written, so they leave the screen.
+    pub fn draft(&mut self, line: impl Into<String>) {
+        self.input = line.into();
+        self.cursor = self.input.chars().count();
+        self.sync_slash();
+        self.clear_follow_ups();
     }
 
     /// Record a submitted line. Consecutive duplicates are collapsed: pressing
@@ -2665,6 +3386,13 @@ impl App {
         self.scroll = self.scroll.saturating_sub(self.view_height.max(1));
     }
 
+    /// Scroll to the oldest line. Plain `Home` owns the transcript; `ctrl-a`
+    /// still moves the composer cursor to the start of its line.
+    pub fn to_top(&mut self) {
+        self.scroll = 0;
+        self.follow = false;
+    }
+
     /// Move the transcript by one wheel notch.
     ///
     /// A touchpad sends a stream of these, so the step is small enough that one
@@ -2684,23 +3412,125 @@ impl App {
         }
     }
 
+    /// Where a visual row lives in the content, independent of wrapping.
+    /// Padding rows have no entry, so they cannot start a drag; an extension
+    /// onto one resolves to the nearest text row above it.
+    fn visual_key(rows: &[VisualLine], index: usize) -> Option<(usize, usize)> {
+        let entry = rows.get(index)?.4?;
+        let offset = rows[..index]
+            .iter()
+            .rev()
+            .take_while(|row| row.4 == Some(entry))
+            .count();
+        Some((entry, offset))
+    }
+
+    fn visual_index_for_key(rows: &[VisualLine], key: (usize, usize)) -> Option<usize> {
+        let mut found = None;
+        let mut offset = 0;
+        for (index, row) in rows.iter().enumerate() {
+            if row.4 == Some(key.0) {
+                if offset == key.1 {
+                    return Some(index);
+                }
+                found = Some(index);
+                offset += 1;
+            }
+        }
+        // The entry may have lost rows (a tool run folded). Keep the selection
+        // on its last surviving line rather than dropping the whole drag.
+        found
+    }
+
+    /// Recompute the screen coordinates of a drag after the transcript or the
+    /// wrapping changed. Called from the drawer, so the highlight follows the
+    /// same passage even through a resize.
+    pub(crate) fn sync_selection(&mut self, rows: &[VisualLine]) {
+        self.selection_anchor = self
+            .selection_anchor_key
+            .and_then(|key| Self::visual_index_for_key(rows, key));
+        let Some((first, last)) = self.selection_key else {
+            // A click that never became a drag must not copy a single line.
+            self.selection = None;
+            return;
+        };
+        let (Some(first), Some(last)) = (
+            Self::visual_index_for_key(rows, first),
+            Self::visual_index_for_key(rows, last),
+        ) else {
+            self.reset_selection();
+            return;
+        };
+        self.selection = Some((first.min(last), first.max(last)));
+    }
+
+    /// Resolve a terminal row to an absolute visual-line index in the current
+    /// viewport. The transcript's first row is `transcript_origin_y`, not a
+    /// hard-coded one: a narrow window drops the header.
+    pub fn visual_line_at_pointer(&self, row: u16) -> Option<usize> {
+        let offset = row.checked_sub(self.transcript_origin_y)? as usize;
+        if offset >= self.view_height {
+            return None;
+        }
+        let line = self.scroll.saturating_add(offset);
+        (line < self.visual_rows_cached(self.view_width).len()).then_some(line)
+    }
+
+    /// Start a drag on a visual line. The anchor is recorded by content so it
+    /// survives a re-wrap; the screen index is kept for immediate highlighting.
+    pub fn begin_selection(&mut self, line: usize) {
+        let Some(key) = Self::visual_key(&self.visual_rows_cached(self.view_width), line) else {
+            self.reset_selection();
+            return;
+        };
+        self.selection_anchor_key = Some(key);
+        // The drag has not covered anything yet: only an anchor exists. A
+        // click without movement still ends with no selection to copy.
+        self.selection_key = None;
+        self.selection_anchor = Some(line);
+        self.selection = None;
+    }
+
     /// Extend the active selection to another visual line.
     pub fn extend_selection(&mut self, line: usize) {
-        if let Some(anchor) = self.selection_anchor {
-            self.selection = Some((anchor.min(line), anchor.max(line)));
-        }
+        let Some(anchor) = self.selection_anchor_key else {
+            return;
+        };
+        let rows = self.visual_rows_cached(self.view_width);
+        // A padding row carries no entry; fall back to the closest text row.
+        let key = Self::visual_key(&rows, line).or_else(|| {
+            (0..line)
+                .rev()
+                .find_map(|index| Self::visual_key(&rows, index))
+        });
+        let Some(key) = key else {
+            return;
+        };
+        self.selection_key = Some((anchor.min(key), anchor.max(key)));
+        self.sync_selection(&rows);
+    }
+
+    /// Drop the drag state. Called by `/clear`, a session switch and a `/cd`
+    /// retarget, where the old rows no longer exist.
+    pub fn reset_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection = None;
+        self.selection_anchor_key = None;
+        self.selection_key = None;
     }
 
     /// Finish the drag and return selected transcript text for clipboard copy.
     pub fn finish_selection(&mut self) -> Option<String> {
+        self.selection_anchor_key = None;
+        let keys = self.selection_key.take()?;
+        let rows = self.visual_rows_cached(self.view_width);
+        let first = Self::visual_index_for_key(&rows, keys.0)?;
+        let last = Self::visual_index_for_key(&rows, keys.1)?;
+        self.selection = None;
         self.selection_anchor = None;
-        let (first, last) = self.selection?;
-        let lines = self.visual_lines(self.view_width);
-        let text = lines
+        let text = rows[first.min(last)..=first.max(last)]
             .iter()
-            .skip(first)
-            .take(last.saturating_sub(first) + 1)
-            .map(|(_, line, _, _)| {
+            .map(|(_, line, _, _, _)| {
                 line.spans
                     .iter()
                     .map(|span| span.content.as_ref())
@@ -2828,9 +3658,25 @@ impl App {
         self.follow = true;
     }
 
-    /// The last scroll offset that still shows content.
+    /// Apply the draw-time scroll rule: following pins to the exact last page,
+    /// otherwise the offset is clamped to what still exists. Every path that
+    /// can change the row count or the viewport goes through this, so a resize,
+    /// a new turn, `/clear`, a session switch and `/cd` cannot leave an offset
+    /// pointing past the end.
+    pub fn clamp_scroll(&mut self) {
+        let max = self.max_scroll();
+        if self.follow {
+            self.scroll = max;
+        } else {
+            self.scroll = self.scroll.min(max);
+        }
+    }
+
+    /// The last scroll offset that still shows content. Uses the cached rows,
+    /// so even the footer's percentage and a wheel notch are O(1) on an idle
+    /// frame rather than a full re-wrap.
     pub fn max_scroll(&self) -> usize {
-        self.visual_lines(self.view_width)
+        self.visual_rows_cached(self.view_width)
             .len()
             .saturating_sub(self.view_height.max(1))
     }
@@ -2839,6 +3685,11 @@ impl App {
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.view_width = width.max(1);
         self.view_height = height.max(1);
+    }
+
+    /// Remember where the transcript starts on screen, for pointer hit-testing.
+    pub fn set_transcript_origin(&mut self, y: u16) {
+        self.transcript_origin_y = y;
     }
 
     /// The wrapped transcript, one entry possibly spanning many lines.
@@ -2853,18 +3704,87 @@ impl App {
         &self,
         width: usize,
     ) -> Vec<(EntryRole, ratatui::text::Line<'static>, bool, Option<usize>)> {
-        self.visual_lines_with_entries(width)
-            .into_iter()
-            .map(|(role, line, header, follow, _entry)| (role, line, header, follow))
+        self.visual_rows_cached(width)
+            .iter()
+            .map(|(role, line, header, follow, _entry)| (*role, line.clone(), *header, *follow))
             .collect()
     }
 
+    /// Mark the rendered transcript as changed. Every writer of visual state
+    /// calls this; the cache key also folds in a cheap fingerprint, so a direct
+    /// field write cannot leave a stale frame on screen.
+    pub(crate) fn touch_visual(&mut self) {
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
+
+    /// Cheap cache key. The revision is the primary signal; the fingerprint is
+    /// a safety net for state that is written directly (a config load, a test,
+    /// an overlay) and deliberately bypasses `touch_visual`. It reads only
+    /// lengths and flags — no allocation, no wrapping, no formatting.
+    fn visual_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.visual_revision.hash(&mut hash);
+        (self.thinking_view as u8).hash(&mut hash);
+        self.follow_ups.len().hash(&mut hash);
+        self.follow_up_focus.hash(&mut hash);
+        let mut has_live = false;
+        for entry in &self.entries {
+            (entry.role as u8).hash(&mut hash);
+            entry.text.len().hash(&mut hash);
+            has_live |= entry.live;
+            entry.live.hash(&mut hash);
+            entry.expanded.hash(&mut hash);
+            entry.group_expanded.hash(&mut hash);
+            entry.duration_ms.is_some().hash(&mut hash);
+            entry.at_ms.hash(&mut hash);
+            entry.stats.as_ref().map_or(0, String::len).hash(&mut hash);
+            entry
+                .tool_detail
+                .as_ref()
+                .map_or(0, String::len)
+                .hash(&mut hash);
+            entry
+                .follow_ups
+                .iter()
+                .fold(0usize, |sum, item| {
+                    sum.wrapping_add(item.label.len())
+                        .wrapping_add(item.prompt.len())
+                })
+                .hash(&mut hash);
+        }
+        // A live reasoning header reads the clock. Refresh it on a coarse
+        // bucket instead of freezing the timer or re-wrapping every frame.
+        if has_live {
+            (crate::session::now_ms() / 1000).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    /// The wrapped transcript, cached by `(fingerprint, width)`. An idle frame
+    /// gets the same `Rc` back instead of re-wrapping every row.
+    pub(crate) fn visual_rows_cached(&self, width: usize) -> std::rc::Rc<Vec<VisualLine>> {
+        let width = width.max(1);
+        let fingerprint = self.visual_fingerprint();
+        if let Some((cached_key, cached_width, rows)) = self.visual_cache.borrow().as_ref()
+            && *cached_key == fingerprint
+            && *cached_width == width
+        {
+            return std::rc::Rc::clone(rows);
+        }
+        let rows = std::rc::Rc::new(self.build_visual_lines(width));
+        *self.visual_cache.borrow_mut() = Some((fingerprint, width, std::rc::Rc::clone(&rows)));
+        rows
+    }
+
     /// The one-row reasoning header: live duration while it streams, then a
-    /// settled `Thought for 4.2s`. No transcript of the thought is copied onto
-    /// the header: the full block is one click away, and a preview of the
-    /// model's prompt-reading made a wall of near-identical lines.
-    fn thinking_header(entry: &Entry, _width: usize) -> String {
-        let marker = if entry.expanded { "▾" } else { "▸" };
+    /// settled `Thought for 4.2s`, plus the opening clause of the block when
+    /// the block itself is not on screen.
+    ///
+    /// `body_shown` is what keeps the row honest: when the reasoning is already
+    /// visible under it, a preview would print the same block twice and the
+    /// header would be spending a line to say nothing.
+    fn thinking_header(entry: &Entry, width: usize, body_shown: bool) -> String {
         let elapsed = entry.duration_ms.unwrap_or_else(|| {
             if entry.live {
                 crate::session::now_ms().saturating_sub(entry.at_ms)
@@ -2872,22 +3792,41 @@ impl App {
                 0
             }
         });
-        let duration = if elapsed < 1_000 {
-            "<1s".to_string()
-        } else if elapsed < 10_000 {
-            format!("{:.1}s", elapsed as f64 / 1000.0)
-        } else if elapsed < 60_000 {
-            format!("{}s", elapsed / 1000)
-        } else {
-            format!("{}m {:02}s", elapsed / 60_000, (elapsed / 1000) % 60)
-        };
+        let duration = thinking_duration(elapsed);
+        // The marker is the drawer's glyph, not part of the words: one state,
+        // one glyph. Sentence case in both tenses, because the header is a
+        // sentence about the turn rather than a field label.
         if entry.live {
-            return format!("{marker} thinking · {duration}");
+            return format!("Thinking · {duration}");
         }
-        if entry.duration_ms.is_some() {
-            format!("{marker} Thought for {duration}")
+        let head = if entry.duration_ms.is_some() {
+            format!("Thought for {duration}")
         } else {
-            format!("{marker} thinking")
+            "Thinking".to_string()
+        };
+        // One row has to earn itself. A duration says what the reasoning cost;
+        // the opening clause says whether opening it is worth anything at all.
+        // It is quoted from the block, never summarised, because the block
+        // itself is not persisted: this line is the only surviving trace of it
+        // after a resume, and a generated summary here would be an invention
+        // wearing the clothes of evidence.
+        if entry.expanded || body_shown {
+            return head;
+        }
+        // A preview only when there is more to see. When the reasoning is a
+        // single clause, quoting it here would print the whole block twice —
+        // which is how a helpful header becomes a wall.
+        let body_chars = entry.text.trim().chars().count();
+        match reasoning_gist(&entry.text) {
+            Some(gist) if body_chars >= gist.chars().count().saturating_mul(2) => {
+                let budget = width.saturating_sub(head.chars().count() + 3);
+                if budget < 16 {
+                    head
+                } else {
+                    format!("{head} · {}", clip_plain(&gist, budget))
+                }
+            }
+            _ => head,
         }
     }
 
@@ -2895,21 +3834,60 @@ impl App {
     /// historical header. The public four-tuple stays the stable view for
     /// tests and the drawing code that does not need the index.
     pub fn visual_lines_with_entries(&self, width: usize) -> Vec<VisualLine> {
+        (*self.visual_rows_cached(width)).clone()
+    }
+
+    /// Build the wrapped transcript. Only called on a cache miss; everything
+    /// that decides what a row says lives here and nowhere else.
+    fn build_visual_lines(&self, width: usize) -> Vec<VisualLine> {
         // Every row is drawn after a [`GUTTER`]-wide glyph, so the text may only
         // use what is left of the pane. Wrapping to the full width let the
         // terminal re-wrap the last word onto a line of its own.
         let width = width.saturating_sub(GUTTER).max(1);
         let mut out = Vec::new();
         let mut tool_group_end = 0;
+        // Only for drawing: a reasoning phase that settles at the same time and
+        // says the same thing as the one before it gets one header. Tool rows
+        // between the two phases do not break the run; a real answer or a new
+        // user turn does. The stored entries never change.
+        let mut last_thinking_signature: Option<String> = None;
         for (index, entry) in self.entries.iter().enumerate() {
             if index < tool_group_end {
                 continue;
             }
-            // A turn ends with a blank line: the space is what separates the
-            // previous answer from the next question, not a rule and not a
-            // glyph. The blank never carries one either — a `›` on an empty
-            // row reads as a second prompt.
-            if entry.role == EntryRole::User && index > 0 {
+            if entry.role != EntryRole::Thinking
+                && !matches!(
+                    entry.role,
+                    EntryRole::Tool
+                        | EntryRole::ToolDone
+                        | EntryRole::ToolFailed
+                        | EntryRole::ToolInterrupted
+                )
+            {
+                last_thinking_signature = None;
+            }
+            // A user turn opens with a blank visual line. It is the top padding
+            // of the ash card, not a rule and not a glyph: a `❯` on an empty
+            // row would read as a second prompt. The trailing padding is added
+            // after the message's rows, so both pads are real visual lines and
+            // the viewport, follow and hit-test math stay exact.
+            if entry.role == EntryRole::User {
+                // One unbanded row of air at the end of the previous turn,
+                // mirroring the gap below this card: without it the last
+                // answer/info line sits directly on the card's grey top pad.
+                // A previous user turn already ends with that gap after its
+                // card, so consecutive prompts do not double it. The banded
+                // top pad itself is unconditional, so even the first card of
+                // a transcript is padded instead of sitting flush at the top.
+                if index > 0 && self.entries[index - 1].role != EntryRole::User {
+                    out.push((
+                        EntryRole::Info,
+                        ratatui::text::Line::from(""),
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 out.push((
                     EntryRole::User,
                     ratatui::text::Line::from(""),
@@ -2943,7 +3921,7 @@ impl App {
                     if !run[0].group_expanded {
                         out.push((
                             EntryRole::ToolDone,
-                            ratatui::text::Line::from(finished_tool_summary(run)),
+                            ratatui::text::Line::from(tool_run_summary(run, width, false)),
                             true,
                             None,
                             Some(index),
@@ -2969,17 +3947,9 @@ impl App {
                     }
                     continue;
                 }
-                let mut text = entry.text.clone();
-                if entry.live {
-                    let elapsed = std::time::Duration::from_millis(
-                        crate::session::now_ms().saturating_sub(entry.at_ms) as u64,
-                    );
-                    if self.motion.should_show_spinner(elapsed) {
-                        text = format!("{} {text}", self.motion.spinner_frame(elapsed));
-                    } else {
-                        text = format!("· {text}");
-                    }
-                }
+                // The row's glyph is the live marker and the drawer animates
+                // it, so the text never carries a second one.
+                let text = entry.text.clone();
                 out.push((
                     entry.role,
                     ratatui::text::Line::from(text),
@@ -3023,37 +3993,63 @@ impl App {
                 continue;
             }
             if entry.role == EntryRole::Thinking {
-                // The industry shape, from Claude Code and friends: collapsed
-                // is one header row; the body is dimmer than any answer text;
-                // and while reasoning is still streaming, a *fixed-height*
-                // tail (three lines) shows the last of it. The fixed height
-                // is the point — a preview that grows and shrinks with the
-                // token count makes the whole screen jump on every chunk.
-                // The header says how long it took and what the first line
-                // was about. A character count is noise the eye re-reads every
-                // frame; the expand hint lives under the pointer (see
-                // `ui::draw_transcript`), not in the text.
-                let header = ratatui::text::Line::from(Self::thinking_header(entry, width));
-                out.push((EntryRole::Thinking, header, true, None, Some(index)));
-                if !entry.text.trim().is_empty() {
-                    // The body indents two columns deeper than the rail, so
-                    // the wrap budget comes off the same two: nested reasoning
-                    // under an accent rail cannot be mistaken for answer text
-                    // at a glance, which is the entire point of the indent.
-                    // The body is markdown, like the answer: reasoning that
-                    // sketches a table or a chart renders as structure, not
-                    // as pipes and bars the reader must decode by hand.
-                    let wrapped = crate::tui::markdown::lines(&entry.text, width.saturating_sub(2));
-                    let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
-                        &wrapped
-                    } else if entry.live {
-                        &wrapped[wrapped.len().saturating_sub(3)..]
-                    } else {
-                        &[][..]
-                    };
-                    for line in shown {
-                        out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
-                    }
+                // One compact header row for a collapsed block, whatever the
+                // view: the duration says what reasoning cost, and the opening
+                // clause says whether opening it is worth anything. Raw partial
+                // reasoning is not a live preview — a tail that grows and
+                // shrinks with every chunk made the whole screen jump, and a
+                // failed turn left half-written prose on the screen. `auto`
+                // therefore keeps only the header; `always` still shows the
+                // three-line tail, and an expanded block keeps all of it.
+                // The body indents two columns deeper than the rail, so the
+                // wrap budget comes off the same two: nested reasoning under
+                // an accent rail cannot be mistaken for answer text at a
+                // glance, which is the entire point of the indent. The body is
+                // markdown, like the answer: reasoning that sketches a table
+                // renders as structure, not as pipes the reader must decode.
+                let wrapped: Vec<ratatui::text::Line<'static>> = if entry.text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    crate::tui::markdown::lines(&entry.text, width.saturating_sub(2))
+                };
+                let tail = &wrapped[wrapped.len().saturating_sub(3)..];
+                let shown: &[ratatui::text::Line<'static>] = if entry.expanded {
+                    &wrapped
+                } else if self.thinking_view == ThinkingView::Always {
+                    tail
+                } else {
+                    &[][..]
+                };
+                // The header is built after the body, because whether the body
+                // is visible decides whether a preview would be a duplicate.
+                let header = ratatui::text::Line::from(Self::thinking_header(
+                    entry,
+                    width,
+                    !shown.is_empty(),
+                ));
+                // A new reasoning phase after each tool often settles at the
+                // same rounded duration with the same opening clause. That is
+                // one fact written twice on screen; compare the display key and
+                // draw one header. The entries themselves are untouched, so the
+                // detail/ctrl-r path still reaches every block.
+                let signature = thinking_signature(entry);
+                if last_thinking_signature.as_ref() != signature.as_ref() || signature.is_none() {
+                    out.push((EntryRole::Thinking, header, true, None, Some(index)));
+                }
+                if let Some(signature) = signature {
+                    last_thinking_signature = Some(signature);
+                }
+                for line in shown {
+                    out.push((EntryRole::Thinking, line.clone(), false, None, Some(index)));
+                }
+                continue;
+            }
+            if entry.role == EntryRole::Error {
+                // A compact notice, not a stack trace: the host it failed on,
+                // then the next action. No URL path reaches the screen.
+                let lines = error_display_lines(&entry.text, width);
+                for (position, line) in lines.into_iter().enumerate() {
+                    out.push((EntryRole::Error, line, position == 0, None, Some(index)));
                 }
                 continue;
             }
@@ -3069,7 +4065,6 @@ impl App {
                     .map(ratatui::text::Line::from)
                     .collect(),
             };
-            let last = rendered.len().saturating_sub(1);
             let is_answer = entry.role == EntryRole::Answer;
             let stats = if !entry.live {
                 entry.stats.clone()
@@ -3077,19 +4072,55 @@ impl App {
                 None
             };
             for (position, line) in rendered.into_iter().enumerate() {
-                let mut line = line;
-                if entry.live && position == last {
-                    line.spans.push(ratatui::text::Span::styled(
-                        "▍",
-                        ratatui::style::Style::default(),
-                    ));
-                }
+                // No trailing caret on the last line: while streaming it reads
+                // as a stray block at the end of the person's text, and if a
+                // live flag ever outlives its turn it stays there forever.
+                // Motion lives in the gutter glyphs instead.
                 out.push((entry.role, line, position == 0, None, Some(index)));
             }
-            // The pace line belongs to the answer, not to the session: one
-            // dim row under it, and the next user's blank line reclaims the
-            // spacing. It is the only post-answer row the design keeps.
+            // Close the user's card with the same blank padded row that opened
+            // it. It carries no glyph and no author word — only space inside
+            // the band — and it is counted like any other visual line.
+            if entry.role == EntryRole::User {
+                out.push((
+                    EntryRole::User,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            // One unbanded row of air after the user's card. Without it the
+            // next reasoning header sits directly on the surface band and the
+            // turn reads as one dense block. When the next entry is another
+            // user turn (a steer), suppress it: the two cards' banded pads
+            // already separate them, and an unbanded row between would slit
+            // the band in two.
+            let next_is_user = self
+                .entries
+                .get(index + 1)
+                .is_some_and(|next| next.role == EntryRole::User);
+            if entry.role == EntryRole::User && !next_is_user {
+                out.push((
+                    EntryRole::Info,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
+            }
+            // The pace line belongs to the answer, not to the session. Give it
+            // its own row of air so the answer is not followed immediately by
+            // a second line of numbers. The next user's leading blank closes
+            // the gap before their card.
             if is_answer && let Some(stats) = stats {
+                out.push((
+                    EntryRole::Info,
+                    ratatui::text::Line::from(""),
+                    false,
+                    None,
+                    None,
+                ));
                 out.push((
                     EntryRole::Info,
                     ratatui::text::Line::from(stats),
@@ -3105,18 +4136,34 @@ impl App {
                 && let Some((_owner, items)) =
                     self.follow_ups.iter().find(|(owner, _)| *owner == index)
             {
+                if !items.is_empty() {
+                    // One row of air before the buttons so they read as a
+                    // separate offer, not as more answer text.
+                    out.push((
+                        EntryRole::Info,
+                        ratatui::text::Line::from(""),
+                        false,
+                        None,
+                        None,
+                    ));
+                }
                 for (position, item) in items.iter().enumerate() {
                     let focused = self.follow_up_focus == Some(position);
                     let marker = if focused { "›" } else { " " };
-                    let text = ratatui::text::Line::from(format!(
-                        "{marker} [{}] {}",
-                        position + 1,
-                        item.label
-                    ));
-                    // Info carries the row's muted glyph; the fourth field marks
-                    // it as a button so the drawer can give it ink-only focus
-                    // and the hit-test can map a click to this prompt.
-                    out.push((EntryRole::Info, text, false, Some(position), None));
+                    let prefix = format!("{marker} [{}] ", position + 1);
+                    let avail = width.saturating_sub(prefix.chars().count()).max(1);
+                    // Long labels wrap under the label text instead of
+                    // truncating at the pane edge; every wrapped line keeps
+                    // the button index for hit-testing.
+                    for (chunk_at, chunk) in wrap_text(&item.label, avail).into_iter().enumerate() {
+                        let indent = if chunk_at == 0 {
+                            prefix.clone()
+                        } else {
+                            " ".repeat(prefix.chars().count())
+                        };
+                        let text = ratatui::text::Line::from(format!("{indent}{chunk}"));
+                        out.push((EntryRole::Info, text, false, Some(position), None));
+                    }
                 }
             }
         }
@@ -3306,28 +4353,16 @@ impl App {
     /// Both are functions of the prompt, not separate modes: every edit
     /// recomputes them, so no state can disagree with what is on screen.
     pub fn sync_slash(&mut self) {
-        self.slash.sync(&self.input, self.cursor);
         let root = if self.completion.workspace_root.as_os_str().is_empty() {
             std::env::current_dir().unwrap_or_default()
         } else {
             self.completion.workspace_root.clone()
         };
+        // Path-argument completion follows the session root (which `/cd`
+        // moves), not the process cwd it launched from.
+        self.slash.set_workspace_root(&root);
+        self.slash.sync(&self.input, self.cursor);
         self.sync_mentions(&root);
-    }
-
-    /// Queue a command for later execution (when not busy).
-    pub fn queue_command(&mut self, cmd: String) {
-        self.command_queue.push_back(cmd);
-    }
-
-    /// Take the next queued command.
-    pub fn take_queued_command(&mut self) -> Option<String> {
-        self.command_queue.pop_front()
-    }
-
-    /// Check if there are queued commands.
-    pub fn has_queued_commands(&self) -> bool {
-        !self.command_queue.is_empty()
     }
 }
 
@@ -3470,6 +4505,12 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
         // alias now, so both spellings open the surface that actually works.
         "model" | "models" => Parsed::ModelsOverlay,
         "mcps" => Parsed::McpsOverlay,
+        // `/cd` and `/pwd` are user-only session verbs, never model tools.
+        // Joining the arguments keeps paths with spaces intact.
+        "cd" => Parsed::Run(Verb::Cd(CdArgs {
+            path: (!args.is_empty()).then(|| args.join(" ")),
+        })),
+        "pwd" => Parsed::Run(Verb::Pwd(PwdArgs {})),
         "tasks" => parse_tasks(&args),
         "connect" => Parsed::ConnectOverlay,
         "login" => Parsed::Login,
@@ -3800,6 +4841,39 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 }
             }
         }
+        "mode" => {
+            if args.is_empty() {
+                Parsed::Mode(None)
+            } else {
+                match crate::mode::Mode::parse(&args[0]) {
+                    Ok(mode) => Parsed::Mode(Some(mode)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "autonomy" | "approvals" => {
+            if args.is_empty() {
+                Parsed::Autonomy(None)
+            } else {
+                match crate::mode::Autonomy::parse(&args[0]) {
+                    Ok(level) => Parsed::Autonomy(Some(level)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
+        "thinking" | "reasoning" => {
+            if args.is_empty() {
+                // Bare `/thinking` cycles; the confirmation row names the mode
+                // it landed on, so the cycle never needs a second command to
+                // explain itself.
+                Parsed::Thinking(None)
+            } else {
+                match ThinkingView::parse(&args[0]) {
+                    Ok(view) => Parsed::Thinking(Some(view)),
+                    Err(message) => Parsed::Unknown(message),
+                }
+            }
+        }
         "skill" | "skills" => parse_skill(&args),
         "sandbox" => {
             if args.is_empty() {
@@ -3888,6 +4962,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
             let (flags, _) = split_flags(&args);
             Parsed::Run(Verb::Version(VersionArgs {
                 json: flags.contains_key("json"),
+                components: flags.contains_key("components"),
             }))
         }
         "schema" => {
@@ -4508,11 +5583,15 @@ fn parse_skill(args: &[String]) -> Parsed {
 }
 
 fn parse_vault(args: &[String]) -> Parsed {
+    // No argument opens the surface. A usage dump under a key that is supposed
+    // to be a place to look at beliefs is what made the vault feel like a
+    // database; `/vault help` still prints the verbs for anyone who wants them.
     let Some(action) = args.first() else {
-        return Parsed::Usage(VAULT_USAGE.to_string());
+        return Parsed::VaultOpen { subject: None };
     };
     let rest = &args[1..];
     match action.as_str() {
+        "help" => Parsed::Usage(VAULT_USAGE.to_string()),
         "init" => Parsed::Run(Verb::Vault(VaultArgs {
             action: VaultCommand::Init,
         })),
@@ -4884,7 +5963,12 @@ fn parse_vault(args: &[String]) -> Parsed {
                 },
             }))
         }
-        other => Parsed::Unknown(format!("unknown vault command {other:?}\n{VAULT_USAGE}")),
+        // A word that is not a verb is a subject: `/vault auth` asks about
+        // `auth`, which is the line someone types when a claim in the
+        // transcript names one.
+        _ => Parsed::VaultOpen {
+            subject: Some(args.join(" ")),
+        },
     }
 }
 
@@ -5417,12 +6501,18 @@ fn parse_mcp(args: &[String]) -> Parsed {
         Some("list") => Parsed::Run(Verb::Mcp(McpArgs {
             action: McpCommand::List,
         })),
+        Some("activity") => Parsed::Run(Verb::Mcp(McpArgs {
+            action: McpCommand::Activity {
+                json: args[1..].iter().any(|arg| arg == "--json"),
+            },
+        })),
         Some("test") => {
             let (flags, _) = split_flags(&args[1..]);
             Parsed::Run(Verb::Mcp(McpArgs {
                 action: McpCommand::Test {
                     tool: flags.get("tool").cloned(),
                     profile: flags.get("profile").cloned(),
+                    allow_writes: args[1..].iter().any(|arg| arg == "--allow-writes"),
                     upload: args[1..].iter().any(|arg| arg == "--upload"),
                 },
             }))
@@ -5432,13 +6522,17 @@ fn parse_mcp(args: &[String]) -> Parsed {
              stdio pipe; run them from a shell:\n  memnoth mcp serve"
                 .to_string(),
         ),
-        _ => Parsed::Usage("usage: /mcp <doctor|token|list|test>".to_string()),
+        _ => Parsed::Usage("usage: /mcp <doctor|token|list|activity|test>".to_string()),
     }
 }
 
 /// The project verbs, as `/projects --help` would write them.
 const PROJECTS_USAGE: &str = "usage: /projects <list | create <name> [--visibility org|restricted] | rename <id> <name> | \
-     delete <id> --yes | use <id> | use --clear | unassigned | file <session> [--project ID]>";
+     delete <id> --yes | use <id> | use --clear | unassigned | file <session> [--project ID] | \
+     access <list <id> | grant <id> --user ID|--team ID --level LEVEL | revoke <id> --user ID|--team ID> | \
+     set-visibility <id> org|restricted>";
+const PROJECTS_ACCESS_USAGE: &str = "usage: /projects access <list <id> | grant <id> --user ID|--team ID \
+     --level viewer|developer|admin | revoke <id> --user ID|--team ID>";
 
 /// `/projects` — the org's projects, from inside the session.
 fn parse_projects(args: &[String]) -> Parsed {
@@ -5538,6 +6632,65 @@ fn parse_projects(args: &[String]) -> Parsed {
                 None => Parsed::Usage(PROJECTS_USAGE.to_string()),
             }
         }
+        "access" => {
+            let (sub, sub_rest) = match rest.split_first() {
+                Some((first, tail)) => (first.as_str(), tail),
+                None => return Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+            };
+            let (flags, positional) = split_flags(sub_rest);
+            let id = positional.first().cloned();
+            match (sub, id) {
+                ("list", Some(id)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::Access(ProjectsAccessArgs {
+                        action: ProjectsAccessCommand::List(ProjectsAccessListArgs {
+                            id,
+                            json: false,
+                        }),
+                    }),
+                })),
+                ("grant", Some(id)) => {
+                    let level = flags.get("level").cloned();
+                    match level {
+                        Some(level) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                            action: ProjectsCommand::Access(ProjectsAccessArgs {
+                                action: ProjectsAccessCommand::Grant(ProjectsAccessGrantArgs {
+                                    id,
+                                    user: flags.get("user").cloned(),
+                                    team: flags.get("team").cloned(),
+                                    level,
+                                    json: false,
+                                }),
+                            }),
+                        })),
+                        None => Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+                    }
+                }
+                ("revoke", Some(id)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::Access(ProjectsAccessArgs {
+                        action: ProjectsAccessCommand::Revoke(ProjectsAccessRevokeArgs {
+                            id,
+                            user: flags.get("user").cloned(),
+                            team: flags.get("team").cloned(),
+                            json: false,
+                        }),
+                    }),
+                })),
+                _ => Parsed::Usage(PROJECTS_ACCESS_USAGE.to_string()),
+            }
+        }
+        "set-visibility" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(visibility)) => Parsed::Run(Verb::Projects(ProjectsArgs {
+                    action: ProjectsCommand::SetVisibility(ProjectsSetVisibilityArgs {
+                        id: id.clone(),
+                        visibility: visibility.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage(PROJECTS_USAGE.to_string()),
+            }
+        }
         other => Parsed::Unknown(format!(
             "unknown projects command {other:?}\n{PROJECTS_USAGE}"
         )),
@@ -5628,6 +6781,7 @@ const ORG_USAGE: &str = "usage: /org <show | rename <name> | members | add-membe
                        remove-member <user-id> | invites | invite [<email>] [--role ROLE] | \
                        withdraw <id> | sso | seats | ip-clause | dpa-clause | \
                        extension-install <spec> | extension-uninstall <name> | \
+                       audit [--limit N] [--action ACTION] | orgs | switch-org <slug> | \
                        namespace [show | set <name>]>";
 // The /org page lists the same verbs as controls; adding one without a row
 // fails the directory-actions coverage test.
@@ -5763,6 +6917,30 @@ fn parse_org(args: &[String]) -> Parsed {
                 Some(_) => Parsed::Usage("usage: /org namespace <show | set <name>>".to_string()),
             }
         }
+        "audit" => {
+            let (flags, _) = split_flags(rest);
+            Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::Audit(OrgAuditArgs {
+                    limit: flags
+                        .get("limit")
+                        .and_then(|value| value.parse::<i64>().ok()),
+                    action: flags.get("action").cloned(),
+                    json: false,
+                }),
+            }))
+        }
+        "orgs" => Parsed::Run(Verb::Org(OrgArgs {
+            action: OrgCommand::Orgs(OrgOrgsArgs { json: false }),
+        })),
+        "switch-org" => match rest.first() {
+            Some(slug) => Parsed::Run(Verb::Org(OrgArgs {
+                action: OrgCommand::SwitchOrg(OrgSwitchArgs {
+                    slug: slug.clone(),
+                    json: false,
+                }),
+            })),
+            None => Parsed::Usage("usage: /org switch-org <slug>".to_string()),
+        },
         other => Parsed::Unknown(format!("unknown org command {other:?}\n{ORG_USAGE}")),
     }
 }
@@ -5821,6 +6999,73 @@ fn parse_teams(args: &[String]) -> Parsed {
             // and copy a uuid out of `/teams`.
             None => Parsed::TeamsOverlay,
         },
+        "rename" => {
+            let (_, positional) = split_flags(rest);
+            match (
+                positional.first(),
+                joined_words(positional.get(1..).unwrap_or(&[])),
+            ) {
+                (Some(id), Some(name)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::Rename(TeamsRenameArgs {
+                        id: id.clone(),
+                        name,
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams rename <id> <name>".to_string()),
+            }
+        }
+        "delete" => {
+            let (flags, positional) = split_flags(rest);
+            match positional.first() {
+                Some(id)
+                    if flags.contains_key("yes")
+                        || flags.contains_key("dry_run")
+                        || flags.contains_key("dry-run") =>
+                {
+                    Parsed::Run(Verb::Teams(TeamsArgs {
+                        action: TeamsCommand::Delete(TeamsDeleteArgs {
+                            id: id.clone(),
+                            yes: flags.contains_key("yes"),
+                            dry_run: flags.contains_key("dry_run") || flags.contains_key("dry-run"),
+                            json: false,
+                        }),
+                    }))
+                }
+                Some(_) => Parsed::Usage(
+                    "deleting a team asks for confirmation, and this session owns the \
+                     terminal — answer it by typing the flag:\n  /teams delete <id> --yes"
+                        .to_string(),
+                ),
+                None => Parsed::Usage("usage: /teams delete <id> --yes".to_string()),
+            }
+        }
+        "add-member" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(email)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::AddMember(TeamsAddMemberArgs {
+                        id: id.clone(),
+                        email: email.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams add-member <id> <email>".to_string()),
+            }
+        }
+        "remove-member" => {
+            let (_, positional) = split_flags(rest);
+            match (positional.first(), positional.get(1)) {
+                (Some(id), Some(user_id)) => Parsed::Run(Verb::Teams(TeamsArgs {
+                    action: TeamsCommand::RemoveMember(TeamsRemoveMemberArgs {
+                        id: id.clone(),
+                        user_id: user_id.clone(),
+                        json: false,
+                    }),
+                })),
+                _ => Parsed::Usage("usage: /teams remove-member <id> <user-id>".to_string()),
+            }
+        }
         "join" => match rest.first() {
             Some(code) => Parsed::Run(Verb::Teams(TeamsArgs {
                 action: TeamsCommand::Join(TeamsJoinArgs { code: code.clone() }),
@@ -6018,12 +7263,25 @@ fn fuzzy_hits(query: &str, text: &str) -> Option<Vec<usize>> {
 /// There is no time-stamped "recent" list in the prompt state, so calling these
 /// files recent would be a lie. The first files in tree order are nearby and
 /// deterministic; the query narrows them with the same fuzzy matcher as ever.
+/// The walk behind both mention pickers. One directory listing per
+/// keystroke is the budget; a walk that collects the whole tree (build
+/// output included) per keystroke is the lag this picker used to ship.
+fn mention_walk(workspace_root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+    WalkDir::new(workspace_root)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some("target" | ".git" | "node_modules" | "dist" | "build" | ".memnoth")
+                    ))
+        })
+}
+
 fn nearby_files(workspace_root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(workspace_root)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
+    for entry in mention_walk(workspace_root).filter_map(Result::ok) {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -6163,22 +7421,24 @@ fn fuzzy_find_paths(workspace_root: &Path, query: &str) -> Vec<PathBuf> {
     let query_lower = query.replace('\\', "/").to_lowercase();
     let mut matches = Vec::new();
 
-    // Walk the workspace directory
+    // Walk the workspace directory once, streaming: collecting every file
+    // first (the old shape) materialised the whole tree per keystroke.
+    // Examination and match caps bound the worst case on huge roots; the
+    // heavy directories are pruned by `mention_walk`.
+    let mut examined = 0usize;
+    for entry in mention_walk(workspace_root)
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
     {
-        let entries = WalkDir::new(workspace_root)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .collect::<Vec<_>>();
-
-        for entry in entries {
-            let path = entry.path();
-            // Get relative path from workspace root
-            if let Ok(rel_path) = path.strip_prefix(workspace_root) {
-                let path_str = rel_path.to_string_lossy().replace('\\', "/").to_lowercase();
-                if is_subsequence(&query_lower, &path_str) {
-                    matches.push(rel_path.to_path_buf());
-                }
+        examined += 1;
+        if examined > 8192 || matches.len() >= 200 {
+            break;
+        }
+        let path = entry.path();
+        if let Ok(rel_path) = path.strip_prefix(workspace_root) {
+            let path_str = rel_path.to_string_lossy().replace('\\', "/").to_lowercase();
+            if is_subsequence(&query_lower, &path_str) {
+                matches.push(rel_path.to_path_buf());
             }
         }
     }
@@ -6318,8 +7578,18 @@ fn render_symbol_hits(data: &Value) -> String {
 }
 
 /// A path, shortened for a header line (`~` for the home directory).
+///
+/// No verbatim prefix ever reaches the screen: canonicalized Windows paths
+/// arrive as `\\?\E:\…` (or `\\?\UNC\server\share`), and showing that raw
+/// is noise the person cannot act on. UNC paths render in their ordinary
+/// `\\server\share` form; local paths lose the prefix entirely.
 pub fn display_path(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
+    let raw = path.display().to_string();
+    let text = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or(raw);
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
@@ -6335,6 +7605,22 @@ pub fn display_path(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_path_never_shows_the_verbatim_prefix() {
+        assert_eq!(
+            display_path(std::path::Path::new(r"\\?\E:\memnoth-prod\CLI\temp")),
+            r"E:\memnoth-prod\CLI\temp"
+        );
+        assert_eq!(
+            display_path(std::path::Path::new(r"\\?\UNC\server\share\repo")),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            display_path(std::path::Path::new(r"E:\plain\path")),
+            r"E:\plain\path"
+        );
+    }
 
     #[test]
     fn followups_are_derived_from_real_tool_and_write_facts() {
@@ -6555,6 +7841,31 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_vault_command_opens_the_surface_and_a_word_is_a_subject() {
+        assert!(matches!(
+            parse_line("/vault"),
+            Parsed::VaultOpen { subject: None }
+        ));
+        match parse_line("/vault auth") {
+            Parsed::VaultOpen {
+                subject: Some(subject),
+            } => assert_eq!(subject, "auth"),
+            other => panic!("{other:?}"),
+        }
+        // A known verb is still a verb: pointing the surface at a subject must
+        // not shadow history, correct, forget, or the rest.
+        assert!(matches!(
+            parse_line("/vault history auth"),
+            Parsed::Run(Verb::Vault(_))
+        ));
+        assert!(matches!(
+            parse_line("/vault correct auth --summary pinned"),
+            Parsed::Run(Verb::Vault(_))
+        ));
+        assert!(matches!(parse_line("/vault help"), Parsed::Usage(_)));
+    }
+
+    #[test]
     fn servers_and_watchers_name_the_shell_command_instead_of_freezing() {
         assert!(matches!(parse_line("/serve"), Parsed::Info(ref message)
             if message.contains("memnoth serve") && message.contains("--port 3030")));
@@ -6587,6 +7898,12 @@ mod tests {
         assert!(matches!(
             parse_line("/mcp doctor"),
             Parsed::Run(Verb::Mcp(_))
+        ));
+        assert!(matches!(
+            parse_line("/mcp activity"),
+            Parsed::Run(Verb::Mcp(McpArgs {
+                action: McpCommand::Activity { json: false }
+            }))
         ));
         assert!(matches!(parse_line(":q"), Parsed::Quit));
         assert!(matches!(parse_line("/help"), Parsed::Help));
@@ -6747,6 +8064,18 @@ mod tests {
     }
 
     #[test]
+    fn cd_and_pwd_parse_as_user_only_session_verbs() {
+        let Parsed::Run(Verb::Cd(args)) = parse_line("/cd my folder/with spaces") else {
+            panic!("/cd must parse as a verb");
+        };
+        assert_eq!(args.path.as_deref(), Some("my folder/with spaces"));
+        assert!(matches!(parse_line("/cd"), Parsed::Run(Verb::Cd(_))));
+        assert!(matches!(parse_line("/pwd"), Parsed::Run(Verb::Pwd(_))));
+        // A path in prose is still a question for the model, never a command.
+        assert!(matches!(parse_line("cd ../other"), Parsed::Ask(_)));
+    }
+
+    #[test]
     fn search_and_model_are_commands_rather_than_questions() {
         match parse_line("/search who calls open_vault") {
             Parsed::Search(words) => {
@@ -6821,6 +8150,9 @@ mod tests {
     #[test]
     fn streamed_pieces_coalesce_into_one_live_entry_each() {
         let mut app = App::new("s", false);
+        // The raw tail is an opt-in view now; Auto draws only the compact
+        // header while the turn is streaming.
+        app.thinking_view = ThinkingView::Always;
         for piece in ["one ", "two ", "three"] {
             app.append_stream_delta(piece);
         }
@@ -6885,11 +8217,122 @@ mod tests {
     }
 
     #[test]
+    fn finish_stream_settles_thinking_without_dropping_it() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("thinking before the cancel");
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.role == EntryRole::Thinking && entry.live)
+        );
+
+        app.finish_stream();
+
+        let thought = app
+            .entries
+            .iter()
+            .find(|entry| entry.role == EntryRole::Thinking)
+            .expect("a cancelled turn keeps its reasoning");
+        assert!(!thought.live, "the thinking row must stop ticking");
+        assert!(thought.duration_ms.is_some(), "a final duration is stamped");
+        assert!(
+            thought.text.contains("thinking before the cancel"),
+            "the words stay in the entry for the detail path"
+        );
+        // The compact settled header is one row; the raw block is not spilled
+        // into the transcript, but ctrl-r opens the same stored entry.
+        let visual = app.visual_lines(96);
+        let headers: Vec<String> = visual
+            .iter()
+            .filter(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .map(|(_, line, _, _)| line.to_string())
+            .collect();
+        assert_eq!(headers.len(), 1, "one settled header: {visual:?}");
+        assert!(
+            headers[0].starts_with("Thought for"),
+            "a failed turn shows a settled duration, not a live tick: {:?}",
+            headers[0]
+        );
+        assert!(
+            !visual
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "no raw reasoning tail on a failed turn"
+        );
+        app.toggle_thinking();
+        assert!(
+            app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "ctrl-r still opens the preserved reasoning"
+        );
+    }
+
+    #[test]
+    fn repeated_reasoning_headers_collapse_and_auto_shows_no_raw_tail() {
+        let mut app = App::new("s", false);
+        // Two phases settling at the same rounded time with the same opening
+        // clause — what a tool-heavy turn used to print twice.
+        for _ in 0..2 {
+            app.append_reasoning_delta("We need to respond according to the guidelines.");
+            app.finish_reasoning();
+            // A new phase after a tool retires the old stream pointer.
+            app.stream_think = None;
+        }
+        let now = crate::session::now_ms();
+        for entry in app
+            .entries
+            .iter_mut()
+            .filter(|e| e.role == EntryRole::Thinking)
+        {
+            entry.at_ms = now - 6_600;
+            entry.duration_ms = Some(6_600);
+        }
+        // Keep the turn "running" so a live phase would still be eligible for a
+        // raw tail; auto never shows one, whatever the stream state.
+        app.busy = true;
+        let visual = app.visual_lines(96);
+        let headers: Vec<String> = visual
+            .iter()
+            .filter(|(role, _, header, _)| *role == EntryRole::Thinking && *header)
+            .map(|(_, line, _, _)| line.to_string())
+            .collect();
+        assert_eq!(
+            headers.len(),
+            1,
+            "the same duration and gist are drawn once: {visual:?}"
+        );
+        assert!(
+            headers[0].contains("Thought for 6.6s"),
+            "the compact header carries the duration: {:?}",
+            headers[0]
+        );
+        assert!(
+            !visual
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "auto never spills raw reasoning into the transcript: {visual:?}"
+        );
+
+        // Always is unchanged: the tail is an explicit opt-in.
+        app.thinking_view = ThinkingView::Always;
+        assert!(
+            app.visual_lines(96)
+                .iter()
+                .any(|(role, _, header, _)| *role == EntryRole::Thinking && !*header),
+            "always still shows a tail"
+        );
+    }
+
+    #[test]
     fn a_live_thinking_block_shows_a_three_line_tail_until_expanded() {
         // The collapsed stream view is a fixed-height window at the end of
         // the reasoning, not the whole of it: a preview that grows and
         // shrinks with the token count makes the screen jump.
         let mut app = App::new("s", false);
+        // `always` is the view that opts into a raw tail. Auto deliberately
+        // keeps only the compact header while reasoning is arriving.
+        app.thinking_view = ThinkingView::Always;
         app.append_reasoning_delta("first line\nsecond line\nthird line\nfourth line\nfifth line");
         // A fresh block is collapsed and live: the tail, not the whole.
         let visual = app.visual_lines(96);
@@ -6921,8 +8364,9 @@ mod tests {
             .collect();
         assert_eq!(body.len(), 5);
 
-        // Settled and collapsed: the header is the whole block again.
-        app.toggle_thinking();
+        // Settled after a person opened it: it stays open. Collapsing is the
+        // default for a block nobody touched, not something that overwrites a
+        // choice made while it streamed.
         app.finish_stream();
         let visual = app.visual_lines(96);
         let body: Vec<String> = visual
@@ -6935,7 +8379,7 @@ mod tests {
                     .collect::<String>()
             })
             .collect();
-        assert!(body.is_empty(), "the settled block is one row: {body:?}");
+        assert_eq!(body.len(), 5, "an opened block survives settling: {body:?}");
     }
 
     #[test]
@@ -7255,7 +8699,153 @@ mod tests {
             .iter()
             .position(|text| text == "the answer")
             .expect("the answer renders");
-        assert_eq!(texts[position + 1], "17s · 3 tools · 6 tok/s");
+        // The pace gets its own row of air, so it is the next non-blank row
+        // after the answer rather than the immediate neighbour.
+        let stats = texts
+            .iter()
+            .skip(position + 1)
+            .find(|text| !text.trim().is_empty())
+            .expect("the pace line renders");
+        assert_eq!(stats, "17s · 3 tools · 6 tok/s");
+    }
+
+    #[test]
+    fn a_person_who_opens_the_reasoning_keeps_it_open() {
+        // `finish_reasoning` used to clear `expanded`, so every answer token
+        // slammed a block the person had just opened. Collapsing is a default,
+        // not a recurring enforcement.
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("The cap moved because upstream raised the timeout");
+        app.toggle_thinking();
+        assert!(app.entries[0].expanded, "ctrl-r opens the newest block");
+        app.collapse_thinking();
+        assert!(app.entries[0].expanded, "a default must not undo a choice");
+        app.collapse_thinking();
+        assert!(app.entries[0].expanded, "and it stays opened");
+        assert!(!app.entries[0].live, "it still stops being live");
+        assert!(
+            app.entries[0].duration_ms.is_some(),
+            "the duration is frozen once, not re-read every frame"
+        );
+    }
+
+    #[test]
+    fn a_turn_without_an_answer_keeps_its_reasoning_but_settles_the_header() {
+        // A failed or stopped turn has no artifact to explain it, so the raw
+        // reasoning stays in the entry for the detail path. It is no longer
+        // spilled into the transcript under a still-ticking live header.
+        let mut app = App::new("s", false);
+        app.turn_started_ms = crate::session::now_ms();
+        app.append_reasoning_delta("I should check the graph before editing");
+        app.finish_stream();
+        assert!(
+            !app.entries[0].expanded,
+            "one compact settled header, not raw reasoning on screen"
+        );
+        assert!(!app.entries[0].live, "the duration stops ticking");
+        assert!(
+            app.entries[0]
+                .text
+                .contains("I should check the graph before editing"),
+            "the words are preserved, not deleted"
+        );
+
+        // With an answer, the default holds and the block tucks away.
+        let mut answered = App::new("s", false);
+        answered.turn_started_ms = crate::session::now_ms();
+        answered.append_reasoning_delta("I should check the graph before editing");
+        answered.append_stream_delta("The graph says two callers.");
+        answered.finish_stream();
+        assert!(!answered.entries[0].expanded, "the answer is the artifact");
+    }
+
+    #[test]
+    fn the_collapsed_header_quotes_what_the_reasoning_was_about() {
+        // A duration says what reasoning cost; the opening clause says whether
+        // opening it is worth anything. It is quoted, never summarised.
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta(
+            "# Plan\n\nThe retry cap moved because upstream raised the gateway timeout. Because \
+             of that, the open version answers 5 for every window, while the closed one keeps \
+             the reason and still answers 3, so asof is unaffected.",
+        );
+        app.finish_reasoning();
+        let header = app.visual_lines(96)[0].1.to_string();
+        assert!(header.starts_with("Thought for"), "{header}");
+        assert!(
+            header.contains("The retry cap moved because upstream raised the gateway timeout."),
+            "{header}"
+        );
+        assert!(!header.contains('#'), "markdown is stripped: {header}");
+        assert!(
+            !header.contains("asof is unaffected"),
+            "one clause is the budget: {header}"
+        );
+    }
+
+    #[test]
+    fn a_visible_body_is_not_previewed_in_its_own_header() {
+        // `always` puts the tail under the header; a gist on top of it would be
+        // the same block printed twice on one screen.
+        let mut app = App::new("s", false);
+        app.thinking_view = ThinkingView::Always;
+        app.append_reasoning_delta(
+            "The retry cap moved because upstream raised the gateway timeout. The open version \
+             answers 5 for every window while the closed one keeps the reason.",
+        );
+        app.finish_reasoning();
+        let visual = app.visual_lines(96);
+        let header = visual[0].1.to_string();
+        assert!(header.contains("Thought for"), "{header}");
+        assert!(
+            !header.contains("retry cap"),
+            "a visible body needs no preview: {header}"
+        );
+        assert!(visual.len() > 1, "the tail is under the header");
+    }
+
+    #[test]
+    fn the_thinking_view_decides_when_a_body_is_shown() {
+        let mut app = App::new("s", false);
+        app.append_reasoning_delta("A live thought that is long enough to wrap");
+        assert_eq!(
+            app.visual_lines(60).len(),
+            1,
+            "auto keeps only the compact header, never a live raw tail"
+        );
+
+        app.thinking_view = ThinkingView::Never;
+        assert_eq!(app.visual_lines(60).len(), 1, "never hides live reasoning");
+
+        app.thinking_view = ThinkingView::Always;
+        app.finish_reasoning();
+        assert_eq!(
+            app.visual_lines(60).len(),
+            2,
+            "always keeps the tail after the turn"
+        );
+
+        app.thinking_view = ThinkingView::Auto;
+        assert_eq!(app.visual_lines(60).len(), 1, "auto tucks it once settled");
+    }
+
+    #[test]
+    fn a_search_is_counted_in_the_fold_instead_of_vanishing() {
+        // The fold matched the literal text "Search ", which the label producer
+        // never writes, so a burst of searches counted as plain steps. The
+        // count now comes from the provider's tool name.
+        let mut app = App::new("s", false);
+        for (id, name) in [("c1", "kg_search"), ("c2", "kg_search")] {
+            app.start_tool_call(id, name);
+            app.finish_tool_call(id, "ok", None);
+        }
+        let text: String = app
+            .visual_lines(96)
+            .iter()
+            .map(|(_, line, _, _)| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("2 steps · 2 searches"), "{text}");
     }
 
     #[test]
@@ -7302,7 +8892,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            active_text.contains("reading README.md · +2 steps"),
+            active_text.contains("Reading README.md · +2 steps"),
             "{active_text}"
         );
         assert_eq!(active.len(), 1, "a running burst occupies one row");
@@ -7434,7 +9024,10 @@ mod tests {
         app.follow = false;
         app.scroll = 0;
         app.push(EntryRole::Answer, "newest");
-        assert!(app.follow, "new output snaps to the bottom");
+        assert!(!app.follow, "new agent output must not yank a reader back");
+        assert_eq!(app.scroll, 0);
+        app.push(EntryRole::User, "my turn");
+        assert!(app.follow, "the person's own turn does snap to the bottom");
     }
 
     /// Following must leave the newest line inside the viewport: the slice the
@@ -8067,6 +9660,247 @@ mod tests {
         app.cursor = 0;
         app.sync_slash();
         assert!(!app.mentions.is_open());
+    }
+
+    /// A long transcript makes the off-by-one visible: following must end on
+    /// the last visual row, and work that arrives while someone is reading
+    /// history must leave their offset alone.
+    #[test]
+    fn following_pins_exactly_and_new_work_never_yanks_a_reader() {
+        let mut app = App::new("s", false);
+        for index in 0..40 {
+            app.push(EntryRole::Answer, format!("answer line {index:02}"));
+        }
+        app.set_viewport(50, 6);
+        app.to_bottom();
+        app.clamp_scroll();
+        let max = app.max_scroll();
+        assert_eq!(app.scroll, max, "follow must sit on the exact last page");
+        assert_eq!(
+            app.scroll + app.view_height,
+            app.visual_rows_cached(app.view_width).len(),
+            "the newest visual line must be inside the viewport"
+        );
+
+        // New work while following keeps the pin, at the new exact max.
+        app.push_tool("read something".to_string());
+        app.append_stream_delta("a new answer");
+        app.clamp_scroll();
+        assert_eq!(app.scroll, app.max_scroll());
+
+        // A reader who scrolled up keeps their absolute line through the same
+        // work. Only their own next turn is an explicit request to look down.
+        app.page_up();
+        let held = app.scroll;
+        assert!(!app.follow);
+        app.push_tool("another read".to_string());
+        app.append_stream_delta("more words");
+        app.set_follow_ups(None, vec![]);
+        app.clamp_scroll();
+        assert!(!app.follow, "agent work must not re-enable following");
+        assert_eq!(app.scroll, held, "the reader's position did not move");
+        app.push(EntryRole::User, "my next question");
+        assert!(app.follow, "the person's own turn snaps to the newest line");
+    }
+
+    #[test]
+    fn page_and_home_end_move_by_the_viewport_with_no_off_by_one() {
+        let mut app = App::new("s", false);
+        for index in 0..30 {
+            app.push(EntryRole::Answer, format!("line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.clamp_scroll();
+        let max = app.max_scroll();
+        assert!(max >= 10, "the fixture must actually overflow");
+
+        app.page_up();
+        assert_eq!(app.scroll, max.saturating_sub(5));
+        app.page_up();
+        app.page_up();
+        app.page_up();
+        app.page_up();
+        assert_eq!(app.scroll, 0, "PgUp clamps at the top, not below it");
+        assert!(!app.follow);
+
+        app.page_down();
+        assert_eq!(app.scroll, 5, "PgDn moves exactly one viewport");
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        app.page_down();
+        assert_eq!(app.scroll, max, "PgDn lands on the exact last page");
+        assert!(app.follow, "reaching the end resumes following");
+
+        app.to_top();
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+        app.to_bottom();
+        assert_eq!(app.scroll, app.max_scroll());
+        assert!(app.follow);
+
+        // A transcript shorter than the viewport has a single valid offset.
+        let mut short = App::new("s", false);
+        short.push(EntryRole::Answer, "one line");
+        short.set_viewport(80, 20);
+        short.page_down();
+        short.clamp_scroll();
+        assert_eq!(short.max_scroll(), 0);
+        assert_eq!(short.scroll, 0);
+    }
+
+    #[test]
+    fn a_resize_clamps_the_offset_without_losing_the_reading_position() {
+        let mut app = App::new("s", false);
+        for index in 0..60 {
+            app.push(EntryRole::Answer, format!("a long answer line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.clamp_scroll();
+        app.page_up();
+        let held = app.scroll;
+        assert!(!app.follow);
+
+        // A shorter viewport grows the max: the same line stays on screen.
+        app.set_viewport(40, 3);
+        app.clamp_scroll();
+        assert_eq!(app.scroll, held.min(app.max_scroll()));
+        assert!(!app.follow);
+
+        // A taller viewport can swallow the whole transcript. The offset is
+        // clamped to zero and the reader is not silently flipped to following.
+        app.set_viewport(40, 500);
+        app.clamp_scroll();
+        assert_eq!(app.max_scroll(), 0);
+        assert_eq!(app.scroll, 0);
+        assert!(!app.follow);
+    }
+
+    #[test]
+    fn padding_rows_are_real_visual_lines_in_the_scroll_math() {
+        let mut app = App::new("s", false);
+        app.push(
+            EntryRole::Answer,
+            "a first turn so the card is not row zero",
+        );
+        app.push(EntryRole::User, "a question with an answer");
+        app.push(EntryRole::Answer, "an answer");
+        app.entries[2].stats = Some("17s · 3 tools · 6 tok/s".to_string());
+        app.touch_visual();
+        app.set_viewport(40, 4);
+
+        let rows = app.visual_rows_cached(40);
+        let padding = rows
+            .iter()
+            .filter(|(_, _, _, _, entry)| entry.is_none())
+            .count();
+        // Ending air + both card pads + the gap after the card + the answer's
+        // air row and pace row. All six are drawn and all six count towards
+        // `max_scroll`.
+        assert_eq!(padding, 6, "every added row is a visual line: {rows:?}");
+        assert_eq!(app.max_scroll(), rows.len().saturating_sub(4));
+    }
+
+    #[test]
+    fn wrapped_rows_are_cached_and_invalidated_on_every_content_change() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "a line long enough to wrap when narrow");
+        let first = app.visual_rows_cached(80);
+        let same = app.visual_rows_cached(80);
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &same),
+            "an idle frame reuses the wrapped rows"
+        );
+
+        // A width change is part of the key.
+        let narrow = app.visual_rows_cached(20);
+        assert!(!std::rc::Rc::ptr_eq(&same, &narrow));
+        assert!(
+            narrow.len() > same.len(),
+            "narrower text wraps to more rows"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&narrow, &app.visual_rows_cached(20)),
+            "the new width is cached too"
+        );
+
+        // An explicit invalidation, a new turn and a format change all rebuild.
+        app.touch_visual();
+        assert!(!std::rc::Rc::ptr_eq(&narrow, &app.visual_rows_cached(20)));
+        app.push(EntryRole::Answer, "another line");
+        let grown = app.visual_rows_cached(80);
+        assert!(!std::rc::Rc::ptr_eq(&first, &grown));
+        app.set_thinking(ThinkingView::Always);
+        assert!(!std::rc::Rc::ptr_eq(&grown, &app.visual_rows_cached(80)));
+        assert!(
+            app.visual_rows_cached(80)
+                .last()
+                .is_some_and(|row| row.1.width() > 0),
+            "the rebuilt rows still render the transcript"
+        );
+    }
+
+    #[test]
+    fn a_drag_holds_its_passage_through_a_repeat() {
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "alpha on the first long line of text");
+        app.push(EntryRole::Answer, "omega on the second long line of text");
+        app.set_viewport(20, 6);
+        app.clamp_scroll();
+        let rows = app.visual_rows_cached(20);
+        let first = rows
+            .iter()
+            .position(|(_, line, _, _, _)| {
+                line.spans.iter().any(|span| span.content.contains("alpha"))
+            })
+            .expect("alpha is drawn");
+        let last = rows
+            .iter()
+            .position(|(_, line, _, _, _)| {
+                line.spans.iter().any(|span| span.content.contains("omega"))
+            })
+            .expect("omega is drawn");
+        app.begin_selection(first);
+        app.extend_selection(last);
+        let key = app.selection_key;
+
+        // Re-wrapping at a different width changes the visual indices, but the
+        // selection is keyed to the same content.
+        app.set_viewport(45, 6);
+        let rows = app.visual_rows_cached(45);
+        app.sync_selection(&rows);
+        assert_eq!(app.selection_key, key, "the anchor is content, not a row");
+        let (start, end) = app.selection.expect("the drag is still active");
+        let selected: String = rows[start..=end]
+            .iter()
+            .map(|(_, line, _, _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(selected.contains("alpha") && selected.contains("omega"));
+    }
+
+    #[test]
+    fn pointer_rows_map_through_the_transcript_origin() {
+        let mut app = App::new("s", false);
+        for index in 0..20 {
+            app.push(EntryRole::Answer, format!("line {index:02}"));
+        }
+        app.set_viewport(40, 5);
+        app.set_transcript_origin(1);
+        app.scroll = 3;
+        assert_eq!(app.visual_line_at_pointer(0), None, "above the transcript");
+        assert_eq!(app.visual_line_at_pointer(1), Some(3));
+        assert_eq!(app.visual_line_at_pointer(5), Some(7));
+        assert_eq!(
+            app.visual_line_at_pointer(6),
+            None,
+            "below the visible viewport"
+        );
     }
 }
 

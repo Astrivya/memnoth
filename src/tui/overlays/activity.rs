@@ -206,16 +206,25 @@ impl ActivityOverlay {
                 })
                 .take(12)
             {
-                let state = if entry.role == EntryRole::Tool {
-                    "running"
-                } else {
-                    "done"
+                // The row names the call, not the word "tool": `run_command
+                // cargo test` is a record, `tool` is a placeholder that made
+                // live work look like nothing was happening.
+                let state = match entry.role {
+                    EntryRole::Tool => "running",
+                    EntryRole::ToolFailed => "failed",
+                    EntryRole::ToolInterrupted => "orphaned",
+                    _ => "done",
+                };
+                let text = entry.text.replace('\n', " ");
+                let (title, detail) = match text.split_once(" · ") {
+                    Some((head, tail)) => (head.to_string(), tail.to_string()),
+                    None => (text.clone(), String::new()),
                 };
                 rows.push(WorkRow {
                     kind: WorkKind::Command,
                     state: state.to_string(),
-                    title: "tool".to_string(),
-                    detail: ellipsize(&entry.text.replace('\n', " "), 56),
+                    title: ellipsize(title.trim(), 30),
+                    detail: ellipsize(detail.trim(), 56),
                     badge: String::new(),
                     rank: state.to_string(),
                     depth: 0,
@@ -276,6 +285,23 @@ impl ActivityOverlay {
             return;
         }
         self.selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    /// The footer line, extracted so tests can hold it against `handle_key`:
+    /// every key named here does something on this surface, and no key that
+    /// does something is left unnamed at the width the band allows.
+    /// `↑` closes Work (it is the way back to the composer), so the footer
+    /// says `↓`/`k` move rather than pretending both arrows walk the list.
+    fn footer_text(&self) -> String {
+        if self.query.is_empty() {
+            "enter open · ↓/k move · shift-x stop · 1/2/3 filter · type to search".to_string()
+        } else {
+            format!(
+                "enter open · ↓/k move · shift-x stop · {} /{} · esc clears",
+                self.filter.label(),
+                self.query
+            )
+        }
     }
 
     fn activate(&mut self, app: &mut App) -> OverlayAction {
@@ -452,20 +478,27 @@ impl Overlay for ActivityOverlay {
             return;
         }
         frame.render_widget(Clear, rect);
+        // The card owns the whole screen, not just its own rectangle: letting
+        // the transcript show through above the first row is noise the eye
+        // reads as part of the card.
+        frame.render_widget(Clear, area);
+        frame.render_widget(Block::default().style(Style::default().bg(t.surface)), area);
         frame.render_widget(Block::default().style(Style::default().bg(t.surface)), rect);
+        // One gutter for everything, so the tabs, the rows and the footer all
+        // start on the same column.
         let inner = Rect::new(
             rect.x + 3,
-            rect.y,
+            rect.y + 1,
             rect.width.saturating_sub(6),
-            rect.height,
+            rect.height.saturating_sub(1),
         );
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2), // filter row
+                Constraint::Length(1), // filter row
                 Constraint::Length(1), // rule
                 Constraint::Min(2),    // list + detail
-                Constraint::Length(2), // footer
+                Constraint::Length(1), // footer
             ])
             .split(inner);
 
@@ -480,8 +513,8 @@ impl Overlay for ActivityOverlay {
                     Style::default().fg(t.muted)
                 };
                 [
-                    Span::styled(format!(" {} ", filter.label()), style),
-                    Span::raw("  "),
+                    Span::styled(filter.label().to_string(), style),
+                    Span::raw("    "),
                 ]
             })
             .collect::<Vec<_>>();
@@ -494,10 +527,15 @@ impl Overlay for ActivityOverlay {
             chunks[1],
         );
 
-        // List and detail share the body: the list owns the upper portion.
+        // List and detail share the body: the list takes what its rows need
+        // (up to two thirds), and the drawer sits directly under the last row
+        // instead of floating at the bottom of a mostly empty pane.
         let body_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(62), Constraint::Min(3)])
+            .constraints([
+                Constraint::Length((chunks[2].height.saturating_sub(2)) * 2 / 3),
+                Constraint::Min(2),
+            ])
             .split(chunks[2]);
 
         let rows = self.rows(app);
@@ -558,7 +596,7 @@ impl Overlay for ActivityOverlay {
         }
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
-                "No live work yet. Press n to start one.",
+                "No live work matches.",
                 Style::default().fg(t.muted),
             )));
         }
@@ -598,23 +636,19 @@ impl Overlay for ActivityOverlay {
             });
         frame.render_widget(Paragraph::new(detail), body_chunks[1]);
 
-        // Contextual footer: the three actions that matter on this surface.
-        let filter_hint = if self.query.is_empty() {
-            self.filter.label().to_string()
-        } else {
-            format!("{} /{}", self.filter.label(), self.query)
-        };
-        let help = format!(
-            "⏎ open · n delegate · 1/2/3 {} · / filter · x stop ·  ? help · esc dismiss",
-            filter_hint
-        );
+        // Contextual footer naming only keys this surface answers:
+        // shift-x stops a job (`x` alone types into the search), typing
+        // searches, 1/2/3 filter, and `n`/`?` do nothing here at all.
+        let help = self.footer_text();
         let footer = self
             .notice
             .as_deref()
-            .map(|notice| format!("{notice}   ·   {help}"))
+            .map(|notice| format!("{notice} · {help}"))
             .unwrap_or_else(|| help.clone());
         frame.render_widget(
-            Paragraph::new(footer).style(Style::default().fg(t.muted)),
+            Paragraph::new(footer)
+                .style(Style::default().fg(t.muted))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
             chunks[3],
         );
     }
@@ -823,6 +857,24 @@ mod tests {
             Some(WorkFilter::Commands)
         );
         assert_eq!(WorkFilter::All.next(1), WorkFilter::Runs);
+
+        // The panel's Commands list is fed by the turn's own tool events, not a
+        // second command log: a `run_command` the agent starts and finishes must
+        // be visible here while it is still the current turn.
+        let mut app = App::new("s", false);
+        app.start_tool_call("t:1", "run_command");
+        app.finish_tool_call("t:1", "exit 0\nhello", None);
+        let overlay = ActivityOverlay::new();
+        let rows = overlay.rows(&app);
+        assert!(
+            rows.iter().any(|row| row.kind == WorkKind::Command),
+            "a tool call must appear as a command row, got {:?}",
+            rows.iter().map(|row| row.title.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter().any(|row| row.title.contains("run_command")),
+            "the row must name the tool"
+        );
         assert_eq!(WorkFilter::Commands.next(1), WorkFilter::All);
         assert_eq!(WorkFilter::All.next(-1), WorkFilter::Commands);
     }
@@ -836,6 +888,19 @@ mod tests {
         assert_eq!(JobStatus::Completed.label(), "done");
         assert_eq!(JobStatus::Failed.label(), "failed");
         assert_eq!(job_status(JobStatus::Cancelled), "stopped");
+    }
+
+    /// D7: the footer names the keys that exist (`shift-x` stops, typing
+    /// searches) and none that do not (`n` new, `x` stop, `?` help).
+    #[test]
+    fn the_footer_names_only_keys_that_do_something() {
+        let overlay = ActivityOverlay::new();
+        let footer = overlay.footer_text();
+        assert!(footer.contains("shift-x stop"), "{footer}");
+        assert!(footer.contains("enter open"), "{footer}");
+        assert!(!footer.contains("n new"), "{footer}");
+        assert!(!footer.contains("? help"), "{footer}");
+        assert!(!footer.contains("· x stop"), "{footer}");
     }
 
     #[test]

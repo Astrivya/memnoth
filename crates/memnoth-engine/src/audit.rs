@@ -45,6 +45,12 @@ use serde_json::Value;
 #[cfg(test)]
 const HASH_HEX_LEN: usize = 64;
 
+/// The actor stamped on an audit line written before actors were sealed. Old
+/// logs still parse; they simply cannot answer who did it.
+fn default_actor() -> String {
+    "memnoth".to_string()
+}
+
 /// One audited action.
 ///
 /// `seq` and the two hash fields make the event part of a chain; the rest is
@@ -56,6 +62,11 @@ pub struct AuditEvent {
     pub seq: u64,
     /// Wall-clock milliseconds since the epoch.
     pub at: i64,
+    /// Who/what performed the action (agent id, surface, user). Part of the
+    /// seal: changing the actor after the fact must break the chain, otherwise
+    /// an audit line cannot answer "who did this" honestly.
+    #[serde(default = "default_actor")]
+    pub actor: String,
     /// What happened, e.g. `entity.forget`, `entity.merge`, `vault.checkpoint`.
     pub action: String,
     /// What it happened to. Redacted before sealing.
@@ -101,6 +112,10 @@ fn preimage(
 }
 
 /// SHA-256 of an event's canonical preimage, hex-encoded.
+///
+/// The audit chain also binds `actor`; see [`seal_hash_with_actor`]. This
+/// seven-field seal stays the shared primitive for the in-database belief
+/// ledger, which does not carry an audit actor column.
 pub fn seal_hash(
     seq: u64,
     at: i64,
@@ -116,14 +131,50 @@ pub fn seal_hash(
     hex::encode(h.finalize())
 }
 
+/// The audit seal: the same canonical encoding with the actor bound as another
+/// length-prefixed field, so an edited "who" is tamper evidence, not a
+/// different-looking but valid event.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_hash_with_actor(
+    seq: u64,
+    at: i64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+    prev: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut s = String::with_capacity(160);
+    let mut field = |v: &str| {
+        s.push_str(&v.len().to_string());
+        s.push(':');
+        s.push_str(v);
+        s.push('|');
+    };
+    field(&seq.to_string());
+    field(&at.to_string());
+    field(actor);
+    field(action);
+    field(target);
+    field(outcome);
+    field(detail);
+    field(prev);
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+
 impl AuditEvent {
     /// Recompute this event's hash from its fields. Equal means the fields and
     /// the hash agree; `false` means the event was edited after sealing.
     pub fn hash_matches(&self) -> bool {
         let detail = serde_json::to_string(&self.detail).unwrap_or_default();
-        seal_hash(
+        seal_hash_with_actor(
             self.seq,
             self.at,
+            &self.actor,
             &self.action,
             &self.target,
             &self.outcome,
@@ -135,62 +186,192 @@ impl AuditEvent {
 
 /// Mask anything secret-shaped in `text`.
 ///
-/// Three rules, deliberately narrow so ordinary audit text survives:
+/// Rules, deliberately narrow so ordinary audit text survives:
 /// - the value of a `KEY=VALUE` pair whose key names a credential (`KEY`,
 ///   `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `AUTH`, `CREDENTIAL`, `DSN`)
-///   becomes `***`;
+///   becomes `***`, as does a JSON `"key": value` pair with a credential key
+///   (quoted key, so an ordinary `token: none` log line is untouched) and a
+///   `--token`/`--api-key`-style flag value in both `--flag value` and
+///   `--flag=value` form;
 /// - the userinfo half of a URL value (`scheme://user:pass@host`) becomes `***`
 ///   while the scheme and host are kept, so `DATABASE_URL` is auditable without
 ///   its password;
-/// - a `Bearer <token>` credential becomes `***`.
+/// - a `Bearer <token>` credential becomes `***`;
+/// - bare secret shapes anywhere — `sk-…`/`sk_live_…`, `mn_live_…`, and
+///   JWT-shaped `eyJ….…​.…` runs — become `***` even with no credential key
+///   nearby.
 ///
-/// Splitting is on whitespace, so a quoted value containing spaces is treated as
-/// several tokens — conservative in the direction that matters (a longer masked
-/// region, never a shorter one).
+/// Splitting is on *all* whitespace (separators are preserved verbatim), so a
+/// quoted value containing spaces is treated as several tokens — conservative
+/// in the direction that matters (a longer masked region, never a shorter).
 pub fn redact(text: &str) -> String {
-    let masked = text
-        .split(' ')
-        .map(redact_word)
-        .collect::<Vec<_>>()
-        .join(" ");
-    mask_bearer(&masked)
-}
-
-/// Drop the credential half of `Bearer <token>`, keeping the scheme so the line
-/// still says what kind of credential it was.
-fn mask_bearer(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("bearer ") {
-        let token_start = cursor + rel + "bearer ".len();
-        out.push_str(&text[cursor..token_start]);
-        let token_end = text[token_start..]
-            .find(char::is_whitespace)
-            .map(|i| token_start + i)
-            .unwrap_or(text.len());
-        if token_end > token_start {
-            out.push_str("***");
-        }
-        cursor = token_end;
-        if cursor >= text.len() {
+    let mut rest = text;
+    let mut mask_next = false;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        out.push_str(&rest[..rest.len() - trimmed.len()]);
+        if trimmed.is_empty() {
             break;
         }
+        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let (masked, next) = redact_token(&trimmed[..end], mask_next);
+        out.push_str(&masked);
+        mask_next = next;
+        rest = &trimmed[end..];
     }
-    out.push_str(&text[cursor..]);
     out
 }
 
-fn redact_word(word: &str) -> String {
-    match word.split_once('=') {
-        Some((key, value)) if !value.is_empty() && is_credential_key(key) => {
-            format!("{key}=***")
-        }
-        Some((key, value)) if !value.is_empty() => {
-            format!("{key}={}", mask_userinfo(value))
-        }
-        _ => word.to_string(),
+/// Redact one whitespace-delimited token; returns the token and whether the
+/// *following* token is a flag/Bearer/JSON-key value to mask.
+fn redact_token(token: &str, mask_next: bool) -> (String, bool) {
+    if mask_next {
+        return (mask_value_token(token), false);
     }
+    let core = token.trim_end_matches([',', ';']);
+    if core.eq_ignore_ascii_case("bearer") {
+        return (token.to_string(), true);
+    }
+    if let Some((flag, value)) = token.split_once('=')
+        && is_secret_flag(flag)
+    {
+        if value.is_empty() {
+            return (token.to_string(), true);
+        }
+        return (format!("{flag}={}", mask_value_token(value)), false);
+    }
+    if is_secret_flag(token) {
+        return (token.to_string(), true);
+    }
+    if let Some((key, value)) = token.split_once('=') {
+        if value.is_empty() {
+            return (token.to_string(), false);
+        }
+        if is_credential_key(key) {
+            return (format!("{key}=***"), false);
+        }
+        return (
+            format!("{key}={}", mask_secret_shapes(&mask_userinfo(value))),
+            false,
+        );
+    }
+    if let Some((key, value)) = token.split_once(':') {
+        let key_trim = key.trim_start_matches(['{', '[', ',']);
+        let quoted_key =
+            key_trim.starts_with('"') && key_trim.ends_with('"') && key_trim.len() >= 2;
+        if quoted_key && is_credential_key(key_trim) {
+            if value.is_empty() {
+                return (token.to_string(), true);
+            }
+            return (format!("{key}:{}", mask_value_token(value)), false);
+        }
+        if value.starts_with("//") {
+            return (mask_secret_shapes(&mask_userinfo(token)), false);
+        }
+        if !value.is_empty() && is_credential_key(key) {
+            return (format!("{key}:***"), false);
+        }
+    }
+    (mask_secret_shapes(&mask_userinfo(token)), false)
+}
+
+/// `--token`, `--api-key`, `--password`, … (space or `=` form follows).
+fn is_secret_flag(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("--") else {
+        return false;
+    };
+    let flag = rest.split('=').next().unwrap_or(rest);
+    !flag.is_empty() && is_credential_key(flag)
+}
+
+/// Mask a whole value token, preserving a surrounding quote pair and trailing
+/// `,;}]` punctuation so JSON-ish text keeps its shape: `"abc",` → `"***",`.
+fn mask_value_token(token: &str) -> String {
+    let suffix_len = token
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| matches!(c, ',' | ';' | '}' | ']'))
+        .last()
+        .map(|(at, _)| token.len() - at)
+        .unwrap_or(0);
+    let (core, suffix) = token.split_at(token.len() - suffix_len);
+    if core.len() >= 2 && core.starts_with('"') && core.ends_with('"') {
+        format!("\"***\"{suffix}")
+    } else if core.starts_with('"') {
+        format!("\"***{suffix}")
+    } else {
+        format!("***{suffix}")
+    }
+}
+
+/// Mask bare secret shapes (`sk-…`, `mn_live_…`, JWTs) wherever they start at
+/// a token boundary. A shape must be followed by enough secret characters
+/// that ordinary words (`task-list`, `risky-business`) are never matched.
+fn mask_secret_shapes(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut cursor = 0usize;
+    while let Some((start, end)) = find_secret_shape(token, cursor) {
+        out.push_str(&token[cursor..start]);
+        out.push_str("***");
+        cursor = end;
+    }
+    out.push_str(&token[cursor..]);
+    out
+}
+
+fn shape_boundary(token: &str, start: usize) -> bool {
+    token[..start]
+        .chars()
+        .last()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+}
+
+fn find_secret_shape(token: &str, from: usize) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut consider = |span: (usize, usize)| {
+        if best.is_none_or(|current| span.0 < current.0) {
+            best = Some(span);
+        }
+    };
+    for (prefix, min_secret) in [("sk-", 8usize), ("sk_live_", 8), ("mn_live_", 4)] {
+        let mut search = from;
+        while let Some(rel) = token[search..].find(prefix) {
+            let start = search + rel;
+            if !shape_boundary(token, start) {
+                search = start + prefix.len();
+                continue;
+            }
+            let secret_start = start + prefix.len();
+            let end = token[secret_start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map(|i| secret_start + i)
+                .unwrap_or(token.len());
+            if end - secret_start >= min_secret {
+                consider((start, end));
+            }
+            search = start + prefix.len();
+        }
+    }
+    // JWT: eyJ<header>.<payload>.<signature> in base64url.
+    let mut search = from;
+    while let Some(rel) = token[search..].find("eyJ") {
+        let start = search + rel;
+        if !shape_boundary(token, start) {
+            search = start + 3;
+            continue;
+        }
+        let end = token[start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .map(|i| start + i)
+            .unwrap_or(token.len());
+        let run = &token[start..end];
+        if run.len() >= 20 && run.matches('.').count() >= 2 {
+            consider((start, end));
+        }
+        search = start + 3;
+    }
+    best
 }
 
 /// Does this `KEY` name a credential? Matches on the last path/tag segment so
@@ -391,7 +572,24 @@ impl AuditLedger {
     }
 
     /// A ledger that appends to `path` and continues an existing chain there.
+    ///
+    /// A tampered log is refused, not silently continued: resuming from a
+    /// broken head would let a new event launder the corrupted chain by
+    /// pointing at the last (possibly edited) hash as though it were valid.
     pub fn resume(path: &Path) -> Result<Self> {
+        if path.exists() {
+            let verdict = verify_log(path)?;
+            if !verdict.ok {
+                anyhow::bail!(
+                    "refusing to resume tampered audit log {}: seq {:?}: {}",
+                    path.display(),
+                    verdict.first_bad_seq,
+                    verdict
+                        .reason
+                        .unwrap_or_else(|| "invalid chain".to_string())
+                );
+            }
+        }
         let state = read_chain(path)?;
         let mut ledger = Self::new();
         ledger.add_sink(Box::new(JsonlFileSink::open(path)?));
@@ -439,9 +637,11 @@ impl AuditLedger {
         let detail = redact_value(&detail);
         let detail_json = serde_json::to_string(&detail)?;
         let seq = self.seq + 1;
-        let hash = seal_hash(
+        let actor = redact(&self.actor);
+        let hash = seal_hash_with_actor(
             seq,
             at,
+            &actor,
             action,
             &target,
             outcome,
@@ -451,6 +651,7 @@ impl AuditLedger {
         let event = AuditEvent {
             seq,
             at,
+            actor,
             action: action.to_string(),
             target,
             outcome: outcome.to_string(),
@@ -490,14 +691,60 @@ impl Default for AuditLedger {
     }
 }
 
+/// Whether a JSON object key names a credential strongly enough that its
+/// string value is masked even when it has no secret shape: `api_key`,
+/// `access_token`, `password`, … A bare `key` (whose value is often another
+/// key's *name*) stays on the ordinary [`redact`] path.
+fn is_strong_credential_key(key: &str) -> bool {
+    // Segment match, not substring: `AUTHOR` contains `AUTH` as a substring,
+    // and masking an author name in sealed detail while the binding column
+    // keeps it makes a verified chain read as tampered. Splitting on
+    // non-alphanumeric boundaries keeps `access_token`/`api_key` strong
+    // without catching ordinary words that merely contain a needle.
+    let upper = key.to_ascii_uppercase();
+    let segments: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let api_key_pair = segments
+        .windows(2)
+        .any(|pair| pair[0] == "API" && pair[1] == "KEY");
+    api_key_pair
+        || segments.iter().any(|segment| {
+            matches!(
+                *segment,
+                "APIKEY"
+                    | "TOKEN"
+                    | "SECRET"
+                    | "PASSWORD"
+                    | "PASSWD"
+                    | "CREDENTIAL"
+                    | "AUTH"
+                    | "DSN"
+            )
+        })
+}
+
 /// Redact every string inside a JSON value, recursively.
+///
+/// A string under a strongly credential-named key (`api_key`, `token`, …) is
+/// masked outright — `{"api_key":"plainvalue"}` carries a secret no shape
+/// rule can recognise. Other strings go through [`redact`].
 pub fn redact_value(value: &Value) -> Value {
     match value {
         Value::String(s) => Value::String(redact(s)),
         Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_value(v)))
+                .map(|(k, v)| {
+                    if is_strong_credential_key(k)
+                        && let Value::String(s) = v
+                        && !s.is_empty()
+                    {
+                        return (k.clone(), Value::String("***".to_string()));
+                    }
+                    (k.clone(), redact_value(v))
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -558,6 +805,15 @@ pub struct AuditVerification {
 /// Detects the three edits that matter: a changed field (hash no longer
 /// matches), a removed event (a gap in `seq`), and a reordered or spliced event
 /// (`prev` no longer points at its predecessor).
+///
+/// Limitation, recorded rather than papered over: deleting a *suffix* of the
+/// log (truncating the tail) yields a shorter chain that still verifies —
+/// nothing in the remaining lines records that more were written. Detecting
+/// that needs a tail marker or checkpoint sealed outside the file (a signed
+/// head published elsewhere); a sentinel line written on close cannot do it,
+/// because `JsonlFileSink` has no close and a truncated writer never writes
+/// one. Treat a verifying log as "these lines are intact", not "this is
+/// every line that was ever emitted".
 pub fn verify_log(path: &Path) -> Result<AuditVerification> {
     let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     let mut expected_prev = String::new();
@@ -597,7 +853,29 @@ pub fn verify_log(path: &Path) -> Result<AuditVerification> {
                 )),
             });
         }
-        if !event.hash_matches() {
+        // Lines written before actors were sealed carry no `actor` key and
+        // were sealed with the seven-field seal. They verify against that
+        // seal (every other field is still bound); a tampered legacy line
+        // fails both seals exactly as a modern one fails its own. Without
+        // this, one pre-actor line made the whole vault refuse to open.
+        let legacy_sealed = serde_json::from_str::<Value>(&line)
+            .ok()
+            .is_some_and(|raw| raw.get("actor").is_none());
+        let sealed_ok = if legacy_sealed {
+            let detail = serde_json::to_string(&event.detail).unwrap_or_default();
+            seal_hash(
+                event.seq,
+                event.at,
+                &event.action,
+                &event.target,
+                &event.outcome,
+                &detail,
+                &event.prev,
+            ) == event.hash
+        } else {
+            event.hash_matches()
+        };
+        if !sealed_ok {
             return Ok(AuditVerification {
                 events,
                 ok: false,
@@ -734,6 +1012,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A line sealed before actors were bound (seven-field seal, no
+    /// `actor` key) still verifies — and a tampered one still fails. One
+    /// such legacy line in a real vault made every vault open refuse.
+    #[test]
+    fn legacy_actorless_lines_verify_against_the_seven_field_seal() {
+        let dir = tmp("legacy");
+        let path = dir.join("audit.jsonl");
+        let detail = json!({"reason": "switched to WAL for concurrent readers"});
+        let detail_json = detail.to_string();
+        let hash = seal_hash(
+            1,
+            1796624315392,
+            "entity.supersede",
+            "storage-backend",
+            "applied",
+            &detail_json,
+            "",
+        );
+        let legacy = json!({
+            "seq": 1,
+            "at": 1796624315392_i64,
+            "action": "entity.supersede",
+            "target": "storage-backend",
+            "outcome": "applied",
+            "detail": detail,
+            "prev": "",
+            "hash": hash,
+        });
+        std::fs::write(&path, format!("{legacy}\n")).expect("write legacy line");
+        let v = verify_log(&path).expect("verify legacy");
+        assert!(v.ok, "legacy seven-field line must verify: {v:?}");
+        assert!(
+            AuditLedger::resume(&path).is_ok(),
+            "a vault with a legacy line must open and resume"
+        );
+
+        // Same line with an edited detail must fail both seals.
+        let mut tampered = legacy.clone();
+        tampered["detail"] = json!({"reason": "switched to WAL for readers"});
+        std::fs::write(&path, format!("{tampered}\n")).expect("write tampered line");
+        let v = verify_log(&path).expect("verify tampered");
+        assert!(!v.ok, "tampered legacy detail must not verify: {v:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn secrets_do_not_ride_out_inside_an_audit_line() {
         // Credential-named keys lose their value outright.
@@ -774,6 +1097,54 @@ mod tests {
         assert!(!text.contains("xyz"), "{text}");
         assert!(text.contains("OPENAI_API_KEY=***"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_json_pairs_and_bare_secret_shapes_are_masked() {
+        // --flag value and --flag=value forms.
+        assert_eq!(redact("--token abc123 rest"), "--token *** rest");
+        assert_eq!(redact("--api-key=abc123 rest"), "--api-key=*** rest");
+        assert_eq!(redact("--password=hunter2"), "--password=***");
+        // JSON-colon pairs (value may be spaced or attached).
+        assert_eq!(
+            redact(r#"{"api_key": "plainvalue", "n": 1}"#),
+            r#"{"api_key": "***", "n": 1}"#
+        );
+        assert_eq!(redact(r#"{"token":"abc123"}"#), r#"{"token":"***"}"#);
+        // Bare shapes with no credential key nearby.
+        assert_eq!(redact("saw sk-live-12345678 today"), "saw *** today");
+        assert!(redact("key mn_live_abcd1234 end").eq("key *** end"));
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart";
+        assert_eq!(redact(&format!("auth {jwt} done")), "auth *** done");
+        // All-whitespace splitting: tabs and newlines separate tokens too,
+        // and are preserved.
+        assert_eq!(redact("API_KEY=abc123\tnext"), "API_KEY=***\tnext");
+        assert_eq!(
+            redact("--token abc123\nnext line"),
+            "--token ***\nnext line"
+        );
+        // Ordinary words that merely resemble a shape stay.
+        assert_eq!(
+            redact("task-list and risky-business"),
+            "task-list and risky-business"
+        );
+        assert_eq!(redact("token: none"), "token: none");
+        // redact_value masks a plain string under a strong credential key.
+        assert_eq!(
+            redact_value(&json!({"api_key": "plainvalue", "key": "OPENAI_API_KEY"})),
+            json!({"api_key": "***", "key": "OPENAI_API_KEY"})
+        );
+        // Segment match, not substring: `author` must not read as `auth`.
+        // Sealed belief detail carries an author binding column beside it;
+        // masking one and not the other makes an intact chain fail verify.
+        assert_eq!(
+            redact_value(&json!({"author": "agent-1", "approved_by": "priya"})),
+            json!({"author": "agent-1", "approved_by": "priya"})
+        );
+        assert_eq!(
+            redact_value(&json!({"access_token": "plainvalue"})),
+            json!({"access_token": "***"})
+        );
     }
 
     #[test]

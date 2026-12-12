@@ -637,33 +637,46 @@ fn seats(ctx: &AppContext) -> Result<Outcome> {
     let client = crate::cloud::signed_in_client(ctx)?;
     let org = client.org()?;
     let remaining = org.seats.saturating_sub(org.seats_used);
-    let text = if org.seats > 0 {
-        format!(
-            "Seats: {} of {} used ({} remaining). Plan: {}.\n{}",
-            org.seats_used,
-            org.seats,
-            remaining,
-            org.plan,
-            if remaining == 0 {
-                "Seat ceiling reached: `mn org add-member` will refuse until seats are added."
-            } else {
-                "Seat capacity available."
-            }
-        )
-    } else {
-        format!(
-            "Seats: {} used (no seat count reported on this plan). Plan: {}.\nSeat enforcement inactive.",
-            org.seats_used, org.plan
-        )
-    };
+    let text = seats_text(org.seats, org.seats_used, &org.plan);
     let data = json!({
         "seats": org.seats,
         "seats_used": org.seats_used,
         "seats_remaining": remaining,
         "plan": org.plan,
+        // Local estimate only — `/org` carries no availability verdict and
+        // the server counts pending invites too. See `seats_text`.
         "can_add_member": org.seats == 0 || remaining > 0,
+        "can_add_member_source": "local_estimate",
+        "server_decides_at_add_time": true,
     });
     Ok(Outcome::new("team.seats", text, data))
+}
+
+/// Seat counts as text. The server decides at add time (`mn org add-member`
+/// may refuse with the 402 seat ceiling even when this arithmetic shows
+/// room, because pending invites reserve seats); printing "capacity
+/// available" here would promise what the write route then refuses.
+fn seats_text(seats: i64, seats_used: i64, plan: &str) -> String {
+    let remaining = seats.saturating_sub(seats_used);
+    if seats > 0 {
+        format!(
+            "Seats: {} of {} used ({} remaining). Plan: {}.\n{}",
+            seats_used,
+            seats,
+            remaining,
+            plan,
+            if remaining == 0 {
+                "Seat ceiling reached on these counts; the server counts pending invites too and decides at add time."
+            } else {
+                "The server decides at add time and may still refuse (402 seat ceiling, pending invites counted as reserved)."
+            }
+        )
+    } else {
+        format!(
+            "Seats: {} used (no seat count reported on this plan). Plan: {}.\nThe server decides at add time; no local verdict is available.",
+            seats_used, plan
+        )
+    }
 }
 
 /* --------------------------------- namespace -------------------------------- */
@@ -830,4 +843,18 @@ pub fn team_provenance(ctx: &AppContext, limit: Option<usize>) -> Result<Outcome
 /// `mn team disputed` — show contradictions in the shared vault.
 pub fn team_disputed(ctx: &AppContext) -> Result<Outcome> {
     disputed(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seat_text_never_promises_capacity_the_server_must_grant() {
+        let text = seats_text(10, 3, "team");
+        assert!(text.contains("server decides at add time"), "{text}");
+        assert!(text.contains("402"), "{text}");
+        assert!(!text.contains("Seat capacity available"), "{text}");
+        assert!(seats_text(0, 1, "free").contains("server decides at add time"));
+    }
 }

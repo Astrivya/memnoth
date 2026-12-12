@@ -1,5 +1,5 @@
 {
-  "command_count": 167,
+  "command_count": 180,
   "commands": [
     {
       "cli_path": [
@@ -8088,6 +8088,346 @@
     },
     {
       "cli_path": [
+        "projects",
+        "access",
+        "list"
+      ],
+      "handler": "projects_access-list",
+      "id": "projects.access-list",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "projects.access-grant",
+        "projects.set-visibility"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "projects"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "List a project's grants and each member's effective level",
+        "examples": [
+          "projects access list prj_123"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "list",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Project id, as `mn projects list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "projects"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "projects",
+        "access",
+        "grant"
+      ],
+      "handler": "projects_access-grant",
+      "id": "projects.access-grant",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "projects.access-list"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "projects"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Grant a person or a team one level on a project (exactly one of --user/--team)",
+        "examples": [
+          "projects access grant prj_123 --user user_1 --level developer"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "grant",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Project id, as `mn projects list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "User id to grant (exactly one of --user/--team)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "user",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Team id to grant (exactly one of --user/--team)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Level to grant: viewer, developer or admin",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "level",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "projects"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "projects",
+        "access",
+        "revoke"
+      ],
+      "handler": "projects_access-revoke",
+      "id": "projects.access-revoke",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "projects.access-list"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "projects"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Revoke a person's or a team's grant on a project (exactly one of --user/--team)",
+        "examples": [
+          "projects access revoke prj_123 --team team_1"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "revoke",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Project id, as `mn projects list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "User id to revoke (exactly one of --user/--team)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "user",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Team id to revoke (exactly one of --user/--team)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "team",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "projects"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "projects",
+        "set-visibility"
+      ],
+      "handler": "projects_set-visibility",
+      "id": "projects.set-visibility",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "projects.access-list"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "projects"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Change who can see a project without a grant: org or restricted",
+        "examples": [
+          "projects set-visibility prj_123 restricted"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "set-visibility",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Project id, as `mn projects list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "New visibility: org or restricted",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "visibility",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 1,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "projects"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
         "org",
         "show"
       ],
@@ -8537,6 +8877,42 @@
             "positional": false,
             "required": false,
             "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Guest invite only: the one project it reaches (requires --access-level)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "project",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Guest invite only: level on that project (viewer, developer or admin)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "access_level",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
           }
         ],
         "profile": null
@@ -8585,6 +8961,176 @@
             "hidden": false,
             "long": null,
             "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "org"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "org",
+        "audit"
+      ],
+      "handler": "org_audit",
+      "id": "org.audit",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "org.members"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "org"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Show the org audit log (owner or admin)",
+        "examples": [
+          "org audit --limit 50"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "audit",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Maximum entries to return (server clamps to 1-500)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "limit",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Only entries whose action matches exactly, e.g. project.created",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "action",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "org"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "org",
+        "orgs"
+      ],
+      "handler": "org_orgs",
+      "id": "org.orgs",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "org.switch-org"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "org"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "List the organizations this credential belongs to",
+        "examples": [
+          "org orgs"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "orgs",
+        "overlay": "none",
+        "palette": null,
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "org"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "org",
+        "switch-org"
+      ],
+      "handler": "org_switch-org",
+      "id": "org.switch-org",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "org.orgs"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "org"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Switch the active organization, by slug as `mn org orgs` reports it",
+        "examples": [
+          "org switch-org astrivya"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "switch-org",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Organization slug, as `mn org orgs` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "slug",
             "param_type": {
               "completions": null,
               "pattern": null,
@@ -8800,6 +9346,320 @@
               "type": "string"
             },
             "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "teams"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "teams",
+        "rename"
+      ],
+      "handler": "teams_rename",
+      "id": "teams.rename",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "teams.members"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "teams"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Rename a team you manage",
+        "examples": [
+          "teams rename team_1 platform-infra"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "rename",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Team id, as `mn teams list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "The new name",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "name",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 1,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "teams"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "teams",
+        "delete"
+      ],
+      "handler": "teams_delete",
+      "id": "teams.delete",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "teams.list"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "teams"
+        ],
+        "danger": "destructive",
+        "deprecated": null,
+        "description": "Delete a team you manage; its projects are untouched",
+        "examples": [
+          "teams delete team_1 --yes"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "delete",
+        "overlay": "confirm",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Team id, as `mn teams list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Delete without asking for confirmation",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "yes",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Report what would be deleted; write nothing",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "dry_run",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "teams"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "teams",
+        "add-member"
+      ],
+      "handler": "teams_add-member",
+      "id": "teams.add-member",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "teams.members"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "teams"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Add an existing org account to a team by email",
+        "examples": [
+          "teams add-member team_1 new@example.com"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "add-member",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Team id, as `mn teams list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Email of an account that is already a member of the org",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "email",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 1,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "teams"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "teams",
+        "remove-member"
+      ],
+      "handler": "teams_remove-member",
+      "id": "teams.remove-member",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "teams.members"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "cloud",
+        "categories": [
+          "teams"
+        ],
+        "danger": "cloud_write",
+        "deprecated": null,
+        "description": "Remove a member from a team by user id",
+        "examples": [
+          "teams remove-member team_1 user_1"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "remove-member",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Team id, as `mn teams list` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "User id of the member to remove, as `mn teams members` reports it",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "user-id",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 1,
             "positional": true,
             "required": true,
             "short": null
@@ -10602,6 +11462,100 @@
       "streaming": false,
       "tags": [
         "trust"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "cd"
+      ],
+      "handler": "cd",
+      "id": "cd",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "pwd",
+        "trust"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "cd"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Change this session's working directory",
+        "examples": [
+          "cd ../other"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "cd",
+        "overlay": "none",
+        "palette": "cd [directory]",
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "directory",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "cd"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "pwd"
+      ],
+      "handler": "pwd",
+      "id": "pwd",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "cd"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "pwd"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Print this session's working directory, its trust state, and the previous directory",
+        "examples": [
+          "pwd"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "pwd",
+        "overlay": "none",
+        "palette": "pwd",
+        "params": [],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "pwd"
       ],
       "timeout_secs": null
     }

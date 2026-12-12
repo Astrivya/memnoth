@@ -150,6 +150,11 @@ pub struct SlashMenu {
     /// past the [`RECENT`] window so a count does not reset when a command
     /// falls off the shortlist.
     runs: BTreeMap<String, usize>,
+    /// Session workspace root for path-argument completion. Path rows are
+    /// relative to where the session *is*, not to the process cwd — after a
+    /// `/cd` the two differ, and completing against the launch directory
+    /// offered folders from a tree the person had already left.
+    workspace_root: std::path::PathBuf,
 }
 
 impl Default for SlashMenu {
@@ -173,6 +178,17 @@ impl SlashMenu {
             values: Vec::new(),
             recent: Vec::new(),
             runs: BTreeMap::new(),
+            workspace_root: std::path::PathBuf::new(),
+        }
+    }
+
+    /// Point path completion at the session's current root.
+    pub fn set_workspace_root(&mut self, root: &std::path::Path) {
+        if self.workspace_root != root {
+            self.workspace_root = root.to_path_buf();
+            // Cached argument rows were read from the old root's listing.
+            self.argument = None;
+            self.values.clear();
         }
     }
 
@@ -356,7 +372,14 @@ impl SlashMenu {
         // model browser, so listing `/models list` and `/models use` under the
         // line that was just completed says the same thing twice. A row that
         // matches exactly stays listed: it is what Enter will accept.
-        let exact = self.items.iter().any(|item| item.command == typed);
+        // Compared on the display name, not the full command string: rows
+        // carry their usage tail (`/cd [directory]`), so an exact string
+        // equality never fired for them and the menu closed the moment the
+        // name was completed — `/cd` vanished from its own dropdown.
+        let exact = self
+            .items
+            .iter()
+            .any(|item| display_name(&item.command).eq_ignore_ascii_case(&typed));
         if !exact
             && !matches!(
                 crate::tui::app::parse_line(&typed),
@@ -421,11 +444,24 @@ impl SlashMenu {
             .filter(|arg| !arg.trim_start_matches('[').starts_with('-'))
             .nth(position);
 
-        let mut values: Vec<Row> = Vec::new();
-        if placeholder.is_some_and(|arg| is_path(arg)) {
-            values.extend(path_rows(word));
+        // `sync` runs after every keystroke (and cursor move): re-listing a
+        // directory for an unchanged word is pure lag. Reuse the rows built
+        // for this exact word; any edit that changes the word re-lists once.
+        let unchanged_word = self
+            .argument
+            .as_ref()
+            .is_some_and(|argument| argument.word == word);
+        let mut values: Vec<Row> = if unchanged_word {
+            self.values.clone()
+        } else {
+            Vec::new()
+        };
+        if !unchanged_word {
+            if placeholder.is_some_and(|arg| is_path(arg)) {
+                values.extend(path_rows(word, &self.workspace_root));
+            }
+            values.extend(flag_rows(&args, word));
         }
-        values.extend(flag_rows(&args, word));
 
         // Nothing to offer and nothing missing: the line is a complete command
         // with a value of its own, and the list has no business standing over
@@ -634,9 +670,29 @@ impl SlashMenu {
                     roots.push((index, hits, root, recent));
                 }
             }
+            // On an empty filter, the surfaces people go looking for lead the
+            // list. Registry order put the session-only rows at the very end,
+            // which is how a working `/mcps` became a command nobody found.
+            let surface = |root: &str| {
+                let root = root.to_ascii_lowercase();
+                // Priority surfaces lead on an empty filter, and keep leading
+                // while the typed prefix still names them: `/c` must surface
+                // `/cd` inside the visible window, not below a dozen
+                // never-run `c…` roots sorted purely by recency.
+                if (query.is_empty() || root.starts_with(&query))
+                    && matches!(
+                        root.as_str(),
+                        "mcps" | "models" | "stats" | "vault" | "sessions" | "home" | "cd" | "pwd"
+                    )
+                {
+                    0
+                } else {
+                    1
+                }
+            };
             roots.sort_by_key(|(_, _, root, recent)| {
                 let prefix_match = !root.to_lowercase().starts_with(&query);
-                (prefix_match, *recent)
+                (prefix_match, surface(root), *recent)
             });
             return roots
                 .into_iter()
@@ -922,17 +978,44 @@ fn is_path(arg: &str) -> bool {
 ///
 /// One directory, not a walk: a completion is a menu, and a menu that takes a
 /// second to appear is worse than one that shows the neighbours.
-fn path_rows(word: &str) -> Vec<Row> {
+fn path_rows(word: &str, root: &std::path::Path) -> Vec<Row> {
+    // `/cd ..` is the common case and needs no listing at all: the parent is
+    // always there to offer. Scanning the session root's parent for a
+    // two-dot prefix that matches nothing was pure per-keystroke lag.
+    if word == ".." {
+        return vec![Row {
+            name: "..".to_string(),
+            description: "parent directory".to_string(),
+            hits: Vec::new(),
+        }];
+    }
     let (dir, prefix) = match word.rfind(['/', '\\']) {
         Some(at) => (&word[..=at], &word[at + 1..]),
         None => ("", word),
     };
-    let base = if dir.is_empty() { "." } else { dir };
-    let Ok(entries) = std::fs::read_dir(base) else {
+    let base = if dir.is_empty() {
+        let root = if root.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            root
+        };
+        root.to_path_buf()
+    } else {
+        root.join(dir)
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
     let mut rows: Vec<(bool, Row)> = Vec::new();
+    // Bound the scan itself, not just the matches: a prefix that matches
+    // almost nothing (`..`, `.x`) must not walk a ten-thousand-entry
+    // directory on every keystroke before giving up.
+    let mut examined = 0usize;
     for entry in entries.flatten() {
+        examined += 1;
+        if examined > 512 {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         // A dotfile only when it is asked for by name: the list is a menu of
         // what is next, not a dump of everything.
@@ -994,6 +1077,21 @@ mod tests {
         let mut menu = SlashMenu::new();
         menu.sync(line, line.chars().count());
         menu
+    }
+
+    #[test]
+    fn the_slash_dropdown_offers_mcps() {
+        let menu = opened("/");
+        let names: Vec<_> = menu
+            .matches()
+            .iter()
+            .take(12)
+            .map(|item| item.command.trim_start_matches('/').to_string())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "mcps"),
+            "the MCP surface must be near the top of the slash dropdown: {names:?}"
+        );
     }
 
     #[test]
@@ -1181,6 +1279,33 @@ mod tests {
             "only the selected root is shown: {}",
             rows[0].command
         );
+    }
+
+    #[test]
+    fn cd_stays_visible_in_the_dropdown_at_every_prefix() {
+        // `/cd` carries a usage tail (`/cd [directory]`), so an exact string
+        // comparison against the typed line never matched and the menu
+        // closed the moment the name was completed. It must stay listed at
+        // `/`, `/c` and `/cd` alike — a command nobody can see is a defect
+        // the dropdown exists to prevent.
+        for line in ["/", "/c", "/cd"] {
+            let menu = opened(line);
+            assert!(menu.is_open(), "{line} must keep the dropdown open");
+            assert!(
+                menu.rows().iter().any(|row| row.name == "/cd"),
+                "{line} must list /cd, got: {:?}",
+                menu.rows().iter().map(|row| &row.name).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn dotdot_argument_rows_never_scan_the_directory() {
+        // `/cd ..` is typed character by character with a `sync` per
+        // keystroke; the parent row is a constant, not a listing.
+        let rows = path_rows("..", std::path::Path::new("."));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "..");
     }
 
     #[test]

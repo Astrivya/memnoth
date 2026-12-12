@@ -19,19 +19,78 @@ use crate::tui::theme::tokens;
 use detail_view::DetailPage;
 use steer_composer::SteerComposer;
 
+/// Clip a row to `width` without cutting a word when a boundary exists.
+/// The ellipsis occupies the last cell; the cut backs up to whitespace first.
 fn truncate_row(text: &str, width: usize) -> String {
-    let mut chars = text.chars();
-    let value: String = chars.by_ref().take(width).collect();
-    if chars.next().is_some() && width > 0 {
-        format!(
-            "{}…",
-            value
-                .chars()
-                .take(width.saturating_sub(1))
-                .collect::<String>()
-        )
-    } else {
-        value
+    if width == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let keep = width.saturating_sub(1);
+    let byte_limit = text
+        .char_indices()
+        .nth(keep)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    let prefix = &text[..byte_limit];
+    let boundary = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, _)| index)
+        .filter(|index| *index > 0);
+    let value = match boundary {
+        Some(index) => &text[..index],
+        None => prefix,
+    };
+    format!("{}…", value.trim_end())
+}
+
+/// Uppercase section eyebrows in the inspector. Keeping the list here means a
+/// new section is styled exactly like every other one, under every theme.
+const INSPECTOR_HEADINGS: &[&str] = &[
+    "TASK",
+    "CURRENT",
+    "USAGE",
+    "LINEAGE",
+    "FAILURE",
+    "OUTPUT",
+    "RECENT ACTIVITY",
+    "INSPECT",
+];
+
+fn is_inspector_heading(line: &str) -> bool {
+    INSPECTOR_HEADINGS.contains(&line)
+}
+
+/// Section labels on the full-screen detail pages. They get the same eyebrow
+/// treatment as the inspector, so moving between the two never changes the
+/// visual grammar.
+const DETAIL_HEADINGS: &[&str] = &["Assignment", "Now", "Work produced", "Result"];
+
+fn is_detail_heading(line: &str) -> bool {
+    DETAIL_HEADINGS.contains(&line)
+}
+
+/// The thin rule that follows an eyebrow. A word carries the section's meaning,
+/// so the rule is decoration and can disappear on a narrow terminal.
+fn eyebrow_rule(label: &str, width: usize) -> String {
+    let room = width.saturating_sub(label.chars().count() + 3).min(9);
+    "─".repeat(room)
+}
+
+/// Coarse grouping of the roster. A run waiting on a person is still active,
+/// and a stopped or failed run is no longer one the person can steer.
+fn run_group(status: AgentStatus) -> &'static str {
+    match status {
+        AgentStatus::Running | AgentStatus::Starting | AgentStatus::Waiting => "ACTIVE",
+        AgentStatus::Done
+        | AgentStatus::Failed
+        | AgentStatus::Killed
+        | AgentStatus::Orphaned
+        | AgentStatus::Parked => "COMPLETED",
     }
 }
 
@@ -68,6 +127,11 @@ pub struct AgentDeck {
     query: String,
     /// The `/` filter field currently owns keyboard input.
     searching: bool,
+    /// Selection snapshot taken when search opened, restored by its Esc:
+    /// leaving a search must land back on the run you were reading, not row 0.
+    pre_search_id: Option<String>,
+    pre_search_selected: usize,
+    pre_search_inbox: usize,
     /// Case-insensitive filter over the source-backed attention request fields.
     inbox_query: String,
     attention_filter: AttentionFilterCache,
@@ -102,6 +166,9 @@ impl AgentDeck {
             tree_view: false,
             query: String::new(),
             searching: false,
+            pre_search_id: None,
+            pre_search_selected: 0,
+            pre_search_inbox: 0,
             inbox_query: String::new(),
             attention_filter: AttentionFilterCache::default(),
             mode: Mode::Roster,
@@ -276,6 +343,39 @@ impl AgentDeck {
         self.child_at_visible(self.selected)
     }
 
+    /// Snapshot the selection when `/` opens search, for its Esc to restore.
+    fn snapshot_pre_search(&mut self) {
+        self.pre_search_id = self.selected_child().map(|child| child.agent_id.clone());
+        self.pre_search_selected = self.selected;
+        self.pre_search_inbox = self.inbox_selected;
+    }
+
+    /// Clear the active filter and put the selection back where search
+    /// found it — by run identity on the roster, so a filtered index that
+    /// no longer means the same row cannot resurrect the wrong run.
+    fn restore_pre_search(&mut self, app: &App) {
+        match self.mode {
+            Mode::Roster => {
+                self.query.clear();
+                self.rebuild_filter();
+                self.selected = self
+                    .pre_search_id
+                    .as_deref()
+                    .and_then(|id| self.visible_position(|child| child.agent_id == *id))
+                    .unwrap_or_else(|| {
+                        self.pre_search_selected
+                            .min(self.filtered_order.len().saturating_sub(1))
+                    });
+            }
+            Mode::Inbox => {
+                self.inbox_query.clear();
+                self.refresh_attention_filter(app);
+                let len = self.attention_filter.source_indexes.len();
+                self.inbox_selected = self.pre_search_inbox.min(len.saturating_sub(1));
+            }
+        }
+    }
+
     /// Bound rendered roster rows to the available terminal height. The full
     /// selection index stays stable while only a centered viewport is built.
     fn row_window(total: usize, selected: usize, viewport: usize) -> std::ops::Range<usize> {
@@ -345,6 +445,54 @@ impl AgentDeck {
             .get(self.inbox_selected)
             .and_then(|index| requests.get(*index))
             .map(|request| request.id.clone());
+    }
+
+    /// Compact, aligned counters for the title band. Labels keep the same
+    /// `Label  value` shape on a wide or narrow terminal; only the number of
+    /// fields changes, so nothing is truncated mid-word to fit.
+    fn deck_counters(&self, width: usize) -> String {
+        let active = self
+            .children
+            .iter()
+            .filter(|child| matches!(child.status, AgentStatus::Running | AgentStatus::Starting))
+            .count();
+        let waiting = self
+            .children
+            .iter()
+            .filter(|child| child.status == AgentStatus::Waiting)
+            .count();
+        let done = self
+            .children
+            .iter()
+            .filter(|child| child.status == AgentStatus::Done)
+            .count();
+        let tokens: u64 = self
+            .children
+            .iter()
+            .filter_map(|child| child.usage.map(|usage| usage.tokens))
+            .sum();
+        let estimated = self
+            .children
+            .iter()
+            .filter_map(|child| child.usage)
+            .any(|usage| usage.estimated);
+        let usage = if tokens > 0 {
+            format!(
+                "{}{}",
+                if estimated { "~" } else { "" },
+                crate::tui::app::compact_tokens(tokens)
+            )
+        } else {
+            "—".to_string()
+        };
+        let runs = self.children.len();
+        if width < 56 {
+            format!("Runs  {runs} · active {active} · done {done} · tok {usage}")
+        } else {
+            format!(
+                "Runs  {runs} · active {active} · waiting {waiting} · done {done} · tokens {usage}"
+            )
+        }
     }
 
     /// The inspector is the engineering dossier for one run: identity, task,
@@ -864,17 +1012,28 @@ impl AgentDeck {
             Some(child) => format!("state: {} {}", child.status.glyph(), child.status.label()),
             None => "state: unavailable".to_string(),
         };
-        let tabs = detail_view::DetailPage::ALL
-            .iter()
-            .map(|page| {
-                if *page == self.detail_page {
-                    format!("[{}]", page.label())
-                } else {
-                    format!(" {}", page.label())
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("   ");
+        // The active tab is accent + BOLD (brackets kept as the wordless
+        // cue): one muted string for every tab made the current page a
+        // matter of squinting at punctuation.
+        let mut tab_spans: Vec<Span<'static>> = Vec::new();
+        for (index, page) in detail_view::DetailPage::ALL.iter().enumerate() {
+            if index > 0 {
+                tab_spans.push(Span::styled("   ", Style::default().fg(t.muted)));
+            }
+            let active = *page == self.detail_page;
+            let text = if active {
+                format!("[{}]", page.label())
+            } else {
+                format!(" {}", page.label())
+            };
+            let style = if active {
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            tab_spans.push(Span::styled(text, style));
+        }
+        let tabs = Line::from(tab_spans);
         let vertical = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -890,7 +1049,7 @@ impl AgentDeck {
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(state, Style::default().fg(t.muted))),
-                Line::from(Span::styled(tabs, Style::default().fg(t.muted))),
+                tabs,
             ]),
             vertical[0],
         );
@@ -898,13 +1057,27 @@ impl AgentDeck {
         let height = vertical[1].height as usize;
         let max_scroll = body.len().saturating_sub(height);
         self.detail_scroll = self.detail_scroll.min(max_scroll);
-        let window: String = body
+        let window: Vec<Line<'static>> = body
             .iter()
             .skip(self.detail_scroll)
             .take(height)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
+            .map(|line| {
+                if is_detail_heading(line) {
+                    let label = line.to_uppercase();
+                    let rule = eyebrow_rule(&label, vertical[1].width as usize);
+                    Line::from(vec![
+                        Span::styled(
+                            label,
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(rule, Style::default().fg(t.border)),
+                    ])
+                } else {
+                    Line::from(Span::styled(line.clone(), Style::default().fg(t.muted)))
+                }
+            })
+            .collect();
         frame.render_widget(
             Paragraph::new(window)
                 .style(Style::default().fg(t.muted))
@@ -1034,16 +1207,7 @@ impl Overlay for AgentDeck {
             match key.code {
                 KeyCode::Esc => {
                     self.searching = false;
-                    match self.mode {
-                        Mode::Roster => {
-                            self.query.clear();
-                            self.selected = 0;
-                        }
-                        Mode::Inbox => {
-                            self.inbox_query.clear();
-                            self.inbox_selected = 0;
-                        }
-                    }
+                    self.restore_pre_search(app);
                 }
                 KeyCode::Enter => self.searching = false,
                 KeyCode::Backspace => match self.mode {
@@ -1099,22 +1263,13 @@ impl Overlay for AgentDeck {
                     Mode::Inbox => !self.inbox_query.is_empty(),
                 } =>
             {
-                match self.mode {
-                    Mode::Roster => {
-                        self.query.clear();
-                        self.rebuild_filter();
-                        self.selected = 0;
-                    }
-                    Mode::Inbox => {
-                        self.inbox_query.clear();
-                        self.inbox_selected = 0;
-                    }
-                }
+                self.restore_pre_search(app);
                 OverlayAction::None
             }
             KeyCode::Esc => OverlayAction::Close,
             KeyCode::Char('q') => OverlayAction::Close,
             KeyCode::Char('/') => {
+                self.snapshot_pre_search();
                 self.searching = true;
                 OverlayAction::None
             }
@@ -1424,21 +1579,6 @@ impl Overlay for AgentDeck {
             .as_ref()
             .map(|d| d.attention().len())
             .unwrap_or(0);
-        let active = self
-            .children
-            .iter()
-            .filter(|child| matches!(child.status, AgentStatus::Running | AgentStatus::Starting))
-            .count();
-        let waiting = self
-            .children
-            .iter()
-            .filter(|child| child.status == AgentStatus::Waiting)
-            .count();
-        let completed = self
-            .children
-            .iter()
-            .filter(|child| child.status == AgentStatus::Done)
-            .count();
         let compact = area.width < 100;
         let header_height = 2.min(area.height);
         let footer_height = 1.min(area.height.saturating_sub(header_height));
@@ -1452,43 +1592,17 @@ impl Overlay for AgentDeck {
             ])
             .split(area);
 
-        let tokens: u64 = self
-            .children
-            .iter()
-            .filter_map(|child| child.usage.map(|usage| usage.tokens))
-            .sum();
-        let estimated = self
-            .children
-            .iter()
-            .filter_map(|child| child.usage)
-            .any(|usage| usage.estimated);
-        let measured = self
-            .children
-            .iter()
-            .filter(|child| child.usage.is_some_and(|usage| !usage.estimated))
-            .count();
-        let usage = if tokens > 0 {
-            format!(
-                "  ·  {}{} tok",
-                if estimated { "~" } else { "" },
-                crate::tui::app::compact_tokens(tokens)
-            )
-        } else {
-            "  ·  usage —".to_string()
-        };
-        let summary = format!(
-            "{} runs  ·  {active} active  ·  {waiting} waiting  ·  {completed} completed{usage}  ·  {measured}/{} measured",
-            self.children.len(),
-            self.children.len()
-        );
+        // Title band: the name on one line, aligned `Label  value` counters on
+        // the next. Nothing is packed into a single dense run-on sentence.
+        let counters = self.deck_counters(area.width as usize);
         let heading = if self.searching {
             let query = match self.mode {
                 Mode::Roster => &self.query,
                 Mode::Inbox => &self.inbox_query,
             };
-            format!("Agent Deck   ·   /{query}")
+            format!("Agent Deck  ·  /{query}")
         } else if inbox_len > 0 {
-            format!("Agent Deck   ·   {inbox_len} needs you")
+            format!("Agent Deck  ·  {inbox_len} needs you")
         } else {
             "Agent Deck".to_string()
         };
@@ -1498,7 +1612,7 @@ impl Overlay for AgentDeck {
                     heading,
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(Span::styled(summary, Style::default().fg(t.muted))),
+                Line::from(Span::styled(counters, Style::default().fg(t.muted))),
             ]),
             vertical[0],
         );
@@ -1538,11 +1652,17 @@ impl Overlay for AgentDeck {
             (columns[0], None)
         } else if body.height >= 10 {
             let list_height = (body.height / 3).clamp(5, 8);
+            // One blank row separates the runs list from the inspector; the
+            // inspector itself leaves another blank row under its own title.
             let sections = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(list_height), Constraint::Min(4)])
+                .constraints([
+                    Constraint::Length(list_height),
+                    Constraint::Length(1),
+                    Constraint::Min(3),
+                ])
                 .split(body);
-            (sections[0], Some(sections[1]))
+            (sections[0], Some(sections[2]))
         } else {
             (body, None)
         };
@@ -1557,137 +1677,188 @@ impl Overlay for AgentDeck {
         // or current activity on the second. One dense line hid the thing the
         // roster exists to answer: what each agent is costing and doing.
         let row_height = if self.mode == Mode::Roster { 2 } else { 1 };
-        let viewport = list_area.height.saturating_sub(1) as usize / row_height;
+        let content_height = list_area.height.saturating_sub(1) as usize;
+        // Reserve two lines for the ACTIVE / COMPLETED eyebrows so the centred
+        // window always fits even when both groups appear inside it.
+        let viewport = if self.mode == Mode::Roster {
+            content_height.saturating_sub(2) / row_height
+        } else {
+            content_height / row_height
+        };
         let roster_window = Self::row_window(roster_total, self.selected, viewport);
         let inbox_window = Self::row_window(visible_attention.len(), self.inbox_selected, viewport);
-        let mut rows: Vec<ListItem<'static>> = if self.mode == Mode::Inbox {
-            app.delegator
-                .as_ref()
-                .map(|delegator| {
-                    visible_attention
-                        .iter()
-                        .enumerate()
-                        .skip(inbox_window.start)
-                        .take(inbox_window.len())
-                        .filter_map(|(visible_index, source_index)| {
-                            let request = delegator.attention().get(*source_index)?;
-                            let selected = visible_index == self.inbox_selected;
-                            Some(ListItem::new(Line::from(vec![
-                                Span::styled(
-                                    if selected { "› " } else { "  " },
-                                    Style::default().fg(t.accent),
-                                ),
-                                Span::styled(
-                                    format!("{}  ", request.agent),
-                                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!("{} · {}", request.kind, request.summary),
-                                    Style::default().fg(t.muted),
-                                ),
-                            ])))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            self.visible_window(roster_window.clone())
-                .map(|(index, child)| {
-                    let selected = index == self.selected;
-                    // Colour is decoration only: the run phase is carried by
-                    // `status.glyph()` / `status.label()`, so mapping these to
-                    // semantic roles never changes what a phase means.
-                    let status_color = match child.status {
-                        AgentStatus::Running => t.text,
-                        AgentStatus::Done => t.success,
-                        AgentStatus::Failed => t.error,
-                        AgentStatus::Waiting => t.warning,
-                        AgentStatus::Orphaned => t.warning,
-                        AgentStatus::Killed | AgentStatus::Parked | AgentStatus::Starting => {
-                            t.muted
-                        }
-                    };
-                    let indent = if self.tree_view {
-                        "  ".repeat(child.depth.min(8))
-                    } else {
-                        String::new()
-                    };
-                    let marker = Span::styled(
-                        if selected { "▌ " } else { "  " },
-                        Style::default().fg(t.accent),
-                    );
-                    let glyph = Span::styled(
-                        format!("{} ", child.status.glyph()),
-                        Style::default().fg(status_color),
-                    );
-                    let role = Span::styled(
-                        format!("{indent}{}", child.role),
-                        Style::default()
-                            .fg(if selected { t.accent } else { t.text })
-                            .add_modifier(Modifier::BOLD),
-                    );
-                    let usage = child
-                        .usage
-                        .map(|usage| {
-                            format!(
-                                "{}{} tok",
-                                if usage.estimated { "~" } else { "" },
-                                crate::tui::app::compact_tokens(usage.tokens)
-                            )
-                        })
-                        .unwrap_or_else(|| "usage —".to_string());
-                    let duration = self.active_duration(child).unwrap_or_default();
-                    let metrics = if duration.is_empty() {
-                        usage
-                    } else {
-                        format!("{usage} · {duration}")
-                    };
-                    // Right-align metrics without a table widget: the roster is
-                    // a list of cards, not a spreadsheet, and a wide terminal
-                    // should not leave the number stranded beside the name.
-                    let left_width = 2 + 2 + indent.chars().count() + child.role.chars().count();
-                    let gap = (list_area.width as usize)
-                        .saturating_sub(left_width + metrics.chars().count() + 2)
-                        .max(1);
-                    let line_one = Line::from(vec![
-                        marker,
-                        glyph,
-                        role,
-                        Span::raw(" ".repeat(gap)),
-                        Span::styled(metrics, Style::default().fg(t.muted)),
-                    ]);
-                    let activity = child.current.as_deref().unwrap_or(&child.task);
-                    let line_two = Line::from(vec![
-                        Span::raw("    "),
-                        Span::styled(
-                            truncate_row(activity, list_area.width.saturating_sub(5) as usize),
-                            Style::default().fg(t.muted),
-                        ),
-                    ]);
-                    ListItem::new(vec![line_one, line_two])
-                })
-                .collect()
-        };
-        if self.mode == Mode::Roster && rows.is_empty() {
-            rows.push(ListItem::new(Line::from(Span::styled(
-                if self.query.is_empty() {
-                    "No delegated runs yet"
+        // Words replace glyphs in screen-reader mode; colour is only ever an
+        // extra cue, so a NO_COLOR palette loses no meaning either way.
+        let plain = !matches!(app.screen_reader, crate::tui::app::ScreenReaderMode::Off);
+        let mut rows: Vec<ListItem<'static>> = Vec::new();
+        let mut row_heights: Vec<usize> = Vec::new();
+        let mut row_owners: Vec<Option<usize>> = Vec::new();
+        let mut selected_row: Option<usize> = None;
+
+        if self.mode == Mode::Inbox {
+            for (visible_index, source_index) in visible_attention
+                .iter()
+                .enumerate()
+                .skip(inbox_window.start)
+                .take(inbox_window.len())
+            {
+                let Some(request) = app
+                    .delegator
+                    .as_ref()
+                    .and_then(|delegator| delegator.attention().get(*source_index))
+                else {
+                    continue;
+                };
+                let selected = visible_index == self.inbox_selected;
+                if selected {
+                    selected_row = Some(rows.len());
+                }
+                let marker = if plain {
+                    if selected { "sel " } else { "    " }
+                } else if selected {
+                    "› "
                 } else {
-                    "No runs match this search"
-                },
-                Style::default().fg(t.muted),
-            ))));
+                    "  "
+                };
+                rows.push(ListItem::new(Line::from(vec![
+                    Span::styled(marker, Style::default().fg(t.accent)),
+                    Span::styled(
+                        format!("{}  ", request.agent),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} · {}", request.kind, request.summary),
+                        Style::default().fg(t.muted),
+                    ),
+                ])));
+                row_heights.push(1);
+                row_owners.push(None);
+            }
+        } else {
+            let mut current_group: Option<&'static str> = None;
+            for (index, child) in self.visible_window(roster_window.clone()) {
+                let group = run_group(child.status);
+                if current_group != Some(group) {
+                    let rule = eyebrow_rule(group, list_area.width as usize);
+                    rows.push(ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{group}  "),
+                            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(rule, Style::default().fg(t.border)),
+                    ])));
+                    row_heights.push(1);
+                    row_owners.push(None);
+                    current_group = Some(group);
+                }
+                let selected = index == self.selected;
+                if selected {
+                    selected_row = Some(rows.len());
+                }
+                // Colour is decoration only: the phase is carried by the
+                // glyph or, in screen-reader mode, by its written label.
+                let status_color = match child.status {
+                    AgentStatus::Running => t.text,
+                    AgentStatus::Done => t.success,
+                    AgentStatus::Failed => t.error,
+                    AgentStatus::Waiting => t.warning,
+                    AgentStatus::Orphaned => t.warning,
+                    AgentStatus::Killed | AgentStatus::Parked | AgentStatus::Starting => t.muted,
+                };
+                let indent = if self.tree_view {
+                    "  ".repeat(child.depth.min(8))
+                } else {
+                    String::new()
+                };
+                let marker = if plain {
+                    if selected { "sel " } else { "    " }
+                } else if selected {
+                    "› "
+                } else {
+                    "  "
+                };
+                let status = if plain {
+                    format!("{} ", child.status.label())
+                } else {
+                    format!("{} ", child.status.glyph())
+                };
+                let marker_width = marker.chars().count();
+                let status_width = status.chars().count();
+                let role = Span::styled(
+                    format!("{indent}{}", child.role),
+                    Style::default()
+                        .fg(if selected { t.accent } else { t.text })
+                        .add_modifier(Modifier::BOLD),
+                );
+                let usage = child
+                    .usage
+                    .map(|usage| {
+                        format!(
+                            "{}{} tok",
+                            if usage.estimated { "~" } else { "" },
+                            crate::tui::app::compact_tokens(usage.tokens)
+                        )
+                    })
+                    .unwrap_or_else(|| "usage —".to_string());
+                let duration = self.active_duration(child).unwrap_or_default();
+                let metrics = if duration.is_empty() {
+                    usage
+                } else {
+                    format!("{usage} · {duration}")
+                };
+                // Right-align metrics without a table widget: the roster is
+                // a list of cards, not a spreadsheet, and a wide terminal
+                // should not leave the number stranded beside the name.
+                let left_width = marker_width
+                    + status_width
+                    + indent.chars().count()
+                    + child.role.chars().count();
+                let gap = (list_area.width as usize)
+                    .saturating_sub(left_width + metrics.chars().count() + 2)
+                    .max(1);
+                let line_one = Line::from(vec![
+                    Span::styled(marker, Style::default().fg(t.accent)),
+                    Span::styled(status, Style::default().fg(status_color)),
+                    role,
+                    Span::raw(" ".repeat(gap)),
+                    Span::styled(metrics, Style::default().fg(t.muted)),
+                ]);
+                let activity = child.current.as_deref().unwrap_or(&child.task);
+                let description_indent = " ".repeat(marker_width + status_width);
+                let description_width = list_area
+                    .width
+                    .saturating_sub(description_indent.chars().count() as u16)
+                    as usize;
+                let line_two = Line::from(vec![
+                    Span::raw(description_indent),
+                    Span::styled(
+                        truncate_row(activity, description_width),
+                        Style::default().fg(t.muted),
+                    ),
+                ]);
+                rows.push(ListItem::new(vec![line_one, line_two]));
+                row_heights.push(row_height);
+                row_owners.push(Some(index));
+            }
         }
-        if self.mode == Mode::Inbox && rows.is_empty() && !self.inbox_query.is_empty() {
+        let empty_message = if self.mode == Mode::Roster {
+            if self.query.is_empty() {
+                "No delegated runs yet"
+            } else {
+                "No runs match this search"
+            }
+        } else if !self.inbox_query.is_empty() {
+            "No requests match this search"
+        } else {
+            "No requests waiting for you"
+        };
+        if rows.is_empty() {
             rows.push(ListItem::new(Line::from(Span::styled(
-                "No requests match this search",
+                empty_message,
                 Style::default().fg(t.muted),
             ))));
-        } else if rows.is_empty() {
-            rows.push(ListItem::new(Line::from(Span::styled(
-                "No requests waiting for you",
-                Style::default().fg(t.muted),
-            ))));
+            row_heights.push(1);
+            row_owners.push(None);
         }
         let section_title = if self.mode == Mode::Inbox && !self.inbox_query.is_empty() {
             format!(
@@ -1725,27 +1896,21 @@ impl Overlay for AgentDeck {
             ..list_area
         };
         let mut list_state = ListState::default();
-        let selected_in_window = match self.mode {
-            Mode::Roster if roster_total > 0 => {
-                Some(self.selected.saturating_sub(roster_window.start))
-            }
-            Mode::Inbox if !visible_attention.is_empty() => {
-                Some(self.inbox_selected.saturating_sub(inbox_window.start))
-            }
-            _ => None,
-        };
-        list_state.select(selected_in_window);
-        self.row_hits = if self.mode == Mode::Roster {
-            self.visible_window(roster_window.clone())
-                .enumerate()
-                .filter_map(|(visible, (index, _))| {
-                    let top = content_area.y.saturating_add((visible * row_height) as u16);
-                    (top < content_area.bottom()).then_some((top, index))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        list_state.select(selected_row);
+        // Click targets follow the rendered rows, so group eyebrows never
+        // shift a hit onto the run below them.
+        let mut top = content_area.y;
+        self.row_hits = row_owners
+            .iter()
+            .zip(row_heights)
+            .filter_map(|(owner, height)| {
+                let hit = owner
+                    .filter(|_| self.mode == Mode::Roster && top < content_area.bottom())
+                    .map(|index| (top, index));
+                top = top.saturating_add(height as u16);
+                hit
+            })
+            .collect();
         frame.render_stateful_widget(list, content_area, &mut list_state);
 
         if show_rail || compact_detail_area.is_some() {
@@ -1797,26 +1962,18 @@ impl Overlay for AgentDeck {
             } else {
                 self.inspector_lines(app)
             };
-            let headings = [
-                "TASK",
-                "CURRENT",
-                "USAGE",
-                "LINEAGE",
-                "FAILURE",
-                "OUTPUT",
-                "RECENT ACTIVITY",
-                "INSPECT",
-            ];
             let styled: Vec<Line<'static>> = detail
                 .into_iter()
                 .map(|line| {
-                    if headings.contains(&line.as_str()) {
+                    if is_inspector_heading(&line) {
+                        let rule = eyebrow_rule(&line, content_width as usize);
                         Line::from(vec![
-                            Span::styled("▍", Style::default().fg(t.accent)),
                             Span::styled(
                                 line,
                                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                             ),
+                            Span::raw("  "),
+                            Span::styled(rule, Style::default().fg(t.border)),
                         ])
                     } else if line.starts_with('█') || line.starts_with('░') {
                         Line::from(Span::styled(
@@ -1833,11 +1990,13 @@ impl Overlay for AgentDeck {
                     }
                 })
                 .collect();
+            // A blank row after the title keeps the dossier from touching the
+            // panel header; the same gap exists between the list and the panel.
             let detail_content = Rect {
                 x: content_x,
-                y: detail_area.y.saturating_add(1),
+                y: detail_area.y.saturating_add(2),
                 width: content_width,
-                height: detail_area.height.saturating_sub(1),
+                height: detail_area.height.saturating_sub(2),
             };
             frame.render_widget(
                 Paragraph::new(styled)
@@ -2228,7 +2387,10 @@ mod tests {
         assert!(text.contains("INSPECTOR"), "{text}");
         assert!(text.contains("RECENT ACTIVITY"), "{text}");
         assert!(!text.contains('┌') && !text.contains('┐'), "{text}");
-        assert!(text.contains("1 runs  ·  0 active  ·  1 waiting"), "{text}");
+        assert!(
+            text.contains("Runs  1 · active 0 · waiting 1 · done 0"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2407,6 +2569,50 @@ mod tests {
             deck.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app),
             OverlayAction::Close
         ));
+    }
+
+    /// Search Esc restores the pre-search selection (by run), instead of
+    /// dropping the cursor on row 0 of the unfiltered roster.
+    #[test]
+    fn search_esc_restores_the_pre_search_selection() {
+        let temp = tempfile::tempdir().expect("temporary agent directory");
+        let mut delegator = memnoth_agent::Delegator::new(temp.path().join("agents"));
+        delegator
+            .root(None, "review", "inspect the API")
+            .expect("first run");
+        let second = delegator
+            .root(None, "builder", "update the docs")
+            .expect("second run");
+        let mut app = App::new("s", false);
+        app.delegator = Some(delegator);
+        let mut deck = AgentDeck::new();
+        deck.refresh(&app);
+        deck.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut app);
+        assert_eq!(
+            deck.selected_child().map(|run| run.agent_id.as_str()),
+            Some(second.agent_id.as_str())
+        );
+
+        deck.handle_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &mut app,
+        );
+        for ch in "api".chars() {
+            deck.handle_key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &mut app,
+            );
+        }
+        assert_eq!(deck.visible().len(), 1);
+
+        deck.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut app);
+        assert!(!deck.searching);
+        assert!(deck.query.is_empty());
+        assert_eq!(
+            deck.selected_child().map(|run| run.agent_id.as_str()),
+            Some(second.agent_id.as_str()),
+            "esc returns to the run search found selected"
+        );
     }
 
     #[test]
@@ -2734,10 +2940,7 @@ mod tests {
         let activity = deck.detail_lines(&app).join("\n");
         assert!(activity.contains("[started"), "{activity}");
         assert!(activity.contains("[tool_use"), "{activity}");
-        assert!(
-            activity.contains("tool: read_file src/auth.rs"),
-            "{activity}"
-        );
+        assert!(activity.contains("read_file — src/auth.rs"), "{activity}");
         assert!(!activity.to_lowercase().contains("reasoning"), "{activity}");
         assert!(!activity.to_lowercase().contains("thinking"), "{activity}");
 
@@ -3023,8 +3226,9 @@ mod tests {
         let buffer = terminal.backend().buffer();
 
         // Colour is decoration: the glyphs still name the phase, and only the
-        // focused row's marker reaches for the accent role.
-        assert_eq!(first_cell_fg(buffer, "▌"), Some(t.accent));
+        // focused row's marker reaches for the accent role. The marker is
+        // distinct from the running glyph so the two never read as one.
+        assert_eq!(first_cell_fg(buffer, "›"), Some(t.accent));
         assert_eq!(first_cell_fg(buffer, "✓"), Some(t.success));
         assert_eq!(first_cell_fg(buffer, "✗"), Some(t.error));
         assert_eq!(first_cell_fg(buffer, "?"), Some(t.warning));
@@ -3032,5 +3236,148 @@ mod tests {
         let text = buffer_text(buffer);
         assert!(text.contains("running"), "{text}");
         assert!(text.contains("INSPECTOR"), "{text}");
+    }
+
+    #[test]
+    fn deck_title_band_and_inspector_use_aligned_eyebrows_and_blank_lines() {
+        let mut deck = AgentDeck::new();
+        let child = |id: &str, status: AgentStatus| ChildInfo {
+            agent_id: id.to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: None,
+            role: "scout".to_string(),
+            task: "map the session endpoints".to_string(),
+            status,
+            spawn_seq: 0,
+            depth: 0,
+            model: None,
+            worktree: None,
+            unread: false,
+            remote: false,
+            activity: Vec::new(),
+            usage: None,
+            started_ms: None,
+            finished_ms: None,
+            current: None,
+        };
+        deck.children = vec![
+            child("active-run", AgentStatus::Running),
+            child("done-run", AgentStatus::Done),
+        ];
+        deck.rebuild_order();
+        deck.rebuild_filter();
+
+        let app = App::new("s", false);
+        let backend = ratatui::backend::TestBackend::new(120, 32);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| deck.render(frame, frame.area(), &app))
+            .expect("draw structured deck");
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(buffer);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            text.contains("Runs  2 · active 1 · waiting 0 · done 1 · tokens —"),
+            "{text}"
+        );
+        assert!(text.contains("ACTIVE"), "{text}");
+        assert!(text.contains("COMPLETED"), "{text}");
+        let inspector = lines
+            .iter()
+            .position(|line| line.contains("INSPECTOR"))
+            .expect("inspector title");
+        // The rail still draws on the same screen row, so check the inspector
+        // half of the row rather than the whole line.
+        let detail_row = (inspector + 1) as u16;
+        let start = 60u16.min(buffer.area.width);
+        let detail_blank = (start..buffer.area.width)
+            .all(|x| matches!(buffer[(x, detail_row)].symbol(), " " | "│"));
+        assert!(
+            detail_blank,
+            "a blank row follows the inspector title: {text}"
+        );
+        // Only the right-hand dossier belongs to the inspector; the left rail
+        // legitimately has rows on the same screen lines.
+        fn dossier(line: &str) -> &str {
+            line.split_once('│')
+                .map(|(_, right)| right)
+                .unwrap_or(line)
+                .trim()
+        }
+        let task = lines
+            .iter()
+            .position(|line| dossier(line).starts_with("TASK"))
+            .expect("task eyebrow");
+        assert!(
+            task > 0 && dossier(lines[task - 1]).is_empty(),
+            "one blank row precedes TASK: {text}"
+        );
+        assert!(
+            lines[task].contains('─'),
+            "eyebrow carries a thin rule: {text}"
+        );
+        assert!(
+            !buffer
+                .content()
+                .iter()
+                .any(|cell| cell.bg == tokens().selected_bg),
+            "selection never paints a filled band"
+        );
+    }
+
+    #[test]
+    fn screen_reader_plain_mode_writes_selection_and_status_as_words() {
+        let mut deck = AgentDeck::new();
+        deck.children = vec![ChildInfo {
+            agent_id: "run-1".to_string(),
+            parent_id: None,
+            root_id: None,
+            session_id: None,
+            role: "scout".to_string(),
+            task: "inspect the API".to_string(),
+            status: AgentStatus::Running,
+            spawn_seq: 1,
+            depth: 0,
+            model: None,
+            worktree: None,
+            unread: false,
+            remote: false,
+            activity: Vec::new(),
+            usage: None,
+            started_ms: None,
+            finished_ms: None,
+            current: None,
+        }];
+        deck.rebuild_order();
+        deck.rebuild_filter();
+        let mut app = App::new("s", false);
+        app.screen_reader = crate::tui::app::ScreenReaderMode::Plain;
+
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| deck.render(frame, frame.area(), &app))
+            .expect("draw plain deck");
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("sel"),
+            "selection is a word, not a glyph: {text}"
+        );
+        assert!(text.contains("running"), "status is a word: {text}");
+        assert!(!text.contains('›'), "no glyph-only selection cue: {text}");
+    }
+
+    #[test]
+    fn clipped_rows_back_up_to_a_word_boundary() {
+        assert_eq!(
+            truncate_row("map the session endpoints", 12),
+            "map the…".to_string()
+        );
+        assert_eq!(
+            truncate_row("E:\\GLS_Marketing", 8),
+            "E:\\GLS_…".to_string()
+        );
+        assert_eq!(truncate_row("scout", 8), "scout".to_string());
     }
 }

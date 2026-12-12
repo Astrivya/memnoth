@@ -11,7 +11,11 @@
 //
 // A package install is self-contained: there is no PATH fallback. If the
 // bundled binary for this platform is missing, the install is broken and saying
-// so is more useful than running whatever `memnoth` happens to be first.
+// so is more useful than running whatever `memnoth` happens to be first. That
+// also means a shell can still run a *different* `memnoth` from PATH before
+// this shim is reached; `memnoth --version` here always reports the vendored
+// binary. The child inherits the environment unchanged, including
+// MEMNOTH_UPDATE_BASE for staging and the credentials a session needs.
 
 const fs = require("node:fs");
 const path = require("node:path");

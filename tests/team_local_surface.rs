@@ -17,6 +17,9 @@ use memnoth::output::Outcome;
 fn context(dir: &std::path::Path, namespace: &str) -> AppContext {
     AppContext {
         root: dir.to_path_buf(),
+        previous_root: None,
+        added_roots: Vec::new(),
+        trust_folder: false,
         home: dir.join("home"),
         vault_path: dir.join("home").join(format!("vault-{namespace}.db")),
         namespace: namespace.to_string(),

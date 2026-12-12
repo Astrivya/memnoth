@@ -9,6 +9,11 @@ use serde_json::{Value, json};
 /// the reply is recorded rather than rejected — but asking is not optional.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// The lifecycle-era revision used as the opening bid for hosts that do not
+/// speak `server/discover`. The server names what it will actually speak in its
+/// `initialize` reply, and that value is used from then on.
+pub const NEGOTIATION_VERSION: &str = "2024-11-05";
+
 /// The client's name in `clientInfo`. Servers render it in their logs, so it names the product.
 pub const CLIENT_NAME: &str = "memnoth";
 
@@ -28,9 +33,9 @@ pub fn notification(method: &str, params: Value) -> Value {
 /// today, so it claims tools and no sampling/roots/elicitation. A server that
 /// sees `sampling: {}` may call back into the client, and a client that cannot
 /// answer that is worse than one that never offered.
-fn meta() -> Value {
+fn meta(version: &str) -> Value {
     json!({
-        "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+        "io.modelcontextprotocol/protocolVersion": version,
         "io.modelcontextprotocol/clientCapabilities": { "tools": {} },
     })
 }
@@ -42,29 +47,61 @@ pub fn discover(id: u64) -> Value {
         id,
         "server/discover",
         json!({
-            "_meta": meta(),
+            "_meta": meta(PROTOCOL_VERSION),
             "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
         }),
     )
 }
 
-pub fn tools_list(id: u64, cursor: Option<&str>) -> Value {
+/// The legacy lifecycle's opening handshake. A host that does not implement
+/// `server/discover` still answers `initialize`, naming the revision it speaks.
+pub fn initialize(id: u64) -> Value {
+    request(
+        id,
+        "initialize",
+        json!({
+            "protocolVersion": NEGOTIATION_VERSION,
+            "capabilities": { "tools": {} },
+            "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
+        }),
+    )
+}
+
+/// The second half of the legacy handshake. JSON-RPC notifications carry no id
+/// and are acknowledged by silence, so this must be sent through
+/// [`crate::Transport::notify`], not `round_trip`.
+pub fn initialized() -> Value {
+    notification("notifications/initialized", json!({}))
+}
+
+/// `tools/list` declaring a specific protocol version. `version` is the value
+/// the server returned from `initialize` on a legacy connection.
+pub fn tools_list_version(id: u64, cursor: Option<&str>, version: &str) -> Value {
     match cursor {
         Some(cursor) => request(
             id,
             "tools/list",
-            json!({ "cursor": cursor, "_meta": meta() }),
+            json!({ "cursor": cursor, "_meta": meta(version) }),
         ),
-        None => request(id, "tools/list", json!({ "_meta": meta() })),
+        None => request(id, "tools/list", json!({ "_meta": meta(version) })),
     }
 }
 
-pub fn tools_call(id: u64, name: &str, arguments: Value) -> Value {
+pub fn tools_list(id: u64, cursor: Option<&str>) -> Value {
+    tools_list_version(id, cursor, PROTOCOL_VERSION)
+}
+
+/// `tools/call` declaring a specific protocol version.
+pub fn tools_call_version(id: u64, name: &str, arguments: Value, version: &str) -> Value {
     request(
         id,
         "tools/call",
-        json!({ "name": name, "arguments": arguments, "_meta": meta() }),
+        json!({ "name": name, "arguments": arguments, "_meta": meta(version) }),
     )
+}
+
+pub fn tools_call(id: u64, name: &str, arguments: Value) -> Value {
+    tools_call_version(id, name, arguments, PROTOCOL_VERSION)
 }
 
 /// The `result` of a JSON-RPC reply, or the server's own error text.
@@ -124,6 +161,30 @@ mod tests {
     fn pagination_only_sends_a_cursor_when_there_is_one() {
         assert!(tools_list(2, None).get("params").unwrap()["cursor"].is_null());
         assert_eq!(tools_list(3, Some("c1"))["params"]["cursor"], "c1");
+    }
+
+    #[test]
+    fn legacy_handshake_messages_have_the_right_shape() {
+        let init = initialize(1);
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["params"]["protocolVersion"], NEGOTIATION_VERSION);
+        assert!(init["params"]["capabilities"].is_object());
+        assert_eq!(init["params"]["clientInfo"]["name"], CLIENT_NAME);
+        let ready = initialized();
+        assert_eq!(ready["method"], "notifications/initialized");
+        assert!(ready.get("id").is_none(), "a notification has no id");
+    }
+
+    #[test]
+    fn a_negotiated_version_is_declared_on_later_requests() {
+        let list = tools_list_version(2, None, "2024-11-05");
+        let call = tools_call_version(3, "mem_search", json!({}), "2024-11-05");
+        for message in [list, call] {
+            assert_eq!(
+                message["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                "2024-11-05"
+            );
+        }
     }
 
     #[test]

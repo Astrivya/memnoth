@@ -4,8 +4,9 @@
 //! removing, and testing model provider configurations. API keys are stored
 //! securely using memnoth-auth's credential store (OS keychain with file fallback).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::io::Write as _;
 use std::path::Path;
@@ -29,51 +30,43 @@ use ratatui::backend::CrosstermBackend;
 
 /// Known provider configurations with defaults.
 ///
-/// One list for the whole binary: `mn connect` and the `/connect` overlay both
-/// read it, so a preset added here is offered in both places.
+/// The standard catalogue lives in `memnoth-provider-registry`. This function
+/// projects it into the shape the screens and the `connect` command use; it is
+/// deliberately the only bridge, so a preset added to the catalogue appears in
+/// `mn connect`, `/connect`, `/models` and the first-run tour at once. The one
+/// row that is not a preset is the custom endpoint escape hatch at the end.
 pub(crate) fn known_providers() -> Vec<ProviderInfo> {
-    vec![
-        ProviderInfo {
-            name: "anthropic",
-            display_name: "Anthropic (Claude)",
-            kind: Kind::Anthropic,
-            default_base_url: "https://api.anthropic.com",
-            default_model: "claude-3-5-sonnet-20241022",
-            env_var: "ANTHROPIC_API_KEY",
-        },
-        ProviderInfo {
-            name: "openai",
-            display_name: "OpenAI",
-            kind: Kind::OpenAi,
-            default_base_url: "https://api.openai.com/v1",
-            default_model: "gpt-4o",
-            env_var: "OPENAI_API_KEY",
-        },
-        ProviderInfo {
-            name: "kilo",
-            display_name: "Kilo Gateway",
-            kind: Kind::Kilo,
-            default_base_url: "https://ai-gateway.kilo.ai/api/v1",
-            default_model: "anthropic/claude-sonnet-4.5",
-            env_var: "KILO_API_KEY",
-        },
-        ProviderInfo {
-            name: "openrouter",
-            display_name: "OpenRouter",
-            kind: Kind::OpenAi,
-            default_base_url: "https://openrouter.ai/api/v1",
-            default_model: "anthropic/claude-3.5-sonnet",
-            env_var: "OPENROUTER_API_KEY",
-        },
-        ProviderInfo {
-            name: "custom",
-            display_name: "Custom OpenAI-compatible",
-            kind: Kind::OpenAi,
-            default_base_url: "",
-            default_model: "",
-            env_var: "",
-        },
-    ]
+    let mut list: Vec<ProviderInfo> = memnoth_provider_registry::KNOWN_PROVIDERS
+        .iter()
+        .map(|p| ProviderInfo {
+            name: p.name,
+            display_name: p.display_name,
+            kind: Kind::parse(p.wire_format.name())
+                .expect("the catalogue's wire format is a runtime provider kind"),
+            default_base_url: p.base_url,
+            default_model: p.default_models.first().copied().unwrap_or(""),
+            env_var: p.api_key_env_var,
+            alt_env_var: p.alt_key_env_var.unwrap_or(""),
+            requires_key: p.requires_api_key,
+            is_local: p.is_local,
+            models_endpoint: p.models_endpoint,
+            auth_style: p.auth_header_format.style_name(),
+        })
+        .collect();
+    list.push(ProviderInfo {
+        name: "custom",
+        display_name: "Custom endpoint (local or gateway)",
+        kind: Kind::OpenAi,
+        default_base_url: "",
+        default_model: "",
+        env_var: "",
+        alt_env_var: "",
+        requires_key: false,
+        is_local: true,
+        models_endpoint: "/models",
+        auth_style: "bearer",
+    });
+    list
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +77,116 @@ pub(crate) struct ProviderInfo {
     pub(crate) default_base_url: &'static str,
     pub(crate) default_model: &'static str,
     pub(crate) env_var: &'static str,
+    /// A second spelling for the same key that some of the provider's own
+    /// tooling uses (`KILOCODE_API_KEY`). Empty when there is none.
+    pub(crate) alt_env_var: &'static str,
+    /// Whether a credential is needed. Local presets are keyless.
+    pub(crate) requires_key: bool,
+    /// A server on this machine: plain http and no key are expected here.
+    pub(crate) is_local: bool,
+    /// Path used to discover models, relative to the base URL.
+    pub(crate) models_endpoint: &'static str,
+    /// The config spelling of the auth header style.
+    pub(crate) auth_style: &'static str,
+}
+
+impl ProviderInfo {
+    /// The key named in the environment, with the variable it came from.
+    ///
+    /// One place, so readiness, key prompts and the turn path cannot disagree
+    /// about which alias counts.
+    pub(crate) fn env_key(&self) -> Option<(String, String)> {
+        for variable in [self.env_var, self.alt_env_var] {
+            if variable.is_empty() {
+                continue;
+            }
+            if let Ok(key) = std::env::var(variable)
+                && !key.trim().is_empty()
+            {
+                return Some((key, variable.to_string()));
+            }
+        }
+        None
+    }
+}
+
+/// Parse repeated `--header NAME=VALUE` arguments.
+///
+/// An empty name or a newline is refused here: a header that cannot be sent
+/// should fail while configuring, not halfway through a model turn.
+fn parse_headers(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    for entry in raw {
+        let Some((name, value)) = entry.split_once('=') else {
+            bail!("--header needs NAME=VALUE, got {entry:?}");
+        };
+        let name = name.trim();
+        if name.is_empty() || name.contains('\n') || name.contains('\r') {
+            bail!("--header has an invalid name in {entry:?}");
+        }
+        headers.insert(name.to_string(), value.trim().to_string());
+    }
+    Ok(headers)
+}
+
+/// Write the shared `[provider]` section for both the non-interactive and the
+/// interactive add flow, so the two spellings cannot drift apart.
+fn write_provider_config(
+    ctx: &AppContext,
+    info: &ProviderInfo,
+    args: &crate::cli::ConnectAddArgs,
+    model: Option<String>,
+) -> Result<Value> {
+    let config_path = &ctx.config_path;
+    let mut config: Config = if config_path.exists() {
+        let content = std::fs::read_to_string(config_path)?;
+        toml::from_str(&content).context("Failed to parse config.toml")?
+    } else {
+        Config::default()
+    };
+
+    let mut provider_config = config.provider.unwrap_or_default();
+    provider_config.kind = Some(info.kind.name().to_string());
+    provider_config.name = Some(info.name.to_string());
+    let model = model
+        .or_else(|| args.model.clone())
+        .unwrap_or_else(|| info.default_model.to_string());
+    let base_url = args
+        .base_url
+        .clone()
+        .unwrap_or_else(|| info.default_base_url.to_string());
+    if base_url.trim().is_empty() {
+        bail!("--base-url is required for a custom endpoint");
+    }
+    provider_config.model = Some(model.clone());
+    provider_config.base_url = Some(base_url.clone());
+    provider_config.auth_style = Some(args.auth_style.clone().unwrap_or_else(|| {
+        // A custom endpoint with no style given is keyless: the person has not
+        // supplied a credential, so sending an empty Bearer header is worse
+        // than sending none. They can ask for bearer explicitly when needed.
+        if info.is_local && info.auth_style == "bearer" {
+            "none".to_string()
+        } else {
+            info.auth_style.to_string()
+        }
+    }));
+    provider_config.headers = parse_headers(&args.header)?;
+    provider_config.models_endpoint = args
+        .models_endpoint
+        .clone()
+        .or_else(|| (!info.models_endpoint.is_empty()).then(|| info.models_endpoint.to_string()));
+    provider_config.allow_local_network = args.allow_local_network.then_some(true);
+
+    config.provider = Some(provider_config);
+    config.save(config_path)?;
+
+    Ok(json!({
+        "provider": info.name,
+        "kind": info.kind.name(),
+        "model": model,
+        "base_url": base_url,
+        "config_path": config_path.to_string_lossy(),
+    }))
 }
 
 /// Credential key prefix for provider API keys
@@ -95,42 +198,175 @@ fn get_store() -> Result<MultiCredentialStore> {
     rt.block_on(async { MultiCredentialStore::default().await })
 }
 
-/// Store a provider's API key securely
+/// Canonical preset name for a CLI/config spelling (`zen` -> `opencode-console`).
+/// Unknown and non-registry names (`custom`) pass through unchanged.
+fn canonical_preset_name(name: &str) -> String {
+    memnoth_provider_registry::resolve_alias(name)
+        .map(|preset| preset.name.to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Credential accounts a preset may read, in priority order, canonicalised so
+/// an alias (`zen`) resolves to the shared `opencode` slot, never a `zen` slot.
+/// Go alone also reads its legacy per-preset slot; a Console row never does.
+fn credential_accounts(name: &str) -> Vec<String> {
+    let canonical = canonical_preset_name(name);
+    let mut accounts = vec![memnoth_provider_registry::credential_slot(&canonical).to_string()];
+    if canonical.eq_ignore_ascii_case("opencode-go") {
+        accounts.push("opencode-go".to_string());
+    }
+    accounts.dedup();
+    accounts
+}
+
+/// Resolve a preset row (registry presets, their aliases, and `custom`).
+fn resolve_provider_info(name: &str) -> Option<ProviderInfo> {
+    let canonical = canonical_preset_name(name);
+    known_providers()
+        .into_iter()
+        .find(|info| info.name == canonical.as_str())
+}
+
+/// Join a base URL and a path fragment without duplicating the fragment's
+/// first segment (`.../v1` + `/v1/messages` -> `.../v1/messages`).
+fn join_url_fragment(base: &str, fragment: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let fragment = if fragment.starts_with('/') {
+        fragment.to_string()
+    } else {
+        format!("/{fragment}")
+    };
+    if let Some(first) = fragment.trim_start_matches('/').split('/').next()
+        && !first.is_empty()
+        && base
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{first}").to_ascii_lowercase())
+    {
+        return format!("{}{}", base, &fragment[first.len() + 1..]);
+    }
+    format!("{base}{fragment}")
+}
+
+/// Base with a trailing duplicate of `path`'s first segment removed, for
+/// handing to `fetch_provider_models`, which re-appends the preset path.
+fn strip_duplicate_fragment(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if let Some(first) = path.trim_start_matches('/').split('/').next()
+        && !first.is_empty()
+        && base
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{first}").to_ascii_lowercase())
+    {
+        return base[..base.len() - first.len() - 1].to_string();
+    }
+    base.to_string()
+}
+
+/// Chat path implied by a preset's models path (`/v1/models` -> `/v1/chat/completions`).
+fn chat_fragment_for_models_endpoint(models_endpoint: &str) -> String {
+    match models_endpoint
+        .trim_end_matches('/')
+        .strip_suffix("/models")
+    {
+        Some(prefix) => format!("{prefix}/chat/completions"),
+        None => "/chat/completions".to_string(),
+    }
+}
+
+/// Store a provider's API key securely (always the primary shared slot).
 pub(crate) fn store_provider_key(name: &str, key: &str) -> Result<()> {
     let store = get_store()?;
-    let key_name = format!("{}{}", PROVIDER_KEY_PREFIX, name);
+    let account = &credential_accounts(name)[0];
+    let key_name = format!("{PROVIDER_KEY_PREFIX}{account}");
     let rt = Runtime::new()?;
     rt.block_on(async { store.set(&key_name, key.to_string()).await })
         .context("Failed to store API key")
 }
 
-/// Get a provider's API key
+/// Get a provider's API key (primary slot first; Go then its legacy slot).
 pub(crate) fn get_provider_key(name: &str) -> Result<Option<String>> {
     let store = get_store()?;
-    let key_name = format!("{}{}", PROVIDER_KEY_PREFIX, name);
     let rt = Runtime::new()?;
-    rt.block_on(async { store.get(&key_name).await })
-        .context("Failed to retrieve API key")
+    for account in credential_accounts(name) {
+        let key_name = format!("{PROVIDER_KEY_PREFIX}{account}");
+        if let Some(key) = rt
+            .block_on(async { store.get(&key_name).await })
+            .context("Failed to retrieve API key")?
+        {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
 }
 
-/// Remove a provider's API key
+/// The environment key for a preset, using both accepted spellings.
+pub(crate) fn provider_env_key(name: &str) -> Option<(String, String)> {
+    resolve_provider_info(name).and_then(|info| info.env_key())
+}
+
+/// Every stored provider key, read with one credential store and one runtime.
+///
+/// `/models` asks whether six providers are connected on every open. Doing that
+/// with six separate `get_provider_key` calls built six Tokio runtimes and six
+/// stores on the UI thread. One snapshot is the same information for a fraction
+/// of the work.
+pub(crate) fn stored_provider_keys() -> BTreeMap<String, String> {
+    let mut keys = BTreeMap::new();
+    let Ok(rt) = Runtime::new() else {
+        return keys;
+    };
+    let Ok(store) = rt.block_on(async { MultiCredentialStore::default().await }) else {
+        return keys;
+    };
+    for info in known_providers() {
+        for account in credential_accounts(info.name) {
+            let key_name = format!("{PROVIDER_KEY_PREFIX}{account}");
+            if let Ok(Some(key)) = rt.block_on(async { store.get(&key_name).await })
+                && !key.trim().is_empty()
+            {
+                keys.insert(info.name.to_string(), key);
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// Remove a provider's API key from every slot it may read, so a legacy
+/// Go-only key cannot resurrect the provider after removal.
 pub(crate) fn remove_provider_key(name: &str) -> Result<()> {
     let store = get_store()?;
-    let key_name = format!("{}{}", PROVIDER_KEY_PREFIX, name);
     let rt = Runtime::new()?;
-    rt.block_on(async { store.delete(&key_name).await })
-        .context("Failed to delete API key")
+    for account in credential_accounts(name) {
+        let key_name = format!("{PROVIDER_KEY_PREFIX}{account}");
+        rt.block_on(async { store.delete(&key_name).await })
+            .context("Failed to delete API key")?;
+    }
+    Ok(())
 }
 
-/// List all stored provider keys
+/// List the presets that have a stored key.
+///
+/// Credentials are keyed by *slot*, not preset: `opencode-console` and
+/// `opencode-go` share one account. A single stored key therefore appears as
+/// both rows, which is honest — the same key works on both endpoints.
 fn list_provider_keys() -> Result<Vec<String>> {
     let store = get_store()?;
     let rt = Runtime::new()?;
     let all_keys = rt.block_on(async { store.list_keys().await })?;
-    Ok(all_keys
+    let accounts: Vec<String> = all_keys
         .into_iter()
         .filter(|k| k.starts_with(PROVIDER_KEY_PREFIX))
         .map(|k| k[PROVIDER_KEY_PREFIX.len()..].to_string())
+        .collect();
+    Ok(known_providers()
+        .into_iter()
+        .filter(|info| {
+            credential_accounts(info.name)
+                .iter()
+                .any(|account| accounts.contains(account))
+        })
+        .map(|info| info.name.to_string())
         .collect())
 }
 
@@ -151,62 +387,28 @@ fn connect_add_non_interactive(
         .provider
         .as_ref()
         .context("--provider is required in non-interactive mode")?;
-    let api_key = args
-        .api_key
-        .as_ref()
-        .context("--api-key is required in non-interactive mode")?;
+    let provider_info = resolve_provider_info(provider_name)
+        .with_context(|| format!("Unknown provider: {}", provider_name))?;
 
-    let providers = known_providers();
-    let provider_info = providers
-        .iter()
-        .find(|p| p.name == provider_name.as_str())
-        .context(format!("Unknown provider: {}", provider_name))?;
+    let api_key = args.api_key.as_deref().filter(|key| !key.trim().is_empty());
+    let keyless =
+        args.no_key || args.auth_style.as_deref() == Some("none") || !provider_info.requires_key;
+    if api_key.is_none() && !keyless {
+        bail!(
+            "--api-key is required for {} (use --no-key only for an endpoint that needs no credential)",
+            provider_info.display_name
+        );
+    }
+    if let Some(key) = api_key {
+        store_provider_key(provider_info.name, key)?;
+    }
 
-    // Store API key
-    store_provider_key(provider_name, api_key)?;
-
-    // Update config.toml
-    let config_path = &ctx.config_path;
-    let mut config: Config = if config_path.exists() {
-        let content = std::fs::read_to_string(config_path)?;
-        toml::from_str(&content).context("Failed to parse config.toml")?
-    } else {
-        Config::default()
-    };
-
-    let mut provider_config = config.provider.unwrap_or_default();
-    provider_config.kind = Some(provider_info.kind.name().to_string());
-    provider_config.name = Some(provider_info.name.to_string());
-    provider_config.model = args
-        .model
-        .clone()
-        .or_else(|| Some(provider_info.default_model.to_string()));
-    provider_config.base_url = args
-        .base_url
-        .clone()
-        .or_else(|| Some(provider_info.default_base_url.to_string()));
-
-    // The report describes what was written, so it is read before the value
-    // moves into the config.
-    let model = provider_config.model.clone();
-    let base_url = provider_config.base_url.clone();
-
-    config.provider = Some(provider_config);
-    config.save(config_path)?;
-
+    let data = write_provider_config(ctx, &provider_info, args, None)?;
     let text = format!(
         "Provider '{}' configured successfully.\nConfig updated: {}",
-        provider_name,
-        config_path.display()
+        provider_info.name,
+        ctx.config_path.display()
     );
-
-    let data = json!({
-        "provider": provider_name,
-        "kind": provider_info.kind.name(),
-        "model": model,
-        "base_url": base_url,
-        "config_path": config_path.to_string_lossy(),
-    });
 
     Ok(Outcome::new("connect.add", text, data))
 }
@@ -247,35 +449,13 @@ fn connect_add_interactive(ctx: &AppContext, args: &crate::cli::ConnectAddArgs) 
         anyhow::bail!("Cancelled by user");
     }
 
-    // Store API key
-    store_provider_key(provider_info.name, &api_key)?;
+    // A keyless local server must not get an empty credential written to the
+    // keyring; an entered key is still stored for gateways that ask for one.
+    if !api_key.trim().is_empty() {
+        store_provider_key(provider_info.name, &api_key)?;
+    }
 
-    // Update config.toml
-    let config_path = &ctx.config_path;
-    let mut config: Config = if config_path.exists() {
-        let content = std::fs::read_to_string(config_path)?;
-        toml::from_str(&content).context("Failed to parse config.toml")?
-    } else {
-        Config::default()
-    };
-
-    let mut provider_config = config.provider.unwrap_or_default();
-    provider_config.kind = Some(provider_info.kind.name().to_string());
-    provider_config.name = Some(provider_info.name.to_string());
-    provider_config.model = args
-        .model
-        .clone()
-        .or_else(|| Some(provider_info.default_model.to_string()));
-    provider_config.base_url = args
-        .base_url
-        .clone()
-        .or_else(|| Some(provider_info.default_base_url.to_string()));
-
-    let model = provider_config.model.clone();
-    let base_url = provider_config.base_url.clone();
-
-    config.provider = Some(provider_config);
-    config.save(config_path)?;
+    let data = write_provider_config(ctx, provider_info, args, None)?;
 
     // Cleanup terminal
     disable_raw_mode()?;
@@ -285,16 +465,8 @@ fn connect_add_interactive(ctx: &AppContext, args: &crate::cli::ConnectAddArgs) 
     let text = format!(
         "Provider '{}' configured successfully.\nConfig updated: {}",
         provider_info.name,
-        config_path.display()
+        ctx.config_path.display()
     );
-
-    let data = json!({
-        "provider": provider_info.name,
-        "kind": provider_info.kind.name(),
-        "model": model,
-        "base_url": base_url,
-        "config_path": config_path.to_string_lossy(),
-    });
 
     Ok(Outcome::new("connect.add", text, data))
 }
@@ -305,9 +477,10 @@ fn select_provider_tui(
     providers: &[ProviderInfo],
     preselected: Option<&str>,
 ) -> Result<usize> {
+    let preselected = preselected.map(canonical_preset_name);
     let mut selected = providers
         .iter()
-        .position(|p| Some(p.name) == preselected)
+        .position(|p| Some(p.name) == preselected.as_deref())
         .unwrap_or(0);
 
     loop {
@@ -373,19 +546,28 @@ fn get_api_key_tui(
     provider_info: &ProviderInfo,
 ) -> Result<String> {
     let mut input = String::new();
-    let env_var = provider_info.env_var;
+    let env_var = provider_info
+        .env_key()
+        .map(|(_, variable)| variable)
+        .unwrap_or_default();
 
-    // Check if key exists in environment
-    if !env_var.is_empty()
-        && let Ok(env_key) = std::env::var(env_var)
-    {
+    // Check if key exists in environment, including a provider's alternate
+    // spelling (Kilo accepts KILO_API_KEY and KILOCODE_API_KEY).
+    if let Some((env_key, _)) = provider_info.env_key() {
         input = env_key;
     }
 
     loop {
         terminal.draw(|f| {
             let area = f.area();
-            let title = format!("Enter API Key for {}", provider_info.display_name);
+            let title = if provider_info.requires_key {
+                format!("Enter API Key for {}", provider_info.display_name)
+            } else {
+                format!(
+                    "API Key for {} (optional — Enter for none)",
+                    provider_info.display_name
+                )
+            };
 
             let masked = if input.is_empty() {
                 "".to_string()
@@ -393,7 +575,7 @@ fn get_api_key_tui(
                 "•".repeat(input.len().min(50))
             };
 
-            let hint = if !env_var.is_empty() && std::env::var(env_var).is_ok() {
+            let hint = if !env_var.is_empty() && std::env::var(&env_var).is_ok() {
                 format!(" (detected from ${})", env_var)
             } else {
                 "".to_string()
@@ -436,7 +618,9 @@ fn get_api_key_tui(
                     input.pop();
                 }
                 KeyCode::Enter => {
-                    if !input.is_empty() {
+                    // A local preset needs no key; Enter with an empty field is
+                    // a real answer, not a prompt that cannot be dismissed.
+                    if !input.is_empty() || !provider_info.requires_key {
                         return Ok(input);
                     }
                 }
@@ -489,7 +673,8 @@ fn test_connection_tui(
         }
 
         if tested {
-            let result = test_provider_connection(kind, base_url, model, api_key);
+            let result =
+                test_provider_connection(kind, base_url, model, api_key, Some(provider_info.name));
             match result {
                 Ok(_) => {
                     // Show success
@@ -625,15 +810,21 @@ pub(crate) fn probe_provider(
     base_url: &str,
     model: &str,
     api_key: &str,
+    provider_name: Option<&str>,
 ) -> Result<Probe> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("memnoth/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
+    // The preset's discovery path defines its version prefix, so OpenCode
+    // (`/v1/models` on an unversioned base) is probed at `/v1/chat/completions`
+    // while Mistral/Command Code (`/models` on a `/v1` base) use `/chat/completions`.
+    // `join_url_fragment` refuses to duplicate a `/v1` the base already carries.
+    let preset = provider_name.and_then(memnoth_provider_registry::resolve_alias);
     let (url, body) = match kind {
         Kind::Anthropic => {
-            let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+            let url = join_url_fragment(base_url, "/v1/messages");
             let body = json!({
                 "model": model,
                 "max_tokens": 10,
@@ -642,7 +833,10 @@ pub(crate) fn probe_provider(
             (url, body)
         }
         Kind::OpenAi | Kind::Memnoth | Kind::Kilo => {
-            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let fragment = preset
+                .map(|entry| chat_fragment_for_models_endpoint(entry.models_endpoint))
+                .unwrap_or_else(|| "/chat/completions".to_string());
+            let url = join_url_fragment(base_url, &fragment);
             let body = json!({
                 "model": model,
                 "max_tokens": 10,
@@ -673,17 +867,34 @@ pub(crate) fn probe_provider(
     let latency_ms = started.elapsed().as_millis();
 
     if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().unwrap_or_default();
-        let detail = crate::provider::scrub_secrets(&truncate(&text, 300), Some(api_key));
-        anyhow::bail!("API error {}: {}", status, detail);
+        return Err(crate::provider::provider_status_error(
+            response.status().as_u16(),
+            &response.text().unwrap_or_default(),
+            kind,
+            provider_name,
+            Some(api_key),
+            &url,
+        ));
     }
 
     // The count is a nice-to-have: a provider that serves completions but not a
-    // model list is connected, not broken.
-    let model_count = crate::provider::fetch_provider_models(kind, base_url, Some(api_key))
-        .map(|models| models.len())
-        .unwrap_or(0);
+    // model list is connected, not broken. The preset's own discovery path is
+    // used, so an OpenCode `/v1/models` endpoint is not probed at `/models`.
+    let fetch_base = match preset.map(|entry| entry.models_endpoint) {
+        Some(path) => strip_duplicate_fragment(base_url, path),
+        None if kind == Kind::Anthropic => strip_duplicate_fragment(base_url, "/v1/models"),
+        None => base_url.to_string(),
+    };
+    let model_count = crate::provider::fetch_provider_models(
+        kind,
+        &fetch_base,
+        Some(api_key),
+        None,
+        false,
+        provider_name,
+    )
+    .map(|models| models.len())
+    .unwrap_or(0);
 
     Ok(Probe {
         latency_ms,
@@ -692,8 +903,14 @@ pub(crate) fn probe_provider(
 }
 
 /// Test provider connection by making a simple API call
-fn test_provider_connection(kind: Kind, base_url: &str, model: &str, api_key: &str) -> Result<()> {
-    probe_provider(kind, base_url, model, api_key).map(|_| ())
+fn test_provider_connection(
+    kind: Kind,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    provider_name: Option<&str>,
+) -> Result<()> {
+    probe_provider(kind, base_url, model, api_key, provider_name).map(|_| ())
 }
 
 /// Run `mn connect list` - list configured providers
@@ -784,10 +1001,14 @@ pub fn connect_list(ctx: &AppContext, _args: &crate::cli::ConnectListArgs) -> Re
 /// Run `mn connect remove <name>` - remove a provider configuration
 pub fn connect_remove(ctx: &AppContext, args: &crate::cli::ConnectRemoveArgs) -> Result<Outcome> {
     let name = &args.name;
+    // Aliases (`zen`) and kind-only names resolve to the canonical preset row.
+    let canonical = resolve_provider_info(name)
+        .map(|info| info.name.to_string())
+        .unwrap_or_else(|| canonical_preset_name(name));
 
     // Check if provider exists
     let stored_keys = list_provider_keys()?;
-    if !stored_keys.contains(name) {
+    if !stored_keys.contains(&canonical) {
         anyhow::bail!(
             "Provider '{}' not found. Run `mn connect list` to see configured providers.",
             name
@@ -795,7 +1016,7 @@ pub fn connect_remove(ctx: &AppContext, args: &crate::cli::ConnectRemoveArgs) ->
     }
 
     // Remove API key
-    remove_provider_key(name)?;
+    remove_provider_key(&canonical)?;
 
     // If this was the active provider, clear config
     let config_path = &ctx.config_path;
@@ -807,15 +1028,21 @@ pub fn connect_remove(ctx: &AppContext, args: &crate::cli::ConnectRemoveArgs) ->
     };
 
     if let Some(ref provider) = config.provider
-        && (provider.name.as_deref() == Some(name.as_str())
+        && (provider
+            .name
+            .as_deref()
+            .map(canonical_preset_name)
+            .as_deref()
+            == Some(canonical.as_str())
+            || provider.kind.as_deref() == Some(canonical.as_str())
             || provider.kind.as_deref() == Some(name.as_str()))
     {
         config.provider = None;
         config.save(config_path)?;
     }
 
-    let text = format!("Provider '{}' removed.", name);
-    let data = json!({ "provider": name, "removed": true });
+    let text = format!("Provider '{}' removed.", canonical);
+    let data = json!({ "provider": canonical, "removed": true });
     Ok(Outcome::new("connect.remove", text, data))
 }
 
@@ -832,26 +1059,22 @@ pub fn connect_test(ctx: &AppContext, args: &crate::cli::ConnectTestArgs) -> Res
         .or(provider_config.name.as_ref())
         .or(provider_config.kind.as_ref())
         .context("No provider specified and no default configured")?;
+    let provider_info = resolve_provider_info(provider_name)
+        .with_context(|| format!("Unknown provider: {}", provider_name))?;
 
     // Get API key
-    let api_key = get_provider_key(provider_name)?.context(format!(
+    let api_key = get_provider_key(provider_info.name)?.context(format!(
         "No API key stored for provider '{}'. Run `mn connect add` first.",
         provider_name
     ))?;
-
-    let providers = known_providers();
-    let provider_info = providers
-        .iter()
-        .find(|p| p.name == provider_name.as_str())
-        .context(format!("Unknown provider: {}", provider_name))?;
 
     // Overrides from the config describe the active provider; testing a
     // different one must use that preset's own endpoint and model.
     let testing_active = provider_config
         .name
         .as_deref()
-        .map(|name| name == provider_name.as_str())
-        .unwrap_or_else(|| provider_config.kind.as_deref() == Some(provider_name.as_str()));
+        .map(|name| canonical_preset_name(name) == provider_info.name)
+        .unwrap_or_else(|| provider_config.kind.as_deref() == Some(provider_info.name));
 
     let base_url = provider_config
         .base_url
@@ -866,14 +1089,14 @@ pub fn connect_test(ctx: &AppContext, args: &crate::cli::ConnectTestArgs) -> Res
     let kind = provider_info.kind;
 
     // Test connection
-    let probe = probe_provider(kind, base_url, model, &api_key)?;
+    let probe = probe_provider(kind, base_url, model, &api_key, Some(provider_info.name))?;
 
     let text = format!(
         "Connection to '{}' successful — {} ms, {} models advertised",
         provider_info.display_name, probe.latency_ms, probe.model_count
     );
     let data = json!({
-        "provider": provider_name,
+        "provider": provider_info.name,
         "kind": kind.name(),
         "model": model,
         "base_url": base_url,
@@ -1144,11 +1367,13 @@ fn connect_pass(
                         profile: None,
                         url: None,
                         token: None,
+                        token_env: None,
                         db: None,
                         team: None,
                         local: true,
                         allow_writes: false,
                         dry_run: false,
+                        home: None,
                     },
                 );
                 match added {
@@ -1261,13 +1486,202 @@ mod tests {
     #[test]
     fn test_known_providers() {
         let providers = known_providers();
-        assert_eq!(providers.len(), 5);
+        // Twenty-three standard presets plus the custom endpoint escape hatch.
+        assert_eq!(providers.len(), 24);
         assert!(providers.iter().any(|p| p.name == "anthropic"));
         assert!(providers.iter().any(|p| p.name == "openai"));
         assert!(providers.iter().any(|p| p.name == "kilo"));
         assert!(providers.iter().any(|p| p.name == "openrouter"));
+        assert!(providers.iter().any(|p| p.name == "deepseek"));
         assert!(providers.iter().any(|p| p.name == "custom"));
         assert!(!providers.iter().any(|p| p.name == "memnoth"));
+        let kilo = providers.iter().find(|p| p.name == "kilo").unwrap();
+        assert_eq!(kilo.alt_env_var, "KILOCODE_API_KEY");
+        let deepseek = providers.iter().find(|p| p.name == "deepseek").unwrap();
+        assert_eq!(deepseek.default_base_url, "https://api.deepseek.com/v1");
+        let ollama = providers.iter().find(|p| p.name == "ollama").unwrap();
+        assert!(!ollama.requires_key, "a local server needs no credential");
+        assert!(ollama.is_local);
+        assert_eq!(ollama.auth_style, "none");
+        assert_eq!(ollama.models_endpoint, "/models");
+    }
+
+    #[test]
+    fn connect_rows_cover_every_gateway_preset() {
+        let providers = known_providers();
+        let names: Vec<_> = providers.iter().map(|provider| provider.name).collect();
+        for name in [
+            "opencode-console",
+            "opencode-go",
+            "command-code",
+            "mistral",
+            "anthropic",
+        ] {
+            assert!(names.contains(&name), "{name} must have a /connect row");
+        }
+        let console = providers
+            .iter()
+            .find(|p| p.name == "opencode-console")
+            .unwrap();
+        let go = providers.iter().find(|p| p.name == "opencode-go").unwrap();
+        assert_eq!(console.kind, Kind::OpenAi);
+        assert_eq!(go.kind, Kind::OpenAi);
+        assert_ne!(console.default_base_url, go.default_base_url);
+        assert_eq!(console.env_var, "OPENCODE_API_KEY");
+        assert_eq!(go.env_var, "OPENCODE_API_KEY");
+        assert_eq!(
+            console.models_endpoint, "/v1/models",
+            "a gateway's discovery path must come from the preset"
+        );
+        let command_code = providers.iter().find(|p| p.name == "command-code").unwrap();
+        assert_eq!(command_code.env_var, "CMD_API_KEY");
+        assert_eq!(command_code.alt_env_var, "COMMAND_CODE_API_KEY");
+        assert_eq!(
+            command_code.default_base_url,
+            "https://api.commandcode.ai/provider/v1"
+        );
+        assert_eq!(command_code.models_endpoint, "/models");
+        assert_eq!(
+            memnoth_provider_registry::credential_slot("command-code"),
+            "command_code"
+        );
+        let mistral = providers.iter().find(|p| p.name == "mistral").unwrap();
+        assert_eq!(mistral.default_base_url, "https://api.mistral.ai/v1");
+        assert_eq!(mistral.models_endpoint, "/models");
+        assert_eq!(mistral.env_var, "MISTRAL_API_KEY");
+        assert_eq!(mistral.default_model, "mistral-large-4-0");
+        assert!(!memnoth_provider_registry::is_deprecated_model(
+            mistral.default_model
+        ));
+        let anthropic = providers.iter().find(|p| p.name == "anthropic").unwrap();
+        assert_eq!(anthropic.default_base_url, "https://api.anthropic.com");
+        assert_eq!(anthropic.default_model, "claude-sonnet-4-5");
+        assert_eq!(anthropic.models_endpoint, "/v1/models");
+    }
+
+    #[test]
+    fn known_providers_project_the_registry_plus_custom() {
+        let providers = known_providers();
+        assert_eq!(
+            providers.len(),
+            memnoth_provider_registry::KNOWN_PROVIDERS.len() + 1
+        );
+        let names: Vec<_> = providers.iter().map(|p| p.name).collect();
+        let registry: Vec<_> = memnoth_provider_registry::provider_names();
+        assert_eq!(&names[..names.len() - 1], registry.as_slice());
+        assert_eq!(names.last(), Some(&"custom"));
+        // Aliases and the custom escape hatch resolve to a row.
+        assert_eq!(
+            resolve_provider_info("zen").unwrap().name,
+            "opencode-console"
+        );
+        assert_eq!(
+            resolve_provider_info("opencode-zen").unwrap().name,
+            "opencode-console"
+        );
+        assert_eq!(resolve_provider_info("custom").unwrap().name, "custom");
+        assert!(resolve_provider_info("nope").is_none());
+    }
+
+    #[test]
+    fn shared_credential_accounts_are_canonical_and_lane_bound() {
+        assert_eq!(credential_accounts("opencode-console"), vec!["opencode"]);
+        assert_eq!(
+            credential_accounts("opencode-go"),
+            vec!["opencode", "opencode-go"]
+        );
+        // An alias must land on the shared slot, never a per-alias slot.
+        assert_eq!(credential_accounts("zen"), vec!["opencode"]);
+        assert_eq!(credential_accounts("opencode-zen"), vec!["opencode"]);
+        assert_eq!(credential_accounts("command-code"), vec!["command_code"]);
+        assert_eq!(credential_accounts("mistral"), vec!["mistral"]);
+        // The Go legacy slot is never a Console candidate.
+        assert!(
+            !credential_accounts("opencode-console")
+                .iter()
+                .any(|a| a == "opencode-go")
+        );
+    }
+
+    #[test]
+    fn probe_urls_do_not_duplicate_version_fragments() {
+        assert_eq!(
+            join_url_fragment("https://api.anthropic.com", "/v1/messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            join_url_fragment("https://api.anthropic.com/v1", "/v1/messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            chat_fragment_for_models_endpoint("/v1/models"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            join_url_fragment(
+                "https://opencode.ai/inference",
+                &chat_fragment_for_models_endpoint("/v1/models")
+            ),
+            "https://opencode.ai/inference/v1/chat/completions"
+        );
+        assert_eq!(
+            join_url_fragment(
+                "https://opencode.ai/inference/go/v1",
+                "/v1/chat/completions"
+            ),
+            "https://opencode.ai/inference/go/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_fragment_for_models_endpoint("/models"),
+            "/chat/completions"
+        );
+        assert_eq!(
+            join_url_fragment("https://api.mistral.ai/v1", "/models"),
+            "https://api.mistral.ai/v1/models"
+        );
+        assert_eq!(
+            join_url_fragment("https://api.commandcode.ai/provider/v1", "/models"),
+            "https://api.commandcode.ai/provider/v1/models"
+        );
+        assert_eq!(
+            strip_duplicate_fragment("https://opencode.ai/inference/v1", "/v1/models"),
+            "https://opencode.ai/inference"
+        );
+        assert_eq!(
+            strip_duplicate_fragment("https://api.mistral.ai/v1", "/models"),
+            "https://api.mistral.ai/v1"
+        );
+    }
+
+    #[test]
+    fn an_opencode_go_key_cannot_answer_a_console_row() {
+        assert!(memnoth_provider_registry::resolve_alias("zen").is_some());
+        assert!(memnoth_provider_registry::resolve_alias("opencode-zen").is_some());
+        assert_eq!(
+            memnoth_provider_registry::resolve_alias("opencode-zen")
+                .unwrap()
+                .name,
+            "opencode-console"
+        );
+        // Both presets share one credential slot, and the Go-only legacy slot
+        // is never a candidate for the Console row.
+        assert_eq!(
+            memnoth_provider_registry::credential_slot("opencode-console"),
+            memnoth_provider_registry::credential_slot("opencode-go")
+        );
+        assert!(
+            !crate::provider::credential_candidates("opencode-console").contains(&"opencode-go")
+        );
+
+        // A Command Code key is a different vendor entirely: it must never
+        // satisfy either OpenCode row's environment lookup.
+        let providers = known_providers();
+        for name in ["opencode-console", "opencode-go"] {
+            let info = providers.iter().find(|p| p.name == name).unwrap();
+            assert_ne!(info.env_var, "CMD_API_KEY");
+            assert_ne!(info.alt_env_var, "COMMAND_CODE_API_KEY");
+            assert_eq!(info.env_var, "OPENCODE_API_KEY");
+        }
     }
 
     #[test]

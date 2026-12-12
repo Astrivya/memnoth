@@ -1,13 +1,12 @@
 //! ModelsOverlay: the one model surface — browse, search, compare, switch.
 //!
-//! The list is the provider's own. When the session has a key, opening this
-//! screen asks that provider for `GET /models` on a worker thread and replaces
-//! its rows with the answer, so nothing is typed and nothing is guessed: what is
-//! on screen is what the endpoint will accept. The compiled-in catalogue is drawn
-//! first — a browser that opens empty while a request is in flight is worse than
-//! one that opens with rows it labels as the built-in list — and is the whole
-//! answer when there is no key, or when the endpoint refuses to list (which is
-//! said on screen rather than shown as "no models").
+//! The list is the provider's own. Each provider's `GET /models` answer is
+//! cached in [`App`](crate::tui::app::App) and shared by every open of this
+//! screen, so a list fetched once does not have to be fetched again. Opening
+//! asks only for lists that are missing or stale. Storing a key invalidates that
+//! provider's cache and starts its request immediately, whichever provider the
+//! session happens to be configured for — that is what removes the old
+//! "restart before the new provider's models appear" step.
 //!
 //! The fetch is asynchronous because a synchronous one blocks the draw: the old
 //! `R` froze the frame for up to eight seconds, timeout included.
@@ -36,7 +35,7 @@
 //!   alt+f                    favorite (persisted in `[ui]`)
 //!   alt+c                    compare with the current model
 //!   alt+i                    details
-//!   alt+r / ctrl+R           fetch the provider's live list
+//!   alt+r / ctrl+R           refresh the provider you are viewing
 //!   esc                      clear the filter, then close
 
 /// One compiled-in catalogue row: id, label, provider, context window, max
@@ -63,9 +62,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState};
 
 /// One model, as the browser shows it.
 ///
@@ -87,8 +84,278 @@ pub(crate) struct ModelRow {
     pub json: bool,
     pub deprecated: bool,
     /// Came from the provider's own `GET /models`, not from this build.
+    /// Kept for the source line in the header; the row no longer repeats it.
     pub live: bool,
     pub connected: bool,
+    /// Lowercase fields the search sees, built once so typing does not rebuild
+    /// the strings per row per keystroke. Apart from id, label and provider this
+    /// holds derived aliases (the tail of a gateway id, a separator-free id)
+    /// and capability tags, so a person who knows only part of a name, a
+    /// provider, or a capability still finds the row.
+    search_fields: Vec<String>,
+}
+
+impl ModelRow {
+    fn refresh_search_fields(&mut self) {
+        let mut fields = vec![
+            self.id.to_ascii_lowercase(),
+            self.label.to_ascii_lowercase(),
+            self.provider.to_ascii_lowercase(),
+        ];
+        // Preset projection: display name, key env var(s), aliases (`zen`)
+        // and the billing lane are all words a person may type instead of
+        // the canonical id. These only extend the field list; scoring is
+        // unchanged.
+        if let Some(info) = memnoth_provider_registry::provider_by_name(&self.provider) {
+            fields.push(info.display_name.to_ascii_lowercase());
+            if !info.api_key_env_var.is_empty() {
+                fields.push(info.api_key_env_var.to_ascii_lowercase());
+            }
+            if let Some(alt) = info.alt_key_env_var {
+                fields.push(alt.to_ascii_lowercase());
+            }
+            match memnoth_provider_registry::billing_for(&self.provider) {
+                memnoth_provider_registry::Billing::IncludedUsage => {
+                    fields.push("included usage".to_string());
+                    fields.push("included".to_string());
+                }
+                memnoth_provider_registry::Billing::Payg if !info.is_local => {
+                    fields.push("payg".to_string());
+                    fields.push("pay as you go".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(extra) = memnoth_provider_registry::extras_for(&self.provider) {
+            for alias in extra.aliases {
+                fields.push((*alias).to_ascii_lowercase());
+            }
+        }
+        // The tail of `anthropic/claude-sonnet-4.5` is what people say out
+        // loud; the compact form lets `gpt4o` hit `gpt-4o` as a verbatim
+        // substring instead of only as a scattered subsequence.
+        if let Some((_, tail)) = self.id.split_once('/') {
+            fields.push(tail.to_ascii_lowercase());
+        }
+        let compact: String = self
+            .id
+            .chars()
+            .filter(|ch| !matches!(ch, '-' | '_' | '/' | '.' | ' '))
+            .collect();
+        if !compact.is_empty() && compact != self.id {
+            fields.push(compact);
+        }
+        // Capability tags are searchable too: "vision" and "high" are the
+        // words people reach for when they do not know an id.
+        if self.tools {
+            fields.push("tools".to_string());
+        }
+        if self.vision {
+            fields.push("vision".to_string());
+        }
+        if self.json {
+            fields.push("json".to_string());
+        }
+        for effort in &self.variants {
+            fields.push(effort.to_ascii_lowercase());
+        }
+        self.search_fields = fields;
+    }
+}
+
+/// Score bands. The gaps are wide enough that a weak token on one row cannot
+/// outrank a row where every token landed strongly. Lower is better.
+///
+/// Exact (a whole field or word) beats prefix, which beats a mid-word
+/// substring, which beats an ordered subsequence, which beats a one-character
+/// typo. Verbatim hits always win, and the typo band — the one that can
+/// surprise — is the last resort, never the first thing offered.
+const SCORE_EXACT: u32 = 0;
+const SCORE_PREFIX: u32 = 64;
+const SCORE_SUBSTRING: u32 = 128;
+const SCORE_SUBSEQUENCE: u32 = 1024;
+const SCORE_TYPO: u32 = 2048;
+
+/// How well one row answers a query. Lower is better; `None` means it does not
+/// answer at all.
+///
+/// Every whitespace-separated token must land somewhere in the searchable
+/// text, as a substring, as letters in order, or — for tokens of four or more
+/// characters — as a single-character mistake. Empty queries score zero and
+/// show every row.
+fn search_score(row: &ModelRow, query: &str) -> Option<u32> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let mut total = 0u32;
+    for token in query.split_whitespace() {
+        total = total.saturating_add(token_score(&row.search_fields, token)?);
+    }
+    Some(total)
+}
+
+/// The best field for one token wins: a model is findable by its id, its
+/// display name, its provider, an alias or a tag without the query having to
+/// say which one it meant.
+fn token_score(fields: &[String], token: &str) -> Option<u32> {
+    fields
+        .iter()
+        .filter_map(|field| field_token_score(field, token))
+        .min()
+}
+
+/// The best way one token can land in one lowercase field.
+fn field_token_score(field: &str, token: &str) -> Option<u32> {
+    if field.is_empty() || token.is_empty() {
+        return None;
+    }
+    let mut best: Option<u32> = None;
+
+    // A verbatim substring, including one that crosses a separator
+    // (`claude-sonnet` in an id). A whole-field hit is exact, position zero is
+    // a prefix, a word boundary is a word prefix, and anything else is a
+    // mid-word substring ranked by where it starts.
+    if let Some(at) = field.find(token) {
+        if field == token {
+            consider(&mut best, SCORE_EXACT);
+        } else if at == 0 {
+            consider(&mut best, SCORE_PREFIX);
+        } else if is_word_start(field, at) {
+            consider(&mut best, SCORE_PREFIX + at.min(31) as u32);
+        } else {
+            consider(&mut best, SCORE_SUBSTRING + at.min(512) as u32);
+        }
+    }
+
+    // A whole word equal to the token is the strongest verbatim hit:
+    // `sonnet` lands on the word in `claude-sonnet-4-5`.
+    for word in field.split(|ch: char| !ch.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == token {
+            consider(&mut best, SCORE_EXACT);
+            break;
+        }
+        if word.starts_with(token) {
+            let at = field.find(word).unwrap_or(0);
+            consider(&mut best, SCORE_PREFIX + at.min(31) as u32);
+        }
+    }
+    if best == Some(SCORE_EXACT) {
+        return best;
+    }
+
+    // Ordered subsequence: separators and unrelated letters can be skipped,
+    // so `gpt4o` reaches `gpt-4o` and `sonnet` reaches `claude-3-5-sonnet`.
+    if let Some((first, span)) = subsequence_span(field, token) {
+        consider(
+            &mut best,
+            SCORE_SUBSEQUENCE + first.min(512) as u32 + span.min(512) as u32 * 2,
+        );
+    }
+
+    // One-character mistakes are the last resort, and only for tokens long
+    // enough that a typo would otherwise make everything match. Both the
+    // whole field and its words are candidates, so `gtp-5` finds `gpt-5`.
+    if token.chars().count() >= 4 {
+        if within_one_edit(token, field) {
+            consider(&mut best, SCORE_TYPO);
+        }
+        for word in field.split(|ch: char| !ch.is_alphanumeric()) {
+            if !word.is_empty()
+                && let Some(at) = field.find(word)
+                && within_one_edit(token, word)
+            {
+                consider(&mut best, SCORE_TYPO + at.min(512) as u32);
+            }
+        }
+    }
+    best
+}
+
+/// Keep the lowest score offered for a field.
+fn consider(best: &mut Option<u32>, score: u32) {
+    *best = Some(best.map_or(score, |current| current.min(score)));
+}
+
+/// Whether a byte offset in a field begins a word (the field start counts).
+fn is_word_start(field: &str, at: usize) -> bool {
+    at == 0
+        || field[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric())
+}
+
+/// The character offsets of the first and last letters of `needle` when it
+/// appears in `haystack` in order, with any gaps skipped.
+fn subsequence_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let mut positions = haystack.char_indices();
+    let mut first = None;
+    let mut last = 0usize;
+    for wanted in needle.chars() {
+        let (at, _) = positions.by_ref().find(|(_, ch)| *ch == wanted)?;
+        if first.is_none() {
+            first = Some(at);
+        }
+        last = at;
+    }
+    first.map(|first| (first, last.saturating_sub(first)))
+}
+
+/// Bounded edit distance ≤ 1: insert, delete, substitute, or swap two
+/// neighbours. Longer strings and multi-character mistakes are rejected
+/// without building a matrix, so a keystroke stays cheap on a long live list.
+fn within_one_edit(left: &str, right: &str) -> bool {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    if left.len() == right.len() {
+        let mut differences = Vec::new();
+        for (at, (a, b)) in left.iter().zip(&right).enumerate() {
+            if a != b {
+                differences.push(at);
+                if differences.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return match differences.as_slice() {
+            [] | [_] => true,
+            [first, second] => {
+                *second == *first + 1
+                    && left[*first] == right[*second]
+                    && left[*second] == right[*first]
+            }
+            _ => false,
+        };
+    }
+    // One insertion/deletion: walk both strings, allowing exactly one skip
+    // in the longer one.
+    let (short, long) = if left.len() < right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    let mut i = 0;
+    let mut j = 0;
+    let mut skipped = false;
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
 }
 
 /// The catalogue this build ships.
@@ -97,7 +364,7 @@ pub(crate) struct ModelRow {
 /// wrong within a release. Prices come from the same table the cost estimator
 /// uses, so the number on screen is the number in `session status`.
 pub(crate) fn catalogue() -> Vec<ModelRow> {
-    let specs: [CatalogueRow; 13] = [
+    let specs: [CatalogueRow; 26] = [
         // id, label, provider, context, max output, tools, vision, json
         (
             "claude-sonnet-4-5",
@@ -192,14 +459,157 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
             true,
             false,
         ),
+        // Curated offline fallbacks for the new presets. Only OpenAI-wire
+        // ids are listed: an Anthropic `/messages`-only id or a Google
+        // `generateContent` model would be a broken route from this screen.
+        // The live `GET /models` list remains authoritative and replaces these
+        // rows as soon as it arrives.
+        (
+            "mistral-large-4-0",
+            "Mistral Large 4",
+            "mistral",
+            256_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "mistral-small-latest",
+            "Mistral Small",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "ministral-8b-latest",
+            "Ministral 8B",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "ministral-3b-latest",
+            "Ministral 3B",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "codestral-latest",
+            "Codestral",
+            "mistral",
+            128_000,
+            32_768,
+            true,
+            false,
+            true,
+        ),
+        (
+            "opencode/gpt-4.1",
+            "GPT-4.1 (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode/gpt-4.1-mini",
+            "GPT-4.1 mini (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode/o3",
+            "o3 (OpenCode Console)",
+            "opencode-console",
+            200_000,
+            100_000,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode-go/gpt-4.1",
+            "GPT-4.1 (included in Go plan)",
+            "opencode-go",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "opencode-go/gpt-4.1-mini",
+            "GPT-4.1 mini (included in Go plan)",
+            "opencode-go",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "gpt-4.1",
+            "GPT-4.1 (Command Code)",
+            "command-code",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "gpt-4.1-mini",
+            "GPT-4.1 mini (Command Code)",
+            "command-code",
+            200_000,
+            32_768,
+            true,
+            true,
+            true,
+        ),
+        (
+            "o3",
+            "o3 (Command Code)",
+            "command-code",
+            200_000,
+            100_000,
+            true,
+            true,
+            true,
+        ),
     ];
 
     specs
         .into_iter()
         .map(
             |(id, label, provider, context, max_output, tools, vision, json)| {
-                let pricing = builtin_price(id);
-                ModelRow {
+                // Included-usage lanes have no per-token rate to print, even
+                // when a same-named model is priced on a pay-as-you-go lane.
+                let pricing = if memnoth_provider_registry::billing_for(provider)
+                    == memnoth_provider_registry::Billing::IncludedUsage
+                {
+                    None
+                } else {
+                    builtin_price(id)
+                };
+                let mut row = ModelRow {
                     id: id.to_string(),
                     label: label.to_string(),
                     provider: provider.to_string(),
@@ -214,7 +624,10 @@ pub(crate) fn catalogue() -> Vec<ModelRow> {
                     deprecated: false,
                     live: false,
                     connected: false,
-                }
+                    search_fields: Vec::new(),
+                };
+                row.refresh_search_fields();
+                row
             },
         )
         .collect()
@@ -241,10 +654,10 @@ enum Tab {
 impl Tab {
     fn label(self) -> &'static str {
         match self {
-            Tab::All => "All",
-            Tab::Connected => "Connected",
-            Tab::Favorites => "Favorites",
-            Tab::Reasoning => "Reasoning",
+            Tab::All => "all",
+            Tab::Connected => "ready",
+            Tab::Favorites => "saved",
+            Tab::Reasoning => "effort",
         }
     }
 }
@@ -302,6 +715,9 @@ pub(crate) struct RailEntry {
     pub display: String,
     pub ready: bool,
     pub count: usize,
+    /// Whether that count came from the provider's own list rather than the
+    /// compiled-in catalogue. An unknown count is not a count of one.
+    pub loaded: bool,
     pub active: bool,
 }
 
@@ -334,20 +750,24 @@ pub struct ModelsOverlay {
     table_area: Rect,
     /// The reasoning column's x range, for click-to-cycle.
     effort_col: (u16, u16),
+    /// Each tab's x range on the tab line, so a click lands on the tab its
+    /// label covers rather than on an equal quarter of the row.
+    tab_zones: Vec<(u16, u16, Tab)>,
     favorites: Vec<String>,
     /// Effort chosen per model id, seeded from the config for the current one.
     efforts: std::collections::BTreeMap<String, String>,
     sort: SortField,
     descending: bool,
     provider_filter: Option<String>,
-    details: Option<usize>,
     compare: Option<usize>,
+    /// First visible compare-popup line; arrows scroll it while it is up.
+    compare_scroll: usize,
     note: Option<(bool, String)>,
-    /// Provider whose own list has replaced its catalogue rows.
-    live_for: Option<String>,
-    live_count: usize,
-    /// Provider being asked for its list right now.
-    loading: Option<String>,
+    /// Providers whose own list has replaced their catalogue rows.
+    live_for: std::collections::BTreeSet<String>,
+    /// Providers being asked for their list right now. A set, not one slot:
+    /// two providers can be loading at once and both are true.
+    loading: std::collections::BTreeSet<String>,
     /// The model the session is using, read once per open. Reading the config
     /// in `render` meant a file and credential-store hit on every frame.
     current: Option<String>,
@@ -372,25 +792,26 @@ impl ModelsOverlay {
             tabs_area: Rect::default(),
             table_area: Rect::default(),
             effort_col: (0, 0),
+            tab_zones: Vec::new(),
             favorites: Vec::new(),
             efforts: std::collections::BTreeMap::new(),
             sort: SortField::Provider,
             descending: false,
             provider_filter: None,
-            details: None,
             compare: None,
+            compare_scroll: 0,
             note: None,
-            live_for: None,
-            live_count: 0,
-            loading: None,
+            live_for: std::collections::BTreeSet::new(),
+            loading: std::collections::BTreeSet::new(),
             current: None,
         }
     }
 
     /// Fill the browser: catalogue + saved preferences. Offline, so opening the
     /// overlay cannot hang on a provider that is down.
-    fn reload(&mut self, app: &App) {
+    fn reload(&mut self, app: &mut App) {
         let settings = Settings::load(&app.config).ok();
+        let stored = crate::connect::stored_provider_keys();
 
         self.favorites = app
             .config
@@ -411,39 +832,55 @@ impl ModelsOverlay {
         }
 
         self.rows = catalogue();
-        seed_connectivity(&mut self.rows, app, settings.as_ref());
-        self.live_for = None;
-        self.live_count = 0;
+        seed_connectivity(&mut self.rows, &stored, settings.as_ref());
+        self.live_for.clear();
+        self.loading.clear();
 
-        // With a key, the provider's own list is the truth and it is already on
-        // its way; the catalogue above is what fills the screen until it lands.
-        match settings.as_ref().filter(|settings| settings.ready()) {
-            Some(settings) => {
-                let provider = settings
-                    .provider_name
-                    .clone()
-                    .unwrap_or_else(|| settings.kind.name().to_string());
-                if self.tab == Tab::All && self.rows.iter().any(|row| row.connected) {
-                    self.tab = Tab::Connected;
-                }
-                self.begin_fetch(
-                    app,
-                    provider,
-                    settings.kind,
-                    settings.base_url.clone(),
-                    settings.api_key.clone(),
-                );
-            }
-            None => {
-                self.loading = None;
-                self.note = Some((
-                    false,
-                    "no provider has a key yet — enter on a model connects it here".to_string(),
-                ));
-            }
+        // Every list this process has already fetched is reused before any
+        // request is considered. Reopening the screen is not a reason to ask
+        // the provider again.
+        self.apply_cached_models(app);
+
+        // The configured provider's list is the first thing the screen wants,
+        // because that is the model a turn would use.
+        if let Some(settings) = settings.as_ref().filter(|settings| settings.ready()) {
+            let provider = settings
+                .provider_name
+                .clone()
+                .unwrap_or_else(|| settings.kind.name().to_string());
+            self.begin_fetch(
+                app,
+                provider,
+                settings.kind,
+                settings.base_url.clone(),
+                settings.api_key.clone(),
+            );
         }
 
-        self.rebuild_rail(app, settings.as_ref());
+        self.rebuild_rail(&stored, settings.as_ref());
+
+        // A key can arrive before this process starts (`mn connect add`) or
+        // through `/connect`; opening the browser should still show that
+        // provider's real list rather than a rail entry with a catalogue count.
+        let ready: Vec<String> = self
+            .rail
+            .iter()
+            .filter(|entry| entry.ready)
+            .map(|entry| entry.name.clone())
+            .collect();
+        for name in ready {
+            self.begin_preset_fetch(app, &name, settings.as_ref(), &stored);
+        }
+
+        if settings.as_ref().is_none_or(|settings| !settings.ready())
+            && !self.rail.iter().any(|entry| entry.ready)
+        {
+            self.note = Some((
+                false,
+                "no provider has a key yet — enter on a model connects it here".to_string(),
+            ));
+        }
+
         self.apply_filters();
         // The cursor starts on what the session is actually using, not on
         // whichever id sorts first.
@@ -452,9 +889,29 @@ impl ModelsOverlay {
         }
     }
 
+    /// Put every cached provider's rows back before the catalogue is shown.
+    /// `replace_live_rows` keeps catalogue metadata for matching ids, so this
+    /// is the merge, not a replacement of the screen.
+    fn apply_cached_models(&mut self, app: &App) {
+        let cached: Vec<(String, Vec<crate::provider::ProviderModel>)> = app
+            .model_cache
+            .iter()
+            .filter(|(_, entry)| !entry.models.is_empty())
+            .map(|(provider, entry)| (provider.clone(), entry.models.clone()))
+            .collect();
+        for (provider, models) in cached {
+            self.replace_live_rows(&provider, &models);
+            self.live_for.insert(provider);
+        }
+    }
+
     /// Fill the rail: every provider this build knows, whether it has a key, how
     /// many of its models are listed, and which one the session is using.
-    fn rebuild_rail(&mut self, app: &App, settings: Option<&Settings>) {
+    fn rebuild_rail(
+        &mut self,
+        stored: &std::collections::BTreeMap<String, String>,
+        settings: Option<&Settings>,
+    ) {
         let active = settings
             .filter(|settings| settings.ready())
             .and_then(|settings| settings.provider_name.clone());
@@ -463,12 +920,13 @@ impl ModelsOverlay {
             .map(|info| RailEntry {
                 name: info.name.to_string(),
                 display: info.display_name.to_string(),
-                ready: provider_ready(app, settings, info.name),
+                ready: provider_ready(stored, settings, info.name),
                 count: self
                     .rows
                     .iter()
                     .filter(|row| row.provider == info.name)
                     .count(),
+                loaded: self.live_for.contains(info.name),
                 active: active.as_deref() == Some(info.name),
             })
             .collect();
@@ -485,29 +943,58 @@ impl ModelsOverlay {
     /// Ask one provider for its own list, on a thread, and report to the host.
     ///
     /// The answer arrives in the event loop and is handed back through
-    /// `on_models_loaded`, so the draw never waits on an endpoint.
+    /// `on_models_loaded`, so the draw never waits on an endpoint. A fresh
+    /// cached list means no request is started at all.
     fn begin_fetch(
         &mut self,
-        app: &App,
+        app: &mut App,
         provider: String,
         kind: Kind,
         base_url: String,
         key: Option<String>,
     ) {
-        self.loading = Some(provider.clone());
-        let tx = app.models_tx.clone();
-        std::thread::spawn(move || {
-            let result = crate::provider::fetch_provider_models(kind, &base_url, key.as_deref());
-            let (models, error) = match result {
-                Ok(models) => (crate::provider::deduplicate_provider_models(models), None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-            };
-            let _ = tx.send(ModelsLoaded {
-                provider,
-                models,
-                error,
-            });
+        let started = app.request_models(provider.clone(), kind, base_url, key);
+        if started || app.models_inflight.contains(&provider) {
+            self.loading.insert(provider);
+        }
+    }
+
+    /// Fetch a preset by name, using the config's endpoint when it is the active
+    /// one and the stored/environment key otherwise.
+    fn begin_preset_fetch(
+        &mut self,
+        app: &mut App,
+        name: &str,
+        settings: Option<&Settings>,
+        stored: &std::collections::BTreeMap<String, String>,
+    ) {
+        let Some(info) = crate::connect::known_providers()
+            .into_iter()
+            .find(|info| info.name == name)
+        else {
+            return;
+        };
+        let configured = settings.filter(|settings| {
+            settings
+                .provider_name
+                .as_deref()
+                .map(|provider| provider == name)
+                .unwrap_or(false)
         });
+        let base_url = configured
+            .filter(|settings| !settings.base_url.trim().is_empty())
+            .map(|settings| settings.base_url.clone())
+            .or_else(|| {
+                (!info.default_base_url.is_empty()).then(|| info.default_base_url.to_string())
+            });
+        let Some(base_url) = base_url else {
+            return;
+        };
+        let key = configured
+            .and_then(|settings| settings.api_key.clone())
+            .or_else(|| stored.get(name).cloned())
+            .or_else(|| info.env_key().map(|(key, _)| key));
+        self.begin_fetch(app, name.to_string(), info.kind, base_url, key);
     }
 
     /// Put the cursor on one id, if it is in the current view.
@@ -529,34 +1016,85 @@ impl ModelsOverlay {
     /// browser lose its content every time a gateway answered.
     fn replace_live_rows(&mut self, provider: &str, models: &[crate::provider::ProviderModel]) {
         let keep = self.selected_id();
+        // The catalogue row for the same id is the best metadata available: the
+        // models endpoint lists ids, not prices or capabilities. Keeping it
+        // means a model does not appear less capable after its real list lands.
+        let known: std::collections::BTreeMap<String, ModelRow> = self
+            .rows
+            .iter()
+            .filter(|row| row.provider == provider && !row.live)
+            .cloned()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let capabilities = memnoth_provider_registry::provider_by_name(provider);
         self.rows.retain(|row| row.provider != provider);
         for model in models {
-            let pricing = builtin_price(&model.id);
-            self.rows.push(ModelRow {
+            let previous = known.get(&model.id);
+            let pricing = builtin_price(&model.id).or_else(|| {
+                previous.and_then(|row| {
+                    row.input_per_mtok
+                        .zip(row.output_per_mtok)
+                        .map(|(input, output)| crate::provider::Pricing {
+                            input_per_mtok: input,
+                            output_per_mtok: output,
+                        })
+                })
+            });
+            // Same rule as the catalogue: an included allowance is not a
+            // per-token price, whatever a live id's family would cost elsewhere.
+            let pricing = if memnoth_provider_registry::billing_for(provider)
+                == memnoth_provider_registry::Billing::IncludedUsage
+            {
+                None
+            } else {
+                pricing
+            };
+            let mut row = ModelRow {
                 id: model.id.clone(),
-                // The id is the label: it is what the endpoint accepts, and a
-                // prettified name would be a second spelling to get wrong.
-                label: model.id.clone(),
+                // The catalogue's label is prettier; the id is still what the
+                // endpoint accepts.
+                // A gateway id is not a name: `anthropic/claude-sonnet-5`
+                // reads as "Claude Sonnet 5" in the list while the id stays
+                // searchable and is printed in full in the detail strip.
+                label: previous
+                    .map(|row| row.label.clone())
+                    .unwrap_or_else(|| pretty_label(&model.id)),
                 provider: provider.to_string(),
-                // A models endpoint lists ids, not context windows or prices;
-                // `—` is honest about that where a guess would not be.
-                context: model.context_window.unwrap_or_else(|| {
-                    memnoth_provider_registry::context_window_for(&model.id).unwrap_or(0)
-                }),
-                max_output: 0,
+                context: model
+                    .context_window
+                    .or_else(|| {
+                        previous
+                            .map(|row| row.context)
+                            .filter(|context| *context > 0)
+                    })
+                    .or_else(|| memnoth_provider_registry::context_window_for(&model.id))
+                    .unwrap_or(0),
+                max_output: previous.map(|row| row.max_output).unwrap_or(0),
                 input_per_mtok: pricing.map(|price| price.input_per_mtok),
                 output_per_mtok: pricing.map(|price| price.output_per_mtok),
                 variants: model
                     .reasoning_efforts
                     .clone()
+                    .or_else(|| previous.map(|row| row.variants.clone()))
                     .unwrap_or_else(|| variants_for(&model.id, provider)),
-                tools: false,
-                vision: false,
-                json: false,
-                deprecated: false,
+                tools: previous.map(|row| row.tools).unwrap_or_else(|| {
+                    capabilities.is_some_and(|provider| {
+                        provider.has_capability(memnoth_provider_registry::Capability::ToolCalling)
+                    })
+                }),
+                vision: previous.map(|row| row.vision).unwrap_or_else(|| {
+                    capabilities.is_some_and(|provider| {
+                        provider.has_capability(memnoth_provider_registry::Capability::Vision)
+                    })
+                }),
+                json: previous.map(|row| row.json).unwrap_or(false),
+                deprecated: previous.map(|row| row.deprecated).unwrap_or(false),
                 live: true,
                 connected: true,
-            });
+                search_fields: Vec::new(),
+            };
+            row.refresh_search_fields();
+            self.rows.push(row);
         }
         self.apply_filters();
         // Rows were replaced underneath the cursor; put it back on the same id,
@@ -570,41 +1108,41 @@ impl ModelsOverlay {
         }
     }
 
+    /// Keep one rail row honest after its live list lands.
+    fn sync_rail_entry(&mut self, provider: &str) {
+        if let Some(entry) = self.rail.iter_mut().find(|entry| entry.name == provider) {
+            entry.count = self
+                .rows
+                .iter()
+                .filter(|row| row.provider == provider)
+                .count();
+            entry.loaded = self.live_for.contains(provider);
+        }
+    }
+
     fn selected_id(&self) -> Option<String> {
         self.row().map(|row| row.id.clone())
     }
 
     fn apply_filters(&mut self) {
         let needle = self.search.trim().to_ascii_lowercase();
-        let mut matched: Vec<usize> = Vec::new();
+        let mut matched: Vec<(usize, u32)> = Vec::new();
 
         for (index, row) in self.rows.iter().enumerate() {
-            if let Some(provider) = &self.provider_filter
-                && &row.provider != provider
-            {
-                continue;
-            }
-            if !needle.is_empty()
-                && !row.id.to_ascii_lowercase().contains(&needle)
-                && !row.label.to_ascii_lowercase().contains(&needle)
-                && !row.provider.to_ascii_lowercase().contains(&needle)
-            {
-                continue;
-            }
-            let keep = match self.tab {
-                Tab::All => true,
-                Tab::Connected => row.connected,
-                Tab::Favorites => self.favorites.iter().any(|id| id == &row.id),
-                Tab::Reasoning => !row.variants.is_empty(),
-            };
-            if keep {
-                matched.push(index);
+            if let Some(score) = self.filter_score(row, self.tab, &needle) {
+                matched.push((index, score));
             }
         }
 
         let rows = &self.rows;
-        matched.sort_by(|left, right| {
+        matched.sort_by(|(left, left_score), (right, right_score)| {
             let (a, b) = (&rows[*left], &rows[*right]);
+            // Relevance outranks the column sort while a query is active; a
+            // person looking for "sonnet" does not want it sorted by price.
+            let relevance = left_score.cmp(right_score);
+            if relevance != std::cmp::Ordering::Equal {
+                return relevance;
+            }
             let order = match self.sort {
                 SortField::Provider => a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)),
                 SortField::Model => a.id.cmp(&b.id),
@@ -619,7 +1157,7 @@ impl ModelsOverlay {
             }
         });
 
-        self.filtered = matched;
+        self.filtered = matched.into_iter().map(|(index, _)| index).collect();
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
         self.table.select(if self.filtered.is_empty() {
             None
@@ -634,6 +1172,60 @@ impl ModelsOverlay {
             .map(|index| &self.rows[*index])
     }
 
+    /// Score a row against every active filter. One pass so the ranking and
+    /// the tabs cannot disagree about what survived.
+    fn filter_score(&self, row: &ModelRow, tab: Tab, needle: &str) -> Option<u32> {
+        if let Some(provider) = &self.provider_filter
+            && &row.provider != provider
+        {
+            return None;
+        }
+        let score = search_score(row, needle)?;
+        let in_tab = match tab {
+            Tab::All => true,
+            Tab::Connected => row.connected,
+            Tab::Favorites => self.favorites.iter().any(|id| id == &row.id),
+            Tab::Reasoning => !row.variants.is_empty(),
+        };
+        in_tab.then_some(score)
+    }
+
+    /// Whether a row survives the provider, the search and one tab.
+    fn keeps(&self, row: &ModelRow, tab: Tab, needle: &str) -> bool {
+        self.filter_score(row, tab, needle).is_some()
+    }
+
+    /// How many rows a tab holds under the current provider and search. The
+    /// tab's own predicate is part of the count, so the number is a promise
+    /// about what pressing the tab will show.
+    fn tab_count(&self, tab: Tab) -> usize {
+        let needle = self.search.trim().to_ascii_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| self.keeps(row, tab, &needle))
+            .count()
+    }
+
+    /// Effort values that actually apply to a row. The endpoint may not declare
+    /// any, but a person can still state them in config with
+    /// `provider.reasoning_efforts` for this exact model (or provider-wide, the
+    /// legacy shape). The turn path reads that same override, so the browser
+    /// and the request must agree.
+    fn variants_for_row(&self, row: &ModelRow, app: &App) -> Vec<String> {
+        app.config
+            .provider
+            .as_ref()
+            .filter(|section| {
+                section
+                    .reasoning_efforts_model
+                    .as_deref()
+                    .is_none_or(|model| model == row.id)
+            })
+            .and_then(|section| section.reasoning_efforts.clone())
+            .filter(|values| !values.is_empty())
+            .unwrap_or_else(|| row.variants.clone())
+    }
+
     fn effort(&self, id: &str, variants: &[String]) -> Option<String> {
         if variants.is_empty() {
             return None;
@@ -645,25 +1237,32 @@ impl ModelsOverlay {
     }
 
     /// Move the selected row's reasoning effort one level.
-    fn cycle_effort(&mut self, forward: bool) {
+    fn cycle_effort(&mut self, app: &App, forward: bool) {
         let Some(row) = self.row().cloned() else {
             return;
         };
-        if row.variants.is_empty() {
-            self.note = Some((false, format!("{} takes no reasoning effort", row.id)));
+        let variants = self.variants_for_row(&row, app);
+        if variants.is_empty() {
+            self.note = Some((
+                false,
+                format!(
+                    "{} declares no effort levels · set provider.reasoning_efforts with mn config set",
+                    row.id
+                ),
+            ));
             return;
         }
         let current = self
-            .effort(&row.id, &row.variants)
-            .and_then(|effort| row.variants.iter().position(|value| value == &effort));
+            .effort(&row.id, &variants)
+            .and_then(|effort| variants.iter().position(|value| value == &effort));
         let next = match (current, forward) {
-            (Some(index), true) => (index + 1) % row.variants.len(),
-            (Some(index), false) => (index + row.variants.len() - 1) % row.variants.len(),
+            (Some(index), true) => (index + 1) % variants.len(),
+            (Some(index), false) => (index + variants.len() - 1) % variants.len(),
             (None, true) => 0,
-            (None, false) => row.variants.len() - 1,
+            (None, false) => variants.len() - 1,
         };
         self.efforts
-            .insert(row.id.clone(), row.variants[next].to_string());
+            .insert(row.id.clone(), variants[next].to_string());
     }
 
     fn toggle_favorite(&mut self, app: &mut App) {
@@ -701,7 +1300,11 @@ impl ModelsOverlay {
     /// read: `max_tokens`, explicit rates, `base_url`. Switching families also
     /// switches the wire shape and the preset, because a Claude id on an OpenAI
     /// endpoint is a 404, not a preference.
-    fn apply_selection(&mut self, app: &mut App) {
+    ///
+    /// `persist` separates the two workflows that used to be one: Enter saves
+    /// the choice as the default, Shift+Enter tries a model for this session
+    /// without rewriting what the next launch will use.
+    fn commit_selection(&mut self, app: &mut App, persist: bool) {
         let Some(row) = self.row().cloned() else {
             return;
         };
@@ -744,12 +1347,13 @@ impl ModelsOverlay {
         section.kind = Some(target.name().to_string());
         section.name = Some(row.provider.clone());
         section.model = Some(row.id.clone());
-        section.reasoning_effort = self.effort(&row.id, &row.variants);
-        if row.variants.is_empty() {
+        let variants = self.variants_for_row(&row, app);
+        section.reasoning_effort = self.effort(&row.id, &variants);
+        if variants.is_empty() {
             section.reasoning_efforts = None;
             section.reasoning_efforts_model = None;
         } else {
-            section.reasoning_efforts = Some(row.variants.clone());
+            section.reasoning_efforts = Some(variants);
             section.reasoning_efforts_model = Some(row.id.clone());
         }
         let context_override_active = section.context_window.is_some()
@@ -774,71 +1378,133 @@ impl ModelsOverlay {
         let effort = section.reasoning_effort.clone();
         let mut config = app.config.clone();
         config.provider = Some(section);
-        match config.save(&app.config_path) {
-            Ok(()) => {
-                app.config = config;
-                app.model = row.id.clone();
-                app.reasoning_effort = effort.clone();
-                if app.context_model != row.id
-                    || !app.context_provider.eq_ignore_ascii_case(&row.provider)
-                {
-                    app.context_window_used = None;
+        if persist {
+            match config.save(&app.config_path) {
+                Ok(()) => app.config = config,
+                Err(error) => {
+                    self.note = Some((false, format!("cannot save the model: {error:#}")));
+                    return;
                 }
-                app.context_model = row.id.clone();
-                app.context_provider = row.provider.clone();
-                app.context_window_override_active = context_override_active;
-                app.context_window_size = selected_context_window;
-                self.current = Some(row.id.clone());
-                let effort = effort
-                    .map(|effort| format!(" · reasoning {effort}"))
-                    .unwrap_or_default();
-                self.note = Some((
-                    true,
-                    format!("{} · {}{} — active now", row.id, row.provider, effort),
-                ));
             }
-            Err(error) => {
-                self.note = Some((false, format!("cannot save the model: {error:#}")));
-            }
+        } else {
+            // The turn path reads `app.config`, so the choice is in force now;
+            // the file is untouched, so a restart goes back to the default.
+            app.config = config;
         }
+        app.model = row.id.clone();
+        app.reasoning_effort = effort.clone();
+        if app.context_model != row.id || !app.context_provider.eq_ignore_ascii_case(&row.provider)
+        {
+            app.context_window_used = None;
+        }
+        app.context_model = row.id.clone();
+        app.context_provider = row.provider.clone();
+        app.context_window_override_active = context_override_active;
+        app.context_window_size = selected_context_window;
+        self.current = Some(row.id.clone());
+        let effort = effort
+            .map(|effort| format!(" · reasoning {effort}"))
+            .unwrap_or_default();
+        self.note = Some((
+            true,
+            if persist {
+                format!("{} · {}{} — active now", row.id, row.provider, effort)
+            } else {
+                format!(
+                    "{} · {}{} — this session only; enter makes it the default",
+                    row.id, row.provider, effort
+                )
+            },
+        ));
     }
 
-    /// Ask the configured provider for its own list again.
+    /// Enter: use it, and make it the default for new sessions.
+    fn apply_selection(&mut self, app: &mut App) {
+        self.commit_selection(app, true);
+    }
+
+    /// Shift+Enter: use it now, leave the stored default alone.
+    fn apply_selection_session(&mut self, app: &mut App) {
+        self.commit_selection(app, false);
+    }
+
+    /// Ask the provider the person is looking at for its list again.
+    ///
+    /// The target is the filtered provider first, then the rail selection, then
+    /// the configured provider. It used to always mean "configured", so
+    /// filtering to Kilo and pressing alt+r refreshed Anthropic.
     fn refresh_live(&mut self, app: &mut App) {
-        let settings = match Settings::load(&app.config) {
-            Ok(settings) => settings,
-            Err(error) => {
-                self.note = Some((false, format!("cannot read the config: {error:#}")));
-                return;
-            }
-        };
-        if !settings.ready() {
+        let settings = Settings::load(&app.config).ok();
+        let stored = crate::connect::stored_provider_keys();
+        let preferred = self
+            .provider_filter
+            .clone()
+            .or_else(|| {
+                (self.focus == FocusZone::Rail)
+                    .then(|| {
+                        self.rail
+                            .get(self.rail_selected)
+                            .map(|entry| entry.name.clone())
+                    })
+                    .flatten()
+            })
+            .filter(|name| {
+                self.rail
+                    .iter()
+                    .any(|entry| &entry.name == name && entry.ready)
+            });
+
+        if let Some(name) = preferred {
+            app.invalidate_models(&name);
+            self.begin_preset_fetch(app, &name, settings.as_ref(), &stored);
+            self.note = Some((true, format!("asking {name} for its models…")));
+            return;
+        }
+
+        let Some(settings) = settings.filter(|settings| settings.ready()) else {
             self.note = Some((
                 false,
                 "no provider has a key yet — open /connect to add one".to_string(),
             ));
             return;
-        }
+        };
         let provider = settings
             .provider_name
             .clone()
             .unwrap_or_else(|| settings.kind.name().to_string());
+        app.invalidate_models(&provider);
         self.begin_fetch(
             app,
-            provider,
+            provider.clone(),
             settings.kind,
             settings.base_url.clone(),
             settings.api_key.clone(),
         );
+        self.note = Some((true, format!("asking {provider} for its models…")));
     }
 
-    /// Move the rail selection, clamped to the ends.
+    /// The rail's drawn order: providers that can answer first, then the ones
+    /// that need a key. Everything that walks the rail uses this, so arrows and
+    /// clicks cannot disagree with the rows on screen.
+    fn rail_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.rail.len()).collect();
+        order.sort_by_key(|index| !self.rail[*index].ready);
+        order
+    }
+
+    /// Move the rail selection, clamped to the ends, in drawn order.
     fn rail_by(&mut self, delta: isize) {
         if self.rail.is_empty() {
             return;
         }
-        let last = self.rail.len().saturating_sub(1) as isize;
-        self.rail_selected = (self.rail_selected as isize + delta).clamp(0, last) as usize;
+        let order = self.rail_order();
+        let position = order
+            .iter()
+            .position(|index| *index == self.rail_selected)
+            .unwrap_or(0) as isize;
+        let last = order.len().saturating_sub(1) as isize;
+        let next = (position + delta).clamp(0, last) as usize;
+        self.rail_selected = order[next];
     }
 
     /// Enter on the rail: narrow the list to that provider, and ask for its key
@@ -846,7 +1512,7 @@ impl ModelsOverlay {
     ///
     /// Same two outcomes Enter has everywhere else on this screen — use what is
     /// highlighted, or make it usable — in the order the rail can do them.
-    fn enter_rail(&mut self) {
+    fn enter_rail(&mut self, app: &mut App) {
         let Some(entry) = self.rail.get(self.rail_selected).cloned() else {
             return;
         };
@@ -854,10 +1520,19 @@ impl ModelsOverlay {
         self.apply_filters();
         if entry.ready {
             self.focus = FocusZone::Table;
-            self.note = Some((
-                true,
-                format!("{} · {} models listed", entry.display, entry.count),
-            ));
+            if !entry.loaded || !app.models_are_fresh(&entry.name) {
+                let settings = Settings::load(&app.config).ok();
+                let stored = crate::connect::stored_provider_keys();
+                self.begin_preset_fetch(app, &entry.name, settings.as_ref(), &stored);
+            }
+            self.note = Some(if self.loading.contains(&entry.name) {
+                (true, format!("{} · asking for its models…", entry.display))
+            } else {
+                (
+                    true,
+                    format!("{} · {} models listed", entry.display, entry.count),
+                )
+            });
             return;
         }
         // A provider with no key is the one thing the rail can fix itself.
@@ -870,7 +1545,12 @@ impl ModelsOverlay {
         ));
     }
 
-    /// The rail: one line per provider, its key state, and its model count.
+    /// The rail: one line per provider, connected first, then the ones that
+    /// still need a key.
+    ///
+    /// Counts appear only once a provider's own list has landed. The old `?`
+    /// for an unknown count read as a help icon beside every name, which is
+    /// the opposite of what it meant.
     fn render_rail(&self, frame: &mut Frame, area: Rect) {
         if area.width < 12 || area.height < 3 {
             return;
@@ -878,18 +1558,39 @@ impl ModelsOverlay {
         let t = tokens();
         let focused = self.focus == FocusZone::Rail;
         let mut lines: Vec<Line> = Vec::new();
-        for (index, entry) in self.rail.iter().enumerate() {
+        let mut divided = false;
+        for index in self.rail_order() {
+            let entry = &self.rail[index];
+            if !entry.ready && !divided {
+                divided = true;
+                if !lines.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  not connected",
+                        Style::default().fg(t.border).add_modifier(Modifier::ITALIC),
+                    )));
+                }
+            }
             let selected = index == self.rail_selected;
-            let dot = if entry.ready { "●" } else { "○" };
-            let dot_color = if entry.ready { t.success } else { t.warning };
             let style = if selected && focused {
                 selected_ink()
             } else if selected {
                 Style::default().fg(t.text).add_modifier(Modifier::BOLD)
-            } else {
+            } else if entry.ready {
                 Style::default().fg(t.text)
+            } else {
+                Style::default().fg(t.muted)
             };
-            let name_room = area.width.saturating_sub(11) as usize;
+            let count = if self.loading.contains(&entry.name) {
+                "…".to_string()
+            } else if entry.loaded {
+                entry.count.to_string()
+            } else {
+                String::new()
+            };
+            // Reserve the count's own cells: the old room left it out, so the
+            // one number the rail exists to show was the one clipped away.
+            let room =
+                (area.width.saturating_sub(7) as usize).saturating_sub(count.chars().count());
             lines.push(Line::from(vec![
                 // The active provider is marked even when it is not the
                 // highlighted row: those are two different facts.
@@ -897,12 +1598,25 @@ impl ModelsOverlay {
                     if entry.active { "★ " } else { "  " },
                     Style::default().fg(t.accent),
                 ),
-                Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
-                Span::styled(ellipsize(&entry.display, name_room), style),
-                Span::styled(format!(" {}", entry.count), Style::default().fg(t.muted)),
+                Span::styled(
+                    if entry.ready { "● " } else { "○ " },
+                    Style::default().fg(if entry.ready { t.success } else { t.warning }),
+                ),
+                Span::styled(
+                    format!("{:<room$}", ellipsize(short_display(&entry.display), room)),
+                    style,
+                ),
+                Span::styled(
+                    if count.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {count}")
+                    },
+                    Style::default().fg(t.muted),
+                ),
             ]));
         }
-        // Untested counts are not worth a blank rail: say why it is empty.
+        // A blank rail still says why it is blank.
         if lines.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no providers in this build",
@@ -914,15 +1628,6 @@ impl ModelsOverlay {
             .title(" providers ")
             .border_style(Style::default().fg(if focused { t.accent } else { t.border }));
         frame.render_widget(Paragraph::new(lines).block(block), area);
-    }
-
-    fn set_provider_filter(&mut self, provider: &str) {
-        self.provider_filter = if self.provider_filter.as_deref() == Some(provider) {
-            None
-        } else {
-            Some(provider.to_string())
-        };
-        self.apply_filters();
     }
 
     /// One tab either way, wrapping. The tab change resets the row cursor,
@@ -965,25 +1670,34 @@ impl ModelsOverlay {
         self.table.select(Some(self.selected));
     }
 
-    fn close_popups(&mut self) -> bool {
-        if self.details.take().is_some() || self.compare.take().is_some() {
-            return true;
+    /// The compare popup's key grammar, while it is up: Esc/`i`/`q` dismiss
+    /// it (and only the popup), arrows scroll its lines, and every other key
+    /// is consumed without acting on the table behind it. Returns true when
+    /// the popup owned the key.
+    fn handle_compare_key(&mut self, key: &KeyEvent) -> bool {
+        if self.compare.is_none() {
+            return false;
         }
-        false
-    }
-
-    /// What the box is showing: the provider's own list, a request in flight,
-    /// or the compiled-in fallback. Said in the border rather than in a row of
-    /// its own, because it is a caption for the table under it.
-    fn title(&self) -> String {
-        match (&self.loading, &self.live_for) {
-            (Some(provider), _) => format!(" Models — asking {provider} for its list… "),
-            (None, Some(provider)) => format!(
-                " Models — {provider} · {} from the provider ",
-                self.live_count
-            ),
-            (None, None) => " Models — built-in list ".to_string(),
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('i' | 'q') => {
+                self.compare = None;
+                self.compare_scroll = 0;
+            }
+            KeyCode::Up => {
+                self.compare_scroll = self.compare_scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.compare_scroll = self.compare_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.compare_scroll = self.compare_scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown => {
+                self.compare_scroll = self.compare_scroll.saturating_add(5);
+            }
+            _ => {}
         }
+        true
     }
 
     /// The status row. Drawn every frame so the table above it never moves.
@@ -999,7 +1713,7 @@ impl ModelsOverlay {
             None if self.filtered.is_empty() => (
                 "›",
                 t.warning,
-                "no model matches — backspace edits the search, esc clears it, alt-0 clears the provider".to_string(),
+                "nothing matches — esc clears the search, then the provider".to_string(),
             ),
             None => (" ", t.muted, String::new()),
         };
@@ -1015,10 +1729,10 @@ impl ModelsOverlay {
             return "enter stores the key · esc cancels · the key is masked";
         }
         match self.focus {
-            FocusZone::Tabs => "←→ tabs · ↑↓ models/tabs · tab focus · enter use · esc close",
-            FocusZone::Rail => "↑↓ providers · enter filter or connect · alt+p models · esc models",
+            FocusZone::Tabs => "←→ tab · ↓ models · tab providers · esc close",
+            FocusZone::Rail => "↑↓ provider · enter filter · shift+enter connect · tab models",
             FocusZone::Table => {
-                "type to filter · ↑↓ models · ←→ reasoning · enter use · alt+p providers · esc close"
+                "enter use · shift+enter session · ←→ effort · tab providers · ctrl+f save"
             }
         }
     }
@@ -1077,20 +1791,20 @@ fn display_name(provider: &str) -> String {
         .unwrap_or_else(|| provider.to_string())
 }
 
-fn provider_ready(_app: &App, settings: Option<&Settings>, provider: &str) -> bool {
-    let preset = crate::connect::known_providers()
+fn provider_ready(
+    stored: &std::collections::BTreeMap<String, String>,
+    settings: Option<&Settings>,
+    provider: &str,
+) -> bool {
+    // The preset's own environment variable is what the turn path reads, so it
+    // is what the rail reads. Kilo accepts a second spelling; the helper knows
+    // both rather than this screen inventing a third rule.
+    if let Some(info) = crate::connect::known_providers()
         .into_iter()
-        .find(|info| info.name == provider);
-
-    if let Some(info) = &preset {
-        if !info.env_var.is_empty() && std::env::var(info.env_var).is_ok() {
-            return true;
-        }
-        if let Ok(Some(key)) = crate::connect::get_provider_key(info.name)
-            && !key.trim().is_empty()
-        {
-            return true;
-        }
+        .find(|info| info.name == provider)
+        && (info.env_key().is_some() || stored.contains_key(info.name))
+    {
+        return true;
     }
 
     let Some(settings) = settings.filter(|settings| settings.ready()) else {
@@ -1108,14 +1822,19 @@ fn provider_ready(_app: &App, settings: Option<&Settings>, provider: &str) -> bo
         && settings.api_key.is_some()
 }
 
-/// Fill `connected` once per provider, not once per row: reading the credential
-/// store is a blocking call, and six of them is already enough per open.
-fn seed_connectivity(rows: &mut [ModelRow], app: &App, settings: Option<&Settings>) {
+/// Fill `connected` once per provider, not once per row. The caller hands in one
+/// credential snapshot, so this is pure bookkeeping rather than a keyring call
+/// per row.
+fn seed_connectivity(
+    rows: &mut [ModelRow],
+    stored: &std::collections::BTreeMap<String, String>,
+    settings: Option<&Settings>,
+) {
     let mut cache: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
     for row in rows.iter_mut() {
         let ready = *cache
             .entry(row.provider.clone())
-            .or_insert_with(|| provider_ready(app, settings, &row.provider));
+            .or_insert_with(|| provider_ready(stored, settings, &row.provider));
         row.connected = ready;
     }
 }
@@ -1131,35 +1850,123 @@ fn format_context(tokens: u32) -> String {
 
 fn format_price(price: Option<f64>) -> String {
     match price {
-        Some(price) if price < 1.0 => format!("{price:.2}"),
-        Some(price) => format!("{price:.1}"),
+        // `3` and `15` read as money per Mtok; `3.0 / 15.0` reads as a float
+        // that escaped a debugger.
+        Some(price) if price.fract().abs() < f64::EPSILON => format!("{price:.0}"),
+        Some(price) => format!("{price:.2}"),
         None => "—".to_string(),
     }
 }
 
-/// Selected-row ink: accent foreground and weight, never a background fill.
-///
-/// The `▸` highlight symbol and the BOLD/UNDERLINED modifiers carry the
-/// selection when NO_COLOR resets every token, so no orange band is needed.
+/// Selected-row ink: accent foreground and weight, never a background fill or
+/// an underline. The `▸` symbol and the bold word carry the selection even when
+/// NO_COLOR resets every token; a rule under the row only made long ids harder
+/// to read.
 fn selected_ink() -> Style {
     Style::default()
         .fg(tokens().accent)
         .add_modifier(Modifier::BOLD)
-        .add_modifier(Modifier::UNDERLINED)
 }
 
-/// The `live` marker on a row that came from the provider's own `/models`.
+/// A gateway id as a name: the segment after the last `/`, hyphens as spaces,
+/// words capitalised, acronyms kept upper. The raw id stays searchable and is
+/// printed in the detail strip, so nothing is lost by prettifying.
+fn pretty_label(id: &str) -> String {
+    let tail = id.rsplit('/').next().unwrap_or(id);
+    let mut out = String::new();
+    for token in tail.split(['-', '_']).filter(|token| !token.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let word = if token.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            token.to_string()
+        } else if matches!(token, "gpt" | "ai" | "llm" | "vl" | "fa") {
+            token.to_ascii_uppercase()
+        } else if let Some(brand) = match token {
+            // A vendor's own spelling is part of its name; "Deepseek" in a
+            // picker looks like a typo of the product it is listing.
+            "deepseek" => Some("DeepSeek"),
+            "openai" => Some("OpenAI"),
+            "mistralai" => Some("Mistral AI"),
+            "llama" => Some("Llama"),
+            "qwen" => Some("Qwen"),
+            _ => None,
+        } {
+            brand.to_string()
+        } else {
+            let mut chars = token.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        };
+        out.push_str(&word);
+    }
+    if out.is_empty() { id.to_string() } else { out }
+}
+
+/// A provider name without its parenthetical, for a 24-column rail:
+/// `Google (Vertex AI)` is `Google` there, and the full name is still what the
+/// header and the detail strip print.
+fn short_display(display: &str) -> &str {
+    display.split(" (").next().unwrap_or(display)
+}
+
+/// The columns one table width can afford.
 ///
-/// The word stays in the text even when colour is stripped: a green dot alone
-/// would become an unexplained glyph under `NO_COLOR`. The success token is the
-/// meaning at a glance; the word is the meaning that survives. Selection is ink
-/// only now, so the word keeps its success green on every row.
-fn live_marker() -> Span<'static> {
-    let t = tokens();
-    Span::styled(
-        " live",
-        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
-    )
+/// Rather than asking for every column and letting ratatui squeeze them — the
+/// cause of a real header reading `pr ct $in $o re st` — the plan drops
+/// optional columns in priority order (context, then price, then effort) and
+/// guarantees the name at least 18 cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    mark: u16,
+    name: u16,
+    context: Option<u16>,
+    price: Option<u16>,
+    effort: Option<u16>,
+    status: u16,
+}
+
+fn column_plan(width: u16) -> Columns {
+    // Two borders and the ▸ gutter are not available to cells.
+    let available = width.saturating_sub(4);
+    // The mark column carries two glyphs in their own sub-columns (saved
+    // star, in-use dot), so it is two cells wide.
+    let mark = 2;
+    // Under 44 columns the status column shrinks to its glyph: a nine-cell
+    // word column is what squeezed the name out at narrow widths.
+    let status = if width < 44 { 2 } else { 9 };
+    let context = 6;
+    let price = 12;
+    let effort = 8;
+    let minimum_name = 18;
+    let mut fixed = mark + status;
+    let mut plan = Columns {
+        mark,
+        name: 0,
+        context: None,
+        price: None,
+        effort: None,
+        status,
+    };
+    if available >= fixed + minimum_name + context {
+        plan.context = Some(context);
+        fixed += context;
+    }
+    if available >= fixed + minimum_name + price {
+        plan.price = Some(price);
+        fixed += price;
+    }
+    if available >= fixed + minimum_name + effort {
+        plan.effort = Some(effort);
+        fixed += effort;
+    }
+    // The plan never exceeds the pane: below the name minimum the name
+    // gives way (to zero on a degenerate width) rather than the total
+    // running past the cells the terminal actually has.
+    plan.name = available.saturating_sub(fixed);
+    plan
 }
 
 impl Overlay for ModelsOverlay {
@@ -1174,7 +1981,6 @@ impl Overlay for ModelsOverlay {
     fn show(&mut self) {
         self.visible = true;
         self.focus = FocusZone::Table;
-        self.details = None;
         self.compare = None;
         self.note = None;
     }
@@ -1184,17 +1990,14 @@ impl Overlay for ModelsOverlay {
     }
 
     fn on_models_loaded(&mut self, result: &ModelsLoaded) {
-        // Another open browser may have asked too; only the answer to the
-        // request this screen is waiting on changes what it shows.
-        if self.loading.as_deref() != Some(result.provider.as_str()) {
-            return;
-        }
-        self.loading = None;
+        // Any finished request can update the rows: a list fetched by startup
+        // metadata discovery is just as real as one this screen asked for.
+        self.loading.remove(&result.provider);
         match &result.error {
             None => {
                 self.replace_live_rows(&result.provider, &result.models);
-                self.live_count = result.models.len();
-                self.live_for = Some(result.provider.clone());
+                self.live_for.insert(result.provider.clone());
+                self.sync_rail_entry(&result.provider);
                 self.note = Some((
                     true,
                     format!(
@@ -1205,11 +2008,11 @@ impl Overlay for ModelsOverlay {
                 ));
             }
             Some(error) => {
-                self.live_for = None;
+                self.sync_rail_entry(&result.provider);
                 self.note = Some((
                     false,
                     format!(
-                        "{} did not list its models ({error}) — showing the built-in list",
+                        "{} did not list its models ({error}) — showing the last known list",
                         result.provider
                     ),
                 ));
@@ -1227,8 +2030,8 @@ impl Overlay for ModelsOverlay {
         }
 
         // A popup owns its dismissal, so the key that closes it cannot also act
-        // on the row behind it.
-        if self.close_popups() {
+        // on the row behind it — and no other key dismisses it either.
+        if self.handle_compare_key(&key) {
             return OverlayAction::None;
         }
 
@@ -1252,6 +2055,12 @@ impl Overlay for ModelsOverlay {
                 KeyInput::Stored => {
                     let provider = form.provider().to_string();
                     let display = form.display().to_string();
+                    // The key makes a different catalogue visible, so the old
+                    // list is not evidence any more. Invalidate and ask for the
+                    // provider that was just connected, not the configured one:
+                    // this is the step that used to require a restart.
+                    app.invalidate_models(&provider);
+                    app.request_provider_models(&provider, true);
                     // Re-read connectivity from the credential store before
                     // anything else: the row this key was for has to stop
                     // saying "no key" before it is used.
@@ -1262,6 +2071,16 @@ impl Overlay for ModelsOverlay {
                         Some(id) => {
                             self.focus(&id);
                             self.apply_selection(app);
+                        }
+                        None if self
+                            .provider_filter
+                            .as_ref()
+                            .is_some_and(|provider| self.loading.contains(provider)) =>
+                        {
+                            self.note = Some((
+                                true,
+                                format!("key stored for {display} — loading its models…"),
+                            ));
                         }
                         None => {
                             self.note =
@@ -1278,11 +2097,14 @@ impl Overlay for ModelsOverlay {
         match key.code {
             KeyCode::Esc if self.focus == FocusZone::Rail => self.focus = FocusZone::Table,
             KeyCode::Esc => {
-                // One esc clears the filter; the next closes. A filter that
-                // cannot be cleared with the same key as every other cancel
-                // is a trap on a screen whose whole job is narrowing.
+                // Esc peels one layer at a time: search, then provider, then
+                // the screen. A narrowing surface whose filter cannot be
+                // undone by the cancel key is a trap.
                 if !self.search.is_empty() {
                     self.search.clear();
+                    self.apply_filters();
+                } else if self.provider_filter.is_some() {
+                    self.provider_filter = None;
                     self.apply_filters();
                 } else {
                     return OverlayAction::Close;
@@ -1292,13 +2114,21 @@ impl Overlay for ModelsOverlay {
                 self.search.pop();
                 self.apply_filters();
             }
+            // Tab walks the three zones the arrows belong to. The rail joins
+            // the loop when it is drawn, and is skipped when the terminal is
+            // too narrow to show it.
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    FocusZone::Tabs => FocusZone::Table,
-                    FocusZone::Table => FocusZone::Tabs,
-                    // The rail is a side road, not part of the tab/model loop:
-                    // `tab` from it returns to the models it filters.
-                    FocusZone::Rail => FocusZone::Table,
+                let forward = key.code == KeyCode::Tab;
+                let rail = self.rail_area.width > 0;
+                self.focus = match (self.focus, forward) {
+                    (FocusZone::Tabs, true) if rail => FocusZone::Rail,
+                    (FocusZone::Tabs, true) => FocusZone::Table,
+                    (FocusZone::Rail, true) => FocusZone::Table,
+                    (FocusZone::Table, true) => FocusZone::Tabs,
+                    (FocusZone::Tabs, false) => FocusZone::Table,
+                    (FocusZone::Table, false) if rail => FocusZone::Rail,
+                    (FocusZone::Table, false) => FocusZone::Tabs,
+                    (FocusZone::Rail, false) => FocusZone::Tabs,
                 };
             }
             KeyCode::Up => match self.focus {
@@ -1341,24 +2171,31 @@ impl Overlay for ModelsOverlay {
             // is in the render, not in a mode the person has to remember.
             KeyCode::Left => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(false),
-                FocusZone::Table => self.cycle_effort(false),
+                FocusZone::Table => self.cycle_effort(app, false),
                 FocusZone::Rail => self.rail_by(-1),
             },
             KeyCode::Right => match self.focus {
                 FocusZone::Tabs => self.cycle_tab(true),
-                FocusZone::Table => self.cycle_effort(true),
+                FocusZone::Table => self.cycle_effort(app, true),
                 FocusZone::Rail => self.rail_by(1),
             },
+            // Enter makes it the default. Shift+Enter tries it for this session
+            // only, so an experiment never has to become a stored preference.
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.apply_selection_session(app)
+            }
             KeyCode::Enter => match self.focus {
-                FocusZone::Rail => self.enter_rail(),
+                FocusZone::Rail => self.enter_rail(app),
                 _ => self.apply_selection(app),
             },
             // Typing searches, so the one-letter actions moved behind alt:
             // the letters they used to take are the letters of the models.
             KeyCode::Char(ch) if alt => match ch.to_ascii_lowercase() {
                 'f' => self.toggle_favorite(app),
-                'c' => self.compare = Some(self.selected),
-                'i' => self.details = Some(self.selected),
+                'c' => {
+                    self.compare = Some(self.selected);
+                    self.compare_scroll = 0;
+                }
                 's' => {
                     self.sort = self.sort.next();
                     self.apply_filters();
@@ -1367,23 +2204,25 @@ impl Overlay for ModelsOverlay {
                 // `p` cannot be bare — typing searches — so the rail is a
                 // modifier away, like every other action here.
                 'p' => {
-                    self.focus = if self.focus == FocusZone::Rail {
-                        FocusZone::Table
+                    // A hidden rail cannot take the arrows; on a narrow screen
+                    // the key says so in the status row rather than focusing
+                    // a ghost or doing nothing invisibly.
+                    if self.rail_area.width > 0 {
+                        self.focus = if self.focus == FocusZone::Rail {
+                            FocusZone::Table
+                        } else {
+                            FocusZone::Rail
+                        };
                     } else {
-                        FocusZone::Rail
+                        self.note = Some((
+                            false,
+                            "provider rail hidden — widen the window to 76+ columns".to_string(),
+                        ));
                     }
                 }
                 '0' => {
                     self.provider_filter = None;
                     self.apply_filters();
-                }
-                digit @ '1'..='6' => {
-                    let index = digit as usize - '1' as usize;
-                    let providers = crate::connect::known_providers();
-                    if let Some(info) = providers.get(index) {
-                        let name = info.name.to_string();
-                        self.set_provider_filter(&name);
-                    }
                 }
                 _ => {}
             },
@@ -1391,6 +2230,9 @@ impl Overlay for ModelsOverlay {
                 self.descending = !self.descending;
                 self.apply_filters();
             }
+            // A saved model is one keystroke, not an alt chord: ctrl+f is the
+            // key the rest of the screen already taught for "keep this".
+            KeyCode::Char('f') if ctrl => self.toggle_favorite(app),
             KeyCode::Char('r') if ctrl => self.refresh_live(app),
             // Everything else types: the search is on from the moment the
             // screen opens, so finding a model never needs a prefix key.
@@ -1432,22 +2274,26 @@ impl Overlay for ModelsOverlay {
             MouseEventKind::ScrollDown => self.wheel(false),
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.rail_area.contains(Position::new(position, row)) {
-                    // One line per provider, under the block's top border.
+                    // One line per provider, under the block's top border, in
+                    // the order the rail draws — not the order it stores.
                     let first = self.rail_area.y.saturating_add(1);
                     if row >= first {
-                        let index = (row - first) as usize;
-                        if index < self.rail.len() {
+                        let drawn = (row - first) as usize;
+                        if let Some(&index) = self.rail_order().get(drawn) {
                             self.rail_selected = index;
                             self.focus = FocusZone::Rail;
-                            self.enter_rail();
+                            self.enter_rail(app);
                         }
                     }
                 } else if self.tabs_area.contains(Position::new(position, row)) {
-                    let quarter = ((position.saturating_sub(self.tabs_area.x)) as usize) * 4
-                        / self.tabs_area.width.max(1) as usize;
-                    let tab =
-                        [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning][quarter.min(3)];
-                    if tab != self.tab {
+                    let picked = self
+                        .tab_zones
+                        .iter()
+                        .find(|(start, end, _)| position >= *start && position < *end)
+                        .map(|(_, _, tab)| *tab);
+                    if let Some(tab) = picked
+                        && tab != self.tab
+                    {
                         self.tab = tab;
                         self.selected = 0;
                         self.apply_filters();
@@ -1464,11 +2310,11 @@ impl Overlay for ModelsOverlay {
                             let in_effort =
                                 position >= self.effort_col.0 && position < self.effort_col.1;
                             if in_effort && target == self.selected {
-                                self.cycle_effort(true);
+                                self.cycle_effort(app, true);
                             } else if in_effort && target != self.selected {
                                 self.selected = target;
                                 self.table.select(Some(target));
-                                self.cycle_effort(true);
+                                self.cycle_effort(app, true);
                             } else if target == self.selected {
                                 self.apply_selection(app);
                             } else {
@@ -1485,93 +2331,168 @@ impl Overlay for ModelsOverlay {
         OverlayAction::None
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
+    fn render(&mut self, frame: &mut Frame, area: Rect, app: &App) {
         if !self.visible {
             return;
         }
         let t = tokens();
         frame.render_widget(Clear, area);
 
-        // Status and hints are two fixed rows at the bottom. They exist whether
-        // or not they have anything to say, so a note cannot move the table —
-        // and the hints no longer disappear behind the note that replaced them.
+        // Seven bands, with the two that must not move pinned to the foot:
+        // a provider reply or a note never shoves the list under the cursor.
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
-                Constraint::Length(2),
-                Constraint::Min(4),
-                Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(1), // identity
+                Constraint::Length(1), // tabs
+                Constraint::Length(1), // search
+                Constraint::Min(7),    // rail + models
+                Constraint::Length(2), // detail strip
+                Constraint::Length(1), // note
+                Constraint::Length(1), // hints
             ])
             .split(area);
 
-        let titles: Vec<&str> = [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
-            .iter()
-            .map(|tab| tab.label())
-            .collect();
-        let active = [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
-            .iter()
-            .position(|tab| *tab == self.tab)
-            .unwrap_or(0);
-        // The focused zone carries the bold border: that is what the arrows
-        // answer to, and it is also what a click lands on.
-        // The focus ring is the "active" token; the unfocused rule is the
-        // border token. The hint row and the bold highlight say the same thing
-        // when both resolve to Reset under NO_COLOR.
-        let tabs_border = if self.focus == FocusZone::Tabs {
-            Style::default().fg(t.accent)
-        } else {
-            Style::default().fg(t.border)
-        };
-        let tabs = Tabs::new(titles)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(self.title())
-                    .border_style(tabs_border),
-            )
-            .select(active)
-            .style(Style::default().fg(t.muted))
-            .highlight_style(Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
-        self.tabs_area = chunks[0];
-        frame.render_widget(tabs, chunks[0]);
-
-        // The search is on from the moment the screen opens: typing filters.
-        // The line still says what it is, with a caret parked after the query,
-        // and the active filters beside it so a filtered-out model is
-        // explainable rather than missing.
-        // The query is what the person typed — primary text. The label and the
-        // active filters are captions, so they take the muted role.
-        let filter = self
+        // ── Identity: scope and source, and what a turn would use ──────────
+        // One line. The provider name and the count used to appear four times
+        // (tab box title, search caption, table title, note); they are one fact
+        // and are now said once.
+        let scope = self
             .provider_filter
             .as_ref()
-            .map(|provider| format!(" · provider {provider}"))
-            .unwrap_or_default();
-        let sort = format!(
-            " · sort {}{}",
-            self.sort.label(),
-            if self.descending { " ▼" } else { " ▲" }
-        );
+            .map(|provider| display_name(provider))
+            .unwrap_or_else(|| "all providers".to_string());
+        let asking = self
+            .provider_filter
+            .as_ref()
+            .is_some_and(|provider| self.loading.contains(provider));
+        let source = if asking {
+            "asking…".to_string()
+        } else if self
+            .provider_filter
+            .as_ref()
+            .is_some_and(|provider| self.live_for.contains(provider))
+        {
+            format!("{} listed", self.filtered.len())
+        } else if self.live_for.is_empty() {
+            "built-in list".to_string()
+        } else {
+            format!("{} live", self.live_for.len())
+        };
+        let current = self
+            .current
+            .as_ref()
+            .and_then(|id| self.rows.iter().find(|row| &row.id == id))
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| "no model".to_string());
+        let right = format!("● {current} ");
+        let right_width = (right.chars().count() as u16).min(chunks[0].width / 2);
+        let head = Layout::horizontal([Constraint::Min(10), Constraint::Length(right_width)])
+            .split(chunks[0]);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("search: ", Style::default().fg(t.muted)),
-                Span::styled(self.search.clone(), Style::default().fg(t.text)),
-                Span::styled(filter, Style::default().fg(t.muted)),
-                Span::styled(sort, Style::default().fg(t.muted)),
+                Span::styled(
+                    " models",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {scope}"), Style::default().fg(t.text)),
+                Span::styled(format!("  ·  {source}"), Style::default().fg(t.muted)),
             ])),
-            chunks[1],
+            head[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                ellipsize(&right, right_width as usize),
+                Style::default().fg(t.success),
+            )))
+            .alignment(ratatui::layout::Alignment::Right),
+            head[1],
+        );
+
+        // ── Tabs: every filter on one line, each with its count ───────────
+        // The count answers the question before the tab is visited: an empty
+        // saved list says so without being opened.
+        let mut tab_line: Vec<Span> = Vec::new();
+        self.tab_zones.clear();
+        let mut x = chunks[1].x;
+        for (at, tab) in [Tab::All, Tab::Connected, Tab::Favorites, Tab::Reasoning]
+            .into_iter()
+            .enumerate()
+        {
+            if at > 0 {
+                tab_line.push(Span::styled(" · ", Style::default().fg(t.border)));
+                x = x.saturating_add(3);
+            }
+            let label = format!("{} {}", tab.label(), self.tab_count(tab));
+            let width = label.chars().count() as u16;
+            self.tab_zones.push((x, x.saturating_add(width), tab));
+            x = x.saturating_add(width);
+            let active = tab == self.tab;
+            let style = if active {
+                Style::default()
+                    .fg(t.accent)
+                    .add_modifier(Modifier::BOLD)
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(t.muted)
+            };
+            tab_line.push(Span::styled(label, style));
+        }
+        self.tabs_area = chunks[1];
+        frame.render_widget(Paragraph::new(Line::from(tab_line)), chunks[1]);
+
+        // ── Search: typing filters from the first keystroke ────────────────
+        // The sort is the only caption the identity line does not already
+        // carry, so it is the only one here, right-aligned.
+        let sort = format!(
+            "sort {} {} ",
+            self.sort.label(),
+            if self.descending { "▼" } else { "▲" }
+        );
+        let sort_width = (sort.chars().count() as u16).min(chunks[2].width / 2);
+        let search_rows = Layout::horizontal([Constraint::Min(10), Constraint::Length(sort_width)])
+            .split(chunks[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("⌕ ", Style::default().fg(t.accent)),
+                Span::styled(self.search.clone(), Style::default().fg(t.text)),
+            ])),
+            search_rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                ellipsize(&sort, sort_width as usize),
+                Style::default().fg(t.muted),
+            )))
+            .alignment(ratatui::layout::Alignment::Right),
+            search_rows[1],
         );
         // A real caret in the field, not a block glyph that cannot be typed
         // over: ratatui places the terminal's own cursor.
         {
-            let prefix = "search: ".chars().count() as u16;
+            let prefix = "⌕ ".chars().count() as u16;
             let typed = self.search.chars().count() as u16;
             let x =
-                (chunks[1].x + prefix + typed).min(chunks[1].x + chunks[1].width.saturating_sub(1));
-            frame.set_cursor_position(Position::new(x, chunks[1].y));
+                (chunks[2].x + prefix + typed).min(chunks[2].x + chunks[2].width.saturating_sub(1));
+            frame.set_cursor_position(Position::new(x, chunks[2].y));
         }
 
+        // ── Panes: the rail when there is room, the models beside it ────────
+        // A 24-column rail on an 80-column terminal costs more than it is
+        // worth, so a narrow screen keeps the list and drops the side road.
+        let panes = if chunks[3].width >= 76 {
+            Layout::horizontal([Constraint::Length(24), Constraint::Min(44)]).split(chunks[3])
+        } else {
+            Layout::horizontal([Constraint::Length(0), Constraint::Min(20)]).split(chunks[3])
+        };
+        self.rail_area = panes[0];
+        self.table_area = panes[1];
+        self.render_rail(frame, panes[0]);
+
+        // One plan decides every width. The old table always asked for seven
+        // columns and let ratatui squeeze all of them, which is how a real
+        // header came to read `pr ct $in $o re st`.
+        let columns = column_plan(panes[1].width);
         let default_model = self.current.clone();
         let mut rows: Vec<Row> = Vec::new();
         for (position, index) in self.filtered.iter().enumerate() {
@@ -1580,34 +2501,32 @@ impl Overlay for ModelsOverlay {
             let is_default = default_model.as_deref() == Some(row.id.as_str());
             let favorite = self.favorites.iter().any(|id| id == &row.id);
             let effort = self.effort(&row.id, &row.variants);
-            let effort_text = match (&effort, row.variants.is_empty()) {
-                (Some(effort), _) => effort.clone(),
-                (None, true) => "—".to_string(),
-                _ => "—".to_string(),
-            };
-            let status = if row.deprecated {
-                "✗ deprecated"
+            let (status, status_color) = if row.deprecated {
+                ("deprecated", t.muted)
+            } else if is_default {
+                ("in use", t.success)
             } else if row.connected {
-                "● ready"
+                ("ready", t.muted)
             } else {
-                "○ no key"
+                ("no key", t.warning)
             };
 
-            let mut name = row.label.clone();
-            if is_default {
-                name.push_str(" ★");
-            }
-            if favorite {
-                name.push_str(" ⭐");
-            }
-            let mut name_spans = vec![Span::raw(name)];
-            if row.live {
-                name_spans.push(live_marker());
-            }
+            // Two glyphs, two sub-columns: the star is what you saved, the
+            // dot is what a turn would use. Both stay visible when both are
+            // true, instead of whichever branch happened to come first.
+            let mark = Line::from(vec![
+                Span::styled(
+                    if favorite { "★" } else { " " },
+                    Style::default().fg(t.accent),
+                ),
+                Span::styled(
+                    if is_default { "●" } else { " " },
+                    Style::default().fg(t.success),
+                ),
+            ]);
 
-            // Selection is ink, not a fill: accent + BOLD/UNDERLINED on the
-            // table zone. With the tab bar focused the row keeps only the bold
-            // marker, so the eye can tell which zone the arrows answer to.
+            // Selection is ink, not a fill: the ▸ gutter and BOLD carry it
+            // when colour is stripped.
             let style = if selected && self.focus == FocusZone::Table {
                 selected_ink()
             } else if selected {
@@ -1615,87 +2534,111 @@ impl Overlay for ModelsOverlay {
             } else {
                 Style::default().fg(t.text)
             };
-            rows.push(
-                Row::new(vec![
-                    Cell::from(Line::from(name_spans)),
-                    Cell::from(row.provider.clone()),
-                    Cell::from(format_context(row.context)),
-                    Cell::from(format_price(row.input_per_mtok)),
-                    Cell::from(format_price(row.output_per_mtok)),
-                    Cell::from(effort_text),
-                    Cell::from(status),
-                ])
-                .style(style),
-            );
+
+            let mut cells = vec![Cell::from(mark), Cell::from(row.label.clone())];
+            if columns.context.is_some() {
+                cells.push(Cell::from(format_context(row.context)));
+            }
+            if columns.price.is_some() {
+                cells.push(Cell::from(format!(
+                    "{} / {}",
+                    format_price(row.input_per_mtok),
+                    format_price(row.output_per_mtok)
+                )));
+            }
+            if columns.effort.is_some() {
+                let effort_cell = match effort {
+                    Some(effort) => Span::styled(effort, Style::default().fg(t.accent)),
+                    None => Span::styled("—", Style::default().fg(t.muted)),
+                };
+                cells.push(Cell::from(Line::from(effort_cell)));
+            }
+            // Narrow panes get the status glyph, not a truncated word.
+            let status_text = if columns.status < 9 {
+                match status {
+                    "in use" => "●",
+                    "ready" => "✓",
+                    "deprecated" => "–",
+                    _ => "✗",
+                }
+            } else {
+                status
+            };
+            cells.push(Cell::from(Line::from(Span::styled(
+                status_text,
+                Style::default().fg(status_color),
+            ))));
+            rows.push(Row::new(cells).style(style));
         }
 
-        let header = Row::new(vec![
-            Cell::from("model"),
-            Cell::from("provider"),
-            Cell::from("ctx"),
-            Cell::from("$in"),
-            Cell::from("$out"),
-            Cell::from("reasoning"),
-            Cell::from("status"),
-        ])
-        .style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
+        let mut header_cells = vec![Cell::from(""), Cell::from("model")];
+        if columns.context.is_some() {
+            header_cells.push(Cell::from("ctx"));
+        }
+        if columns.price.is_some() {
+            header_cells.push(Cell::from("$/Mtok"));
+        }
+        if columns.effort.is_some() {
+            header_cells.push(Cell::from("effort"));
+        }
+        header_cells.push(Cell::from(if columns.status < 9 { "·" } else { "status" }));
+        let header =
+            Row::new(header_cells).style(Style::default().fg(t.muted).add_modifier(Modifier::BOLD));
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Min(28),
-                Constraint::Length(11),
-                Constraint::Length(6),
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Length(10),
-                Constraint::Length(12),
-            ],
-        )
-        .header(header)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {} models ", self.filtered.len()))
-                .border_style(Style::default().fg(t.border)),
-        )
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
-        .highlight_symbol("▸");
+        let mut constraints = vec![
+            Constraint::Length(columns.mark),
+            Constraint::Length(columns.name),
+        ];
+        for width in [columns.context, columns.price, columns.effort]
+            .into_iter()
+            .flatten()
+        {
+            constraints.push(Constraint::Length(width));
+        }
+        constraints.push(Constraint::Length(columns.status));
 
-        // The rail takes the left column: which providers can answer at all is
-        // the question the model rows cannot answer for themselves.
-        let columns =
-            Layout::horizontal([Constraint::Length(24), Constraint::Min(30)]).split(chunks[2]);
-        self.rail_area = columns[0];
-        self.table_area = columns[1];
-        self.render_rail(frame, columns[0]);
-        // The reasoning column's x range, for click-to-cycle: one border plus
-        // the five columns left of it.
-        let effort_x = columns[1].x.saturating_add(1 + 28 + 11 + 6 + 7 + 7 + 1);
-        self.effort_col = (effort_x, effort_x + 10);
+        let table = Table::new(rows, constraints)
+            .header(header)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} models ", self.filtered.len()))
+                    .border_style(Style::default().fg(t.border)),
+            )
+            .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
+            .highlight_symbol("▸ ");
+
+        // The effort column's x range, measured from the plan that was drawn
+        // rather than from a hard-coded sum that drifts with every change.
+        self.effort_col = match columns.effort {
+            Some(width) => {
+                let before = columns.mark
+                    + columns.name
+                    + columns.context.unwrap_or(0)
+                    + columns.price.unwrap_or(0);
+                let x = panes[1].x + 1 + 2 + before; // border + the ▸ gutter
+                (x, x + width)
+            }
+            None => (0, 0),
+        };
         let mut state = self.table.clone();
         state.select(if self.filtered.is_empty() {
             None
         } else {
             Some(self.selected)
         });
-        frame.render_stateful_widget(table, columns[1], &mut state);
+        frame.render_stateful_widget(table, panes[1], &mut state);
         self.table = state;
+        self.render_detail(frame, chunks[4], app);
 
-        frame.render_widget(Paragraph::new(self.status(chunks[3].width)), chunks[3]);
+        frame.render_widget(Paragraph::new(self.status(chunks[5].width)), chunks[5]);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                ellipsize(self.hints(), chunks[4].width as usize),
+                ellipsize(self.hints(), chunks[6].width as usize),
                 Style::default().fg(t.muted),
             ))),
-            chunks[4],
+            chunks[6],
         );
-
-        if let Some(index) = self.details
-            && let Some(row) = self.filtered.get(index).and_then(|i| self.rows.get(*i))
-        {
-            self.render_details(frame, area, row);
-        }
         if let Some(index) = self.compare
             && let Some(row) = self.filtered.get(index).and_then(|i| self.rows.get(*i))
         {
@@ -1720,107 +2663,110 @@ impl Overlay for ModelsOverlay {
     fn help_text(&self) -> Vec<(&'static str, &'static str)> {
         vec![
             ("/models", "The models your provider lists (alias: /model)"),
-            ("type", "Filter by model id or provider — typing searches"),
+            (
+                "type",
+                "Find by any word in id, name, provider or capability — partial and fuzzy",
+            ),
             ("↑/↓", "Move through models; ↑ at the top reaches the tabs"),
-            ("←/→", "Reasoning on a model row, tabs on the tab bar"),
+            ("←/→", "Effort on a model row, tabs on the tab bar"),
+            ("Enter", "Use this model, and make it the default"),
+            ("Shift+Enter", "Use it for this session only"),
+            ("Tab", "Cycle tabs → providers → models"),
             (
-                "Enter",
-                "Use this model — or, on a provider with no key, ask for the key here",
+                "Ctrl+F",
+                "Save to the saved tab — Enter on the rail still connects a key",
             ),
-            ("Tab", "Move between the tab bar and the models"),
-            (
-                "Alt+p",
-                "The provider rail: who has a key, and who is active",
-            ),
-            (
-                "Enter on the rail",
-                "Filter to that provider, or connect it",
-            ),
-            ("Alt+1..6, Alt+0", "Filter by provider, alt-0 clears"),
-            ("Alt+s, Ctrl+s", "Sort field, direction"),
-            ("Alt+f", "Favorite (persisted)"),
-            ("Alt+c", "Compare with the current model"),
-            ("Alt+i", "Details"),
-            ("Alt+r, Ctrl+r", "Ask the provider for its list again"),
+            ("Ctrl+R", "Ask the provider you are viewing for its list"),
+            ("Alt+C", "Compare with the current model"),
+            ("Alt+S, Ctrl+S", "Sort field, direction"),
+            ("Alt+P", "Jump to the provider rail"),
+            ("Alt+0", "Clear the provider filter"),
             ("wheel / click", "Scroll, pick a tab, pick a model, use it"),
-            ("esc", "Clear the filter, then close"),
+            ("esc", "Clear the search, then the provider, then close"),
         ]
     }
 }
 
 impl ModelsOverlay {
-    fn render_details(&self, frame: &mut Frame, area: Rect, row: &ModelRow) {
-        let width = ((area.width as u32 * 4 / 5) as u16).clamp(56, area.width);
-        let height = ((area.height as u32 * 3 / 4) as u16).clamp(16, area.height);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, popup);
-
-        let effort = self.effort(&row.id, &row.variants);
-        let lines = vec![
-            format!("id            {}", row.id),
-            format!("provider      {}", row.provider),
-            format!(
-                "context       {} in · {} out",
-                format_context(row.context),
-                format_context(row.max_output)
+    /// The strip under the list: the highlighted model's facts, always on
+    /// screen. The old alt+i popup hid them behind a key and rendered a
+    /// sentence chopped in half by the array it was built from.
+    fn render_detail(&self, frame: &mut Frame, area: Rect, app: &App) {
+        let t = tokens();
+        let Some(row) = self.row() else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    if self.rows.is_empty() {
+                        "no models listed — ctrl+r asks the provider".to_string()
+                    } else {
+                        "nothing selected".to_string()
+                    },
+                    Style::default().fg(t.muted),
+                ))),
+                area,
+            );
+            return;
+        };
+        if area.height < 2 || area.width < 20 {
+            return;
+        }
+        let id_room = (area.width as usize / 2).saturating_sub(row.label.chars().count() + 4);
+        let head = Line::from(vec![
+            Span::styled(
+                row.label.clone(),
+                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
             ),
-            format!(
-                "price         ${} in · ${} out per Mtok",
-                format_price(row.input_per_mtok),
-                format_price(row.output_per_mtok)
+            Span::styled(
+                format!("  {}", ellipsize(&row.id, id_room.max(8))),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "reasoning     {}",
-                match (&effort, row.variants.is_empty()) {
-                    (Some(effort), _) => format!("{effort} ({})", row.variants.join(" / ")),
-                    _ => "not supported".to_string(),
-                }
+            Span::styled(
+                format!("  ·  {}", display_name(&row.provider)),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "capabilities  {}{}{}",
-                if row.tools { "tools " } else { "" },
-                if row.vision { "vision " } else { "" },
-                if row.json { "json" } else { "" }
+        ]);
+        let price = match (row.input_per_mtok, row.output_per_mtok) {
+            (Some(input), Some(output)) => format!("${input:.2} in / ${output:.2} out per Mtok"),
+            _ if memnoth_provider_registry::billing_for(&row.provider)
+                == memnoth_provider_registry::Billing::IncludedUsage =>
+            {
+                "included in plan · no per-token price".to_string()
+            }
+            _ => "price unknown".to_string(),
+        };
+        let caps = [
+            row.tools.then_some("tools"),
+            row.vision.then_some("vision"),
+            row.json.then_some("json"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let caps = if caps.is_empty() {
+            "no tool calling".to_string()
+        } else {
+            caps
+        };
+        let variants = self.variants_for_row(row, app);
+        let effort = match (self.effort(&row.id, &variants), variants.is_empty()) {
+            (Some(effort), _) => format!("effort {effort} ({})", variants.join("/")),
+            (None, false) => format!("effort — ({})", variants.join("/")),
+            (None, true) => "no declared effort".to_string(),
+        };
+        let facts = Line::from(vec![
+            Span::styled(
+                format!("{} ctx", format_context(row.context)),
+                Style::default().fg(t.muted),
             ),
-            format!(
-                "status        {}{}",
-                if row.connected {
-                    "key present"
-                } else {
-                    "no key"
-                },
-                if row.deprecated { " · deprecated" } else { "" }
-            ),
-            String::new(),
-            if row.live {
-                "from the provider's own /models; unpriced entries are priced".to_string()
-            } else {
-                "from the catalogue in this build; Enter makes it active".to_string()
-            },
-            if row.live {
-                "by the built-in table only, so '—' means unknown.".to_string()
-            } else {
-                "immediately — no restart.".to_string()
-            },
-        ];
-
-        let text: Vec<Line> = lines
-            .into_iter()
-            .map(|line| Line::from(Span::raw(line)))
-            .collect();
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {} — details ", row.label))
-            .border_style(Style::default().fg(tokens().border));
-        frame.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
-            popup,
-        );
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(price, Style::default().fg(t.muted)),
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(caps, Style::default().fg(t.muted)),
+            Span::styled("  ·  ", Style::default().fg(t.border)),
+            Span::styled(effort, Style::default().fg(t.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(vec![head, facts]), area);
     }
 
     fn render_compare(&self, frame: &mut Frame, area: Rect, row: &ModelRow, default: Option<&str>) {
@@ -1908,16 +2854,27 @@ impl ModelsOverlay {
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                "enter uses the selected model · esc closes",
+                "↑↓ scroll · esc/i/q closes",
                 Style::default().fg(t.muted),
             )),
         ];
+
+        // Arrows scroll the body; the key row stays pinned at the bottom.
+        let visible = popup.height.saturating_sub(2) as usize;
+        let (footer_line, body) = lines.split_last().expect("compare lines are non-empty");
+        let body_room = visible.saturating_sub(1).max(1);
+        let start = self
+            .compare_scroll
+            .min(body.len().saturating_sub(body_room));
+        let end = (start + body_room).min(body.len());
+        let mut shown: Vec<Line> = body[start..end].to_vec();
+        shown.push(footer_line.clone());
 
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" compare ")
             .border_style(Style::default().fg(t.border));
-        frame.render_widget(Paragraph::new(lines).block(block), popup);
+        frame.render_widget(Paragraph::new(shown).block(block), popup);
     }
 }
 
@@ -1944,6 +2901,241 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn search_is_multiword_fuzzy_and_ranked() {
+        let rows = catalogue();
+        let sonnet = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        let exact = search_score(sonnet, "claude sonnet").expect("both words match");
+        let fuzzy = search_score(sonnet, "cs45").expect("letters in order match");
+        assert!(fuzzy >= exact, "a literal hit must outrank a scattered one");
+        assert!(
+            search_score(sonnet, "sonnet gpt").is_none(),
+            "every word must land on the row"
+        );
+
+        let mut overlay = opened_overlay();
+        overlay.search = "sonnet".into();
+        overlay.apply_filters();
+        assert_eq!(
+            overlay.row().map(|row| row.id.as_str()),
+            Some("claude-sonnet-4-5"),
+            "the model people named comes first"
+        );
+    }
+
+    /// A fragment of a word is enough — the person does not have to know the
+    /// whole id or even where the fragment sits.
+    #[test]
+    fn partial_words_find_models_by_a_fragment() {
+        let rows = catalogue();
+        let claude = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        assert!(search_score(claude, "aude").is_some(), "mid-word fragment");
+        assert!(search_score(claude, "net").is_some(), "tail fragment");
+        assert!(search_score(claude, "claude").is_some(), "whole word");
+
+        let mut overlay = opened_overlay();
+        overlay.search = "aude".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].id.contains("claude")),
+            "only rows with the fragment survive"
+        );
+    }
+
+    /// Token order in the query is irrelevant, and the tokens may sit far apart
+    /// in the id: "claude sonnet" reaches `claude-3-5-sonnet` too.
+    #[test]
+    fn out_of_order_tokens_still_find_the_model() {
+        let rows = catalogue();
+        let sonnet = rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .expect("sonnet is in the catalogue");
+        assert_eq!(
+            search_score(sonnet, "sonnet claude"),
+            search_score(sonnet, "claude sonnet"),
+            "the order of the typed words does not matter"
+        );
+
+        let spaced = ModelRow {
+            id: "claude-3-5-sonnet".into(),
+            label: "Claude 3.5 Sonnet".into(),
+            provider: "anthropic".into(),
+            context: 200_000,
+            max_output: 8_192,
+            input_per_mtok: None,
+            output_per_mtok: None,
+            variants: Vec::new(),
+            tools: true,
+            vision: true,
+            json: false,
+            deprecated: false,
+            live: false,
+            connected: false,
+            search_fields: Vec::new(),
+        };
+        let mut spaced = spaced;
+        spaced.refresh_search_fields();
+        assert!(
+            search_score(&spaced, "claude sonnet").is_some(),
+            "words with numbers between them still match"
+        );
+        assert!(
+            search_score(&spaced, "c3s").is_some(),
+            "letters in order skip the separators and digits"
+        );
+    }
+
+    /// Single-character mistakes in long tokens still land, while a short
+    /// token is never allowed to typo-match everything on the screen.
+    #[test]
+    fn a_single_character_typo_matches_long_tokens_only() {
+        let rows = catalogue();
+        let gpt5 = rows
+            .iter()
+            .find(|row| row.id == "gpt-5")
+            .expect("gpt-5 is in the catalogue");
+        assert!(
+            search_score(gpt5, "gtp-5").is_some(),
+            "two swapped letters still find the model"
+        );
+
+        // Directly on a field, so the tier and the length gate are both
+        // checked without another field offering a luckier match.
+        assert!(
+            field_token_score("openai", "openia").is_some(),
+            "a swap in a five-letter token is a typo hit"
+        );
+        assert!(
+            field_token_score("openai", "xpe").is_none(),
+            "a three-letter token must not typo-match everything"
+        );
+        assert!(
+            field_token_score("gpt", "gxpt").is_some(),
+            "one inserted letter in a four-letter token is allowed"
+        );
+        assert!(
+            !within_one_edit("openia", "anthropic"),
+            "bounded to one edit"
+        );
+    }
+
+    /// A provider the person knows by name — not by model id — finds its rows.
+    #[test]
+    fn provider_name_search_finds_that_providers_models() {
+        let mut overlay = opened_overlay();
+        overlay.search = "openai".into();
+        overlay.apply_filters();
+        assert!(!overlay.filtered.is_empty(), "the provider is searchable");
+        // Gateways also host OpenAI models, so those rows may appear below
+        // the native provider's exact match; the native provider ranks first.
+        assert!(
+            overlay
+                .filtered
+                .first()
+                .is_some_and(|index| overlay.rows[*index].provider == "openai"),
+            "the named provider's rows rank first: {:?}",
+            overlay
+                .filtered
+                .iter()
+                .map(|index| overlay.rows[*index].provider.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        overlay.search = "anthropic".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .any(|index| overlay.rows[*index].provider == "anthropic"),
+            "the other provider is searchable too"
+        );
+        assert!(
+            overlay.filtered.iter().all(|index| {
+                let row = &overlay.rows[*index];
+                row.provider == "anthropic" || row.id.contains("anthropic")
+            }),
+            "a gateway id that names anthropic may match, but nothing else does"
+        );
+    }
+
+    /// A query that shares nothing with any field finds nothing, rather than
+    /// filling the list with arbitrary rows.
+    #[test]
+    fn a_query_with_no_overlap_matches_nothing() {
+        let rows = catalogue();
+        assert!(
+            rows.iter().all(|row| search_score(row, "zzqvx").is_none()),
+            "no row claims a gibberish query"
+        );
+        let mut overlay = opened_overlay();
+        overlay.search = "zzqvx".into();
+        overlay.apply_filters();
+        assert!(overlay.filtered.is_empty(), "the list is empty");
+        assert!(overlay.table.offset() == 0 && overlay.row().is_none());
+    }
+
+    /// Verbatim beats prefix, which beats a mid-word substring, which beats a
+    /// scattered subsequence, which beats a typo. Ties keep the column order.
+    #[test]
+    fn match_quality_is_ranked_exact_prefix_substring_subsequence_typo() {
+        let field = "gpt-4o";
+        let exact = field_token_score(field, "gpt-4o").expect("exact");
+        let prefix = field_token_score(field, "gpt-").expect("prefix");
+        let substring = field_token_score(field, "pt-").expect("substring");
+        let subsequence = field_token_score(field, "g4o").expect("subsequence");
+        let typo = field_token_score(field, "gtp-4o").expect("typo");
+        assert!(
+            exact < prefix && prefix < substring && substring < subsequence && subsequence < typo,
+            "exact {exact} < prefix {prefix} < substring {substring} \
+             < subsequence {subsequence} < typo {typo}"
+        );
+
+        // The compact alias makes a separator-free query an exact hit, so it
+        // outranks a longer model that only starts with those letters.
+        let rows = catalogue();
+        let gpt4o = rows
+            .iter()
+            .find(|row| row.id == "gpt-4o")
+            .expect("gpt-4o is in the catalogue");
+        let mini = rows
+            .iter()
+            .find(|row| row.id == "gpt-4o-mini")
+            .expect("gpt-4o-mini is in the catalogue");
+        let strong = search_score(gpt4o, "gpt4o").expect("gpt4o matches");
+        let weak = search_score(mini, "gpt4o").expect("the mini also matches");
+        assert!(strong < weak, "the exact alias wins over a prefix hit");
+    }
+
+    /// Nothing typed means no filter at all, and a zero score cannot change
+    /// the order the columns already impose.
+    #[test]
+    fn an_empty_query_shows_every_model() {
+        let rows = catalogue();
+        assert!(rows.iter().all(|row| search_score(row, "") == Some(0)));
+        assert!(rows.iter().all(|row| search_score(row, "   ") == Some(0)));
+        let overlay = opened_overlay();
+        assert_eq!(overlay.filtered.len(), overlay.rows.len());
+        let mut sorted: Vec<usize> = (0..overlay.rows.len()).collect();
+        sorted.sort_by(|left, right| {
+            overlay.rows[*left]
+                .provider
+                .cmp(&overlay.rows[*right].provider)
+                .then(overlay.rows[*left].id.cmp(&overlay.rows[*right].id))
+        });
+        assert_eq!(overlay.filtered, sorted, "the column order is untouched");
     }
 
     /// Enter on a model whose provider has no key asks for the key here and
@@ -1988,6 +3180,7 @@ mod tests {
                 display: "Anthropic (Claude)".into(),
                 ready: true,
                 count: 3,
+                loaded: true,
                 active: false,
             },
             RailEntry {
@@ -1995,6 +3188,7 @@ mod tests {
                 display: "OpenAI".into(),
                 ready: false,
                 count: 2,
+                loaded: false,
                 active: false,
             },
         ];
@@ -2125,6 +3319,148 @@ mod tests {
         assert!(overlay.selected > 0, "the wheel moved the selection");
     }
 
+    /// A stored key is enough for the rail, even when the session is configured
+    /// for a different provider. This is the state `/models` sees right after a
+    /// key is written for a provider it is not currently using.
+    #[test]
+    fn a_stored_key_makes_its_provider_ready() {
+        let stored =
+            std::collections::BTreeMap::from([("custom".to_string(), "sk-test".to_string())]);
+        assert!(provider_ready(&stored, None, "custom"));
+        assert!(!provider_ready(
+            &std::collections::BTreeMap::new(),
+            None,
+            "custom"
+        ));
+    }
+
+    /// The provider's list supplies ids; the catalogue still supplies the label,
+    /// price and capabilities for an id both know. Losing them made a live model
+    /// look less capable than the built-in row it replaced.
+    #[test]
+    fn live_rows_keep_catalogue_metadata() {
+        let mut overlay = opened_overlay();
+        overlay.rail = vec![RailEntry {
+            name: "kilo".into(),
+            display: "Kilo Gateway".into(),
+            ready: true,
+            count: 1,
+            loaded: false,
+            active: false,
+        }];
+        let models = vec![crate::provider::ProviderModel {
+            id: "anthropic/claude-sonnet-4.5".into(),
+            context_window: None,
+            reasoning_efforts: None,
+        }];
+
+        overlay.replace_live_rows("kilo", &models);
+        overlay.live_for.insert("kilo".into());
+        overlay.sync_rail_entry("kilo");
+
+        let row = overlay
+            .rows
+            .iter()
+            .find(|row| row.id == "anthropic/claude-sonnet-4.5")
+            .expect("the live row is present");
+        assert!(row.live);
+        assert_eq!(row.label, "Claude Sonnet 4.5 (gateway)");
+        assert_eq!(row.input_per_mtok, Some(3.0));
+        assert!(row.tools && row.vision, "capabilities survived the merge");
+        assert_eq!(row.context, 200_000);
+        assert_eq!(overlay.rail[0].count, 1);
+        assert!(overlay.rail[0].loaded);
+    }
+
+    /// Reopening the browser restores every list this process already fetched;
+    /// the old overlay-owned cache was dropped with the overlay.
+    #[test]
+    fn cached_lists_are_restored_on_open() {
+        let mut app = App::new("s", false);
+        app.record_models(&ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "kilo/live-model".into(),
+                context_window: None,
+                reasoning_efforts: None,
+            }],
+            error: None,
+        });
+        let mut overlay = opened_overlay();
+        overlay.apply_cached_models(&app);
+
+        assert!(overlay.live_for.contains("kilo"));
+        assert!(
+            overlay
+                .rows
+                .iter()
+                .any(|row| row.id == "kilo/live-model" && row.live),
+            "the cached live row came back"
+        );
+    }
+
+    /// Invalidating a cache supersedes a request already in flight: the
+    /// pre-key answer must not land after the new key was accepted.
+    #[test]
+    fn a_superseded_request_cannot_write_the_cache() {
+        let mut app = App::new("s", false);
+        app.invalidate_models("kilo");
+        app.record_models(&ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "old/answer".into(),
+                context_window: None,
+                reasoning_efforts: None,
+            }],
+            error: None,
+        });
+        assert!(
+            app.cached_models("kilo").is_none(),
+            "the answer from before the invalidation was written"
+        );
+    }
+
+    /// The cache survives a refresh failure: "the endpoint is down" must not
+    /// become "this provider has no models".
+    #[test]
+    fn a_failed_refresh_keeps_the_last_model_list() {
+        let mut app = App::new("s", false);
+        let ok = ModelsLoaded {
+            request_id: 0,
+            provider: "kilo".into(),
+            models: vec![crate::provider::ProviderModel {
+                id: "kilo/model".into(),
+                context_window: Some(1000),
+                reasoning_efforts: None,
+            }],
+            error: None,
+        };
+        app.record_models(&ok);
+        assert!(app.models_are_fresh("kilo"));
+        assert!(!app.request_models(
+            "kilo".into(),
+            Kind::Kilo,
+            "https://127.0.0.1:1".into(),
+            None
+        ));
+
+        let failed = ModelsLoaded {
+            request_id: 1,
+            provider: "kilo".into(),
+            models: Vec::new(),
+            error: Some("offline".into()),
+        };
+        app.record_models(&failed);
+        let cached = app.cached_models("kilo").expect("cached");
+        assert_eq!(cached.models.len(), 1);
+        assert!(cached.error.is_some());
+
+        app.invalidate_models("kilo");
+        assert!(!app.models_are_fresh("kilo"));
+    }
+
     #[test]
     fn the_catalogue_is_priced_from_the_shared_table() {
         let rows = catalogue();
@@ -2157,6 +3493,36 @@ mod tests {
         assert!(variants_for("gpt-4o", "openai").is_empty());
     }
 
+    /// A model the endpoint does not describe can still have effort levels the
+    /// person knows it accepts. The browser and the turn path read the same
+    /// config override, so neither reports "no effort" while the other sends it.
+    #[test]
+    fn a_configured_effort_override_is_honoured_in_the_browser() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        app.config.provider = Some(crate::provider::ProviderConfig {
+            reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+            reasoning_efforts_model: Some("claude-sonnet-4-5".into()),
+            ..Default::default()
+        });
+        let row = overlay
+            .rows
+            .iter()
+            .find(|row| row.id == "claude-sonnet-4-5")
+            .cloned()
+            .expect("sonnet is in the catalogue");
+        assert!(row.variants.is_empty(), "the catalogue has no levels here");
+        assert_eq!(
+            overlay.variants_for_row(&row, &app),
+            vec!["low".to_string(), "high".to_string()]
+        );
+
+        overlay.focus("claude-sonnet-4-5");
+        overlay.cycle_effort(&app, true);
+        let variants = overlay.variants_for_row(&row, &app);
+        assert_eq!(overlay.effort(&row.id, &variants), Some("low".to_string()));
+    }
+
     #[test]
     fn an_unknown_model_sorts_last_and_prints_as_unknown() {
         assert_eq!(format_price(None), "—");
@@ -2174,27 +3540,18 @@ mod tests {
         assert_eq!(format_context(0), "—");
     }
 
-    /// The live marker carries its meaning twice: the success colour at a
-    /// glance, and the literal word when colour is stripped.
+    /// The provider's own list is named once, in the identity line. The old
+    /// page stamped `live` on all 476 rows, which is a property of the list,
+    /// not of each model.
     #[test]
-    fn the_live_marker_keeps_its_word_and_uses_success() {
-        let t = tokens();
-        let marker = live_marker();
-        assert_eq!(marker.content, " live");
-        assert_eq!(marker.style.fg, Some(t.success));
-        assert!(marker.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    /// A provider answer keeps the live row on screen and the note line below
-    /// it; the marker is a word in the buffer, not just a colour.
-    #[test]
-    fn a_live_row_renders_the_word_live() {
+    fn a_live_list_is_named_once_and_not_on_every_row() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let mut overlay = opened_overlay();
-        let index = *overlay.filtered.first().expect("a catalogue row is listed");
-        overlay.rows[index].live = true;
+        overlay.provider_filter = Some("kilo".into());
+        overlay.live_for.insert("kilo".into());
+        overlay.apply_filters();
 
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
@@ -2211,10 +3568,139 @@ mod tests {
             }
             text.push('\n');
         }
+        assert!(text.contains("Kilo Gateway"), "{text}");
+        assert!(text.contains("listed"), "the source is said once: {text}");
         assert!(
-            text.contains(" live"),
-            "the live marker must be a word under NO_COLOR: {text}"
+            !text.contains(" live"),
+            "a per-row marker is noise on all 476 rows: {text}"
         );
+    }
+
+    #[test]
+    fn the_rail_walks_the_order_it_draws() {
+        let mut overlay = opened_overlay();
+        overlay.rail = vec![
+            RailEntry {
+                name: "openai".into(),
+                display: "OpenAI".into(),
+                ready: false,
+                count: 0,
+                loaded: false,
+                active: false,
+            },
+            RailEntry {
+                name: "anthropic".into(),
+                display: "Anthropic".into(),
+                ready: true,
+                count: 3,
+                loaded: true,
+                active: false,
+            },
+        ];
+        assert_eq!(overlay.rail_order(), vec![1, 0], "connected first");
+        // The keyless provider is drawn second; walking up from it lands on
+        // the row that is above it on screen, not on a stored index.
+        overlay.rail_selected = 0;
+        overlay.rail_by(-1);
+        assert_eq!(overlay.rail_selected, 1);
+        overlay.rail_by(1);
+        assert_eq!(overlay.rail_selected, 0);
+    }
+
+    #[test]
+    fn a_gateway_id_reads_as_a_name() {
+        assert_eq!(pretty_label("anthropic/claude-sonnet-5"), "Claude Sonnet 5");
+        assert_eq!(pretty_label("claude-opus-4.8-fa"), "Claude Opus 4.8 FA");
+        assert_eq!(pretty_label("gpt-5.1"), "GPT 5.1");
+        assert_eq!(pretty_label("deepseek-v3"), "DeepSeek V3");
+        assert_eq!(short_display("Google (Vertex AI)"), "Google");
+    }
+
+    #[test]
+    fn narrow_tables_drop_columns_instead_of_squeezing_them() {
+        let total = |plan: Columns| {
+            plan.mark
+                + plan.name
+                + plan.status
+                + plan.context.unwrap_or(0)
+                + plan.price.unwrap_or(0)
+                + plan.effort.unwrap_or(0)
+        };
+        let wide = column_plan(90);
+        assert!(wide.context.is_some() && wide.price.is_some() && wide.effort.is_some());
+        let medium = column_plan(52);
+        assert!(medium.context.is_some());
+        let narrow = column_plan(40);
+        assert!(narrow.name >= 18, "the name is never squeezed below 18");
+        assert!(total(wide) <= 86, "a wide plan fits its width");
+        assert!(total(medium) <= 48, "a medium plan fits its width");
+        assert!(total(narrow) <= 36, "a narrow plan fits its width");
+    }
+
+    /// D16: the compare popup dismisses only on Esc/i/q; arrows scroll it
+    /// and no key acts on the table behind it.
+    #[test]
+    fn the_compare_popup_dismisses_only_on_esc_i_q_and_arrows_scroll() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        overlay.compare = Some(0);
+        overlay.handle_key(key(KeyCode::Down), &mut app);
+        assert!(
+            overlay.compare.is_some(),
+            "an arrow scrolls, it does not dismiss"
+        );
+        assert_eq!(overlay.compare_scroll, 1);
+        assert_eq!(
+            overlay.selected, 0,
+            "the table behind the popup does not move"
+        );
+        overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert!(
+            overlay.compare.is_some(),
+            "enter does not dismiss it either"
+        );
+        overlay.handle_key(key(KeyCode::Esc), &mut app);
+        assert!(overlay.compare.is_none(), "esc dismisses only the popup");
+        assert!(
+            overlay.visible,
+            "esc on the popup is not esc on the browser"
+        );
+    }
+
+    /// D16: Alt+P with no rail drawn says so in the status row.
+    #[test]
+    fn alt_p_on_a_hidden_rail_leaves_a_status_note() {
+        let mut overlay = opened_overlay();
+        let mut app = App::new("s", false);
+        assert_eq!(overlay.rail_area.width, 0);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            &mut app,
+        );
+        let note = overlay.note.clone().expect("a status note");
+        assert!(!note.0 && note.1.contains("rail hidden"), "{note:?}");
+        assert_ne!(overlay.focus, FocusZone::Rail);
+    }
+
+    /// D13: no plan exceeds its pane, at any width — the name gives way
+    /// last-but-one, after the status word collapses to its glyph.
+    #[test]
+    fn column_plans_never_exceed_their_pane() {
+        for width in [12u16, 20, 30, 43, 44, 52, 76, 90] {
+            let plan = column_plan(width);
+            let total = plan.mark
+                + plan.name
+                + plan.status
+                + plan.context.unwrap_or(0)
+                + plan.price.unwrap_or(0)
+                + plan.effort.unwrap_or(0);
+            assert!(
+                total <= width.saturating_sub(4),
+                "width {width}: plan total {total} exceeds the pane"
+            );
+        }
+        assert_eq!(column_plan(43).status, 2, "glyph-only status under 44");
+        assert_eq!(column_plan(44).status, 9);
     }
 
     /// The selected row is ink, not an orange band: the ▸ symbol and its
@@ -2250,6 +3736,155 @@ mod tests {
         assert!(
             glyph_modifier.contains(Modifier::BOLD),
             "the glyph reads when colour is stripped"
+        );
+        assert!(
+            !selected_ink().add_modifier.contains(Modifier::UNDERLINED),
+            "the selected model is not underlined"
+        );
+    }
+
+    #[test]
+    fn the_offline_catalogue_covers_the_new_presets_honestly() {
+        let rows = catalogue();
+        for provider in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                rows.iter().any(|row| row.provider == provider),
+                "{provider} needs an offline fallback row"
+            );
+        }
+        for id in [
+            "mistral-large-4-0",
+            "mistral-small-latest",
+            "ministral-8b-latest",
+            "codestral-latest",
+            "opencode/gpt-4.1",
+            "opencode/o3",
+            "opencode-go/gpt-4.1",
+            "gpt-4.1",
+            "o3",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.id == id),
+                "{id} should be in the curated fallback"
+            );
+        }
+        // Every registry default for the new presets is offered offline, on
+        // its own lane — no Anthropic/Google-native-only gateway ids.
+        for provider in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            let preset = memnoth_provider_registry::provider_by_name(provider).unwrap();
+            for id in preset.default_models {
+                assert!(
+                    rows.iter()
+                        .any(|row| row.provider == provider && row.id == *id),
+                    "{provider} default {id} missing from the offline fallback"
+                );
+            }
+        }
+        // Go spends an included allowance: a per-token price would be a number
+        // nobody charges. Pay-as-you-go gateways keep their list prices.
+        let go: Vec<_> = rows
+            .iter()
+            .filter(|row| row.provider == "opencode-go")
+            .collect();
+        assert!(!go.is_empty());
+        for row in go {
+            assert_eq!(row.input_per_mtok, None, "{} must stay unpriced", row.id);
+            assert_eq!(row.output_per_mtok, None);
+            assert_eq!(
+                memnoth_provider_registry::billing_for(&row.provider),
+                memnoth_provider_registry::Billing::IncludedUsage
+            );
+        }
+        let console = rows
+            .iter()
+            .find(|row| row.id == "opencode/gpt-4.1")
+            .unwrap();
+        assert!(console.input_per_mtok.is_some());
+        for row in &rows {
+            assert!(
+                !memnoth_provider_registry::is_deprecated_model(&row.id),
+                "{} is a retired id",
+                row.id
+            );
+        }
+    }
+
+    #[test]
+    fn the_rail_lists_gateways_and_their_aliases_are_searchable() {
+        let mut overlay = opened_overlay();
+        let rows = catalogue();
+        overlay.rows = rows;
+        overlay.rebuild_rail(&std::collections::BTreeMap::new(), None);
+        let names: Vec<String> = overlay
+            .rail
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        for name in ["opencode-console", "opencode-go", "command-code", "mistral"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} missing from the /models rail"
+            );
+        }
+        overlay.provider_filter = Some("opencode-go".to_string());
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].provider == "opencode-go"),
+            "the rail filter must isolate one lane"
+        );
+        // `zen` is an alias for Console, not a separate rail entry.
+        assert!(!names.iter().any(|n| n == "zen"));
+        assert_eq!(
+            memnoth_provider_registry::resolve_alias("opencode-zen")
+                .unwrap()
+                .name,
+            "opencode-console"
+        );
+        assert_eq!(
+            crate::tui::app::MODEL_LIST_TTL,
+            std::time::Duration::from_secs(300),
+            "catalogues are live with a TTL, never fetched on every frame"
+        );
+        // Alias, billing and env-var words find the right lane only.
+        for (query, expected) in [("zen", "opencode-console"), ("included", "opencode-go")] {
+            overlay.provider_filter = None;
+            overlay.search = query.into();
+            overlay.apply_filters();
+            assert!(!overlay.filtered.is_empty(), "{query} finds nothing");
+            assert!(
+                overlay
+                    .filtered
+                    .iter()
+                    .all(|index| overlay.rows[*index].provider == expected),
+                "search {query:?} must stay on {expected}"
+            );
+        }
+        // Both OpenCode lanes share one env var, so it finds both — and no other.
+        overlay.search = "opencode_api_key".into();
+        overlay.apply_filters();
+        assert!(!overlay.filtered.is_empty());
+        assert!(overlay.filtered.iter().all(|index| matches!(
+            overlay.rows[*index].provider.as_str(),
+            "opencode-console" | "opencode-go"
+        )));
+        overlay.search = "payg".into();
+        overlay.apply_filters();
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .all(|index| overlay.rows[*index].provider != "opencode-go"),
+            "payg must not offer the included-usage lane"
+        );
+        assert!(
+            overlay
+                .filtered
+                .iter()
+                .any(|index| overlay.rows[*index].provider == "opencode-console"),
+            "payg must offer Console"
         );
     }
 }

@@ -167,6 +167,134 @@ pub struct AcceptInviteResponse {
     pub role: String,
 }
 
+/// One person on a project's Sharing page (`GET /projects/{id}/access`).
+///
+/// `level` is the direct grant, if any; `effective` is what the union rule
+/// (org role, direct grant, team grants, visibility default) produces — the
+/// level the server will enforce. Both are spelled exactly as the control
+/// plane reports them (`viewer` | `developer` | `admin`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessPerson {
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    /// `owner` | `admin` | `billing` | `member` | `guest`.
+    #[serde(default)]
+    pub org_role: String,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub effective: Option<String>,
+}
+
+/// One team on a project's Sharing page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessTeam {
+    pub team_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub level: Option<String>,
+    /// `none` when the team has no grant on this project.
+    #[serde(default)]
+    pub effective: String,
+}
+
+/// `GET /api/v1/projects/{id}/access`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAccess {
+    pub project_id: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub people: Vec<AccessPerson>,
+    #[serde(default)]
+    pub teams: Vec<AccessTeam>,
+}
+
+/// One row of `GET /api/v1/org/audit` — the tenant's own audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    #[serde(default)]
+    pub actor_email: Option<String>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub entity: String,
+    #[serde(default)]
+    pub entity_id: String,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+    /// RFC 3339, kept as text like the rest of this client's timestamps.
+    pub at: String,
+}
+
+/// `GET /api/v1/org/audit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrgAuditLog {
+    #[serde(default)]
+    pub entries: Vec<AuditEntry>,
+}
+
+/// One service account (`GET /api/v1/service-accounts`).
+///
+/// A machine identity in the org: it cannot sign in, only its keys
+/// authenticate. `active` is false once revoked; the row stays listed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub live_keys: i64,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+/// `GET /api/v1/service-accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountsResponse {
+    #[serde(default)]
+    pub service_accounts: Vec<ServiceAccountInfo>,
+    #[serde(default)]
+    pub demo: bool,
+}
+
+/// `POST /api/v1/service-accounts` — the account, before any token exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountCreated {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// `POST /api/v1/service-accounts/{id}/tokens` — the token, shown once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceAccountToken {
+    pub token: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
 // Telemetry is a **local** preference: the control plane has no endpoint for it,
 // and the call this client used to make (`POST /telemetry/preferences`) answered
 // 404 on every deployment. The setting lives in `config.toml`; see `mn telemetry`
@@ -248,6 +376,36 @@ impl CloudClient {
     pub fn with_base_url(base_url: &str) -> CloudResult<Self> {
         let mut base_url =
             Url::parse(base_url).map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+
+        // Base-URL validation (security hardening, kept minimal here — the
+        // shared helper is `memnoth::net_guard::validate_cloud_base`):
+        // embedded credentials are refused, and the scheme must be https,
+        // except http to a literal loopback host (the local-dev plane).
+        // `MEMNOTH_CLOUD_URL` arrives from the environment, which a folder
+        // `.env` must never be able to steer (see the CLI's denylist).
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(CloudError::InvalidUrl(
+                "URLs with embedded credentials are refused; send the token in a header"
+                    .to_string(),
+            ));
+        }
+        let loopback = base_url.host_str().is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        match base_url.scheme() {
+            "https" => {}
+            "http" if loopback => {}
+            other => {
+                return Err(CloudError::InvalidUrl(format!(
+                    "cloud base scheme {other:?} is refused; use https, or http to a loopback host"
+                )));
+            }
+        }
 
         // The API lives under `/api/v1`. Append it when the caller gave a root
         // or a wider prefix, keep it when they already named it.
@@ -1158,6 +1316,184 @@ impl CloudClient {
         Self::handle_response(self.get(&format!("teams/{id}"))?)
     }
 
+    /// PATCH /api/v1/teams/{id} — rename a team (creator or org admin).
+    ///
+    /// The server answers with the full detail, so a rename leaves the caller
+    /// looking at exactly what the org now holds.
+    pub fn rename_team(&self, id: &str, name: &str) -> CloudResult<TeamDetail> {
+        let body = serde_json::json!({ "name": name });
+        Self::handle_response(self.patch(&format!("teams/{id}"), &body)?)
+    }
+
+    /// DELETE /api/v1/teams/{id} — creator or org admin. Memberships go with
+    /// it; the projects themselves are untouched.
+    pub fn delete_team(&self, id: &str) -> CloudResult<OkResponse> {
+        Self::handle_response(self.delete(&format!("teams/{id}"))?)
+    }
+
+    /// POST /api/v1/teams/{id}/members — add an org member by email.
+    ///
+    /// The server resolves the email; an address that is not in the org gets
+    /// the same refusal as one with no account, so this cannot probe the roster.
+    pub fn add_team_member(&self, id: &str, email: &str) -> CloudResult<TeamDetail> {
+        let body = serde_json::json!({ "email": email });
+        Self::handle_response(self.post(&format!("teams/{id}/members"), &body)?)
+    }
+
+    /// DELETE /api/v1/teams/{id}/members/{user_id} — leave, or be removed.
+    pub fn remove_team_member(&self, id: &str, user_id: &str) -> CloudResult<TeamDetail> {
+        Self::handle_response(self.delete(&format!("teams/{id}/members/{user_id}"))?)
+    }
+
+    /// GET /api/v1/projects/{id}/access — who reaches a project, and at what
+    /// effective level under the union rule.
+    pub fn project_access(&self, id: &str) -> CloudResult<ProjectAccess> {
+        Self::handle_response(self.get(&format!("projects/{id}/access"))?)
+    }
+
+    /// POST /api/v1/projects/{id}/access — grant a person or a team exactly
+    /// one level. Exactly one of `user_id` / `team_id` must be set; the server
+    /// refuses both-or-neither, and so does this client, before the round trip.
+    pub fn grant_project_access(
+        &self,
+        id: &str,
+        user_id: Option<&str>,
+        team_id: Option<&str>,
+        level: &str,
+    ) -> CloudResult<OkResponse> {
+        match (user_id, team_id) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => {
+                return Err(CloudError::ConfigError(
+                    "grant exactly one of user_id or team_id".into(),
+                ));
+            }
+        }
+        let body = serde_json::json!({
+            "user_id": user_id,
+            "team_id": team_id,
+            "level": level,
+        });
+        Self::handle_response(self.post(&format!("projects/{id}/access"), &body)?)
+    }
+
+    /// DELETE /api/v1/projects/{id}/access/{kind}/{subject} — revoke one grant.
+    ///
+    /// `kind` is `users` or `teams`, as the route spells it. Idempotent on the
+    /// server: revoking a grant that is already gone is still success.
+    pub fn revoke_project_access(
+        &self,
+        id: &str,
+        kind: &str,
+        subject: &str,
+    ) -> CloudResult<OkResponse> {
+        if !matches!(kind, "users" | "teams") {
+            return Err(CloudError::ConfigError(
+                "kind must be `users` or `teams`".into(),
+            ));
+        }
+        Self::handle_response(self.delete(&format!("projects/{id}/access/{kind}/{subject}"))?)
+    }
+
+    /// PATCH /api/v1/projects/{id} with only `visibility` — who can see the
+    /// project without a grant (`org` | `restricted`).
+    pub fn set_project_visibility(&self, id: &str, visibility: &str) -> CloudResult<ProjectInfo> {
+        let body = serde_json::json!({ "visibility": visibility });
+        let envelope: ProjectEnvelope =
+            Self::handle_response(self.patch(&format!("projects/{id}"), &body)?)?;
+        Ok(envelope.project)
+    }
+
+    /// POST /api/v1/orgs/invites with `role: "guest"` — an invite that reaches
+    /// exactly one project at one level.
+    ///
+    /// The server requires both fields for a guest and forbids them for any
+    /// other role, so this is a separate call from `create_invite` rather than
+    /// two optional parameters on it.
+    pub fn create_guest_invite(
+        &self,
+        email: &str,
+        project_id: &str,
+        access_level: &str,
+    ) -> CloudResult<InviteCreated> {
+        let body = serde_json::json!({
+            "email": email,
+            "role": "guest",
+            "project_id": project_id,
+            "access_level": access_level,
+        });
+        Self::handle_response(self.post("orgs/invites", &body)?)
+    }
+
+    /// GET /api/v1/org/audit — the tenant's audit trail (admin, paid plan).
+    ///
+    /// `action` is exact-match on the writer's vocabulary; an unknown action
+    /// returns an empty list rather than a guess.
+    pub fn org_audit(&self, limit: Option<i64>, action: Option<&str>) -> CloudResult<OrgAuditLog> {
+        let mut url = self
+            .base_url
+            .join("org/audit")
+            .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        if let Some(action) = action {
+            url.query_pairs_mut().append_pair("action", action);
+        }
+        let response = self
+            .client
+            .get(url)
+            .headers(self.headers())
+            .send()
+            .map_err(|e| CloudError::NetworkError(e.to_string()))?;
+        Self::handle_response(response)
+    }
+
+    /// GET /api/v1/service-accounts — the org's machine identities.
+    pub fn service_accounts(&self) -> CloudResult<ServiceAccountsResponse> {
+        Self::handle_response(self.get("service-accounts")?)
+    }
+
+    /// POST /api/v1/service-accounts — create one (owner or admin).
+    ///
+    /// `role` is `member` (default) or `admin`; the server refuses `owner`.
+    /// No token exists until `mint_service_account_token` is called.
+    pub fn create_service_account(
+        &self,
+        name: &str,
+        role: Option<&str>,
+    ) -> CloudResult<ServiceAccountCreated> {
+        let body = serde_json::json!({ "name": name, "role": role });
+        Self::handle_response(self.post("service-accounts", &body)?)
+    }
+
+    /// DELETE /api/v1/service-accounts/{id} — revoke every key, then deactivate.
+    ///
+    /// Answers `{"revoked_keys": n}`; the count is the server's own.
+    pub fn revoke_service_account(&self, id: &str) -> CloudResult<serde_json::Value> {
+        Self::handle_response(self.delete(&format!("service-accounts/{id}"))?)
+    }
+
+    /// POST /api/v1/service-accounts/{id}/tokens — mint a key. Shown once.
+    ///
+    /// `scope` is `read` (the server default) or `write`; `project_id` binds
+    /// the key to one project the caller administers.
+    pub fn mint_service_account_token(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        scope: Option<&str>,
+        project_id: Option<&str>,
+    ) -> CloudResult<ServiceAccountToken> {
+        let body = serde_json::json!({
+            "name": name,
+            "scope": scope,
+            "project_id": project_id,
+        });
+        Self::handle_response(self.post(&format!("service-accounts/{id}/tokens"), &body)?)
+    }
+
     /// GET /api/v1/updates — the org's recent activity, newest first.
     pub fn updates(&self, limit: Option<i64>) -> CloudResult<UpdatesResponse> {
         let path = match limit {
@@ -1244,6 +1580,18 @@ mod tests {
             client.base_url.as_str(),
             "https://custom.example.com/api/v1/"
         );
+    }
+
+    #[test]
+    fn cloud_base_must_be_https_or_loopback_without_credentials() {
+        assert!(CloudClient::with_base_url("https://plane.example").is_ok());
+        assert!(CloudClient::with_base_url("http://127.0.0.1:8790").is_ok());
+        assert!(CloudClient::with_base_url("http://localhost:8790").is_ok());
+        // Plain http to a remote host would send the account key in clear.
+        assert!(CloudClient::with_base_url("http://plane.example").is_err());
+        assert!(CloudClient::with_base_url("http://192.168.1.10:8790").is_err());
+        assert!(CloudClient::with_base_url("https://user:secret@plane.example").is_err());
+        assert!(CloudClient::with_base_url("ftp://plane.example").is_err());
     }
 
     #[test]
@@ -1352,6 +1700,118 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, CloudError::ClientError { status: 409, .. }));
+        mock.assert();
+    }
+
+    #[test]
+    fn rename_team_patches_the_name_and_reads_the_detail_back() {
+        let mut server = mockito::Server::new();
+        let team = "4f2a9c10-0000-4000-8000-000000000003";
+        let mock = server
+            .mock("PATCH", format!("/api/v1/teams/{team}").as_str())
+            .match_header("authorization", "Bearer test-token")
+            .match_body(serde_json::json!({ "name": "platform-core" }).to_string().as_str())
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"team":{{"id":"{team}","name":"platform-core","project_count":0,"member_count":1,"is_member":true,"can_manage":true,"created_by":null,"created_by_email":null,"created_at":"2026-03-01T00:00:00Z"}},"members":[],"projects":[],"can_manage":true}}"#
+            ))
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let detail = client.rename_team(team, "platform-core").unwrap();
+
+        assert_eq!(detail.team.name, "platform-core");
+        assert!(detail.can_manage);
+        mock.assert();
+    }
+
+    #[test]
+    fn project_access_parses_grant_and_effective_levels() {
+        let mut server = mockito::Server::new();
+        let project = "c9e6b28b-7906-4321-b843-72f60db8aafd";
+        let mock = server
+            .mock("GET", format!("/api/v1/projects/{project}/access").as_str())
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"project_id":"{project}","visibility":"restricted","people":[{{"user_id":"u1","email":"dev@example.com","name":"Dev","org_role":"member","level":"viewer","effective":"developer"}}],"teams":[{{"team_id":"t1","name":"platform","member_count":3,"level":"developer","effective":"developer"}}]}}"#
+            ))
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let access = client.project_access(project).unwrap();
+
+        assert_eq!(access.visibility, "restricted");
+        assert_eq!(access.people[0].level.as_deref(), Some("viewer"));
+        assert_eq!(access.people[0].effective.as_deref(), Some("developer"));
+        assert_eq!(access.teams[0].effective, "developer");
+        mock.assert();
+    }
+
+    #[test]
+    fn grant_project_access_refuses_both_or_neither_subject_locally() {
+        let client = CloudClient::with_base_url("https://plane.example").unwrap();
+        assert!(
+            client
+                .grant_project_access("p1", Some("u1"), Some("t1"), "viewer")
+                .is_err()
+        );
+        assert!(
+            client
+                .grant_project_access("p1", None, None, "viewer")
+                .is_err()
+        );
+        assert!(client.revoke_project_access("p1", "people", "u1").is_err());
+    }
+
+    #[test]
+    fn org_audit_asks_with_limit_and_action_and_reads_entries() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/api/v1/org/audit?limit=5&action=project.created")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_body(
+                r#"{"entries":[{"id":"a1","actor_email":"owner@example.com","action":"project.created","entity":"project","entity_id":"p1","meta":{"name":"payments"},"at":"2026-12-01T09:00:00Z"}]}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let log = client.org_audit(Some(5), Some("project.created")).unwrap();
+
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.entries[0].action, "project.created");
+        assert_eq!(log.entries[0].meta["name"], "payments");
+        mock.assert();
+    }
+
+    #[test]
+    fn service_account_token_mint_reads_the_one_time_secret() {
+        let mut server = mockito::Server::new();
+        let account = "6f1c2b7a-0000-4000-8000-000000000009";
+        let mock = server
+            .mock(
+                "POST",
+                format!("/api/v1/service-accounts/{account}/tokens").as_str(),
+            )
+            .match_header("authorization", "Bearer test-token")
+            .with_status(201)
+            .with_body(
+                r#"{"token":"mnn_svc_secret","scope":"read","prefix":"0123abcd","project_id":null,"note":"only time"}"#,
+            )
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let minted = client
+            .mint_service_account_token(account, None, None, None)
+            .unwrap();
+
+        assert_eq!(minted.token, "mnn_svc_secret");
+        assert_eq!(minted.scope, "read");
         mock.assert();
     }
 }

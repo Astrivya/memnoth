@@ -27,6 +27,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::Cli;
 
+/// Make a private path private on Unix: 0700 for a directory, 0600 for a file.
+///
+/// A vault is a record of everything the agent has learned about a person. The
+/// OS default umask (often 022) leaves it readable by every other account on a
+/// shared machine. Applying the mode on every open also tightens files an older
+/// version created with the looser default. Windows has no meaningful POSIX
+/// mode here — its ACLs are managed by the installer — so this is a no-op
+/// there.
+fn restrict_private_mode(path: &Path, is_dir: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if is_dir { 0o700 } else { 0o600 };
+        // A failure must not stop the command: the vault is still usable, and
+        // refusing to open it over a hardening best-effort would turn a
+        // security improvement into an outage on a read-only mount.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, is_dir);
+}
+
 /// The default endpoint clients are registered against.
 pub const DEFAULT_MCP_URL: &str = "https://memnoth.astrivya.ai/mcp";
 
@@ -128,7 +150,10 @@ pub fn mounted_console_page(url: &str) -> String {
 }
 
 /// The default tool profile when neither the flag nor the config names one.
-pub const DEFAULT_PROFILE: &str = "full";
+///
+/// Aligned with the MCP server's own default (`memory`): the CLI context and
+/// the server must not disagree about the profile a bare invocation serves.
+pub const DEFAULT_PROFILE: &str = "memory";
 
 /// The CLI's own settings. Never holds a secret.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -160,6 +185,10 @@ pub struct Config {
     /// `[ui]`: presentation preferences that outlive a single session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui: Option<UiConfig>,
+    /// `[onboarding]`: which stages of the tour were finished, and which were
+    /// left for later. Written once, when the flow is dismissed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<OnboardingRecord>,
     /// `[tools]`: what the chat agent may not do. The one gate that is a
     /// person's decision rather than a code path's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,6 +220,17 @@ pub struct UiConfig {
     /// `off` or `plain`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_reader: Option<String>,
+    /// `auto`, `always` or `never`: how much of the model's reasoning the
+    /// transcript shows. `None` is `auto`, so an untouched config file stays
+    /// free of a key that only states the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// `ask`, `plan`, `build`, `debug` or `review`: what the next turn is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// `ask`, `accept-edits` or `auto`: how much runs unasked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autonomy: Option<String>,
     /// Whether the first-run card has been dismissed on this machine.
     ///
     /// `None` means it has not. Merely showing the card is not dismissal: `s`,
@@ -217,6 +257,25 @@ pub struct UiConfig {
     /// different useful orders.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team_sort: Option<String>,
+}
+
+/// What the tour left behind, one entry per stage.
+///
+/// The two lists are what a later screen — the set page, `mn doctor`, a future
+/// replay — reads to say "you skipped this" without asking the machine again.
+/// Names are stable strings (`trust`, `prove`, `model`, `code`, `agents`), not
+/// indices: a stage inserted in the middle must not relabel an old file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OnboardingRecord {
+    /// The tour version this record belongs to.
+    #[serde(default)]
+    pub version: u32,
+    /// Stages that reached their end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed: Vec<String>,
+    /// Stages skipped with `s` or `esc`, and therefore still worth naming.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 /// Sync configuration
@@ -288,7 +347,7 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_MCP_URL.to_string())
     }
 
-    /// The configured profile, or `full`.
+    /// The configured profile, or [`DEFAULT_PROFILE`].
     pub fn profile(&self) -> String {
         self.profile
             .clone()
@@ -300,7 +359,20 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct AppContext {
     /// Workspace root: what `kg` indexes and what `--root` names.
+    ///
+    /// This is session-scoped state. `/cd` changes it in place; the process cwd
+    /// is never changed, so other threads keep a stable meaning for relative
+    /// paths.
     pub root: PathBuf,
+    /// The root `/cd -` returns to, when there is one.
+    pub previous_root: Option<PathBuf>,
+    /// Roots added explicitly alongside the primary root.
+    ///
+    /// Empty today: `/add-dir` is a future command. The boundary a `/cd` is
+    /// checked against is the primary root plus these.
+    pub added_roots: Vec<PathBuf>,
+    /// `--trust-folder`: the one-run, non-persistent escape for headless use.
+    pub trust_folder: bool,
     /// `~/.memnoth`: the per-machine state directory.
     pub home: PathBuf,
     /// The vault file this invocation reads and writes.
@@ -343,6 +415,49 @@ impl AppContext {
         } else if !self.quiet && !self.json {
             eprintln!("{line}");
         }
+    }
+
+    /// Move the session's root in one step.
+    ///
+    /// Call only after every check in [`crate::cd`] has passed: this is the
+    /// commit point, and it mutates cwd-derived state and nothing else. The
+    /// graph follows the new root unless an explicit `MEMNOTH_GRAPH` overrides
+    /// it; the vault and sessions live under `~/.memnoth` and are deliberately
+    /// machine-scoped, so they do not move with the workspace.
+    pub fn retarget(&mut self, root: PathBuf) {
+        // Every derived path is computed before any field moves, so the three
+        // assignments below are the whole commit: a failure while deriving
+        // (the `MEMNOTH_GRAPH` lookup) cannot leave the new root beside the
+        // old root's graph, with `previous_root` already overwritten.
+        let graph_path = std::env::var_os("MEMNOTH_GRAPH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join(".memnoth").join("graph.db"));
+        let previous_root = std::mem::replace(&mut self.root, root);
+        self.previous_root = Some(previous_root);
+        self.graph_path = graph_path;
+    }
+
+    /// The current root in canonical form (the root itself when it cannot be
+    /// canonicalized, e.g. it was deleted under a running session).
+    pub fn canonical_root(&self) -> PathBuf {
+        std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
+    }
+
+    /// The boundary a `/cd` is checked against, canonicalized once: the
+    /// primary root first, then each added root not already listed.
+    ///
+    /// Computed per move — one canonicalization per root — instead of once per
+    /// candidate path, which is what checking the typed path and every symlink
+    /// hop used to cost.
+    pub fn boundary_roots(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.canonical_root()];
+        for root in &self.added_roots {
+            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        out
     }
 
     /// Resolve every path for this invocation.
@@ -399,6 +514,9 @@ impl AppContext {
 
         Ok(Self {
             root,
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: cli.trust_folder,
             sessions_dir: home.join("sessions"),
             config_path,
             config,
@@ -433,9 +551,11 @@ impl AppContext {
         if let Some(parent) = self.vault_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
+            restrict_private_mode(parent, true);
         }
         let engine = memnoth_engine::open_vault(&self.vault_path)
             .with_context(|| format!("cannot open the vault at {}", self.vault_path.display()))?;
+        restrict_private_mode(&self.vault_path, false);
         // Every vault open attaches the same destination, which is what makes
         // `mn audit` a record of the vault rather than of whichever command
         // happened to remember to write it. A malformed log fails the open: a
@@ -448,6 +568,7 @@ impl AppContext {
                 audit_path.display()
             )
         })?;
+        restrict_private_mode(&audit_path, false);
         ledger.set_actor(&self.actor());
         engine.attach_audit(ledger);
         Ok(engine)
@@ -490,12 +611,12 @@ impl AppContext {
     }
 
     /// The tool profile this invocation serves: `MEMNOTH_MCP_PROFILE`, then
-    /// config, then `full` — the same order the server uses.
+    /// config, then [`DEFAULT_PROFILE`] — the same order the server uses.
     pub fn profile(&self) -> String {
         std::env::var("MEMNOTH_MCP_PROFILE")
             .ok()
             .or_else(|| self.config.profile.clone())
-            .unwrap_or_else(|| "full".to_string())
+            .unwrap_or_else(|| DEFAULT_PROFILE.to_string())
     }
 
     /// A mutable copy of the loaded config. Callers persist it with `save`;
@@ -545,10 +666,28 @@ impl AppContext {
             std::env::var_os("PATH").as_deref(),
         );
         if let Some(server) = &server
-            && server.source == McpSource::Path
             && !server.matches_this_build()
         {
-            warn_about_path_server(server);
+            // Opt-in strict mode refuses a server from another build. The
+            // updater now swaps the CLI and `memnoth-mcp` together, so a skew
+            // after an update is a real fault, not a tolerated difference.
+            // Default stays permissive: an older locally built server has
+            // always warned and still worked.
+            let strict =
+                std::env::var("MEMNOTH_MCP_STRICT_VERSION").is_ok_and(|value| value == "1");
+            if strict {
+                eprintln!(
+                    "memnoth: refusing MCP server at {} (it reports {:?}, this CLI is {}); \
+                     set MEMNOTH_MCP_STRICT_VERSION=0 to allow it",
+                    server.path.display(),
+                    server.version(),
+                    env!("CARGO_PKG_VERSION"),
+                );
+                return None;
+            }
+            if server.source == McpSource::Path {
+                warn_about_path_server(server);
+            }
         }
         server
     }
@@ -556,7 +695,9 @@ impl AppContext {
     /// Create the per-machine state directory, if it does not exist.
     pub fn ensure_home(&self) -> Result<()> {
         std::fs::create_dir_all(&self.home)
-            .with_context(|| format!("cannot create {}", self.home.display()))
+            .with_context(|| format!("cannot create {}", self.home.display()))?;
+        restrict_private_mode(&self.home, true);
+        Ok(())
     }
 
     /// Get a reference to the config
@@ -979,6 +1120,151 @@ mod tests {
         assert_eq!(server.path, stale);
         assert_eq!(server.source, McpSource::Env);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Every launch resolves an AppContext before the first frame. That must
+    /// never spawn `memnoth-mcp --version`: the probe belongs to `doctor` and
+    /// `version --components`, neither of which is on the launch path. The
+    /// stub below records any spawn so the guard is observable, not assumed.
+    #[test]
+    fn resolving_context_never_probes_the_mcp_binary() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-no-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let marker = tmp.join("probed");
+        let stub = tmp.join(format!(
+            "memnoth-mcp-stub{}",
+            if cfg!(windows) { ".cmd" } else { "" }
+        ));
+        if cfg!(windows) {
+            std::fs::write(
+                &stub,
+                format!(
+                    "@echo probed > \"{}\"\r\n@echo memnoth 0.0.0\r\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho probed > \"{}\"\necho memnoth 0.0.0\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let prior_bin = std::env::var_os("MEMNOTH_MCP_BIN");
+        let prior_home = std::env::var_os("MEMNOTH_HOME");
+        unsafe {
+            std::env::set_var("MEMNOTH_MCP_BIN", &stub);
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let ctx = AppContext::resolve(&cli(Some(tmp.clone()), None, "default")).unwrap();
+        assert!(
+            !marker.exists(),
+            "resolving the context must not spawn the MCP binary"
+        );
+
+        // The stub is a real, answering binary, so the guard above is
+        // meaningful: an explicit server probe *does* spawn it.
+        let server = ctx.mcp_server().expect("the explicit server resolves");
+        assert_eq!(server.source, McpSource::Env);
+        assert!(marker.exists(), "an explicit probe must spawn the binary");
+
+        unsafe {
+            match prior_bin {
+                Some(value) => std::env::set_var("MEMNOTH_MCP_BIN", value),
+                None => std::env::remove_var("MEMNOTH_MCP_BIN"),
+            }
+            match prior_home {
+                Some(value) => std::env::set_var("MEMNOTH_HOME", value),
+                None => std::env::remove_var("MEMNOTH_HOME"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn retarget_moves_root_previous_and_graph_together() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-retarget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let prior_graph = std::env::var_os("MEMNOTH_GRAPH");
+        unsafe {
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_GRAPH");
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let mut ctx = AppContext::resolve(&cli(Some(a.clone()), None, "default")).unwrap();
+        assert_eq!(ctx.graph_path, a.join(".memnoth").join("graph.db"));
+
+        ctx.retarget(b.clone());
+        assert_eq!(ctx.root, b);
+        assert_eq!(ctx.previous_root, Some(a.clone()));
+        assert_eq!(ctx.graph_path, b.join(".memnoth").join("graph.db"));
+
+        // An explicit graph override survives a retarget: it names a graph the
+        // person chose, and following the new root would silently abandon it.
+        let override_path = tmp.join("elsewhere/graph.db");
+        unsafe { std::env::set_var("MEMNOTH_GRAPH", &override_path) };
+        ctx.retarget(a.clone());
+        assert_eq!(ctx.root, a);
+        assert_eq!(ctx.previous_root, Some(b));
+        assert_eq!(ctx.graph_path, override_path);
+
+        unsafe {
+            match prior_graph {
+                Some(value) => std::env::set_var("MEMNOTH_GRAPH", value),
+                None => std::env::remove_var("MEMNOTH_GRAPH"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn boundary_roots_canonicalizes_primary_first_and_dedupes_added() {
+        let _env = env_lock();
+        let tmp = std::env::temp_dir().join(format!("memnoth-boundary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        unsafe {
+            std::env::set_var("MEMNOTH_HOME", tmp.join("state"));
+            std::env::remove_var("MEMNOTH_GRAPH");
+            std::env::remove_var("MEMNOTH_VAULT");
+        }
+        let mut ctx = AppContext::resolve(&cli(Some(a.clone()), None, "default")).unwrap();
+        ctx.added_roots = vec![b.clone(), b.clone(), a.clone()];
+        let boundary = ctx.boundary_roots();
+        assert_eq!(
+            boundary.len(),
+            2,
+            "the primary root repeated as added is one root"
+        );
+        assert_eq!(boundary[0], ctx.canonical_root());
+        assert_eq!(boundary[1], std::fs::canonicalize(&b).unwrap());
+
+        // A deleted root canonicalizes to itself rather than panicking the
+        // boundary check that runs on every `/cd`.
+        let missing = tmp.join("gone");
+        ctx.root = missing.clone();
+        assert_eq!(ctx.canonical_root(), missing);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

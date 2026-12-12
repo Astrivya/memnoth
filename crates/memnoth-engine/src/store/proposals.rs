@@ -21,6 +21,8 @@
 
 use super::*;
 use crate::model::EntityKind;
+use crate::store::belief_events::{BeliefEventInput, append_belief_event};
+use serde_json::json;
 
 /// How long a proposal waits for a decision before it expires: fourteen days,
 /// the number Wave 5's gate G11 pins.
@@ -309,6 +311,11 @@ impl MemoryEngine {
         // When no effective time was proposed, acceptance time remains the
         // valid_from, preserving the pre-MOAT-04 behaviour.
         let valid_from = proposal.effective_at.unwrap_or(now);
+        // One transaction covers the observation, the proposal status and the
+        // decision that explains them. The two `self` writes below go through
+        // the same connection the unchecked transaction owns, so they are part
+        // of it; a failure anywhere rolls all three back together.
+        let tx = self.conn.unchecked_transaction()?;
         let observation_id = self.ingest_observation_attributed(
             entity_id,
             &proposal.content,
@@ -318,12 +325,39 @@ impl MemoryEngine {
             &provenance.to_string(),
             Some(now),
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE proposals
                 SET status = 'accepted', decided_at = ?1, decided_by = ?2, observation_id = ?3
               WHERE id = ?4",
             params![now, actor, observation_id, id],
         )?;
+        // The proposer authored the belief; the actor approved it. Both bindings
+        // are sealed, so neither can be edited afterwards without breaking the
+        // chain.
+        let author = proposal.owner.as_deref().unwrap_or("agent");
+        let content_hash = content_hash_observation(&proposal.content, &proposal.kind);
+        append_belief_event(
+            &tx,
+            &BeliefEventInput::new(
+                "belief.approved",
+                author,
+                &proposal.entity_name,
+                "applied",
+                now,
+                json!({
+                    "proposal_id": id,
+                    "observation_id": observation_id,
+                    "entity_id": entity_id,
+                }),
+            )
+            .entity_id(entity_id)
+            .observation_id(observation_id)
+            .proposal_id(id)
+            .content_hash(&content_hash)
+            .approved_by(actor)
+            .approved_at(now),
+        )?;
+        tx.commit()?;
         self.proposal(id)?
             .with_context(|| format!("proposal {id} vanished after acceptance"))
     }

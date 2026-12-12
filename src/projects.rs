@@ -29,7 +29,9 @@ use serde_json::json;
 use crate::AppContext;
 use crate::cloud::signed_in_client;
 use crate::output::{Outcome, confirm};
-use memnoth_cloud_client::{ProjectInfo, ProjectsResponse};
+use memnoth_cloud_client::{
+    AccessPerson, AccessTeam, ProjectAccess, ProjectInfo, ProjectsResponse,
+};
 
 /// Execute a `mn projects` subcommand.
 pub fn run(ctx: &AppContext, args: &crate::cli::ProjectsArgs) -> Result<Outcome> {
@@ -47,7 +49,248 @@ pub fn run(ctx: &AppContext, args: &crate::cli::ProjectsArgs) -> Result<Outcome>
         crate::cli::ProjectsCommand::Use(args) => use_project(ctx, args),
         crate::cli::ProjectsCommand::Unassigned(_) => unassigned(ctx),
         crate::cli::ProjectsCommand::File(args) => file_session(ctx, args),
+        crate::cli::ProjectsCommand::Access(args) => access(ctx, args),
+        crate::cli::ProjectsCommand::SetVisibility(args) => {
+            set_visibility(ctx, &args.id, &args.visibility)
+        }
     }
+}
+
+/// `mn projects access …` — the Sharing page from the terminal.
+fn access(ctx: &AppContext, args: &crate::cli::ProjectsAccessArgs) -> Result<Outcome> {
+    match &args.action {
+        crate::cli::ProjectsAccessCommand::List(list) => access_list(ctx, &list.id),
+        crate::cli::ProjectsAccessCommand::Grant(grant) => access_grant(
+            ctx,
+            &grant.id,
+            grant.user.as_deref(),
+            grant.team.as_deref(),
+            &grant.level,
+        ),
+        crate::cli::ProjectsAccessCommand::Revoke(revoke) => access_revoke(
+            ctx,
+            &revoke.id,
+            revoke.user.as_deref(),
+            revoke.team.as_deref(),
+        ),
+    }
+}
+
+fn access_list(ctx: &AppContext, id: &str) -> Result<Outcome> {
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "a project id is required");
+    let client = signed_in_client(ctx)?;
+    let access = client.project_access(id)?;
+
+    Ok(Outcome::new(
+        "projects.access.list",
+        render_access(&access),
+        json!({ "access": access_json(&access) }),
+    ))
+}
+
+fn access_grant(
+    ctx: &AppContext,
+    id: &str,
+    user: Option<&str>,
+    team: Option<&str>,
+    level: &str,
+) -> Result<Outcome> {
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "a project id is required");
+    let level = normalized_level(level)?;
+    let subject = exactly_one_subject(user, team)?;
+    let client = signed_in_client(ctx)?;
+    client.grant_project_access(id, subject.user, subject.team, &level)?;
+
+    Ok(Outcome::new(
+        "projects.access.grant",
+        format!("Granted {} on {id} to {}\n", level, subject.label()),
+        json!({
+            "project_id": id,
+            "user_id": subject.user,
+            "team_id": subject.team,
+            "level": level,
+        }),
+    ))
+}
+
+fn access_revoke(
+    ctx: &AppContext,
+    id: &str,
+    user: Option<&str>,
+    team: Option<&str>,
+) -> Result<Outcome> {
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "a project id is required");
+    let subject = exactly_one_subject(user, team)?;
+    let client = signed_in_client(ctx)?;
+    client.revoke_project_access(id, subject.kind, subject.id)?;
+
+    Ok(Outcome::new(
+        "projects.access.revoke",
+        format!("Revoked {} grant on {id}\n", subject.label()),
+        json!({
+            "project_id": id,
+            "kind": subject.kind,
+            "subject": subject.id,
+        }),
+    ))
+}
+
+/// The one subject a grant or revoke names, already checked.
+struct AccessSubject<'a> {
+    user: Option<&'a str>,
+    team: Option<&'a str>,
+    id: &'a str,
+    kind: &'static str,
+}
+
+impl AccessSubject<'_> {
+    fn label(&self) -> String {
+        match (self.user, self.team) {
+            (Some(user), None) => format!("user {user}"),
+            (None, Some(team)) => format!("team {team}"),
+            _ => self.id.to_string(),
+        }
+    }
+}
+
+fn exactly_one_subject<'a>(
+    user: Option<&'a str>,
+    team: Option<&'a str>,
+) -> Result<AccessSubject<'a>> {
+    match (
+        user.map(str::trim).filter(|v| !v.is_empty()),
+        team.map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(user), None) => Ok(AccessSubject {
+            user: Some(user),
+            team: None,
+            id: user,
+            kind: "users",
+        }),
+        (None, Some(team)) => Ok(AccessSubject {
+            user: None,
+            team: Some(team),
+            id: team,
+            kind: "teams",
+        }),
+        _ => anyhow::bail!("name exactly one of --user <user-id> or --team <team-id>"),
+    }
+}
+
+fn normalized_level(level: &str) -> Result<String> {
+    let level = level.trim().to_ascii_lowercase();
+    if matches!(level.as_str(), "viewer" | "developer" | "admin") {
+        Ok(level)
+    } else {
+        anyhow::bail!("unknown level {level:?}; use viewer, developer or admin")
+    }
+}
+
+/// `mn projects set-visibility <id> <org|restricted>`.
+fn set_visibility(ctx: &AppContext, id: &str, visibility: &str) -> Result<Outcome> {
+    let id = id.trim();
+    anyhow::ensure!(!id.is_empty(), "a project id is required");
+    let visibility = visibility.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(visibility.as_str(), "org" | "restricted"),
+        "unknown visibility {visibility:?}; use `org` or `restricted`"
+    );
+    let client = signed_in_client(ctx)?;
+    let project = client.set_project_visibility(id, &visibility)?;
+
+    Ok(Outcome::new(
+        "projects.set_visibility",
+        format!(
+            "Project {} is now {}-visible (you: {})\n",
+            project.name, project.visibility, project.access_level
+        ),
+        json!({ "project": project_json(&project) }),
+    ))
+}
+
+fn access_json(access: &ProjectAccess) -> serde_json::Value {
+    json!({
+        "project_id": access.project_id,
+        "visibility": access.visibility,
+        "people": access.people.iter().map(person_json).collect::<Vec<_>>(),
+        "teams": access.teams.iter().map(team_access_json).collect::<Vec<_>>(),
+    })
+}
+
+fn person_json(person: &AccessPerson) -> serde_json::Value {
+    json!({
+        "user_id": person.user_id,
+        "email": person.email,
+        "name": person.name,
+        "org_role": person.org_role,
+        "level": person.level,
+        "effective": person.effective,
+    })
+}
+
+fn team_access_json(team: &AccessTeam) -> serde_json::Value {
+    json!({
+        "team_id": team.team_id,
+        "name": team.name,
+        "member_count": team.member_count,
+        "level": team.level,
+        "effective": team.effective,
+    })
+}
+
+/// The Sharing page as text: grant, effective level, and the union rule that
+/// connects them, so a reader can tell why someone reaches a project.
+fn render_access(access: &ProjectAccess) -> String {
+    let mut out = format!(
+        "Access for {} (visibility {})\n\n",
+        access.project_id, access.visibility
+    );
+
+    out.push_str("People\n");
+    if access.people.is_empty() {
+        out.push_str("  none\n");
+    }
+    for person in &access.people {
+        let name = if person.name.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", person.name)
+        };
+        out.push_str(&format!(
+            "  {}  org {}  grant {}  effective {}  {}{}\n",
+            person.email,
+            person.org_role,
+            person.level.as_deref().unwrap_or("none"),
+            person.effective.as_deref().unwrap_or("none"),
+            person.user_id,
+            name
+        ));
+    }
+
+    out.push_str("\nTeams\n");
+    if access.teams.is_empty() {
+        out.push_str("  none\n");
+    }
+    for team in &access.teams {
+        out.push_str(&format!(
+            "  {}  grant {}  effective {}  {} member(s)  {}\n",
+            team.name,
+            team.level.as_deref().unwrap_or("none"),
+            team.effective,
+            team.member_count,
+            team.team_id
+        ));
+    }
+
+    out.push_str(
+        "\nEffective is the union rule: the highest of org role, direct grant, \
+         team grants, and the visibility default (developer for members on an \
+         org-visible project). A grant can only raise a level, never lower it.\n",
+    );
+    out
 }
 
 /// `mn projects unassigned` — the sessions no project has claimed.
@@ -549,6 +792,45 @@ mod tests {
         assert_eq!(outcome.exit_code, 0);
         assert!(outcome.text.contains("Cancelled"), "{}", outcome.text);
         assert_eq!(outcome.data["cancelled"], json!(true));
+    }
+
+    #[test]
+    fn access_list_prints_effective_levels_and_the_union_rule() {
+        let access = ProjectAccess {
+            project_id: "p1".into(),
+            visibility: "restricted".into(),
+            people: vec![AccessPerson {
+                user_id: "u1".into(),
+                email: "dev@example.com".into(),
+                name: "Dev".into(),
+                org_role: "member".into(),
+                level: Some("viewer".into()),
+                effective: Some("developer".into()),
+            }],
+            teams: vec![AccessTeam {
+                team_id: "t1".into(),
+                name: "platform".into(),
+                member_count: 3,
+                level: Some("developer".into()),
+                effective: "developer".into(),
+            }],
+        };
+        let text = render_access(&access);
+        assert!(text.contains("dev@example.com"), "{text}");
+        assert!(text.contains("grant viewer"), "{text}");
+        assert!(text.contains("effective developer"), "{text}");
+        assert!(text.contains("union rule"), "{text}");
+        assert!(text.contains("platform"), "{text}");
+    }
+
+    #[test]
+    fn a_grant_names_exactly_one_subject_at_a_known_level() {
+        assert!(exactly_one_subject(Some("u1"), None).is_ok());
+        assert!(exactly_one_subject(None, Some("t1")).is_ok());
+        assert!(exactly_one_subject(Some("u1"), Some("t1")).is_err());
+        assert!(exactly_one_subject(None, None).is_err());
+        assert_eq!(normalized_level(" Viewer ").unwrap(), "viewer");
+        assert!(normalized_level("owner").is_err());
     }
 
     #[test]

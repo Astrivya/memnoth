@@ -3890,6 +3890,80 @@ pub fn build_p0_registry() -> RegistryBuilder {
             &["projects.unassigned"],
         ),
         cloud_spec(
+            "projects.access-list",
+            &["projects", "access", "list"],
+            "List a project's grants and each member's effective level",
+            vec![
+                ParamSpec::string("id", "Project id, as `mn projects list` reports it")
+                    .positional(0),
+            ],
+            DangerLevel::Safe,
+            AuthLevel::Cloud,
+            "projects access list prj_123",
+            &["projects.access-grant", "projects.set-visibility"],
+        ),
+        cloud_spec(
+            "projects.access-grant",
+            &["projects", "access", "grant"],
+            "Grant a person or a team one level on a project (exactly one of --user/--team)",
+            vec![
+                ParamSpec::string("id", "Project id, as `mn projects list` reports it")
+                    .positional(0),
+                ParamSpec::string_opt(
+                    "user",
+                    "User id to grant (exactly one of --user/--team)",
+                    "",
+                ),
+                ParamSpec::string_opt(
+                    "team",
+                    "Team id to grant (exactly one of --user/--team)",
+                    "",
+                ),
+                ParamSpec::string("level", "Level to grant: viewer, developer or admin"),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "projects access grant prj_123 --user user_1 --level developer",
+            &["projects.access-list"],
+        ),
+        cloud_spec(
+            "projects.access-revoke",
+            &["projects", "access", "revoke"],
+            "Revoke a person's or a team's grant on a project (exactly one of --user/--team)",
+            vec![
+                ParamSpec::string("id", "Project id, as `mn projects list` reports it")
+                    .positional(0),
+                ParamSpec::string_opt(
+                    "user",
+                    "User id to revoke (exactly one of --user/--team)",
+                    "",
+                ),
+                ParamSpec::string_opt(
+                    "team",
+                    "Team id to revoke (exactly one of --user/--team)",
+                    "",
+                ),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "projects access revoke prj_123 --team team_1",
+            &["projects.access-list"],
+        ),
+        cloud_spec(
+            "projects.set-visibility",
+            &["projects", "set-visibility"],
+            "Change who can see a project without a grant: org or restricted",
+            vec![
+                ParamSpec::string("id", "Project id, as `mn projects list` reports it")
+                    .positional(0),
+                ParamSpec::string("visibility", "New visibility: org or restricted").positional(1),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "projects set-visibility prj_123 restricted",
+            &["projects.access-list"],
+        ),
+        cloud_spec(
             "org.show",
             &["org", "show"],
             "Show the org: name, plan, your role, and its counts",
@@ -3992,6 +4066,16 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     vec!["admin".into(), "member".into()],
                     "member",
                 ),
+                ParamSpec::string_opt(
+                    "project",
+                    "Guest invite only: the one project it reaches (requires --access-level)",
+                    "",
+                ),
+                ParamSpec::string_opt(
+                    "access_level",
+                    "Guest invite only: level on that project (viewer, developer or admin)",
+                    "",
+                ),
             ],
             DangerLevel::CloudWrite,
             AuthLevel::Cloud,
@@ -4009,6 +4093,50 @@ pub fn build_p0_registry() -> RegistryBuilder {
             AuthLevel::Cloud,
             "org withdraw inv_1",
             &["org.invites"],
+        ),
+        cloud_spec(
+            "org.audit",
+            &["org", "audit"],
+            "Show the org audit log (owner or admin)",
+            vec![
+                ParamSpec::string_opt(
+                    "limit",
+                    "Maximum entries to return (server clamps to 1-500)",
+                    "",
+                ),
+                ParamSpec::string_opt(
+                    "action",
+                    "Only entries whose action matches exactly, e.g. project.created",
+                    "",
+                ),
+            ],
+            DangerLevel::Safe,
+            AuthLevel::Cloud,
+            "org audit --limit 50",
+            &["org.members"],
+        ),
+        cloud_spec(
+            "org.orgs",
+            &["org", "orgs"],
+            "List the organizations this credential belongs to",
+            vec![],
+            DangerLevel::Safe,
+            AuthLevel::Cloud,
+            "org orgs",
+            &["org.switch-org"],
+        ),
+        cloud_spec(
+            "org.switch-org",
+            &["org", "switch-org"],
+            "Switch the active organization, by slug as `mn org orgs` reports it",
+            vec![
+                ParamSpec::string("slug", "Organization slug, as `mn org orgs` reports it")
+                    .positional(0),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "org switch-org astrivya",
+            &["org.orgs"],
         ),
         cloud_spec(
             "teams.join",
@@ -4055,6 +4183,67 @@ pub fn build_p0_registry() -> RegistryBuilder {
             AuthLevel::Cloud,
             "teams members team_1",
             &["teams.list"],
+        ),
+        cloud_spec(
+            "teams.rename",
+            &["teams", "rename"],
+            "Rename a team you manage",
+            vec![
+                ParamSpec::string("id", "Team id, as `mn teams list` reports it").positional(0),
+                ParamSpec::string("name", "The new name").positional(1),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "teams rename team_1 platform-infra",
+            &["teams.members"],
+        ),
+        cloud_spec(
+            "teams.delete",
+            &["teams", "delete"],
+            "Delete a team you manage; its projects are untouched",
+            vec![
+                ParamSpec::string("id", "Team id, as `mn teams list` reports it").positional(0),
+                ParamSpec::bool("yes", "Delete without asking for confirmation"),
+                ParamSpec::bool("dry_run", "Report what would be deleted; write nothing"),
+            ],
+            DangerLevel::Destructive,
+            AuthLevel::Cloud,
+            "teams delete team_1 --yes",
+            &["teams.list"],
+        ),
+        cloud_spec(
+            "teams.add-member",
+            &["teams", "add-member"],
+            "Add an existing org account to a team by email",
+            vec![
+                ParamSpec::string("id", "Team id, as `mn teams list` reports it").positional(0),
+                ParamSpec::string(
+                    "email",
+                    "Email of an account that is already a member of the org",
+                )
+                .positional(1),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "teams add-member team_1 new@example.com",
+            &["teams.members"],
+        ),
+        cloud_spec(
+            "teams.remove-member",
+            &["teams", "remove-member"],
+            "Remove a member from a team by user id",
+            vec![
+                ParamSpec::string("id", "Team id, as `mn teams list` reports it").positional(0),
+                ParamSpec::string(
+                    "user-id",
+                    "User id of the member to remove, as `mn teams members` reports it",
+                )
+                .positional(1),
+            ],
+            DangerLevel::CloudWrite,
+            AuthLevel::Cloud,
+            "teams remove-member team_1 user_1",
+            &["teams.members"],
         ),
         cloud_spec(
             "teams.claim",
@@ -4572,6 +4761,45 @@ pub fn build_p0_registry() -> RegistryBuilder {
             "trust list",
             &["sandbox"],
         ),
+        // `/cd` is user-only: it is never exposed as a provider or MCP tool,
+        // so a file in the workspace cannot steer the session into another
+        // root. Bare `/cd` reports the current root and its usage, never home.
+        {
+            let mut spec = cloud_spec(
+                "cd",
+                &["cd"],
+                "Change this session's working directory",
+                vec![ParamSpec {
+                    required: false,
+                    positional: true,
+                    position: Some(0),
+                    ..ParamSpec::string(
+                        "directory",
+                        "Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous",
+                    )
+                }],
+                DangerLevel::LocalWrite,
+                AuthLevel::None,
+                "cd ../other",
+                &["pwd", "trust"],
+            );
+            spec.slash.palette = Some("cd [directory]".into());
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pwd",
+                &["pwd"],
+                "Print this session's working directory, its trust state, and the previous directory",
+                vec![],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pwd",
+                &["cd"],
+            );
+            spec.slash.palette = Some("pwd".into());
+            spec
+        },
     ];
     builder = builder.commands(hidden_verbs).unwrap();
     builder.apply_public_surface()

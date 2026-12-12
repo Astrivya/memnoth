@@ -11,12 +11,15 @@
 # is the one place that knows its shape. The release workflow calls it after
 # building the five targets; a person can call it after packaging one:
 #
-#   # with memnoth-x86_64-unknown-linux-gnu.tar.gz (+ .sha256) in ./packaged
+#   # with the five packaged memnoth-<target> archives (+ .sha256) in ./packaged
 #   sh scripts/dist.sh --from packaged --version v0.1.0-beta.1
 #
 # It takes packaged `memnoth-<target>.<ext>` archives, not a bare binary: the
 # application of the name is what tells a published file which platform it is
-# for, and the installer has no other way to know.
+# for, and the installer has no other way to know. The input must be exactly
+# the five published triples (x86_64 Linux included): a partial bundle would
+# publish a manifest the installers and `mn update` cannot satisfy, so it is
+# refused here rather than at a user's machine.
 #
 # Two decisions are deliberate rather than incidental:
 #
@@ -54,7 +57,8 @@ dist.sh — build the installer's dist bundle
 
 The bundle is: install.sh, install.ps1, <version>/<artifact> (+ .sha256),
 latest/ (the same files), SHA256SUMS and manifest.json. Serve it at the
-installer's base URL.
+installer's base URL. Exactly the five published triples are accepted
+(x86_64 Linux required); duplicates, extras or missing targets fail.
 
 A minisign signature is required: set MEMNOTH_MINISIGN_SECRET_KEY (and have
 minisign on PATH) or the build fails. MEMNOTH_ALLOW_UNSIGNED=1 is an explicit
@@ -155,6 +159,57 @@ DIGESTS="$WORK/digests"
 # case.
 find "$FROM" -type f -name 'memnoth-*' ! -name '*.sha256' -print | sort > "$LIST"
 [ -s "$LIST" ] || fail "no memnoth-* artifacts under $FROM"
+
+# Exactly the five published triples, nothing twice, nothing else. A bundle
+# missing a target publishes a manifest naming a file the host does not serve,
+# and a duplicated target would put two different binaries behind one name in
+# SHA256SUMS. Both are refused before anything is copied.
+EXPECTED_ARTIFACTS="memnoth-x86_64-unknown-linux-gnu.tar.gz memnoth-aarch64-unknown-linux-gnu.tar.gz memnoth-x86_64-apple-darwin.tar.gz memnoth-aarch64-apple-darwin.tar.gz memnoth-x86_64-pc-windows-msvc.zip"
+artifact_count=$(wc -l < "$LIST" | tr -d ' ')
+[ "$artifact_count" -eq 5 ] || fail "expected exactly five release artifacts under $FROM, found $artifact_count; refusing to publish a partial or duplicated bundle"
+grep -q 'memnoth-x86_64-unknown-linux-gnu\.tar\.gz$' "$LIST" \
+    || fail "the x86_64 Linux artifact (memnoth-x86_64-unknown-linux-gnu.tar.gz) is required but missing under $FROM"
+seen_names=""
+while IFS= read -r artifact; do
+    name=$(basename "$artifact")
+    expected_found=0
+    for expected_name in $EXPECTED_ARTIFACTS; do
+        [ "$name" = "$expected_name" ] && expected_found=1
+    done
+    [ "$expected_found" -eq 1 ] || fail "unexpected artifact $name under $FROM; expected exactly the five published triples"
+    case " $seen_names " in
+        *" $name "*) fail "duplicate artifact $name under $FROM; refusing to publish two binaries behind one name" ;;
+    esac
+    seen_names="$seen_names $name"
+done < "$LIST"
+
+# Snapshot the predecessor releases BEFORE --out is emptied below. The
+# manifest's `previous_versions` is read from this snapshot, not from $OUT at
+# manifest time: with --force the old tree is deleted first, and reading it
+# afterwards always produced an empty list. Entries are "<version> <dirname>"
+# lines, sorted by version (numeric dotted sort, so 0.2.0 precedes 0.10.0)
+# and de-duplicated by version.
+PREV_SNAPSHOT="$WORK/previous_versions"
+PREV_UNSORTED="$WORK/previous_versions.unsorted"
+: > "$PREV_UNSORTED"
+if [ -d "$OUT" ]; then
+    for prev_dir in "$OUT"/*/; do
+        [ -f "$prev_dir/manifest.json" ] || continue
+        prev_name=$(basename "$prev_dir")
+        [ "$prev_name" = "$VERSION" ] && continue
+        [ "$prev_name" = "latest" ] && continue
+        # The snapshot format is space-separated; a directory name with a
+        # space cannot be a version directory this script published.
+        case "$prev_name" in
+            *' '*) continue ;;
+        esac
+        prev_version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "$prev_dir/manifest.json" | head -n 1)
+        [ -n "$prev_version" ] || continue
+        printf '%s %s\n' "$prev_version" "$prev_name" >> "$PREV_UNSORTED"
+    done
+fi
+sort -t. -k1,1n -k2,2n -k3,3n "$PREV_UNSORTED" | awk '!seen[$1]++' > "$PREV_SNAPSHOT"
 
 if [ -d "$OUT" ] && [ -n "$(ls -A "$OUT" 2> /dev/null || true)" ]; then
     if [ "$FORCE" -ne 1 ]; then
@@ -338,7 +393,9 @@ fi
 # in this bundle, never the digest of SHA256SUMS and never an empty placeholder.
 CHECKSUM_ALIAS=$(awk '$1 == "memnoth-x86_64-unknown-linux-gnu.tar.gz" {print $2; exit}' "$DIGESTS")
 if [ -z "$CHECKSUM_ALIAS" ]; then
-    printf 'dist: WARNING: this bundle has no x86_64 Linux archive; `checksums.sha256` will be empty and the /download page has no digest to show\n' >&2
+    # The five-triple assertion above makes this unreachable in practice; fail
+    # closed anyway rather than publishing a manifest with an empty alias.
+    fail "this bundle has no x86_64 Linux archive; refusing to publish a manifest whose checksums.sha256 alias (the /download digest) would be empty"
 fi
 
 MANIFEST="$WORK/manifest.json"
@@ -347,26 +404,24 @@ MANIFEST="$WORK/manifest.json"
     printf '  "version": "%s",\n' "$VERSION_NUM"
     printf '  "channel": "%s",\n' "$CHANNEL"
 # `previous_versions` is what makes a downgrade deliberate rather than a guess
-# (`mn update --version <v>` names one). Read it from the release tree being
-# published to, so the manifest never advertises a version the host does not
-# serve. `MEMNOTH_DIST_URL` turns each directory into an absolute URL; without
-# it the entry keeps the relative directory a same-host reader can resolve.
+# (`mn update --version <v>` names one). It is read from the snapshot taken
+# before --out was emptied (see the preflight above), sorted by version, so
+# the manifest never advertises a version the previous tree did not serve and
+# a --force rebuild does not silently empty the rollback allowlist.
+# `MEMNOTH_DIST_URL` turns each directory into an absolute URL; without it the
+# entry keeps the relative directory a same-host reader can resolve.
 PREV_JSON=""
-for prev_dir in "$OUT"/*/; do
-    [ -f "$prev_dir/manifest.json" ] || continue
-    prev_name=$(basename "$prev_dir")
-    [ "$prev_name" = "$VERSION" ] && continue
-    [ "$prev_name" = "latest" ] && continue
-    prev_version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' \
-        "$prev_dir/manifest.json" | head -n 1)
-    [ -n "$prev_version" ] || continue
-    if [ -n "${MEMNOTH_DIST_URL:-}" ]; then
-        prev_url="${MEMNOTH_DIST_URL%/}/$prev_name/"
-    else
-        prev_url="$prev_name/"
-    fi
-    PREV_JSON="$PREV_JSON${PREV_JSON:+,}{\"version\": \"$prev_version\", \"url\": \"$prev_url\"}"
-done
+if [ -f "$PREV_SNAPSHOT" ]; then
+    while read -r prev_version prev_name; do
+        [ -n "$prev_version" ] && [ -n "$prev_name" ] || continue
+        if [ -n "${MEMNOTH_DIST_URL:-}" ]; then
+            prev_url="${MEMNOTH_DIST_URL%/}/$prev_name/"
+        else
+            prev_url="$prev_name/"
+        fi
+        PREV_JSON="$PREV_JSON${PREV_JSON:+,}{\"version\": \"$prev_version\", \"url\": \"$prev_url\"}"
+    done < "$PREV_SNAPSHOT"
+fi
     printf '  "previous_versions": [%s],\n' "$PREV_JSON"
     printf '  "targets": [\n'
     FIRST=1
@@ -392,6 +447,20 @@ done
 } > "$MANIFEST"
 cp "$MANIFEST" "$OUT/$VERSION/manifest.json"
 cp "$MANIFEST" "$OUT/latest/manifest.json"
+
+# Fail closed on a bundle that would tell `mn update` the wrong version. A
+# stale `latest/` copied in from a previous run, or a manifest whose version
+# drifted from the requested tag, is exactly how a release can leave clients
+# reading 0.2.0 while npm has already published 0.2.4.
+grep -q "\"version\": \"$VERSION_NUM\"" "$OUT/$VERSION/manifest.json" \
+    || fail "manifest version does not match $VERSION_NUM; nothing was published"
+cmp -s "$OUT/$VERSION/manifest.json" "$OUT/latest/manifest.json" \
+    || fail "latest/manifest.json differs from $VERSION/manifest.json; nothing was published"
+while read -r name digest; do
+    [ -n "$name" ] || continue
+    [ -f "$OUT/$VERSION/$name" ] \
+        || fail "manifest target $name is missing from $OUT/$VERSION; nothing was published"
+done < "$DIGESTS"
 
 # ---------------------------------------------------------------- summary
 printf 'memnoth dist %s — %s artifact(s)\n\n' "$VERSION" "$COUNT"

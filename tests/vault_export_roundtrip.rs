@@ -1,0 +1,182 @@
+//! Export/import must round-trip *time*, not just text. A correction is two
+//! beliefs with different windows, a reason and an author; a document that
+//! replays both as open, anonymous facts answers the same thing at every
+//! `asof` and loses the reason the vault changed its mind.
+
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_memnoth")
+}
+
+fn run(args: &[&str], home: &std::path::Path) -> std::process::Output {
+    Command::new(binary())
+        .args(args)
+        .env("MEMNOTH_HOME", home)
+        .env_remove("MEMNOTH_VAULT")
+        .output()
+        .expect("run memnoth")
+}
+
+fn answer(args: &[&str], home: &std::path::Path) -> Value {
+    let out = run(args, home);
+    assert!(
+        out.status.success(),
+        "command failed: {}\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("JSON envelope")
+}
+
+fn fact_texts(report: &Value) -> Vec<String> {
+    report["data"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["content"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn remember_correct_export_import_preserves_windows_reason_and_author() {
+    const T0: i64 = 1_700_000_000_000;
+    const T1: i64 = T0 + 86_400_000;
+    const MID0: i64 = T0 + 1_000;
+    const MID1: i64 = T1 + 1_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let dest = dir.path().join("dest");
+    assert!(run(&["vault", "init"], &source).status.success());
+    assert!(run(&["vault", "init"], &dest).status.success());
+
+    // Two generations of one belief, each carrying who recorded it, plus the
+    // journal reason that closed the first — the exact record `vault correct`
+    // writes, made explicit so the fixture is deterministic.
+    let conn = rusqlite::Connection::open(source.join("vault.db")).unwrap();
+    conn.execute(
+        "INSERT INTO entities (kind, name, summary, confidence, valid_from, valid_to, metadata, created_at, generation)
+         VALUES ('concept', 'svc', 'port 8080', 0.9, ?1, ?2, ?3, ?1, 0)",
+        rusqlite::params![T0, T1, r#"{"superseded_by":2}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entities (kind, name, summary, confidence, valid_from, valid_to, metadata, created_at, generation)
+         VALUES ('concept', 'svc', 'port 9090', 0.95, ?1, NULL, ?2, ?1, 1)",
+        rusqlite::params![T1, r#"{"supersedes":1}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO entity_versions (entity_id, snapshot, valid_from, valid_to, change_reason)
+         VALUES (1, ?1, ?2, ?3, 'port changed')",
+        rusqlite::params![r#"{"name":"svc","summary":"port 8080"}"#, T0, T1],
+    )
+    .unwrap();
+    for (entity, content, from, to, author) in [
+        (1, "listens on 8080", T0, Some(T1), "asha"),
+        (2, "listens on 9090", T1, None, "ravi"),
+    ] {
+        conn.execute(
+            "INSERT INTO observations (entity_id, content, kind, confidence, valid_from, valid_to, recorded_at, provenance)
+             VALUES (?1, ?2, 'fact', 0.9, ?3, ?4, ?3, ?5)",
+            rusqlite::params![entity, content, from, to, format!(r#"{{"user":"{author}"}}"#)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let file = dir.path().join("export.json");
+    let file_arg = file.to_string_lossy().to_string();
+    assert!(
+        run(
+            &[
+                "vault",
+                "export",
+                "--format",
+                "json",
+                "--include-history",
+                "--output",
+                &file_arg,
+            ],
+            &source,
+        )
+        .status
+        .success()
+    );
+    let document: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(document["entities"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        document["entities"][0]["change_reason"],
+        json!("port changed")
+    );
+    assert_eq!(
+        document["entities"][0]["observations"][0]["recorded_at"],
+        json!(T0)
+    );
+
+    assert!(
+        run(
+            &["vault", "import", "--format", "json", "--input", &file_arg],
+            &dest,
+        )
+        .status
+        .success()
+    );
+
+    let before = answer(
+        &[
+            "--json",
+            "vault",
+            "asof",
+            "--name",
+            "svc",
+            "--at",
+            &MID0.to_string(),
+        ],
+        &dest,
+    );
+    assert_eq!(
+        fact_texts(&before),
+        vec!["listens on 8080"],
+        "before: {before}"
+    );
+    let after = answer(
+        &[
+            "--json",
+            "vault",
+            "asof",
+            "--name",
+            "svc",
+            "--at",
+            &MID1.to_string(),
+        ],
+        &dest,
+    );
+    assert_eq!(
+        fact_texts(&after),
+        vec!["listens on 9090"],
+        "after: {after}"
+    );
+
+    let history = answer(&["--json", "vault", "history", "svc"], &dest);
+    let versions = history["data"]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2, "both generations survive: {history}");
+    let reasons: Vec<&str> = versions
+        .iter()
+        .filter_map(|v| v["change_reason"].as_str())
+        .collect();
+    assert_eq!(reasons, vec!["port changed"], "reason survived: {history}");
+    let authors: Vec<&str> = versions
+        .iter()
+        .flat_map(|v| v["chain"].as_array().unwrap().iter())
+        .filter_map(|f| f["author"].as_str())
+        .collect();
+    assert_eq!(
+        authors,
+        vec!["asha", "ravi"],
+        "each fact kept its original author: {history}"
+    );
+}

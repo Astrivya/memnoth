@@ -535,15 +535,33 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 let profile_opt = mcp_profile(profile)?;
                 mcp::serve(ctx, *http, db.clone(), profile_opt)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))
-                    .map(|()| Outcome::inline("mcp.serve", "MCP server stopped."))
+                    .map(|()| {
+                        if *http {
+                            Outcome::inline("mcp.serve", "MCP server stopped.")
+                        } else {
+                            // Protocol purity: on stdio, stdout is the
+                            // JSON-RPC wire — a parting prose line there
+                            // corrupts framing for every host. The stopped
+                            // note goes to stderr and the outcome text is
+                            // empty (the emitter prints one blank line;
+                            // suppressing even that needs the lib.rs emit
+                            // hook reported with this change).
+                            eprintln!("MCP server stopped.");
+                            Outcome::new("mcp.serve", "", serde_json::json!({}))
+                        }
+                    })
             }
             McpCommand::Doctor => {
                 let report = mcp::doctor(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new(
+                let mut outcome = Outcome::new(
                     "mcp.doctor",
                     mcp::render_doctor(&report),
                     serde_json::to_value(&report).unwrap_or_default(),
-                ))
+                );
+                if !report.ok {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::Manifest { compact } => {
                 // Kept behind a local helper so this is the only place that
@@ -567,6 +585,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 profile,
                 url,
                 token,
+                token_env,
                 local,
                 db,
                 team,
@@ -581,26 +600,45 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                         profile: profile_opt,
                         url: url.as_deref(),
                         token: token.as_deref(),
+                        token_env: token_env.clone(),
                         local: *local,
                         db: db.clone(),
                         team: team.as_deref(),
                         allow_writes: *allow_writes,
                         dry_run: *dry_run,
+                        home: None,
                     },
                 )
                 .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp add report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new("mcp.add", mcp::render_add(&report), data))
+                let mut outcome = Outcome::new("mcp.add", mcp::render_add(&report), data);
+                // An attempted verification that failed gates the script:
+                // the config may be written, but `add` must not exit 0 over
+                // a probe that could not initialize.
+                if report
+                    .verification
+                    .as_ref()
+                    .is_some_and(|verification| verification.attempted && !verification.ok)
+                {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::Call {
                 tool,
                 args: args_json,
                 profile,
+                allow_writes,
             } => {
-                let profile_opt = mcp_profile(profile)?.unwrap_or(Profile::Full);
-                let value = mcp::call(ctx, tool, args_json, profile_opt)
+                let profile_opt = match mcp_profile(profile)? {
+                    Some(profile) => profile,
+                    None => {
+                        parse_profile(&ctx.profile()).map_err(|e| ErrorOutcome::from_anyhow(&e))?
+                    }
+                };
+                let value = mcp::call(ctx, tool, args_json, profile_opt, *allow_writes)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new(
                     "mcp.call",
@@ -629,11 +667,13 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 let data = serde_json::to_value(&report)
                     .context("serialize mcp remove report")
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
-                Ok(Outcome::new(
-                    "mcp.remove",
-                    mcp::render_remove(&report),
-                    data,
-                ))
+                let mut outcome = Outcome::new("mcp.remove", mcp::render_remove(&report), data);
+                // A removal that could not remove (still registered, manual
+                // step required) is a failure a script must see.
+                if report.results.iter().any(|row| !row.ok) {
+                    outcome.exit_code = ExitCode::Unexpected as u8;
+                }
+                Ok(outcome)
             }
             McpCommand::List => {
                 let report = mcp::list(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -642,13 +682,52 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 Ok(Outcome::new("mcp.list", mcp::render_list(&report), data))
             }
+            McpCommand::Activity { json } => {
+                let now = memnoth_session::now_ms();
+                // Age-based retention on read: a small but ancient ledger is
+                // still stale, and a write threshold alone would never clean it.
+                mcp::compact_activity(&ctx.home, now);
+                let stats = crate::stats::read_mcp(&ctx.home, now);
+                let data = serde_json::to_value(&stats)
+                    .context("serialize mcp activity")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let text = if *json {
+                    serde_json::to_string_pretty(&data)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
+                } else {
+                    let agents = stats
+                        .top_clients
+                        .iter()
+                        .map(|(name, calls)| format!("{name} ({calls})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let last = stats
+                        .last_ms
+                        .map(|at| format!("{}s ago", now.saturating_sub(at) / 1000))
+                        .unwrap_or_else(|| "never".to_string());
+                    if stats.present {
+                        format!(
+                            "mcp activity · {} calls · {} errors · {} agents\n  by agent: {}\n  last call: {last}",
+                            stats.calls,
+                            stats.errors,
+                            stats.top_clients.len(),
+                            if agents.is_empty() { "none" } else { &agents }
+                        )
+                    } else {
+                        "mcp activity · no ledger yet\n  start `memnoth mcp serve` and call a tool"
+                            .to_string()
+                    }
+                };
+                Ok(Outcome::new("mcp.activity", text, data))
+            }
             McpCommand::Test {
                 tool,
                 profile,
+                allow_writes,
                 upload,
             } => {
                 let profile_opt = mcp_profile(profile)?;
-                let report = mcp::test(ctx, tool.as_deref(), profile_opt)
+                let report = mcp::test(ctx, tool.as_deref(), profile_opt, *allow_writes)
                     .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
                 let mut text = mcp::render_test(&report);
                 let mut data = serde_json::to_value(&report)
@@ -767,6 +846,18 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
             TeamsCommand::Members(args) => {
                 teams::members(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
+            TeamsCommand::Rename(args) => {
+                teams::rename(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::Delete(args) => {
+                teams::delete(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::AddMember(args) => {
+                teams::add_member(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
+            TeamsCommand::RemoveMember(args) => {
+                teams::remove_member(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
+            }
             TeamsCommand::Claim(args) => {
                 team::claim(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
@@ -806,18 +897,27 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                 team::enforce(ctx).map_err(|e| ErrorOutcome::from_anyhow(&e))
             }
             TeamsCommand::ImportExport(args) => {
-                let output = if let Some(path) = args.from_claude.as_deref() {
-                    format!("Importing Claude session from {path}")
-                } else if let Some(path) = args.from_codex.as_deref() {
-                    format!("Importing Codex session from {path}")
-                } else if let Some(path) = args.from_omp.as_deref() {
-                    format!("Importing OMP session from {path}")
-                } else if let Some(path) = args.export.as_deref() {
-                    format!("Exporting session to {path} as {}", args.format)
-                } else {
-                    "Specify --from-claude, --from-codex, --from-omp, or --export".to_string()
-                };
-                Ok(Outcome::new("team.import_export", output, json!({})))
+                // Honest stub: this verb never imported or exported anything —
+                // it printed the requested path back as if work had happened.
+                // Say so plainly and point at the console instead.
+                let output = format!(
+                    "mn teams import-export is not available in this build: session \
+                     transcript import/export is not implemented. Export via the \
+                     console: {}\n",
+                    crate::context::console_url("teams")
+                );
+                Ok(Outcome::new(
+                    "team.import_export",
+                    output,
+                    json!({
+                        "available": false,
+                        "from_claude": args.from_claude.clone(),
+                        "from_codex": args.from_codex.clone(),
+                        "from_omp": args.from_omp.clone(),
+                        "export": args.export.clone(),
+                        "format": args.format.clone(),
+                    }),
+                ))
             }
         },
         // D28: the singular `team` verb is a local-only surface. It never
@@ -1138,12 +1238,29 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Parallel(args) => worktree::run_parallel(ctx, args),
         Verb::Docs(args) => docs::run(ctx, args),
         Verb::Version(args) => {
-            let data = serde_json::json!({
+            let mut data = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
                 "commit": option_env!("MEMNOTH_BUILD_COMMIT").unwrap_or("unknown"),
             });
-            let text = if args.json {
+            // The default stays one line: `--version` and `mn version` are
+            // pinned by tests and by scripts. The component view is opt-in so
+            // a release receipt can name what actually moved.
+            let text = if args.components {
+                let rows = crate::components::installed(ctx);
+                data["components"] = serde_json::to_value(&rows)
+                    .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?;
+                if args.json {
+                    serde_json::to_string_pretty(&data)
+                        .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
+                } else {
+                    format!(
+                        "memnoth {}\n\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        crate::components::text(&rows)
+                    )
+                }
+            } else if args.json {
                 serde_json::to_string_pretty(&data)
                     .map_err(|e| ErrorOutcome::from_anyhow(&anyhow::Error::from(e)))?
             } else {
@@ -1321,6 +1438,8 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Goal(args) => crate::tui::commands::goal::run(ctx, args.condition.as_deref()),
         Verb::Budget(args) => budget::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
         Verb::Trust(args) => trust::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::Cd(args) => crate::cd::run(ctx, args).map_err(|e| ErrorOutcome::from_anyhow(&e)),
+        Verb::Pwd(_) => Ok(crate::cd::pwd(ctx)),
         Verb::Demo => demo::run(ctx),
         Verb::Brief => crate::tui::commands::brief::run(ctx),
     }

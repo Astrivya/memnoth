@@ -378,10 +378,14 @@ fn build_projection() -> Projection {
 ///
 /// The parser decides what it can run; a second hand-kept list cannot.
 fn runnable(command: &str) -> bool {
-    !matches!(
-        crate::tui::app::parse_line_quietly(command),
-        crate::tui::app::Parsed::Unknown(_)
-    )
+    // `/cd` and `/pwd` are answered inline by the session loop, not by the
+    // worker parser. Ask the one predicate that names them before falling back
+    // to the parser, so they stay visible in the palette and the dropdown.
+    crate::cd::is_session_verb(command)
+        || !matches!(
+            crate::tui::app::parse_line_quietly(command),
+            crate::tui::app::Parsed::Unknown(_)
+        )
 }
 
 /// The identity of a command: its first two words, lowercased.
@@ -447,6 +451,20 @@ fn session_actions() -> Vec<CommandRow> {
         ("/quit", "Leave the session", "runs here", "read-only"),
         ("/clear", "Clear the transcript", "runs here", "read-only"),
         ("/home", "The session brief", "runs here", "read-only"),
+        // User-only: `/cd` is an inline session verb, never a tool the model
+        // can call. Bare `/cd` reports the root; it never means "go home".
+        (
+            "/cd [directory]",
+            "Change the session working directory (bare /cd reports it)",
+            "runs here",
+            "writes",
+        ),
+        (
+            "/pwd",
+            "Print the session working directory and its trust state",
+            "runs here",
+            "read-only",
+        ),
         (
             "/new",
             "Start a fresh conversation",
@@ -473,7 +491,7 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/onboarding",
-            "The four moves, replayed",
+            "The tour, replayed",
             "opens a surface",
             "read-only",
         ),
@@ -509,9 +527,9 @@ fn session_actions() -> Vec<CommandRow> {
         ),
         (
             "/mcps",
-            "Browse the MCP catalog and host registrations",
+            "Browse the MCP catalog and host registrations; Enter/Space/t write config",
             "opens a surface",
-            "read-only",
+            "writes",
         ),
         ("/palette", "This palette", "opens a surface", "read-only"),
         (
@@ -595,10 +613,7 @@ mod tests {
     fn every_projected_row_can_run() {
         let mut unknown = Vec::new();
         for row in rows() {
-            if matches!(
-                crate::tui::app::parse_line(&row.command),
-                crate::tui::app::Parsed::Unknown(_)
-            ) {
+            if !runnable(&row.command) {
                 unknown.push(row.command);
             }
         }
@@ -650,12 +665,7 @@ mod tests {
         assert!(!projected.is_empty(), "the session offers no commands");
         let dead: Vec<&str> = projected
             .iter()
-            .filter(|row| {
-                matches!(
-                    crate::tui::app::parse_line(&row.command),
-                    crate::tui::app::Parsed::Unknown(_)
-                )
-            })
+            .filter(|row| !runnable(&row.command))
             .map(|row| row.command.as_str())
             .collect();
         assert!(dead.is_empty(), "these rows cannot run: {dead:?}");

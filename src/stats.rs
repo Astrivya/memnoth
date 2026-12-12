@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Local, NaiveDate, TimeDelta};
 use memnoth_session::Session;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::context::AppContext;
 
@@ -35,8 +36,21 @@ const RECENT_SESSIONS: usize = 8;
 const RECENT_CALLS: usize = 6;
 
 /// One line in `$MEMNOTH_HOME/mcp-activity.jsonl`, written by `memnoth-mcp`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpCall {
+    /// 1 was the original four-field record; 2 added client and workspace.
+    #[serde(default)]
+    pub schema: u32,
+    #[serde(default)]
+    pub call_id: String,
+    /// Host from `initialize.clientInfo`, or `MEMNOTH_MCP_CLIENT_ID`.
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub client_version: Option<String>,
+    /// Short workspace hash, never an absolute path.
+    #[serde(default)]
+    pub workspace: Option<String>,
     pub at_ms: i64,
     pub tool: String,
     #[serde(default)]
@@ -46,7 +60,7 @@ pub struct McpCall {
 }
 
 /// Calls and errors for one local day.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DayMcp {
     pub calls: u64,
     pub errors: u64,
@@ -54,7 +68,7 @@ pub struct DayMcp {
 
 /// The local MCP server's record, summarised. `calls == 0` is a measured zero
 /// only when `present`; otherwise the log has never been written.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct McpStats {
     pub present: bool,
     pub calls: u64,
@@ -64,6 +78,8 @@ pub struct McpStats {
     pub p95_ms: u64,
     pub last_ms: Option<i64>,
     pub top_tools: Vec<(String, u64)>,
+    /// Calls per calling agent, ranked. `unknown` is not a guess at a name.
+    pub top_clients: Vec<(String, u64)>,
     /// Calls in each of the last twelve hours, oldest first.
     pub hourly: [u64; 12],
     /// Calls in each of the last twenty-four hours, oldest first.
@@ -278,6 +294,28 @@ pub fn read_mcp(home: &Path, now_ms: i64) -> McpStats {
 /// report uses this so a long-lived machine's earlier work is not attributed to
 /// the conversation that happens to be open now.
 pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpStats {
+    read_mcp_since_in(home, now_ms, since_ms, None)
+}
+
+/// Same key the MCP server writes into each activity row: a short hash of the
+/// workspace, never the absolute path. Lets a session report count only the
+/// calls made against its own project.
+pub fn workspace_key(path: &Path) -> String {
+    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let mut key = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    key
+}
+
+/// The ledger, restricted to one session window and optionally one workspace.
+pub fn read_mcp_since_in(
+    home: &Path,
+    now_ms: i64,
+    since_ms: Option<i64>,
+    workspace: Option<&str>,
+) -> McpStats {
     let path = activity_path(home);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return McpStats::default();
@@ -287,6 +325,7 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
         ..McpStats::default()
     };
     let mut tools: BTreeMap<String, u64> = BTreeMap::new();
+    let mut clients: BTreeMap<String, u64> = BTreeMap::new();
     let mut latencies: Vec<u64> = Vec::new();
     let mut total_ms = 0u64;
     let hour_ms = 60 * 60 * 1000;
@@ -295,6 +334,9 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
             continue;
         };
         if since_ms.is_some_and(|since| call.at_ms < since) {
+            continue;
+        }
+        if workspace.is_some_and(|key| call.workspace.as_deref() != Some(key)) {
             continue;
         }
         stats.calls += 1;
@@ -307,6 +349,12 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
             stats.last_ms = Some(call.at_ms);
         }
         *tools.entry(call.tool.clone()).or_default() += 1;
+        let client = if call.client.trim().is_empty() {
+            "unknown"
+        } else {
+            call.client.as_str()
+        };
+        *clients.entry(client.to_string()).or_default() += 1;
         let day = local_day(call.at_ms);
         let entry = stats.daily.entry(day).or_default();
         entry.calls += 1;
@@ -331,6 +379,10 @@ pub fn read_mcp_since(home: &Path, now_ms: i64, since_ms: Option<i64>) -> McpSta
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(6);
     stats.top_tools = ranked;
+    let mut by_client: Vec<(String, u64)> = clients.into_iter().collect();
+    by_client.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    by_client.truncate(6);
+    stats.top_clients = by_client;
     stats.recent.sort_by_key(|call| call.at_ms);
     if stats.recent.len() > RECENT_CALLS {
         let keep = stats.recent.len() - RECENT_CALLS;
@@ -723,6 +775,48 @@ mod tests {
         assert_eq!(stats.recent.len(), 3);
         assert_eq!(stats.recent[0].tool, "mem_search");
         assert_eq!(stats.daily.len(), 1);
+    }
+
+    #[test]
+    fn calls_are_ranked_by_calling_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 12 * 60 * 60 * 1000i64;
+        let lines = [
+            format!(
+                r#"{{"schema":2,"call_id":"a","client":"claude-code","at_ms":{},"tool":"kg_search","ok":true,"ms":4}}"#,
+                now - 1
+            ),
+            format!(
+                r#"{{"schema":2,"call_id":"b","client":"claude-code","at_ms":{},"tool":"mem_search","ok":true,"ms":6}}"#,
+                now - 2
+            ),
+            format!(r#"{{"at_ms":{},"tool":"kg_status","ok":true,"ms":1}}"#, now),
+        ];
+        std::fs::write(activity_path(dir.path()), lines.join("\n")).unwrap();
+        let stats = read_mcp(dir.path(), now);
+        assert_eq!(stats.top_clients[0], ("claude-code".to_string(), 2));
+        assert_eq!(stats.top_clients[1], ("unknown".to_string(), 1));
+    }
+
+    #[test]
+    fn a_session_counts_only_calls_against_its_own_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let now = 12 * 60 * 60 * 1000i64;
+        let mine = super::workspace_key(dir.path());
+        let lines = [
+            format!(
+                r#"{{"schema":2,"workspace":"{mine}","at_ms":{now},"tool":"kg_search","ok":true,"ms":4}}"#
+            ),
+            format!(
+                r#"{{"schema":2,"workspace":"other","at_ms":{now},"tool":"mem_search","ok":true,"ms":6}}"#
+            ),
+        ];
+        std::fs::write(activity_path(&home), lines.join("\n")).unwrap();
+        let stats = read_mcp_since_in(&home, now, None, Some(&mine));
+        assert_eq!(stats.calls, 1);
+        assert_eq!(stats.top_tools[0].0, "kg_search");
     }
 
     #[test]

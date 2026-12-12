@@ -41,10 +41,21 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin memnoth
 
+      # --strict-platform + the Linux baseline path: ci/perf-baseline.json was
+      # recorded on win32, and this job runs on ubuntu-latest. Comparing them
+      # would report a platform difference as a regression (or silently skip
+      # the relative gate forever while appearing to run it). Until a Linux
+      # baseline is recorded ON ubuntu-latest and committed, this step fails
+      # closed naming exactly that. Generate it (never copy the win32 numbers
+      # across, never fabricate them) with:
+      #   MN_BIN=./target/release/memnoth python3 scripts/perf-budget.py --write \
+      #     --baseline ci/perf-baseline-linux.json
+      # then commit ci/perf-baseline-linux.json. Absolute budgets from that
+      # file (its `budgets` object is the single source) apply either way.
       - name: Perf budget gate (W12-05)
         env:
           MN_BIN: ./target/release/memnoth
-        run: python3 scripts/perf-budget.py --check
+        run: python3 scripts/perf-budget.py --check --strict-platform --baseline ci/perf-baseline-linux.json
 
   recall-perf:
     name: recall benchmark (10k beliefs)
@@ -126,8 +137,12 @@ jobs:
           MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          CMD_API_KEY: ${{ secrets.CMD_API_KEY }}
+          COMMAND_CODE_API_KEY: ${{ secrets.COMMAND_CODE_API_KEY }}
         run: |
-          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENCODE_API_KEY$MISTRAL_API_KEY$CMD_API_KEY$COMMAND_CODE_API_KEY" ]; then
             echo "have=true" >> "$GITHUB_OUTPUT"
           else
             echo "have=false" >> "$GITHUB_OUTPUT"
@@ -187,8 +202,12 @@ jobs:
           MEMNOTH_API_KEY: ${{ secrets.MEMNOTH_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          CMD_API_KEY: ${{ secrets.CMD_API_KEY }}
+          COMMAND_CODE_API_KEY: ${{ secrets.COMMAND_CODE_API_KEY }}
         run: |
-          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY" ]; then
+          if [ -n "$KILO_API_KEY$MEMNOTH_API_KEY$OPENAI_API_KEY$ANTHROPIC_API_KEY$OPENCODE_API_KEY$MISTRAL_API_KEY$CMD_API_KEY$COMMAND_CODE_API_KEY" ]; then
             echo "have=true" >> "$GITHUB_OUTPUT"
           else
             echo "have=false" >> "$GITHUB_OUTPUT"

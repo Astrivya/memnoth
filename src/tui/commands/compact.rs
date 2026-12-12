@@ -18,6 +18,10 @@ use memnoth_session::{Role, Session};
 /// follow-up question refers to, so dropping it makes the compaction useless.
 const KEEP_TAIL: usize = 2;
 
+/// Compaction summarises the transcript it already has in the prompt, so the
+/// turn is offered no tools at all.
+const ALLOWED_TOOLS: &[String] = &[];
+
 /// `/compact [focus]` — compact the newest conversation.
 pub fn run(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome, ErrorOutcome> {
     compact(ctx, focus).map_err(|error| ErrorOutcome::from_anyhow(&error))
@@ -51,7 +55,17 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
     let prompt = summary_prompt(&session, focus);
     let mut tools = provider::Toolbox::new(ctx);
     let mut silent = |_line: &str| {};
-    let answer = provider::run_turn(&settings, &ctx.root, &[], &prompt, &mut tools, &mut silent)?;
+    let answer = provider::run_turn_scoped(
+        &settings,
+        &ctx.root,
+        &[],
+        &prompt,
+        &mut tools,
+        &mut silent,
+        "",
+        &mut |_| {},
+        ALLOWED_TOOLS,
+    )?;
 
     let compacted = build_compacted(&session, &answer.text, KEEP_TAIL);
     let path = compacted.save(&ctx.sessions_dir)?;
@@ -93,7 +107,8 @@ pub(crate) fn summary_prompt(session: &Session, focus: Option<&str>) -> String {
     prompt.push_str(
         "Summarise this coding session for a continuation. Preserve, verbatim: file paths, \
          commands run, errors seen, decisions made, and anything still unresolved. Do not call \
-         tools; answer with the summary only.\n",
+         tools or ask questions; if anything is unclear, state your assumption or note the gap. \
+         Answer with the summary only.\n",
     );
     if let Some(focus) = focus.map(str::trim).filter(|focus| !focus.is_empty()) {
         prompt.push_str(&format!("Focus on: {focus}\n"));
@@ -156,6 +171,16 @@ mod tests {
         assert!(prompt.contains("assistant: added tests/login.rs"));
         assert!(prompt.contains("Focus on: the redirect"));
         assert!(prompt.contains("4 messages follow"));
+        assert!(prompt.contains("Do not call tools or ask questions"));
+        assert!(prompt.contains("state your assumption or note the gap"));
+    }
+
+    #[test]
+    fn compact_offers_no_tools_at_all() {
+        assert!(
+            ALLOWED_TOOLS.is_empty(),
+            "compaction answers from the transcript alone"
+        );
     }
 
     #[test]

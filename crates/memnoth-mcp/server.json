@@ -12,13 +12,13 @@
           "transport": "http"
         },
         "code": {
-          "toolCount": 20
+          "toolCount": 22
         },
         "coord": {
           "toolCount": 14
         },
         "full": {
-          "toolCount": 49
+          "toolCount": 51
         },
         "memory": {
           "includes": [
@@ -79,10 +79,10 @@
         "//": "Bytes of the tools/list payload each profile makes a host pay - the context tax, published instead of asserted. Every rival in this category publishes this number (1.9K / ~7K / 11.6K / 170 tokens); memnoth published none. Filled in by `cargo test -p memnoth-mcp -- --ignored regenerate_manifest_schema_cost` after a build, and a test fails if these ever drift from the shipping definitions.",
         "bytesPerProfile": {
           "agent": 3396,
-          "code": 19558,
+          "code": 21757,
           "coord": 7531,
-          "full": 42406,
-          "memory": 21964,
+          "full": 44605,
+          "memory": 22177,
           "micro": 3199
         }
       },
@@ -122,7 +122,7 @@
             "full"
           ],
           "default": "memory",
-          "description": "Tool surface to expose: micro=4, memory=22, code=20, coord=14, full=49. Default: memory.",
+          "description": "Tool surface to expose: micro=4, memory=22, code=22, coord=14, full=51. Default: memory.",
           "name": "MEMNOTH_MCP_PROFILE"
         }
       ],
@@ -133,7 +133,7 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "0.2.0"
+      "version": "0.2.8"
     }
   ],
   "repository": {
@@ -141,6 +141,6 @@
     "url": "https://github.com/astrivya/memnoth"
   },
   "title": "Memnoth",
-  "version": "0.2.0",
+  "version": "0.2.8",
   "websiteUrl": "https://memnoth.astrivya.ai"
 }

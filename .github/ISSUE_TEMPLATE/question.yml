@@ -18,7 +18,7 @@ body:
     attributes:
       label: Version
       description: Paste the output of `memnoth --version`.
-      placeholder: "memnoth 0.2.0 (...)"
+      placeholder: "memnoth 0.2.8 (...)"
     validations:
       required: true
 

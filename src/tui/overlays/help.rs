@@ -62,6 +62,80 @@ enum HelpTab {
     Shortcuts,
 }
 
+/// Every overlay kind, for the Overlays tab in `build_overlay_help`.
+const OVERLAY_KINDS: &[OverlayKind] = &[
+    OverlayKind::Activity,
+    OverlayKind::Search,
+    OverlayKind::Context,
+    OverlayKind::Diff,
+    OverlayKind::Rewind,
+    OverlayKind::Sessions,
+    OverlayKind::Models,
+    OverlayKind::Mcps,
+    OverlayKind::Permissions,
+    OverlayKind::Questions,
+    OverlayKind::Vault,
+    OverlayKind::Help,
+    OverlayKind::Feedback,
+    OverlayKind::Issue,
+    OverlayKind::Palette,
+    OverlayKind::Onboarding,
+    OverlayKind::Commands,
+    OverlayKind::Connect,
+    OverlayKind::Teams,
+    OverlayKind::Organization,
+    OverlayKind::KeyCreate,
+    OverlayKind::Invite,
+    OverlayKind::Popover,
+    OverlayKind::Deck,
+    OverlayKind::Focus,
+    OverlayKind::Trace,
+    OverlayKind::Checkpoints,
+    OverlayKind::Goal,
+    OverlayKind::Plan,
+    OverlayKind::Evidence,
+    OverlayKind::ThemePicker,
+    OverlayKind::Stats,
+];
+
+/// The group name an overlay's help rows sit under.
+fn overlay_label(kind: OverlayKind) -> &'static str {
+    match kind {
+        OverlayKind::Activity => "Work (Activity)",
+        OverlayKind::Search => "Search Overlay",
+        OverlayKind::Context => "Context Overlay",
+        OverlayKind::Diff => "Diff Overlay",
+        OverlayKind::Rewind => "Rewind Overlay",
+        OverlayKind::Sessions => "Sessions",
+        OverlayKind::Models => "Model Overlay",
+        OverlayKind::Mcps => "MCPs",
+        OverlayKind::Permissions => "Permissions Overlay",
+        OverlayKind::Questions => "Questions",
+        OverlayKind::Vault => "Vault Browser",
+        OverlayKind::Help => "Help",
+        OverlayKind::Feedback => "Feedback",
+        OverlayKind::Issue => "Issue",
+        OverlayKind::Palette => "Command Palette",
+        OverlayKind::Onboarding => "Onboarding Tour",
+        OverlayKind::Commands => "Commands Window",
+        OverlayKind::Connect => "Connect",
+        OverlayKind::Teams => "Teams",
+        OverlayKind::Organization => "Organization",
+        OverlayKind::KeyCreate => "New API Key",
+        OverlayKind::Invite => "Invite",
+        OverlayKind::Popover => "List Window",
+        OverlayKind::Deck => "Agent Deck",
+        OverlayKind::Focus => "Agent Focus",
+        OverlayKind::Trace => "Agent Trace",
+        OverlayKind::Checkpoints => "Checkpoints",
+        OverlayKind::Goal => "Goal",
+        OverlayKind::Plan => "Plan",
+        OverlayKind::Evidence => "Evidence",
+        OverlayKind::ThemePicker => "Theme Picker",
+        OverlayKind::Stats => "Stats",
+    }
+}
+
 impl HelpOverlay {
     pub fn new() -> Self {
         let mut state = ListState::default();
@@ -80,230 +154,25 @@ impl HelpOverlay {
     }
 
     fn build_overlay_help() -> KeyBindingHelp {
+        // Built from each overlay's own `help_text()` — the same rows the
+        // overlay itself reports — so this tab cannot drift from the keys
+        // the screens actually answer. The old hand-written table promised
+        // keys (search pin/copy) the overlays had already removed.
         let mut help = KeyBindingHelp::new();
-
-        // Search overlay
-        let mut search = KeyBindingGroup::new("Search Overlay");
-        search.add_binding(KeyBinding::new(
-            "Enter",
-            "Execute search",
-            "Run the search query",
-        ));
-        search.add_binding(KeyBinding::new(
-            "Tab",
-            "Switch mode",
-            "Toggle between query input and results",
-        ));
-        search.add_binding(KeyBinding::new(
-            "↑/↓",
-            "Navigate",
-            "Move through search results",
-        ));
-        search.add_binding(KeyBinding::new(
-            "Enter",
-            "Open result",
-            "Open the selected result",
-        ));
-        search.add_binding(KeyBinding::new(
-            "Ctrl+C",
-            "Copy",
-            "Copy selected result to clipboard",
-        ));
-        search.add_binding(KeyBinding::new("P", "Pin", "Pin selected result"));
-        search.add_binding(KeyBinding::new("Esc", "Close", "Close the search overlay"));
-        help.add_group(search);
-
-        // Context overlay
-        let mut context = KeyBindingGroup::new("Context Overlay");
-        context.add_binding(KeyBinding::new(
-            "Tab",
-            "Next tab",
-            "Switch between Beliefs/Coordination/History",
-        ));
-        context.add_binding(KeyBinding::new(
-            "Shift+Tab",
-            "Prev tab",
-            "Switch tabs backwards",
-        ));
-        context.add_binding(KeyBinding::new("↑/↓", "Navigate", "Move through entries"));
-        context.add_binding(KeyBinding::new(
-            "Enter",
-            "Detail",
-            "View detailed information",
-        ));
-        context.add_binding(KeyBinding::new("Ctrl+C", "Copy", "Copy entry"));
-        context.add_binding(KeyBinding::new("P", "Pin", "Pin entry"));
-        context.add_binding(KeyBinding::new("R", "Refresh", "Reload context data"));
-        context.add_binding(KeyBinding::new(
-            "Esc",
-            "Close/Back",
-            "Close overlay or return from detail",
-        ));
-        help.add_group(context);
-
-        // Diff overlay
-        let mut diff = KeyBindingGroup::new("Diff Overlay");
-        diff.add_binding(KeyBinding::new(
-            "↑/↓",
-            "Navigate hunks",
-            "Move between diff hunks",
-        ));
-        diff.add_binding(KeyBinding::new(
-            "←/→",
-            "Scroll",
-            "Horizontal scroll within hunk",
-        ));
-        diff.add_binding(KeyBinding::new(
-            "A",
-            "Accept hunk",
-            "Accept the current hunk",
-        ));
-        diff.add_binding(KeyBinding::new(
-            "R",
-            "Reject hunk",
-            "Reject the current hunk",
-        ));
-        diff.add_binding(KeyBinding::new("Shift+A", "Accept all", "Accept all hunks"));
-        diff.add_binding(KeyBinding::new("Shift+R", "Reject all", "Reject all hunks"));
-        diff.add_binding(KeyBinding::new(
-            "N/n",
-            "Next/Prev conflict",
-            "Jump to next/previous conflict",
-        ));
-        diff.add_binding(KeyBinding::new(
-            "S",
-            "Side-by-side",
-            "Toggle side-by-side view",
-        ));
-        diff.add_binding(KeyBinding::new(
-            "W",
-            "Whitespace",
-            "Toggle whitespace visibility",
-        ));
-        diff.add_binding(KeyBinding::new("L", "Line numbers", "Toggle line numbers"));
-        diff.add_binding(KeyBinding::new("?", "Help", "Show diff viewer help"));
-        diff.add_binding(KeyBinding::new("Esc", "Close", "Close the diff overlay"));
-        help.add_group(diff);
-
-        // Rewind overlay
-        let mut rewind = KeyBindingGroup::new("Rewind Overlay");
-        rewind.add_binding(KeyBinding::new(
-            "Tab",
-            "Next tab",
-            "Switch between Sessions/Turns/Branches",
-        ));
-        rewind.add_binding(KeyBinding::new("↑/↓", "Navigate", "Move through entries"));
-        rewind.add_binding(KeyBinding::new(
-            "Enter",
-            "Detail/Resume",
-            "View turn detail or resume session",
-        ));
-        rewind.add_binding(KeyBinding::new(
-            "B",
-            "Branch",
-            "Create new session from turn",
-        ));
-        rewind.add_binding(KeyBinding::new("R", "Resume", "Resume selected session"));
-        rewind.add_binding(KeyBinding::new("D", "Delete", "Delete session"));
-        rewind.add_binding(KeyBinding::new("Ctrl+C", "Copy", "Copy entry"));
-        rewind.add_binding(KeyBinding::new("P", "Pin", "Pin entry"));
-        rewind.add_binding(KeyBinding::new(
-            "Esc",
-            "Close/Back",
-            "Close overlay or return from detail",
-        ));
-        help.add_group(rewind);
-
-        // Model overlay
-        let mut model = KeyBindingGroup::new("Model Overlay");
-        model.add_binding(KeyBinding::new(
-            "Tab",
-            "Focus",
-            "Tab bar / models (All / Connected / Favorites / Reasoning)",
-        ));
-        model.add_binding(KeyBinding::new(
-            "↑/↓",
-            "Navigate",
-            "Move through models; ↑ at the top reaches the tabs",
-        ));
-        model.add_binding(KeyBinding::new(
-            "←/→",
-            "Zone arrows",
-            "Reasoning effort on a model, tabs on the tab bar",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Enter",
-            "Use",
-            "Use this model now, and save it",
-        ));
-        model.add_binding(KeyBinding::new(
-            "type",
-            "Search",
-            "Typing filters — no prefix key needed",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+1..6, Alt+0",
-            "Provider",
-            "Filter by provider, alt-0 clears",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+s, Ctrl+s",
-            "Sort",
-            "Sort field, then direction",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+f",
-            "Favorite",
-            "Pin the model in the Favorites tab",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+c",
-            "Compare",
-            "Compare against the current model",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+i",
-            "Details",
-            "Context window, price and reasoning",
-        ));
-        model.add_binding(KeyBinding::new(
-            "Alt+r, Ctrl+r",
-            "Refresh",
-            "Fetch the provider's live model list",
-        ));
-        model.add_binding(KeyBinding::new("Esc", "Close", "Close the model overlay"));
-        help.add_group(model);
-
-        // Permissions overlay
-        let mut perms = KeyBindingGroup::new("Permissions Overlay");
-        perms.add_binding(KeyBinding::new(
-            "Tab",
-            "Next tab",
-            "Switch between Tools/Policies/Requests/Audit",
-        ));
-        perms.add_binding(KeyBinding::new("↑/↓", "Navigate", "Move through entries"));
-        perms.add_binding(KeyBinding::new(
-            "Enter",
-            "Detail",
-            "View detailed information",
-        ));
-        perms.add_binding(KeyBinding::new(
-            "A",
-            "Allow/Approve",
-            "Allow tool or approve request",
-        ));
-        perms.add_binding(KeyBinding::new("D", "Deny", "Deny tool or deny request"));
-        perms.add_binding(KeyBinding::new("K", "Ask", "Set tool to ask permission"));
-        perms.add_binding(KeyBinding::new("E", "Enable", "Enable/disable policy"));
-        perms.add_binding(KeyBinding::new("Ctrl+C", "Copy", "Copy entry"));
-        perms.add_binding(KeyBinding::new("R", "Refresh", "Reload permissions data"));
-        perms.add_binding(KeyBinding::new(
-            "Esc",
-            "Close/Back",
-            "Close overlay or return from detail",
-        ));
-        help.add_group(perms);
-
+        for kind in OVERLAY_KINDS {
+            let rows = crate::tui::overlays::create_overlay(*kind).help_text();
+            if rows.is_empty() {
+                continue;
+            }
+            let mut group = KeyBindingGroup::new(overlay_label(*kind));
+            for (key, description) in rows {
+                // `help_text` pairs a key with its sentence; the binding
+                // row renders key + action + description, so the action is
+                // left empty and the sentence carries the row whole.
+                group.add_binding(KeyBinding::new(key, "", description));
+            }
+            help.add_group(group);
+        }
         help
     }
 
@@ -372,15 +241,24 @@ impl HelpOverlay {
         help.add_group(global);
 
         let mut chat = KeyBindingGroup::new("Chat Controls");
+        // Two axes, two keys: what the turn is for, and how much it may do
+        // unasked. Naming them separately is the whole point of the split.
+        // One famous key for every mode. Nothing else has to be learned to
+        // reach all five, and trust is learned where it matters.
         chat.add_binding(KeyBinding::new(
             "Shift+Tab",
-            "Plan / Build",
-            "Cycle Plan / Build while a draft is active",
+            "Mode",
+            "Cycle Ask / Plan / Build / Debug / Review",
         ));
         chat.add_binding(KeyBinding::new(
-            "Ctrl+M",
+            "Ctrl+.",
+            "Autonomy",
+            "Cycle ask / accept-edits / auto",
+        ));
+        chat.add_binding(KeyBinding::new(
+            "Alt+M",
             "Model / effort",
-            "Use left/right for effort, then Enter to apply the selection",
+            "Ctrl+M also works; ←/→ cycles effort in the model browser",
         ));
         chat.add_binding(KeyBinding::new(
             "Shift+Enter",
@@ -1184,6 +1062,7 @@ mod tests {
         let text = screen(&mut help);
         assert!(text.contains("Ctrl+L"), "{text}");
         assert!(text.contains("Shift+Tab"), "{text}");
+        assert!(text.contains("Shift+Tab"), "{text}");
         assert!(text.contains("Model / effort"), "{text}");
         assert!(text.contains("Shift+Enter"), "{text}");
         assert!(text.contains("Alt+A"), "{text}");
@@ -1223,6 +1102,34 @@ mod tests {
         let idle_row = binding_style(false, t);
         assert_eq!(idle_row.bg, None);
         assert_eq!(idle_row.fg, Some(t.text));
+    }
+
+    /// D6: the Overlays tab is built from each overlay's own `help_text()`,
+    /// so a key an overlay stops answering disappears from Help with it.
+    #[test]
+    fn overlay_help_is_built_from_each_overlays_help_text() {
+        let help = HelpOverlay::build_overlay_help();
+        let search_group = help
+            .groups
+            .iter()
+            .find(|group| group.name == "Search Overlay")
+            .expect("the search overlay reports its keys");
+        let expected = crate::tui::overlays::create_overlay(OverlayKind::Search).help_text();
+        assert_eq!(search_group.bindings.len(), expected.len());
+        for (binding, (key, description)) in search_group.bindings.iter().zip(expected.iter()) {
+            assert_eq!(binding.key, *key);
+            assert_eq!(binding.description, *description);
+        }
+        // The hand table's invented search keys are gone with it.
+        let all: Vec<String> = help
+            .groups
+            .iter()
+            .flat_map(|group| group.bindings.iter().map(|b| b.description.clone()))
+            .collect();
+        assert!(
+            !all.iter().any(|d| d.contains("Pin selected result")),
+            "{all:?}"
+        );
     }
 
     /// The Commands tab is a projection of the one command registry, not a

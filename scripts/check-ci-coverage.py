@@ -2,8 +2,8 @@
 """Statically prove that the CI test matrix covers every workspace member and
 every integration test exactly once.
 
-The workflow has one `test` matrix; each entry builds and runs its own scope
-(no archive/execution split). Stdlib only, no network, no PyYAML. A focused
+The workflow has one `test` matrix per OS; each entry runs its own scope against
+a prebuilt archive. Stdlib only, no network, no PyYAML. A focused
 YAML reader handles the block style used by .github/workflows/ci.yml; cargo
 semantics are inferred from the argument tokens. Paths default relative to the
 CLI repository root (the parent of scripts/), so this works from CLI/, from the
@@ -237,24 +237,63 @@ class Scope:
     kinds: set[str] = field(default_factory=set)
     test_targets: set[str] = field(default_factory=set)
     unknown: list[str] = field(default_factory=list)
+    # What the run step EXECUTES. ci.yml's test jobs never run `args`: they
+    # consume `matrix.filter` (-E package(...)+...) and `matrix.run`
+    # (--partition slice:i/N). Coverage is therefore derived from filter/run
+    # first, and `args` is checked as a mirror of them (see C5), not trusted
+    # as the selection itself.
+    filter_expr: str = ""
+    has_filter_key: bool = False
+    filter_packages: set[str] = field(default_factory=set)
+    run_expr: str = ""
+    has_run_key: bool = False
+    partition_args: tuple[int, int] | None = None
+    partition_run: tuple[int, int] | None = None
 
     def covered_packages(self, authoritative: set[str]) -> set[str]:
+        # The executed selection wins: a filter package(...) expression is
+        # what nextest runs, so it — not the declarative -p list — is coverage.
+        if self.filter_packages:
+            return set(self.filter_packages) - self.excluded
         if self.workspace:
             return set(authoritative) - self.excluded
         return set(self.explicit) - self.excluded
+
+    @property
+    def executed_partition(self) -> tuple[int, int] | None:
+        """The partition that actually runs (matrix.run; legacy args if unset)."""
+        if self.has_run_key:
+            return self.partition_run
+        return self.partition_args
 
     @property
     def is_whole_package(self) -> bool:
         return set(self.kinds) == set(ALL_KINDS)
 
 
+def _find_partition(text: str) -> tuple[int, int] | None:
+    match = re.search(r"--partition[=\s]+slice:(\d+)/(\d+)", text or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
 def parse_scope(entry: dict) -> Scope:
     args = str(entry.get("args", ""))
+    filter_expr = str(entry.get("filter", "") or "")
+    run_expr = str(entry.get("run", "") or "")
     scope = Scope(
         str(entry.get("scope", "")),
         str(entry.get("os", "")),
         args,
         coverage_of=str(entry.get("coverage_of", "") or ""),
+        filter_expr=filter_expr,
+        has_filter_key="filter" in entry,
+        filter_packages={name.strip() for name in re.findall(r"package\(([^)]+)\)", filter_expr)},
+        run_expr=run_expr,
+        has_run_key="run" in entry,
+        partition_args=_find_partition(args),
+        partition_run=_find_partition(run_expr),
     )
     try:
         tokens = shlex.split(args)
@@ -303,6 +342,14 @@ def parse_scope(entry: dict) -> Scope:
         elif token == "--all-targets":
             scope.kinds.update(ALL_KINDS)
             target_selector_seen = True
+        elif token == "--partition":
+            # Executed partition comes from matrix.run; the args token is
+            # recorded by _find_partition(args) and consumed here so it does
+            # not land in `unknown`.
+            if i + 1 < len(tokens):
+                i += 1
+        elif token.startswith("--partition="):
+            pass
         elif token in ("--locked", "--all-features", "--no-default-features"):
             pass
         elif token in ("--archive-file", "--target-dir"):
@@ -360,8 +407,14 @@ def analyze(
 
     data = parse_yaml(ci_text)
     jobs = data.get("jobs", {})
-    # Each entry both builds and executes its scope, so there is one list.
-    matrix_entries = _dig(jobs, "test", "strategy", "matrix", "include") or []
+    # One execute-only matrix per OS. Keeping them separate lets each slice
+    # start as soon as its own archive is ready instead of waiting for the
+    # slowest OS archive in a single matrix job.
+    matrix_entries: list = []
+    test_jobs = [name for name in jobs if name == "test" or name.startswith("test-")]
+    for name in sorted(test_jobs):
+        entries = _dig(jobs, name, "strategy", "matrix", "include") or []
+        matrix_entries.extend(entries)
     scopes = [parse_scope(e) for e in matrix_entries if isinstance(e, dict)]
     windows = [s for s in scopes if WINDOWS_MARKER in s.os.lower()]
 
@@ -511,15 +564,18 @@ def analyze(
             c5_rows.append(row(key, "FAIL", "slices span more than one OS"))
             bad = True
         for scope in group:
-            match = re.search(r"--partition\s+slice:(\d+)/(\d+)", scope.args)
-            if not match:
+            # Validate the EXECUTED partition (matrix.run), not the args
+            # mirror: a slice whose run step does not partition re-runs the
+            # whole archive in every leg.
+            partition = scope.executed_partition
+            if partition is None:
                 c5_rows.append(
-                    row(f"{key}/{scope.name}", "FAIL", "missing --partition slice:i/N")
+                    row(f"{key}/{scope.name}", "FAIL", "missing executed --partition slice:i/N (matrix.run)")
                 )
                 bad = True
                 continue
-            indices.append(int(match.group(1)))
-            totals.add(int(match.group(2)))
+            indices.append(partition[0])
+            totals.add(partition[1])
         if not bad:
             if len(totals) != 1:
                 c5_rows.append(row(key, "FAIL", f"inconsistent slice totals {sorted(totals)}"))
@@ -532,6 +588,50 @@ def analyze(
                     row(key, "PASS", f"{len(group)} slices cover 1..{len(group)} exactly once")
                 )
 
+    # args is a declarative mirror; filter/run are what execute. Assert the
+    # mirror cannot drift from the execution selection: an -p list that no
+    # longer matches package(...) would make this checker (and a reader)
+    # believe a scope runs packages nextest never selects.
+    for scope in scopes:
+        key = f"{scope.os}/{scope.name}"
+        if scope.filter_packages:
+            if scope.workspace:
+                args_packages = set(authoritative) - scope.excluded
+            else:
+                args_packages = set(scope.explicit) - scope.excluded
+            if args_packages != scope.filter_packages:
+                c5_rows.append(
+                    row(
+                        key,
+                        "FAIL",
+                        "args/filter mismatch: "
+                        f"args selects {sorted(args_packages)}, "
+                        f"filter executes {sorted(scope.filter_packages)}",
+                    )
+                )
+            else:
+                c5_rows.append(
+                    row(key, "PASS", f"args == filter ({len(scope.filter_packages)} packages)")
+                )
+        if scope.has_run_key:
+            if scope.partition_run is not None and scope.partition_args is None:
+                c5_rows.append(
+                    row(key, "FAIL", "run executes a --partition slice that args does not declare (partition mismatch)")
+                )
+            elif scope.partition_run is not None and scope.partition_args != scope.partition_run:
+                c5_rows.append(
+                    row(
+                        key,
+                        "FAIL",
+                        f"partition mismatch: args slice:{scope.partition_args[0]}/{scope.partition_args[1]} "
+                        f"!= run slice:{scope.partition_run[0]}/{scope.partition_run[1]}",
+                    )
+                )
+            elif scope.partition_args is not None and scope.partition_run is None:
+                c5_rows.append(
+                    row(key, "FAIL", "args declares a --partition slice that run does not execute (partition mismatch)")
+                )
+
     if not matrix_entries:
         c5_rows.append(row("test matrix", "FAIL", "no execution matrix entries"))
     else:
@@ -542,7 +642,15 @@ def analyze(
             c5_rows.append(row("execution wiring", "PASS", "run step consumes matrix.run and the archive"))
         else:
             c5_rows.append(row("execution wiring", "FAIL", "no step consumes matrix.run from the archive"))
-        if re.search(r"needs:\s*prepare-test-archives", ci_text):
+        if any(s.filter_packages for s in scopes):
+            if "matrix.filter" in ci_text:
+                c5_rows.append(row("filter wiring", "PASS", "run step consumes matrix.filter (the executed package selection)"))
+            else:
+                c5_rows.append(row("filter wiring", "FAIL", "scopes declare filter but no step consumes matrix.filter; coverage would be derived from args, which do not execute"))
+        per_os = ["archive-linux", "archive-macos", "archive-windows"]
+        if all(re.search(r"needs:\s*" + name, ci_text) for name in per_os):
+            c5_rows.append(row("archive dependency", "PASS", "each OS test job needs its own archive"))
+        elif re.search(r"needs:\s*prepare-test-archives", ci_text):
             c5_rows.append(row("archive dependency", "PASS", "test jobs need prepare-test-archives"))
         else:
             c5_rows.append(row("archive dependency", "FAIL", "test jobs can start before the archive exists"))
@@ -628,18 +736,35 @@ def run_self_test() -> int:
         "          - os: ubuntu-latest\n"
         "            scope: linux\n"
         "            args: --workspace\n"
+        "            run: \"\"\n"
+        "          - os: macos-15-intel\n"
+        "            scope: macos-1\n"
+        "            coverage_of: macos\n"
+        "            args: --workspace --partition slice:1/2\n"
+        "            run: \"--partition slice:1/2\"\n"
+        "          - os: macos-15-intel\n"
+        "            scope: macos-2\n"
+        "            coverage_of: macos\n"
+        "            args: --workspace --partition slice:2/2\n"
+        "            run: \"--partition slice:2/2\"\n"
         "          - os: windows-latest\n"
         "            scope: main\n"
+        "            filter: 'package(demo)'\n"
         "            args: -p demo --lib\n"
+        "            run: \"\"\n"
         "          - os: windows-latest\n"
         "            scope: extra\n"
+        "            filter: 'package(demo)'\n"
         "            args: -p demo --bins --test one --test two\n"
+        "            run: \"\"\n"
         "          - os: windows-latest\n"
         "            scope: rest\n"
+        "            filter: 'package(demo-a)'\n"
         "            args: --workspace --exclude demo\n"
+        "            run: \"\"\n"
         "    steps:\n"
         "      - run: |\n"
-        "          cargo nextest run --locked --archive-file nextest-archive.tar.zst --extract-to \"$GITHUB_WORKSPACE\" ${{ matrix.args }} ${{ matrix.run }}\n"
+        "          cargo nextest run --locked --archive-file nextest-archive.tar.zst --extract-to \"$GITHUB_WORKSPACE\" -E \"${{ matrix.filter }}\" ${{ matrix.run }}\n"
     )
     tests = ["one", "two"]
 
@@ -675,13 +800,18 @@ def run_self_test() -> int:
     ci_duplicate = ci.replace(
         "          - os: windows-latest\n"
         "            scope: rest\n"
-        "            args: --workspace --exclude demo\n",
+        "            filter: 'package(demo-a)'\n"
+        "            args: --workspace --exclude demo\n"
+        "            run: \"\"\n",
         "          - os: windows-latest\n"
         "            scope: rest\n"
+        "            filter: 'package(demo-a)'\n"
         "            args: --workspace --exclude demo\n"
+        "            run: \"\"\n"
         "          - os: windows-latest\n"
         "            scope: dup\n"
-        "            args: -p demo-a\n",
+        "            args: -p demo-a\n"
+        "            run: \"\"\n",
     )
     duplicate = analyze(cargo, ci_duplicate, tests, member_overrides=overrides)
     ok = any(
@@ -697,6 +827,31 @@ def run_self_test() -> int:
         for _, item in failures(missing_test)
     )
     cases.append(("(c) missing integration test is detected", ok, "expected three not covered"))
+
+    # (d) args mirror disagrees with the executed filter selection.
+    ci_filter_mismatch = ci.replace(
+        "filter: 'package(demo-a)'",
+        "filter: 'package(demo)'",
+    )
+    filter_mismatch = analyze(cargo, ci_filter_mismatch, tests, member_overrides=overrides)
+    ok = any(
+        "args/filter mismatch" in item["detail"]
+        for _, item in failures(filter_mismatch)
+    )
+    cases.append(("(d) args/filter mismatch is detected", ok, "expected args/filter mismatch FAIL"))
+
+    # (e) run executes a different partition than args declares, so both
+    # macOS legs would run slice 2/2 and nothing would run slice 1/2.
+    ci_partition_mismatch = ci.replace(
+        'run: "--partition slice:1/2"',
+        'run: "--partition slice:2/2"',
+    )
+    partition_mismatch = analyze(cargo, ci_partition_mismatch, tests, member_overrides=overrides)
+    ok = any(
+        "partition" in item["detail"] and ("mismatch" in item["detail"] or "not a complete" in item["detail"])
+        for _, item in failures(partition_mismatch)
+    )
+    cases.append(("(e) args/run partition mismatch is detected", ok, "expected partition mismatch FAIL"))
 
     print("SELF TEST (inline sample data)")
     for label, passed, expectation in cases:

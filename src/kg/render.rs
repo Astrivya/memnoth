@@ -87,6 +87,17 @@ pub fn render_status(status: &IndexStatus) -> String {
             human_count(status.stale_files)
         ));
     }
+    if status.truncated {
+        out.push_str(
+            "  checked     capped — the stale count names only the files inspected; re-run with a wider check\n",
+        );
+    }
+    if status.wrong_root {
+        out.push_str(&format!(
+            "  root        mismatch — built from {}, not {}\n",
+            status.root, status.workspace
+        ));
+    }
 
     if !status.languages.is_empty() {
         out.push_str("\nlanguages\n");
@@ -187,7 +198,7 @@ pub fn render_impact(report: &ImpactReport) -> String {
 /// The report `kg search` prints.
 pub fn render_search(hits: &[SymbolHit]) -> String {
     if hits.is_empty() {
-        return "no symbol name matches; `kg search` matches names only — a lexical text search is `grep`.\n"
+        return "no symbol name matches; `kg search` matches names only — a lexical text search is `search_text`.\n"
             .to_string();
     }
     let mut out = format!("symbols ({})\n", hits.len());

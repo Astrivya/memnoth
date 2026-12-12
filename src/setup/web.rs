@@ -237,7 +237,8 @@ impl State {
             .filter(|row| names.iter().any(|name| name == &row.name))
             .cloned()
             .collect();
-        let report = wizard::apply_selected(&self.ctx, &selected, dry_run)?;
+        let report =
+            wizard::apply_selected(&self.ctx, Some(self.home.clone()), &selected, dry_run)?;
         self.last_verdict = report.verdict.clone();
         self.push_log(&format!(
             "apply dry_run={dry_run} selected={} verdict={}",
@@ -655,7 +656,7 @@ mod tests {
     use super::*;
     use crate::context::Config;
     use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     /// Detached from the real HOME so a test can never write a user's agent
     /// configs. Mirrors the wizard test guard; `MEMNOTH_TEST_NO_HOST_CLI`
@@ -669,8 +670,9 @@ mod tests {
 
     impl EnvGuard {
         fn set(dir: &std::path::Path) -> Self {
-            static LOCK: Mutex<()> = Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let lock = crate::setup::HOME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let home = std::env::var_os("HOME");
             let userprofile = std::env::var_os("USERPROFILE");
             let no_host_cli = std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI");
@@ -708,6 +710,9 @@ mod tests {
     fn test_ctx(dir: &std::path::Path) -> AppContext {
         AppContext {
             root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.join("state"),
             vault_path: dir.join("state").join("vault.db"),
             namespace: "default".to_string(),

@@ -10,7 +10,8 @@ use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
 };
 
 use crate::output::ellipsize;
@@ -23,10 +24,44 @@ use crate::tui::theme::tokens;
 /// is what the filter is for.
 const MAX_ROWS: usize = 5;
 
+/// The dropdown's fixed height in visual lines, whenever it is open and
+/// the frame has the room. The list used to size itself to its current
+/// matches, so every keystroke that narrowed or widened the filter moved
+/// the top edge — the eye chased the list instead of reading it. A fixed
+/// budget (blank-padded at the top when matches run out) keeps both edges
+/// still; wrapped descriptions spend from the same budget, so the count
+/// of visible commands varies but the box never does.
+const DROPDOWN_LINES: usize = 9;
+
+/// Cells the transcript's glyph gutter occupies: the glyph cell plus one space.
+///
+/// Measured, not assumed: `Line::from("❯ ").width()` and
+/// `Line::from("◆ ").width()` are both 2 under unicode-width (ratatui's
+/// measure), so header text and continuation text start in the same column
+/// in the buffer model. The caveat is the terminal, not the buffer: `❯`
+/// (U+276F) has no width-1 guarantee in every font — a fallback font can
+/// advance it as a wide glyph, and the crossterm backend writes buffer cells
+/// sequentially assuming each advances one column, so on such a terminal
+/// the header row's text drifts one column right while continuation rows
+/// stay put. That drift was previously "fixed" by marking the glyph's space
+/// cell skipped, which forces an absolute cursor move before the text — but
+/// a skipped cell is never repainted, so on narrow-advance terminals (the
+/// common case) it sat on screen as a permanent black notch in the ash band
+/// after every `❯`/`◆`. A rare one-column drift on exotic fonts is the
+/// lesser defect; the space cell is written and banded like every other.
+const GLYPH_GUTTER: usize = 2;
+
 /// The narrowest window that can carry the context pane. Below this its share
 /// of the width is a sliver that stacks one word per line, which reads worse
 /// than not having it: the transcript takes the whole frame instead.
 const CONTEXT_MIN_WIDTH: u16 = 88;
+
+/// Plain (screen-reader) mode: words carry what glyphs and rules carry
+/// elsewhere. The one helper every surface drawn here asks, so "plain" cannot
+/// mean one thing in the header and another in the brief.
+fn plain_mode(app: &App) -> bool {
+    app.screen_reader == crate::tui::app::ScreenReaderMode::Plain
+}
 
 /// The footer is state, not decoration: at most five keys, and only ones that
 /// do something in the state the screen is in.
@@ -45,7 +80,12 @@ fn footer_hint(app: &App) -> String {
     if app.surface == crate::tui::surface::Surface::Memory && !app.overlay_stack.has_overlay() {
         return "/evidence <subject> composes the five-page chain on this surface".to_string();
     }
-    if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some() {
+    if app.pending_cd.is_some() {
+        // The `/cd` card is pinned over whatever is on screen; the footer
+        // names its three answers (and ctrl-c, which also cancels) here too.
+        "y trust · r restricted · n/esc/ctrl-c cancel".to_string()
+    } else if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some()
+    {
         "y confirm · n / esc cancel · the box names exactly what changes".to_string()
     } else if let Some(needs) = app.slash.needs() {
         // The argument list says what the position is for as well as what is
@@ -101,17 +141,19 @@ fn footer_hint(app: &App) -> String {
         } else {
             "esc chat".to_string()
         });
+        parts.push("alt+m models".to_string());
+        parts.push("? help".to_string());
         parts.join(" · ")
     } else if app.busy {
         // The live turn owns the row above; the footer only names the two
         // things still available to the person while it runs.
-        "↓ activity · / commands".to_string()
+        "↓ activity · / commands · alt+m models".to_string()
     } else if let Some(running) = &app.running_verb {
         // A verb on its own thread: the screen stays live, so this line is what
         // says the silence is work and not a hang.
         format!("running {running}")
     } else if app.active_pane != 0 {
-        "tab pane · ctrl-t tasks · esc transcript".to_string()
+        "tab pane · ctrl-t tasks · esc transcript · alt+m models".to_string()
     } else if !app.follow {
         // Scrolled back: the position is said here, in the line that is already
         // on screen, rather than in a status strip that costs a row.
@@ -125,16 +167,19 @@ fn footer_hint(app: &App) -> String {
         // Keep the graph repair action beside its warning while retaining the
         // correct send affordance for the current draft state.
         if app.input.is_empty() && app.attachments.is_empty() {
-            "type message · ctrl-g fix · / commands".to_string()
+            "type message · ctrl-g fix · alt+m models".to_string()
         } else {
-            "enter send · shift-enter newline · ctrl-g fix".to_string()
+            "enter send · shift-enter newline · ctrl-g fix · alt+m models".to_string()
         }
     } else if !app.attachments.is_empty() {
-        "enter send · ctrl-x remove attachment · shift-tab mode".to_string()
+        "enter send · ctrl-x remove attachment · alt+m models".to_string()
     } else if !app.input.is_empty() {
-        "enter send · shift-enter newline · shift-tab mode".to_string()
+        "enter send · shift-enter newline · alt+m models".to_string()
     } else {
-        "type message · ↓ activity · / commands".to_string()
+        // The idle row names the two discovery keys as well as the work keys:
+        // `/` lists every command and `?` opens help, and neither is
+        // discoverable from a footer that omits them. Five keys is the budget.
+        "type message · / commands · ↓ activity · ? help · alt+m".to_string()
     }
 }
 
@@ -158,9 +203,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // The Work surface takes the composer's place: while it is up the chatbox is
     // hidden and its band grows to hold the panel. Up closes it and the composer
     // returns (symmetric with Down on an empty composer, which opened it).
-    let work_docked = app
+    let activity_docked = app
         .overlay_stack
         .top_is(crate::tui::overlays::OverlayKind::Activity);
+    // A question takes the composer's place for the same reason the Work panel
+    // does: it is the thing being answered, and a floating card over the
+    // transcript leaves the composer underneath looking live when it is not.
+    let questions_docked = app
+        .overlay_stack
+        .top_is(crate::tui::overlays::OverlayKind::Questions);
+    let work_docked = activity_docked || questions_docked;
     // The composer grows with what is typed into it, up to a cap. A long
     // question used to wrap into one clipped row — the text past the right edge
     // was simply not drawn — and a pasted page must not take the whole frame.
@@ -169,7 +221,19 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // a turn runs, so an idle screen keeps the space it had; the footer below
     // the composer is chrome and stays one row tall.
     let live_row = u16::from(app.busy && !splash && !work_docked);
-    let band = if work_docked {
+    let band = if questions_docked {
+        // Question, answers, custom row, then the key row. Sized from the
+        // card's own content when it can report a height, so a two-option
+        // question does not sit in a fifteen-row band of dead space above
+        // it; capped so the transcript above still shows the context.
+        let wanted = app
+            .overlay_stack
+            .top_desired_height(area.width)
+            .unwrap_or_else(|| (area.height.saturating_sub(3)).clamp(8, 15));
+        wanted
+            .clamp(8, 15)
+            .min(area.height.saturating_sub(3).max(8))
+    } else if activity_docked {
         // The panel needs room for filters, the list, a detail block and a
         // footer. Cap it so the transcript above always keeps a few rows.
         (area.height.saturating_sub(3)).clamp(
@@ -183,7 +247,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         composer + u16::from(!app.attachments.is_empty()) + 5 + live_row
     };
     let rows = Layout::vertical([
-        Constraint::Length(if splash { 0 } else { 1 }),
+        // A narrow terminal drops the row rather than truncating it: at 80
+        // columns the masthead and its state cannot both survive, and half a
+        // header is worse than one more line of transcript. Between 80 and
+        // HEADER_MIN_WIDTH the row survives only when there is a state cell
+        // worth showing — the workspace cell alone is what goes.
+        Constraint::Length(
+            if splash
+                || area.width < HEADER_STATE_MIN_WIDTH
+                || (area.width < HEADER_MIN_WIDTH && header_state(app).is_none())
+            {
+                0
+            } else {
+                1
+            },
+        ),
         Constraint::Min(3),
         Constraint::Length(band),
     ])
@@ -232,21 +310,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     // Progress is a transient, dismissible layer over the finished frame —
-    // never text written into the transcript. It is drawn last so no other
-    // widget can overwrite a stage row.
-    draw_progress(frame, area, app);
-
-    // A write is waiting on the person. Drawn last, over everything, because a
-    // question about changing a file must not be mistaken for transcript text.
-    // A parked shell command asks in the same box, so "waiting on you" looks
-    // the same whichever tool asked.
-    if let Some(text) = &app.approval {
-        draw_approval(frame, area, text);
-    } else if let Some(pending) = &app.pending_shell {
-        draw_approval(frame, area, &pending.prompt());
-    } else if let Some(pending) = &app.pending_consent {
-        draw_approval(frame, area, &pending.body);
-    }
+    // never text written into the transcript. It is drawn before overlays so
+    // no other widget can overwrite a stage row.
+    draw_progress(frame, area, rows[2], app);
 
     // Render overlays on top. The stack is moved out for the call because an
     // overlay renders against the whole app: holding `&mut app.overlay_stack`
@@ -258,10 +324,83 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         overlays.render(frame, area, app);
     }
     app.overlay_stack = overlays;
+
+    // A decision is waiting on the person, so it is drawn AFTER every overlay:
+    // a full-screen overlay (Help included) must never be able to hide the one
+    // question the turn is blocked on. The top banner names the state inside
+    // whatever overlay is up, and the pinned card at the bottom carries the
+    // detail — the same card shape for a write approval, a parked shell
+    // command, a consent verb and an untrusted `/cd`, so "waiting on you"
+    // looks the same whichever tool asked.
+    draw_decision_banner(frame, area, app);
+    if let Some(pending) = &app.pending_cd {
+        draw_approval(
+            frame,
+            area,
+            &cd_card_text(&pending.raw),
+            "DIRECTORY · awaiting your decision",
+        );
+    } else if let Some(text) = &app.approval {
+        draw_approval(frame, area, text, "APPROVAL · awaiting approval");
+    } else if let Some(pending) = &app.pending_shell {
+        draw_approval(
+            frame,
+            area,
+            &pending.prompt(),
+            "APPROVAL · awaiting approval",
+        );
+    } else if let Some(pending) = &app.pending_consent {
+        draw_approval(frame, area, &pending.body, "APPROVAL · awaiting approval");
+    }
+}
+
+/// The card text for a pending `/cd`: the destination as its title line, what
+/// trust would load below it, and the deciding keys last (the approval card
+/// pins that line under the body).
+fn cd_card_text(raw: &str) -> String {
+    format!(
+        "/cd {raw}\n\nThis folder is not trusted on this machine yet.\n\
+         Moving there can load its project config, hooks and MCP servers.\n\n\
+         y trust · r restricted · n or esc cancel"
+    )
+}
+
+/// One warning row across the top of the frame while a decision is pending.
+///
+/// Drawn after the overlays for the same reason the card is: on a short
+/// terminal, or under a full-screen overlay, the banner is the part that
+/// cannot be missed — it overwrites the overlay's first row rather than
+/// sitting under it.
+fn draw_decision_banner(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width < 20 || area.height == 0 {
+        return;
+    }
+    let text = if app.pending_cd.is_some() {
+        "⚠ needs you — y trust · r restricted · n/esc/ctrl-c cancel"
+    } else if app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some()
+    {
+        "⚠ needs you — y approve · n/esc cancel · enter never decides"
+    } else {
+        return;
+    };
+    let t = tokens();
+    let line = Line::from(Span::styled(
+        ellipsize(text, area.width as usize),
+        Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+    ));
+    let rect = Rect::new(area.x, area.y, area.width, 1);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(line), rect);
 }
 
 /// Most rows the composer takes before the text scrolls inside it.
 const MAX_COMPOSER_ROWS: u16 = 8;
+
+/// Below this width the header row is not drawn at all.
+const HEADER_MIN_WIDTH: u16 = 90;
+
+/// Below this width even the state cell alone is not drawn.
+const HEADER_STATE_MIN_WIDTH: u16 = 80;
 
 /// Characters inside the frame after its inset and prompt gutter.
 fn composer_width(width: u16) -> usize {
@@ -368,7 +507,7 @@ fn draw_signin(frame: &mut Frame, area: Rect, prompt: Rect, app: &App) {
 /// to is underneath it. The card sits at the bottom of the transcript, the
 /// width of the column, and the footer repeats the two keys because they are
 /// the whole interaction.
-fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
+fn draw_approval(frame: &mut Frame, area: Rect, text: &str, eyebrow: &str) {
     if area.width < 20 || area.height < 6 {
         return;
     }
@@ -387,10 +526,22 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
         None
     };
 
-    // The card is anchored to the bottom of the transcript: it is the latest
-    // thing in the conversation, not a dialog floating in the middle of it.
-    let wanted = body.len() as u16 + u16::from(hint.is_some()) + 2; // + borders
-    let height = wanted.min(area.height).clamp(6, area.height);
+    // Two borders, an eyebrow, the command band and the key row are fixed.
+    // Every wrapped body row adds one: a long body line wraps inside the
+    // inset, so height is counted in visual rows (room = width - borders -
+    // inset), not logical lines - otherwise wrapped continuations clip
+    // silently past the card's bottom rule. The card is anchored to the
+    // bottom of the transcript: it is the latest thing in the conversation,
+    // not a dialog floating in the middle of it.
+    let room_est = (area.width as usize).saturating_sub(4).max(1);
+    let visual_body_rows: usize = body
+        .iter()
+        .map(|line| crate::tui::app::wrap_text(line, room_est).len().max(1))
+        .sum();
+    let wanted = 5 + visual_body_rows;
+    let height = wanted
+        .min(area.height as usize)
+        .clamp(6, area.height as usize) as u16;
     let card = Rect::new(
         area.x,
         area.y + area.height.saturating_sub(height),
@@ -401,63 +552,196 @@ fn draw_approval(frame: &mut Frame, area: Rect, text: &str) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(t.border))
-        .style(Style::default().bg(t.surface))
-        .title(Line::from(vec![
-            Span::styled(" ● ", Style::default().fg(t.warning)),
-            Span::styled(
-                title.to_string(),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" · awaiting approval ", Style::default().fg(t.muted)),
-        ]));
+        .style(Style::default().bg(t.surface));
     let inner = block.inner(card);
     frame.render_widget(block, card);
 
-    let room = inner.height as usize;
-    let body_room = room.saturating_sub(usize::from(hint.is_some()));
-    let mut shown: Vec<Line> = body
-        .iter()
-        .take(body_room)
-        .map(|line| approval_line(line, t))
-        .collect();
-    if body.len() > body_room && body_room > 0 {
-        shown.pop();
-        shown.push(Line::from(Span::styled(
-            format!("  … {} more lines", body.len() - body_room + 1),
-            Style::default().fg(t.muted),
-        )));
+    // One column of breathing room on either side. Text never sits against
+    // the rule, at every width the card is drawn.
+    let inset = if inner.width > 2 {
+        Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height)
+    } else {
+        inner
+    };
+    if inset.width == 0 || inset.height < 3 {
+        return;
     }
-    if let Some(hint) = hint {
-        shown.push(Line::from(Span::styled(
-            hint.to_string(),
-            Style::default().fg(t.muted),
-        )));
-    }
+    let room = inset.width as usize;
+
+    // The eyebrow says the state in words. Nothing here is carried by a colour
+    // or a glyph alone, so it reads the same under NO_COLOR and a screen
+    // reader.
+    let eyebrow = ellipsize(eyebrow, room);
     frame.render_widget(
-        Paragraph::new(shown)
-            .style(Style::default().bg(t.surface))
-            .wrap(Wrap { trim: false }),
-        inner,
+        Paragraph::new(Line::from(Span::styled(
+            eyebrow,
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.surface)),
+        Rect::new(inset.x, inset.y, inset.width, 1),
+    );
+
+    // The command gets its own band: a different surface and the only bold
+    // text above the question. A clipped command says that it was clipped and
+    // how to read the rest; narrowing the window is not how you see more.
+    let command = approval_command(title, room);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            command,
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(t.canvas)),
+        Rect::new(inset.x, inset.y + 1, inset.width, 1),
+    );
+
+    // The reason on its own lines, wrapping inside the card instead of being
+    // cut at the border. Wrapping is left to the widget: no per-frame
+    // `Vec<String>` is built just to measure where a line would break.
+    let body_rows = inset.height.saturating_sub(3) as usize;
+    // Flatten to visual rows first (the same wrap the height was counted
+    // in), so truncation counts what the person would actually lose.
+    let mut shown: Vec<Line> = Vec::new();
+    for line in &body {
+        for chunk in crate::tui::app::wrap_text(line, room) {
+            shown.push(approval_line(&chunk, t));
+        }
+    }
+    let total_rows = shown.len();
+    if total_rows > body_rows && body_rows > 0 {
+        shown.truncate(body_rows - 1);
+        shown.push(Line::from(Span::styled(
+            format!("  ... {} more lines", total_rows - body_rows + 1),
+            Style::default().fg(t.muted),
+        )));
+    }
+    if body_rows > 0 {
+        frame.render_widget(
+            Paragraph::new(shown)
+                .style(Style::default().bg(t.surface))
+                .wrap(Wrap { trim: false }),
+            Rect::new(inset.x, inset.y + 2, inset.width, body_rows as u16),
+        );
+    }
+
+    // Keys last: three labeled chips. The approve key carries the one accent
+    // on the card; every chip writes its key and its word next to each other,
+    // so a plain terminal reads the same instruction as a themed one.
+    let keys = approval_keys(hint, t, room);
+    frame.render_widget(
+        Paragraph::new(keys).style(Style::default().bg(t.surface)),
+        Rect::new(inset.x, inset.y + inset.height - 1, inset.width, 1),
     );
 }
 
+/// The command line inside its band. When it cannot fit, name the ellipsis and
+/// the way to read the rest instead of silently losing the tail.
+fn approval_command(title: &str, room: usize) -> String {
+    const NOTE: &str = "… widen for more";
+    let title = title.trim();
+    if title.chars().count() <= room {
+        return title.to_string();
+    }
+    if room < 24 {
+        return ellipsize(title, room);
+    }
+    let head: String = title
+        .chars()
+        .take(room.saturating_sub(NOTE.chars().count()).max(1))
+        .collect();
+    format!("{head}{NOTE}")
+}
+
+/// The next whole word after `key` in a hint such as `y approve · n or esc
+/// reject`. Keys inside another word (`run`) do not count.
+fn approval_word_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    for (index, _) in text.match_indices(key) {
+        let before = text[..index].chars().last();
+        if before.is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let tail = &text[index + key.len()..];
+        if !tail.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let word = tail
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric())
+            .next()?;
+        if !word.is_empty() {
+            return Some(word);
+        }
+    }
+    None
+}
+
+/// Three key chips built from the hint's own verbs. The key and its label are
+/// adjacent in the text buffer, which keeps `y approve` readable in a plain
+/// terminal and in tests that read the screen rather than the styles.
+fn approval_keys(hint: Option<&str>, t: crate::tui::theme::Tokens, room: usize) -> Line<'static> {
+    let hint = hint.unwrap_or("y approve · n or esc reject");
+    let verb = approval_word_after(hint, "y").unwrap_or("approve");
+    let reject = approval_word_after(hint, "n")
+        .filter(|word| *word != "or" && *word != "esc")
+        .or_else(|| approval_word_after(hint, "esc"))
+        .unwrap_or("reject");
+    let cancel = approval_word_after(hint, "esc").unwrap_or("cancel");
+    // The `/cd` card has a third deciding key (`r` restricted). It counts only
+    // as its own `· r …` segment: the letter inside a word (`approve`,
+    // `reject`) is not a key.
+    let restricted = hint
+        .split('·')
+        .any(|segment| segment.trim_start().starts_with("r "))
+        .then(|| approval_word_after(hint, "r").unwrap_or("restricted"));
+
+    let key = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let chip = Style::default().fg(t.muted);
+    let label = Style::default().fg(t.text);
+    // Compact below the width the bracketed chips need. The words stay;
+    // only the decoration goes, so no meaning is lost on a narrow screen.
+    let compact = match restricted {
+        Some(word) => format!("y {verb} · r {word} · n {reject} · esc {cancel}"),
+        None => format!("y {verb} · n {reject} · esc {cancel}"),
+    };
+    if room < compact.chars().count() + 4 {
+        return Line::from(Span::styled(ellipsize(&compact, room), chip));
+    }
+    let mut spans = vec![
+        Span::styled("[", chip),
+        Span::styled("y", key),
+        Span::styled(format!(" {verb}]  "), chip),
+    ];
+    if let Some(word) = restricted {
+        spans.push(Span::styled("[r", label));
+        spans.push(Span::styled(format!(" {word}]  "), chip));
+    }
+    spans.push(Span::styled("[n", label));
+    spans.push(Span::styled(format!(" {reject}]  "), chip));
+    spans.push(Span::styled("[esc", label));
+    spans.push(Span::styled(format!(" {cancel}]"), chip));
+    Line::from(spans)
+}
+
 /// One line of a pending edit: additions and removals carry their sign *and* a
-/// colour, so the diff reads the same under `NO_COLOR`.
+/// colour, so the diff reads the same under `NO_COLOR`. A question is bold, so
+/// the answer to give is never signalled by colour alone.
 fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
     let trimmed = line.trim_start();
-    let (style, text) = if trimmed.starts_with('+') {
-        (Style::default().fg(t.success), line.to_string())
+    let style = if trimmed.ends_with('?') {
+        Style::default().fg(t.text).add_modifier(Modifier::BOLD)
+    } else if trimmed.starts_with('+') {
+        Style::default().fg(t.success)
     } else if trimmed.starts_with('-') {
-        (Style::default().fg(t.error), line.to_string())
+        Style::default().fg(t.error)
     } else if trimmed.starts_with("@@") {
-        (Style::default().fg(t.accent), line.to_string())
+        Style::default().fg(t.accent)
     } else if trimmed.contains("line(s) →") || line.trim().is_empty() {
-        (Style::default().fg(t.muted), line.to_string())
+        Style::default().fg(t.muted)
     } else {
-        (Style::default().fg(t.text), line.to_string())
+        Style::default().fg(t.text)
     };
-    Line::from(Span::styled(text, style))
+    Line::from(Span::styled(line.to_string(), style))
 }
 
 /// One line: the session, anything that needs a person, and where it opened.
@@ -470,74 +754,178 @@ fn approval_line(line: &str, t: crate::tui::theme::Tokens) -> Line<'static> {
 ///
 /// What is left is the three facts a person asks of a terminal: which
 /// conversation is this, what is wrong, and where am I.
+/// The top row: the frame you are in, then the one state worth noticing.
+///
+/// Anatomy borrowed from the tools that got this right (see
+/// `docs/cli/theme-palettes.md` and the tui-patterns survey): identity on the
+/// left, never moving; a hairline that makes the gap look placed; the live or
+/// waiting state on the right, and *nothing* there when everything is fine.
+/// The absolute path, the turn count and the word "session" are gone: the rail
+/// owns the path, `/sessions` owns the count, and an auto-generated name is not
+/// an identity. Below [`HEADER_MIN_WIDTH`] the row is not drawn at all rather
+/// than truncated.
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let t = tokens();
     let width = area.width as usize;
-    let turns = app.home.as_ref().map_or(0, |home| home.hidden_turns);
-    let mut spans = vec![Span::styled(
-        format!(" session \"{}\"", app.name),
-        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-    )];
-    if turns > 0 {
+    // 80–89 columns: the state cell alone. The workspace cell is what goes;
+    // a waiting decision or a warning is worth more than the row it rides on.
+    if area.width < HEADER_MIN_WIDTH {
+        if let Some((text, needs_you)) = header_state(app) {
+            let style = if needs_you {
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.accent)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(ellipsize(&text, width), style)))
+                    .alignment(Alignment::Right),
+                area,
+            );
+        }
+        return;
+    }
+    let mut spans = vec![
+        Span::styled("▌ ", Style::default().fg(t.accent)),
+        Span::styled(
+            header_workspace(app),
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(branch) = header_branch(std::path::Path::new(&app.root)) {
         spans.push(Span::styled(
-            format!(" · {turns} turn{}", if turns == 1 { "" } else { "s" }),
+            format!(" ⎇ {branch}"),
             Style::default().fg(t.muted),
         ));
     }
 
-    // A state with no action is a riddle, so the only graph fact that earns this
-    // line names the verb that resolves it (`mod.rs::graph_state` decides both
-    // the wording and whether there is anything to say).
-    if let Some(attention) = &app.graph_attention {
-        spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
-        spans.push(Span::styled(
-            format!("{} · {}", attention.label, attention.fix),
-            Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
+    // One bold element in this region: the workspace. Everything else is
+    // subordinate until it needs you.
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some((text, needs_you)) = header_state(app) {
+        right.push(Span::styled(
+            text,
+            if needs_you {
+                Style::default().fg(t.warning).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.accent)
+            },
         ));
+    } else if let Some(name) = named_session(app) {
+        right.push(Span::styled(name, Style::default().fg(t.muted)));
     }
 
-    // The path is right-aligned and loses its leading characters first: it is
-    // read once per session, so it is the fact that can afford to be trimmed.
-    let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
-    let room = width.saturating_sub(used + 1);
-    if room > 4 {
-        let right = ellipsize(&short_path(&app.root), room);
-        let pad = room.saturating_sub(right.chars().count());
-        spans.push(Span::raw(" ".repeat(pad + 1)));
-        spans.push(Span::styled(right, Style::default().fg(t.muted)));
+    let left_used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    let right_used: usize = right.iter().map(|span| span.content.chars().count()).sum();
+    // The hairline is the whole composition: two anchors tied by a rule reads
+    // as designed, two anchors with a gap reads as scattered. It is dropped
+    // before either anchor is.
+    let room = width.saturating_sub(left_used + right_used + 2);
+    if room >= 4 && !plain_mode(app) {
+        spans.push(Span::styled(
+            format!(" {}", "╌".repeat(room - 1)),
+            Style::default().fg(t.border),
+        ));
+    } else if room > 0 {
+        spans.push(Span::raw(" ".repeat(room)));
+    }
+    if !right.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.extend(right);
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-/// The workspace, cut down to the part that distinguishes it.
+/// The workspace this session is in, as the one word that distinguishes two
+/// open windows.
+fn header_workspace(app: &App) -> String {
+    std::path::Path::new(&app.root)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// The checked-out branch, read from `.git/HEAD` once per process.
 ///
-/// Home becomes `~`, so two sessions in different projects do not spend their
-/// first twenty columns agreeing; anything else keeps its last two components,
-/// because the leading ones are identical for every session of a project.
-fn short_path(root: &str) -> String {
-    if root.is_empty() {
-        return String::new();
+/// No `git` process: this row is drawn on every frame, and a subprocess per
+/// frame would cost more than the fact is worth. A worktree (where `.git` is a
+/// file) or a plain directory simply shows no branch.
+fn header_branch(root: &std::path::Path) -> Option<String> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let head = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+            head.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string)
+        })
+        .clone()
+}
+
+/// The state cell: `(text, needs_you)`, or `None` when there is nothing to say.
+///
+/// Priority is the order a person cares: something is asking them a question,
+/// then work is running, then a standing warning. Idle prints nothing — a row
+/// that says `IDLE` is a row that never changes.
+fn header_state(app: &App) -> Option<(String, bool)> {
+    if app.pending_cd.is_some() {
+        return Some(("⚠ needs you · y / r / n".to_string(), true));
     }
-    for key in ["USERPROFILE", "HOME"] {
-        let Some(home) = std::env::var_os(key) else {
-            continue;
-        };
-        let Some(home) = home.to_str() else {
-            continue;
-        };
-        let home = home.trim_end_matches(['/', '\\']);
-        if let Some(rest) = root.strip_prefix(home) {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return if rest.is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{}", rest.replace('\\', "/"))
-            };
-        }
+    let asking =
+        app.approval.is_some() || app.pending_shell.is_some() || app.pending_consent.is_some();
+    if asking {
+        return Some(("⚠ needs you · y / n".to_string(), true));
     }
-    let parts: Vec<&str> = root.rsplit(['/', '\\']).take(2).collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    if app.busy {
+        let elapsed = std::time::Duration::from_millis(
+            (crate::session::now_ms() - app.turn_started_ms).max(0) as u64,
+        );
+        // A stalled stream must not keep a moving frame here either: the row
+        // would say "working" over a model that has gone quiet, which is the
+        // one lie this header exists to prevent.
+        let stalled = app.stream_last_ms > 0
+            && crate::session::now_ms() - app.stream_last_ms >= crate::tui::app::STALL_AFTER_MS;
+        let glyph = if stalled {
+            crate::motion::STATIC_GLYPH
+        } else {
+            app.motion.live_glyph(elapsed)
+        };
+        let doing = if stalled {
+            "waiting on the model".to_string()
+        } else {
+            app.running_verb
+                .clone()
+                .unwrap_or_else(|| "working".to_string())
+        };
+        let clock = crate::auth::human_duration(elapsed);
+        return Some((format!("{glyph} {doing} · {clock} · esc"), false));
+    }
+    app.graph_attention
+        .as_ref()
+        .map(|attention| (format!("⚠ {} · {}", attention.label, attention.fix), true))
+}
+
+/// A session name, only when a person chose it.
+///
+/// Generated ids — epoch stamps, uuid fragments, date slugs — are exactly the
+/// noise this row used to be made of, so they are not printed. A name you typed
+/// is an identity; a name we made up is the date.
+fn named_session(app: &App) -> Option<String> {
+    let name = app.name.trim();
+    if name.is_empty() || name.len() > 24 {
+        return None;
+    }
+    let shaped_like_an_id = name
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, '-' | '_' | ':'))
+        && name.chars().any(|ch| ch.is_ascii_digit());
+    if shaped_like_an_id {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -643,6 +1031,29 @@ fn draw_context_rail(frame: &mut Frame, area: Rect, app: &mut App) {
         lines.push(Line::from(vec![
             Span::styled("project ", Style::default().fg(t.muted)),
             Span::styled("unassigned", Style::default().fg(t.warning)),
+        ]));
+    }
+    // The session's root, named. A refusal that says "outside the workspace" is
+    // only understood if the screen says where that workspace is: a session
+    // started in `CLI/` refuses its own parent, and the person meant the
+    // monorepo. The tail of the path is what distinguishes one checkout from
+    // another, so a path too long for the rail keeps its end.
+    if !app.root.is_empty() {
+        let room = (inner.width as usize).saturating_sub(5);
+        let count = app.root.chars().count();
+        let shown = if count <= room {
+            app.root.clone()
+        } else {
+            let tail: String = app
+                .root
+                .chars()
+                .skip(count - room.saturating_sub(1))
+                .collect();
+            format!("…{tail}")
+        };
+        lines.push(Line::from(vec![
+            Span::styled("root ", Style::default().fg(t.muted)),
+            Span::styled(shown, Style::default().fg(t.text)),
         ]));
     }
     // How much of the window is spent. The model and effort are a footnote on
@@ -944,24 +1355,25 @@ fn draw_diff_rail(frame: &mut Frame, area: Rect, app: &mut App) {
 /// A bounded, animated progress layer for an in-process verb. Raw progress
 /// lines arrive on a channel and are folded into stages here; nothing is ever
 /// written to stderr while the TUI owns the terminal.
-fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_progress(frame: &mut Frame, area: Rect, band: Rect, app: &App) {
     if app.progress_hidden
         || app.running_verb.is_none()
         || app.progress_lines.is_empty()
         || area.height < 12
-        || area.width < 46
+        || area.width < 40
     {
         return;
     }
     let t = tokens();
     let lines = &app.progress_lines;
     let last = lines.back().map(String::as_str).unwrap_or("");
-    let started = app.turn_started_ms.max(1);
-    let elapsed_ms = crate::session::now_ms().saturating_sub(started);
-    let secs = elapsed_ms / 1000;
+    let elapsed_ms = crate::session::now_ms().saturating_sub(app.turn_started_ms.max(1));
+    let elapsed = std::time::Duration::from_millis(elapsed_ms.max(0) as u64);
+    let glyph = app.motion.live_glyph(elapsed);
 
-    // The known kg stages, in order. A line matching a stage marks it done when
-    // a later stage has begun, active while it is the last one seen.
+    // The known kg stages, in order. A line matching a stage marks it done once
+    // a later stage has begun, and active while it is the last one seen. The
+    // words come from the operation, so an unstarted stage stays unmarked.
     const STAGES: [(&str, &str); 5] = [
         ("walk", "Walk files"),
         ("extract", "Extract symbols"),
@@ -969,78 +1381,56 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
         ("index", "Index"),
         ("reference", "References"),
     ];
-    let mut active = 0usize;
-    for (i, (needle, _)) in STAGES.iter().enumerate() {
-        if lines
+    let seen = |needle: &str| {
+        lines
             .iter()
             .any(|line| line.to_ascii_lowercase().contains(needle))
-        {
-            active = i;
+    };
+    let mut active = 0usize;
+    for (index, (needle, _)) in STAGES.iter().enumerate() {
+        if seen(needle) {
+            active = index;
         }
     }
-    let stage_count = STAGES
-        .iter()
-        .filter(|(needle, _)| {
-            lines
-                .iter()
-                .any(|line| line.to_ascii_lowercase().contains(needle))
-        })
-        .count()
-        .max(1);
-    let fraction = (active + 1) as f64 / (STAGES.len() + 1) as f64;
-    let _ = stage_count;
 
-    // Braille spinner advances on a wall-clock tick: ~80 ms per frame, no SGR
-    // blink, no color-only state.
-    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let frame_index = ((elapsed_ms / 80) as usize) % FRAMES.len();
-    let spinner = FRAMES[frame_index];
-
-    let width = area.width.saturating_sub(8).min(66);
-    let height = (STAGES.len() + 4).min(area.height.saturating_sub(4) as usize) as u16;
-    let x = area.x + (area.width - width) / 2;
-    let y = area.y + 2;
-    let rect = Rect::new(x, y, width, height);
-    frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Block::default()
-            .borders(ratatui::widgets::Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(t.border))
-            .style(Style::default().bg(t.surface)),
-        rect,
-    );
-    let inner = Rect::new(
-        rect.x + 2,
-        rect.y + 1,
-        rect.width.saturating_sub(4),
-        rect.height.saturating_sub(2),
-    );
-
-    let title = Line::from(vec![
+    // Plain rows above the composer, never a modal box: the box is this
+    // design's danger chrome, and a rounded frame here also claimed a fixed
+    // height and a title it did not own. No percentage either — motion's rule
+    // is "stages and counts", never a fraction assembled from which line
+    // happened to print last.
+    let title = app
+        .running_verb
+        .clone()
+        .unwrap_or_else(|| "working".to_string());
+    let mut rows = vec![Line::from(vec![
+        Span::styled(format!("{glyph} "), Style::default().fg(t.accent)),
         Span::styled(
-            "Indexing code graph",
+            ellipsize(&title, area.width.saturating_sub(16) as usize),
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {spinner} {}s", secs),
-            Style::default().fg(t.accent),
+            format!(" · {}s", elapsed_ms / 1000),
+            Style::default().fg(t.muted),
         ),
-    ]);
-    let mut body = vec![title];
-    for (i, (_, label)) in STAGES.iter().enumerate() {
-        let (glyph, style) = if i < active {
-            ("✓", Style::default().fg(t.success))
-        } else if i == active {
-            (spinner, Style::default().fg(t.accent))
+    ])];
+    for (index, (needle, label)) in STAGES.iter().enumerate() {
+        // The list stops one stage ahead of what has been reported: a run that
+        // never reaches "References" does not promise it.
+        if !seen(needle) && index > active + 1 {
+            break;
+        }
+        let (marker, style) = if index < active {
+            ("✓".to_string(), Style::default().fg(t.success))
+        } else if index == active {
+            (glyph.to_string(), Style::default().fg(t.accent))
         } else {
-            ("○", Style::default().fg(t.muted))
+            ("·".to_string(), Style::default().fg(t.border))
         };
-        body.push(Line::from(vec![
-            Span::styled(format!(" {glyph} "), style),
+        rows.push(Line::from(vec![
+            Span::styled(format!("  {marker} "), style),
             Span::styled(
                 (*label).to_string(),
-                if i == active {
+                if index == active {
                     Style::default().fg(t.text).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(t.muted)
@@ -1048,25 +1438,27 @@ fn draw_progress(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
     }
-    // Gauge last, then the current item and the honest key hints.
-    let gauge = ratatui::widgets::LineGauge::default()
-        .filled_style(Style::default().fg(t.accent))
-        .unfilled_style(Style::default().fg(t.border))
-        .ratio(fraction.clamp(0.0, 1.0))
-        .label(format!(" {:.0}% ", fraction * 100.0));
-    let gauge_area = Rect::new(inner.x, inner.y + body.len() as u16, inner.width, 1);
-    let detail = Rect::new(inner.x, gauge_area.y + 1, inner.width, 1);
-    if detail.y < rect.y + rect.height {
-        frame.render_widget(
-            Paragraph::new(ellipsize(last, inner.width as usize)),
-            detail,
-        );
+    if !last.trim().is_empty() {
+        rows.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                ellipsize(last, area.width.saturating_sub(8) as usize)
+            ),
+            Style::default().fg(t.muted),
+        )));
     }
-    if gauge_area.y < rect.y + rect.height {
-        frame.render_widget(gauge, gauge_area);
+
+    let width = area.width.saturating_sub(8).min(80);
+    let height = (rows.len() as u16).min(area.height.saturating_sub(2));
+    let bottom = band.y.min(area.y + area.height);
+    let y = bottom.saturating_sub(height + 1).max(area.y);
+    let rect = Rect::new(area.x + 4, y, width, height);
+    if rect.width == 0 || rect.height == 0 {
+        return;
     }
-    body.truncate((inner.height).saturating_sub(2) as usize);
-    frame.render_widget(Paragraph::new(body), inner);
+    rows.truncate(rect.height as usize);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(rows), rect);
 }
 
 fn draw_completions(
@@ -1109,6 +1501,9 @@ fn draw_completions(
     }
 
     let room = room as usize;
+    // Fixed height: the budget is the same on every frame the list is open
+    // (bounded only by the frame itself), never by the match count.
+    let budget = room.min(DROPDOWN_LINES);
     let selected = app.slash.selected_index().min(rows.len() - 1);
     let column = app.slash.name_column();
     // The dropdown is themed, not hard-coded: every colour comes from the
@@ -1134,29 +1529,37 @@ fn draw_completions(
         && (start..=selected)
             .map(|index| heights[index])
             .sum::<usize>()
-            > room
+            > budget
     {
         start += 1;
     }
 
-    // Rows are drawn from the window start until the row cap or the screen runs
-    // out. A description takes as many lines as it needs, so the budget is in
-    // lines, not rows: a long description costs the row below it, never its own
-    // tail.
+    // Rows are drawn from the window start until the row cap or the fixed
+    // budget runs out. A description takes as many lines as it needs, so
+    // the budget is in lines, not rows: a long description costs the row
+    // below it, never its own tail.
     let mut lines: Vec<Line> = Vec::new();
     let mut highlight_drawn = false;
     for (index, row) in rows.iter().enumerate().skip(start) {
-        if index >= start + MAX_ROWS || lines.len() >= room {
+        if index >= start + MAX_ROWS || lines.len() >= budget {
             break;
         }
         let is_selected = index == selected;
         let mut block = row_lines(row, column, is_selected, width, t);
-        block.truncate(room - lines.len());
+        block.truncate(budget - lines.len());
         lines.extend(block);
         highlight_drawn |= is_selected;
     }
     if lines.is_empty() {
         return None;
+    }
+    // Pad at the top to the fixed height: fewer matches must not move the
+    // box. The prompt edge is already anchored; this anchors the top too.
+    let pad = budget.saturating_sub(lines.len());
+    if pad > 0 {
+        let mut padded: Vec<Line> = (0..pad).map(|_| Line::from("")).collect();
+        padded.extend(lines);
+        lines = padded;
     }
 
     let height = lines.len() as u16;
@@ -1189,6 +1592,9 @@ fn draw_mention_completions(
     }
     let selected = app.mentions.selected_index().min(rows.len() - 1);
     let t = tokens();
+    // Same fixed height as the `/` list: one budget for both pickers, so
+    // neither jumps as its filter narrows.
+    let budget = (room as usize).min(DROPDOWN_LINES);
 
     let mut start = selected.saturating_sub(MAX_ROWS - 1);
     while rows.len().saturating_sub(start) > MAX_ROWS {
@@ -1197,13 +1603,19 @@ fn draw_mention_completions(
     let start = start.min(selected);
     let mut lines: Vec<Line> = Vec::new();
     for (index, row) in rows.iter().enumerate().skip(start) {
-        if index >= start + MAX_ROWS || lines.len() >= room as usize {
+        if index >= start + MAX_ROWS || lines.len() >= budget {
             break;
         }
         lines.extend(mention_row_lines(row, index == selected, width, t));
     }
     if lines.is_empty() {
         return None;
+    }
+    let pad = budget.saturating_sub(lines.len());
+    if pad > 0 {
+        let mut padded: Vec<Line> = (0..pad).map(|_| Line::from("")).collect();
+        padded.extend(lines);
+        lines = padded;
     }
 
     let height = lines.len() as u16;
@@ -1405,7 +1817,7 @@ fn row_lines(
 /// stacked facts. That module also owns the rule that a value wraps instead of
 /// being cut at the frame edge.
 fn draw_home(frame: &mut Frame, area: Rect, home: &Home, app: &mut App) {
-    crate::tui::home::draw(frame, area, home, app.home_cursor);
+    crate::tui::home::draw(frame, area, home, app.home_cursor, plain_mode(app));
     let x = area.x + 2.min(area.width);
     let width = area.width.saturating_sub(2);
     let rows = {
@@ -1453,10 +1865,13 @@ fn followup_line(line: &Line<'_>, active: bool, t: crate::tui::theme::Tokens) ->
     } else {
         Style::default().fg(t.muted)
     };
+    // Active state is patched over the chip's own spans, not painted instead
+    // of them: a span that arrived underlined, dimmed or carrying its own
+    // weight keeps that, and only the ink (and the active BOLD) changes.
     Line::from(
         line.spans
             .iter()
-            .map(|span| Span::styled(span.content.as_ref().to_string(), ink))
+            .map(|span| Span::styled(span.content.as_ref().to_string(), span.style.patch(ink)))
             .collect::<Vec<_>>(),
     )
 }
@@ -1482,23 +1897,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     let bar = inner.width > 4;
     let text_width = inner.width.saturating_sub(u16::from(bar));
     app.set_viewport(text_width as usize, inner.height as usize);
+    app.set_transcript_origin(inner.y);
 
-    let visual = app.visual_lines_with_entries(text_width as usize);
-    let max = visual.len().saturating_sub(inner.height as usize);
-    #[cfg(test)]
-    eprintln!(
-        "DEBUG transcript area={area:?} inner={inner:?} text_width={text_width} visual={} scroll_before={} follow={}",
-        visual.len(),
-        app.scroll,
-        app.follow
-    );
-    if app.follow {
-        app.scroll = max;
-    } else {
-        app.scroll = app.scroll.min(max);
-    }
+    // Wrapping is cached: an idle frame gets the same rows back instead of
+    // re-formatting the whole transcript. The cache key includes the width and
+    // a content fingerprint, so a resize or a new turn rebuilds it.
+    let visual = app.visual_rows_cached(text_width as usize);
+    let height = inner.height as usize;
+    // Follow pins to the exact last page, never one row short of it; otherwise
+    // the offset is clamped after every resize, turn, `/clear`, session switch
+    // and `/cd` retarget, any of which can shrink the transcript under it.
+    app.clamp_scroll();
+    let max = app.max_scroll();
+    // A drag is anchored to content, so re-wrap cannot move it to another
+    // passage. Refresh its screen coordinates against the rows drawn now.
+    app.sync_selection(&visual);
     let start = app.scroll.min(visual.len());
-    let end = (start + inner.height as usize).min(visual.len());
+    let end = (start + height).min(visual.len());
 
     // The pointer's row, translated into the visible window. Every detail
     // header is clickable, including historical ones that `ctrl-r` cannot
@@ -1534,13 +1949,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     return followup_line(line, active, t);
                 }
                 let (style, glyph) = style_for(*role);
+                // The entry behind this row, when it has one. Live glyphs and
+                // the reasoning pulse are row states, not role states.
+                let entry = entry_index.and_then(|index| app.entries.get(index));
+                let live_since = entry.map(|entry| {
+                    std::time::Duration::from_millis(
+                        crate::session::now_ms().saturating_sub(entry.at_ms).max(0) as u64,
+                    )
+                });
                 let selected = app
                     .selection
                     .is_some_and(|(first, last)| (first..=last).contains(&(start + offset)));
-                // A blank separator row carries no glyph: the space is the whole
-                // of its ink. A thinking header carries its own marker, and its
-                // body runs down a rail under it.
-                if line.width() == 0 {
+                // The user card's padding rows are blank on purpose but still
+                // carry the ash band; every other blank row stays ink-only.
+                // A thinking header carries its own marker, and its body runs
+                // down a rail under it.
+                let blank_user = *role == EntryRole::User && line.width() == 0;
+                if line.width() == 0 && !blank_user {
                     return Line::from("");
                 }
                 // Reasoning is metadata, not a second answer. Only the `◇`
@@ -1564,6 +1989,10 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                         .fg(t.muted)
                         .add_modifier(Modifier::ITALIC | Modifier::DIM),
                     (EntryRole::Tool, true) => Style::default().fg(t.text),
+                    // A failure is two quiet rows, not a red banner: the first
+                    // says what happened, the muted second says what to do.
+                    (EntryRole::Error, true) => Style::default().fg(t.text),
+                    (EntryRole::Error, false) => Style::default().fg(t.muted),
                     (EntryRole::Agent, _) => Style::default().fg(t.text),
                     (EntryRole::ToolDone, _) | (EntryRole::ToolInterrupted, _) => {
                         Style::default().fg(t.muted)
@@ -1571,41 +2000,92 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     _ => style,
                 };
                 let (glyph, mut glyph_style) = match (*role, *header) {
-                    (EntryRole::Thinking, true) => (
-                        "◇ ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    // The marker lives in the glyph column only: the header text
+                    // used to carry its own `▸`, so the row said "collapsed"
+                    // twice.
+                    (EntryRole::Thinking, true) => {
+                        let expanded = entry.is_some_and(|entry| entry.expanded);
+                        let live = entry.is_some_and(|entry| entry.live);
+                        let marker = if expanded {
+                            "▾"
+                        } else if live {
+                            app.motion.thinking_glyph(live_since.unwrap_or_default())
+                        } else {
+                            crate::motion::REASONING_GLYPH
+                        };
+                        (
+                            format!("{marker} "),
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        )
+                    }
+                    // One prompt, one marker. Only the first visual line of a
+                    // user turn carries `❯`; a marker on every wrapped row
+                    // reads as several prompts when there was only one.
+                    (EntryRole::User, true) => (
+                        "❯ ".to_string(),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::User, _) => (
-                        glyph,
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    // Continuation rows keep a blank gutter the width of the
+                    // marker, so the text lines up under the first row.
+                    (EntryRole::User, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
+                    (EntryRole::Thinking, false) => {
+                        ("┃   ".to_string(), Style::default().fg(t.muted))
+                    }
+                    // The answer is a new fact, so it gets a glyph; its wrapped
+                    // continuation lines keep the gutter blank.
+                    (EntryRole::Answer, true) => (
+                        "◆ ".to_string(),
+                        Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Thinking, false) => ("┃   ", Style::default().fg(t.muted)),
+                    (EntryRole::Answer, false) => (" ".repeat(GLYPH_GUTTER), Style::default()),
+                    // A folded run is the same success a single call is: the
+                    // glyph must not change because the row aggregates.
                     (EntryRole::ToolDone, true) if tool_summary => (
-                        "▸ ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        "✓ ".to_string(),
+                        Style::default().fg(t.success).add_modifier(Modifier::BOLD),
+                    ),
+                    (EntryRole::Error, _) => (
+                        "✗ ".to_string(),
+                        Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::Agent, _) => (
-                        "↳ ",
+                        "↳ ".to_string(),
                         Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
-                    (EntryRole::Tool, true) => (
-                        glyph,
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
+                    // Live work animates in the glyph column itself. The row
+                    // already says what it is doing; a braille frame prepended
+                    // to the text drew that same fact a second time.
+                    (EntryRole::Tool, true) => {
+                        let live = entry.is_some_and(|entry| entry.live);
+                        let marker = if live {
+                            format!("{} ", app.motion.live_glyph(live_since.unwrap_or_default()))
+                        } else {
+                            glyph.to_string()
+                        };
+                        (
+                            marker,
+                            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        )
+                    }
                     (EntryRole::ToolDone, _) => (
-                        glyph,
+                        glyph.to_string(),
                         Style::default().fg(t.success).add_modifier(Modifier::BOLD),
                     ),
                     (EntryRole::ToolFailed, _) => (
-                        glyph,
+                        glyph.to_string(),
                         Style::default().fg(t.error).add_modifier(Modifier::BOLD),
                     ),
-                    _ => (glyph, style.add_modifier(Modifier::BOLD)),
+                    _ => (glyph.to_string(), style.add_modifier(Modifier::BOLD)),
                 };
                 if selected {
                     glyph_style = mouse_selection_style(glyph_style, t);
                 }
-                let mut spans = vec![Span::styled(glyph, glyph_style)];
+                // Padding rows are pure band: no marker, no word, no text.
+                let mut spans = if blank_user {
+                    Vec::new()
+                } else {
+                    vec![Span::styled(glyph, glyph_style)]
+                };
                 for span in &line.spans {
                     // The row's colour belongs to the row; a span that named one
                     // (inline code, say) keeps it, and every span keeps its weight.
@@ -1633,6 +2113,35 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
                     detail_rows.push((inner.y + offset as u16, *entry));
                 }
                 let mut drawn = Line::from(spans);
+                // Your messages sit on an ash-toned band. It is one semantic
+                // token (the same surface cards and rails use), applied to
+                // every visual line of a user turn, including its wrapped
+                // continuation rows. The band is padded to the text width so
+                // it reads as a surface rather than a coloured underline.
+                // Other roles keep the ink-only treatment: a background fill
+                // is spent only where it means "you said this".
+                if *role == EntryRole::User {
+                    let used = drawn.width();
+                    let width = text_width as usize;
+                    if used < width {
+                        drawn.spans.push(Span::styled(
+                            " ".repeat(width - used),
+                            Style::default().bg(t.surface),
+                        ));
+                    }
+                    // The band goes on BEFORE the mouse selection, or the
+                    // band paint would overwrite the selection fill on every
+                    // span of a user row and the drag would look like nothing
+                    // happened on exactly the rows being copied.
+                    for span in &mut drawn.spans {
+                        span.style.bg = Some(t.surface);
+                    }
+                    if selected {
+                        for span in &mut drawn.spans {
+                            span.style = mouse_selection_style(span.style, t);
+                        }
+                    }
+                }
                 if clickable
                     && hovered == Some(start + offset)
                     && let Some(text) = drawn.spans.get_mut(1)
@@ -1670,11 +2179,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
     // than the wrapper did took a second row, and those extra rows pushed the
     // newest line out of the view exactly when following it.
     frame.render_widget(Paragraph::new(lines), inner);
-
     // A quiet thumb marks position without drawing a permanent rail beside the
-    // transcript. It appears only when content actually overflows.
-    if bar && visual.len() > inner.height as usize {
-        let mut state = ScrollbarState::new(max).position(app.scroll);
+    // transcript. When the content fits, the whole viewport is the thumb and
+    // there is nothing to indicate, so no track is drawn.
+    if bar && max > 0 {
+        // Ratatui lays out the thumb over `content_length - 1 + viewport`
+        // positions. Passing the scrollable *range* there left the thumb one
+        // row short at the bottom and mis-sized it everywhere else. Give it
+        // `max + 1` as the content length and the viewport explicitly: the
+        // denominator becomes the real row count, so `scroll == max` puts the
+        // thumb flush with the last track cell and its size is the visible
+        // window's share of the transcript.
+        let mut state = ScrollbarState::new(max.saturating_add(1))
+            .position(app.scroll)
+            .viewport_content_length(height);
         let track = Rect {
             x: area.x + area.width.saturating_sub(1),
             y: area.y,
@@ -1714,28 +2232,43 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
         format!("{}m {:02}s", elapsed_ms / 60_000, (elapsed_ms / 1000) % 60)
     };
 
+    // A stall is named, not implied. "Thinking" beside a moving frame for a
+    // model that stopped producing is the one status lie this row can tell,
+    // and an honest label is cheaper than a timeout dialog.
+    let stalled = app.stream_stalled() && phase != crate::tui::app::TurnPhase::WaitingForApproval;
     let (glyph, glyph_style) = if phase == crate::tui::app::TurnPhase::WaitingForApproval {
         (
             "!",
             Style::default().fg(t.warning).add_modifier(Modifier::BOLD),
         )
+    } else if stalled {
+        (crate::motion::STATIC_GLYPH, Style::default().fg(t.muted))
     } else {
-        let frame = if app.motion.should_show_spinner(elapsed) {
-            app.motion.spinner_frame(elapsed)
-        } else {
-            ""
-        };
-        if frame.is_empty() {
-            ("·", Style::default().fg(t.muted))
-        } else {
-            (frame, Style::default().fg(t.accent))
-        }
+        (
+            app.motion.live_glyph(elapsed),
+            Style::default().fg(t.accent),
+        )
     };
 
+    // While a tool runs, the row names the work itself ("Reading
+    // src/tui/app.rs") instead of the category it belongs to. Same producer as
+    // the transcript row, so one call cannot read two ways.
+    let label = if stalled {
+        "Waiting on the model".to_string()
+    } else if phase == crate::tui::app::TurnPhase::RunningTools {
+        app.live_tool_label()
+            .unwrap_or_else(|| phase.label().to_string())
+    } else {
+        phase.label().to_string()
+    };
+
+    // The label is the part that gives way: the clock and the way out must
+    // survive at 80 columns, where a tool's path can be longer than the row.
+    let label = ellipsize(&label, area.width.saturating_sub(16) as usize);
     let mut spans = vec![
         Span::styled(format!("{glyph} "), glyph_style),
         Span::styled(
-            phase.label().to_string(),
+            label,
             Style::default().fg(t.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!(" · {seconds}"), Style::default().fg(t.muted)),
@@ -1751,20 +2284,23 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(t.muted),
             ));
         }
-    }
-    if phase == crate::tui::app::TurnPhase::RunningTools
-        && let Some(name) = app.live_tool_name()
-    {
-        spans.push(Span::styled(
-            format!(" · {name}"),
-            Style::default().fg(t.muted),
-        ));
-    }
-    if !app.command_queue.is_empty() {
-        spans.push(Span::styled(
-            format!(" · {} queued", app.command_queue.len()),
-            Style::default().fg(t.muted),
-        ));
+        // How fast the answer is arriving, right now: eight half-seconds,
+        // oldest on the left. A paused stream decays instead of freezing, which
+        // is the picture the token count cannot give. Silent under reduced
+        // motion — the count and the clock still carry it — and dropped once the
+        // row has said the turn stalled, because a frozen meter would repeat
+        // the lie the spinner was telling.
+        let wave = if stalled {
+            String::new()
+        } else {
+            app.live_wave()
+        };
+        if !wave.is_empty() && area.width >= 60 {
+            spans.push(Span::styled(
+                format!(" {wave}"),
+                Style::default().fg(t.muted),
+            ));
+        }
     }
     spans.push(Span::styled(
         if phase == crate::tui::app::TurnPhase::WaitingForApproval {
@@ -1772,7 +2308,7 @@ fn draw_turn_status(frame: &mut Frame, area: Rect, app: &App) {
         } else if app.input.trim().is_empty() {
             " · esc cancel".to_string()
         } else {
-            " · enter queue · alt+enter steer · esc cancel".to_string()
+            " · enter steer · esc cancel".to_string()
         },
         Style::default().fg(t.muted),
     ));
@@ -1831,12 +2367,24 @@ fn draw_footer(
     let chips_h = u16::from(!app.attachments.is_empty());
     // The last row is the key hint, which carries the runtime on its right.
     let surface = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-    // The border names the mode and nothing else. PLAN is a caution about what
-    // a turn will do, so it borrows the warning role; every other state uses
-    // the one accent. Model and effort sit below the composer; context lives
-    // in the rail.
-    let accent = if app.plan_mode { t.warning } else { t.accent };
-    let mode = if app.plan_mode { "PLAN" } else { "BUILD" };
+    // The border names the two axes and nothing else: what this turn is for,
+    // and how much it may do unasked. Build is the ordinary state and keeps the
+    // one accent; every other mode is a caution about what the turn will not do,
+    // so it borrows the warning role. Model and effort sit below the composer;
+    // context lives in the rail.
+    let accent = if app.mode == crate::mode::Mode::Build {
+        t.accent
+    } else {
+        t.warning
+    };
+    // One word on the border. `ask` is the default trust level, so naming it
+    // every turn was chrome that never said anything new; a raised trust level
+    // still has to be visible, because that is the state worth noticing.
+    let mode = if app.autonomy == crate::mode::Autonomy::Ask {
+        app.mode.heading().to_string()
+    } else {
+        format!("{} · {}", app.mode.heading(), app.autonomy.as_str())
+    };
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
@@ -1968,17 +2516,42 @@ fn mouse_selection_style(style: Style, t: crate::tui::theme::Tokens) -> Style {
     }
 }
 
+/// The closed glyph vocabulary of the transcript.
+///
+/// One state, one glyph — and every glyph has to survive `NO_COLOR`, so the
+/// shape carries the meaning and the ink only confirms it:
+///
+/// * `❯` you asked, `◆` the answer (the filled diamond); `◇`/`◈` the reasoning
+///   that produced it, pulsing while thought arrives.
+/// * `▌` a call is running (animated by the drawer), `✓` it finished, `✗` it
+///   failed, `⊘` it was cut off with no result observed.
+/// * `↳` a delegated child, `·` information, `┃` the reasoning body rail.
+///
+/// `❯` stays one cell under unicode-width, but a terminal font fallback can
+/// advance it (or `◆`) as two; the header-row re-sync in `draw_transcript`
+/// exists for exactly that, and the regression test pins the text column in
+/// the buffer model so the gutter arithmetic cannot drift silently.
 fn style_for(role: EntryRole) -> (Style, &'static str) {
     let t = tokens();
     match role {
-        EntryRole::User => (Style::default().fg(t.accent), "› "),
+        // A user's own words are the brightest thing on the band: white ink
+        // (the theme's text token) on the ash surface, not accent blue.
+        EntryRole::User => (
+            Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+            "❯ ",
+        ),
         EntryRole::Answer => (Style::default().fg(t.text), "  "),
-        EntryRole::Error => (Style::default().fg(t.error), "! "),
+        // A failure notice is calm: the word carries the meaning, so the ink
+        // stays muted rather than shouting in red across the transcript.
+        EntryRole::Error => (
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+            "✗ ",
+        ),
         EntryRole::Info => (Style::default().fg(t.muted), "· "),
-        EntryRole::Tool => (Style::default().fg(t.accent), "◌ "),
+        EntryRole::Tool => (Style::default().fg(t.accent), "▌ "),
         EntryRole::ToolDone => (Style::default().fg(t.success), "✓ "),
         EntryRole::ToolFailed => (Style::default().fg(t.error), "✗ "),
-        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "· "),
+        EntryRole::ToolInterrupted => (Style::default().fg(t.muted), "⊘ "),
         // Thinking is the one role that is italic: dim italic is how every
         // coding agent separates reasoning from the answer it produced, and
         // a reader's eye learns the distinction without a legend.
@@ -2115,7 +2688,7 @@ mod tests {
 
         // Narrow: no rail, so the header keeps a short alias and the composer
         // still names the mode.
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let narrow = screen(&mut app, 80, 24);
         assert!(narrow.contains("beam-free"), "{narrow}");
         assert!(narrow.contains("PLAN"), "{narrow}");
@@ -2168,8 +2741,8 @@ mod tests {
             "{last}"
         );
         assert!(
-            last.contains("type message · ↓ activity · / commands"),
-            "{last}"
+            last.contains("type message") && last.contains("/ commands"),
+            "the idle row names the discovery keys: {last}"
         );
         // Exactly one line carries the runtime: no second caption row anywhere.
         assert_eq!(
@@ -2223,7 +2796,7 @@ mod tests {
 
         app.input = "Explain this image".into();
         app.cursor = app.input.chars().count();
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let draft = screen(&mut app, 80, 24);
         assert!(draft.contains("Explain this image"), "{draft}");
         assert!(draft.contains("PLAN"), "{draft}");
@@ -2288,6 +2861,26 @@ mod tests {
     }
 
     #[test]
+    fn the_border_names_the_mode_and_only_names_trust_when_it_is_raised() {
+        let mut app = App::new("s", false);
+        app.mode = crate::mode::Mode::Debug;
+        app.autonomy = crate::mode::Autonomy::Ask;
+        let frame = screen(&mut app, 100, 24);
+        assert!(frame.contains("DEBUG"), "the mode is named: {frame}");
+        assert!(
+            !frame.contains("· ask"),
+            "the default trust level is not printed: {frame}"
+        );
+
+        app.autonomy = crate::mode::Autonomy::AcceptEdits;
+        let frame = screen(&mut app, 100, 24);
+        assert!(
+            frame.contains("DEBUG · accept-edits"),
+            "a raised trust level is always visible: {frame}"
+        );
+    }
+
+    #[test]
     fn work_docks_where_the_composer_was_and_hides_the_prompt() {
         let mut app = App::new("s", false);
         app.input = "a draft that must be hidden while Work is up".to_string();
@@ -2322,15 +2915,22 @@ mod tests {
         app.set_paths("D:/ws".into(), "D:/state/vault.db".into());
         app.push(EntryRole::User, "what changed?");
         app.push(EntryRole::Answer, "a fact from the vault");
-        // 80 columns is the baseline: no rail, so every line on screen is the
-        // screen's own text.
-        let text = screen(&mut app, 80, 30);
+        // Wide enough for the masthead; the narrow case is asserted below.
+        let text = screen(&mut app, 120, 30);
+        let narrow = screen(&mut app, 80, 30);
+        assert!(
+            !narrow.lines().next().is_some_and(|line| line.contains('▌')),
+            "below the header width the row is dropped, not truncated: {narrow}"
+        );
         // The header carries the session and the place, and nothing that cannot
         // change your next action: no version, no `(resumed)`.
-        assert!(text.contains("session \"payments\""), "{text}");
+        // The header names the workspace and the session you chose — not the
+        // absolute path, not the word "session", not a turn count.
+        assert!(text.contains("payments"), "{text}");
+        assert!(text.contains("ws"), "{text}");
+        assert!(!text.contains("session \""), "{text}");
         assert!(!text.contains("(resumed)"), "{text}");
         assert!(!text.contains("graph missing"), "{text}");
-        assert!(text.contains("D:/ws"), "{text}");
         // The runtime rides on the one row under the composer at every width.
         assert!(text.contains("default model · effort auto"), "{text}");
         assert!(text.contains("what changed?"), "{text}");
@@ -2346,15 +2946,15 @@ mod tests {
     }
 
     #[test]
-    fn home_and_chat_hints_never_exceed_four_actions() {
+    fn home_and_chat_hints_never_exceed_five_actions() {
         let mut app = App::new("s", false);
         let chat = footer_hint(&app);
-        assert!(chat.split(" · ").count() <= 4, "{chat}");
+        assert!(chat.split(" · ").count() <= 5, "{chat}");
         assert!(!chat.contains("Ctrl+Shift"), "{chat}");
 
         app.home_visible = true;
         let home = footer_hint(&app);
-        assert!(home.split(" · ").count() <= 4, "{home}");
+        assert!(home.split(" · ").count() <= 5, "{home}");
 
         app.home_visible = false;
         app.input = "draft".into();
@@ -2559,6 +3159,44 @@ mod tests {
         assert!(text.contains("esc close"), "{text}");
     }
 
+    /// The dropdown has a fixed height: with one match left, the rows above
+    /// it are cleared blank instead of letting the transcript show through
+    /// and the box shrink — the top edge must not move as the filter narrows.
+    #[test]
+    fn the_dropdown_height_is_fixed_regardless_of_match_count() {
+        let mut app = App::new("s", false);
+        for i in 0..30 {
+            app.push(EntryRole::Answer, format!("transcript filler {i}"));
+        }
+        typed(&mut app, "/hel");
+        assert_eq!(app.slash.rows().len(), 1, "the fixture narrows to one root");
+        let text = screen(&mut app, 100, 32);
+        let lines: Vec<&str> = text.lines().collect();
+        // The dropdown anchors to the composer's top border row.
+        let border_y = lines
+            .iter()
+            .rposition(|line| line.contains("╭"))
+            .expect("the composer top border renders");
+        // The single match sits directly above that border...
+        assert!(
+            lines[border_y - 1].contains("/help"),
+            "the one match hugs the prompt box: {:?}",
+            lines[border_y - 1]
+        );
+        // ...and DROPDOWN_LINES-1 cleared blank rows sit above it, inside the
+        // fixed-height box, instead of transcript showing through.
+        for line in lines
+            .iter()
+            .skip(border_y.saturating_sub(DROPDOWN_LINES))
+            .take(DROPDOWN_LINES - 1)
+        {
+            assert!(
+                line.trim().is_empty(),
+                "a row inside the fixed dropdown must be blank, got {line:?}"
+            );
+        }
+    }
+
     /// Type a line as if it had been typed, cursor at the end.
     fn typed(app: &mut App, line: &str) {
         app.input = line.to_string();
@@ -2671,9 +3309,236 @@ mod tests {
             "edit src/a.rs\n\nedit src/a.rs (1 line(s) → 1)\n\ny approve · n reject".to_string(),
         );
         let text = screen(&mut app, 100, 30);
+        assert!(text.contains("APPROVAL"), "{text}");
         assert!(text.contains("awaiting approval"), "{text}");
         assert!(text.contains("edit src/a.rs"), "{text}");
         assert!(text.contains("y approve"), "{text}");
+        assert!(text.contains("[n reject]"), "{text}");
+        assert!(text.contains("[esc cancel]"), "{text}");
+    }
+
+    /// D1: a decision must survive the busiest overlay. Help is full-screen;
+    /// the card (drawn after overlays) and the top banner both have to be on
+    /// the frame over it, or the blocked turn looks like a hung screen.
+    #[test]
+    fn a_pending_approval_is_visible_over_the_help_overlay() {
+        let mut app = App::new("s", false);
+        app.approval = Some(
+            "edit src/lib.rs\n\nreplace the parser entry point\n\ny approve · n or esc reject"
+                .to_string(),
+        );
+        app.overlay_stack.push(crate::tui::overlays::create_overlay(
+            crate::tui::overlays::OverlayKind::Help,
+        ));
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("APPROVAL · awaiting approval"), "{text}");
+        assert!(text.contains("edit src/lib.rs"), "{text}");
+        assert!(text.contains("[y approve]"), "{text}");
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| line.contains("needs you")),
+            "the banner sits in the top overlay's first row: {text}"
+        );
+    }
+
+    /// D10: the `/cd` decision is a pinned card, not transcript lines — a
+    /// clear and a scroll-past must not be able to lose the question.
+    #[test]
+    fn a_pending_cd_is_a_pinned_card_that_survives_clear_and_scroll() {
+        let mut app = App::new("s", false);
+        for i in 0..40 {
+            app.push(EntryRole::Answer, format!("filler answer {i}"));
+        }
+        app.pending_cd = Some(crate::tui::app::PendingCd {
+            raw: "../elsewhere".to_string(),
+        });
+        app.clear();
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("/cd ../elsewhere"), "{text}");
+        assert!(
+            text.contains("DIRECTORY · awaiting your decision"),
+            "{text}"
+        );
+        assert!(text.contains("[y trust]"), "{text}");
+        assert!(text.contains("[r restricted]"), "{text}");
+        assert!(text.contains("y trust · r restricted"), "{text}");
+        assert_eq!(
+            footer_hint(&app),
+            "y trust · r restricted · n/esc/ctrl-c cancel"
+        );
+    }
+
+    /// D20: at 80–89 columns the workspace cell goes, but a state worth
+    /// seeing (here: a decision is pending) still gets the header row.
+    #[test]
+    fn the_header_state_cell_alone_survives_at_eighty_columns() {
+        let mut app = App::new("s", false);
+        app.approval = Some("edit src/lib.rs".to_string());
+        let text = screen(&mut app, 85, 24);
+        let first = text.lines().next().expect("a first row");
+        assert!(first.contains("needs you"), "{first}\n{text}");
+        assert!(!first.contains('▌'), "no workspace cell at 85: {first}");
+    }
+
+    /// The first-prompt defect: the `❯` header row's text must start in the
+    /// same buffer column as its continuation rows and the answer text, in a
+    /// fresh app whose FIRST entry is the user turn, at several widths.
+    /// (`❯` is width-1 under unicode-width; this pins the gutter arithmetic
+    /// so a future glyph/gutter change cannot reintroduce the one-column
+    /// shift silently, and pins that the space cell after the glyph is a
+    /// real banded cell — never skipped, which left a black notch.)
+    #[test]
+    fn the_first_user_rows_text_aligns_with_continuation_and_answer() {
+        for width in [60u16, 80, 100] {
+            let mut app = App::new("s", false);
+            app.push(
+                EntryRole::User,
+                "hey there this is a fairly long first message that definitely \
+                 wraps onto at least one more visual row at every width here",
+            );
+            app.push(EntryRole::Answer, "the answer starts here");
+            let backend = TestBackend::new(width, 24);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| {
+                    draw_transcript(frame, Rect::new(0, 0, width, 24), &mut app);
+                })
+                .expect("transcript must draw");
+            let buffer = terminal.backend().buffer();
+            let row_text = |y: u16| -> String {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            };
+            let first_alpha_x = |y: u16| -> Option<u16> {
+                (0..buffer.area.width).find(|&x| {
+                    buffer[(x, y)]
+                        .symbol()
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_alphabetic())
+                })
+            };
+            let user_y = (0..24u16)
+                .find(|&y| row_text(y).contains("hey there"))
+                .unwrap_or_else(|| panic!("user row drawn at width {width}"));
+            let answer_y = (0..24u16)
+                .find(|&y| row_text(y).contains("the answer starts"))
+                .unwrap_or_else(|| panic!("answer row drawn at width {width}"));
+            // The wrapped continuation is the next text row below the header.
+            let continuation_y = (user_y + 1..answer_y)
+                .find(|&y| first_alpha_x(y).is_some())
+                .unwrap_or_else(|| panic!("user text wrapped at width {width}"));
+            let header_x = first_alpha_x(user_y).expect("header text");
+            let continuation_x = first_alpha_x(continuation_y).expect("continuation text");
+            let answer_x = first_alpha_x(answer_y).expect("answer text");
+            assert_eq!(
+                (header_x, continuation_x, answer_x),
+                (header_x, header_x, header_x),
+                "text columns diverge at width {width}: header row {} {:?}, \
+                 continuation {} {:?}, answer {} {:?}",
+                user_y,
+                row_text(user_y),
+                continuation_y,
+                row_text(continuation_y),
+                answer_y,
+                row_text(answer_y)
+            );
+            // The space cell after ❯ is a real, banded cell: never skipped
+            // (a skipped cell is never repainted and showed as a black
+            // rectangle in the ash band on narrow-advance terminals).
+            let glyph_x = (0..buffer.area.width)
+                .find(|&x| buffer[(x, user_y)].symbol() == "❯")
+                .expect("the ❯ marker cell");
+            let space = &buffer[(glyph_x + 1, user_y)];
+            assert!(
+                !space.skip && space.symbol() == " ",
+                "the cell after ❯ must be a written space, got skip={} symbol={:?}",
+                space.skip,
+                space.symbol()
+            );
+            assert_eq!(
+                space.bg,
+                tokens().surface,
+                "the cell after ❯ carries the user band surface at width {width}"
+            );
+        }
+    }
+
+    /// The card is a small document, not a paragraph in a box: the command owns
+    /// a band, the reason sits below it, the question is the bold line, and the
+    /// three keys are named after the verbs the hint actually offers.
+    #[test]
+    fn an_approval_card_structures_the_command_reason_question_and_keys() {
+        let mut app = App::new("s", false);
+        let command = format!("run {}", "npm ci && npm run build && ".repeat(6));
+        app.approval = Some(format!(
+            "{command}\n\npart of this compound command matches no allow rule; \
+             confirmation required\n\nRun this in E:\\GLS_Marketing?\n\n\
+             y approve · n or esc reject"
+        ));
+        let text = screen(&mut app, 100, 30);
+
+        assert!(text.contains("APPROVAL · awaiting approval"), "{text}");
+        assert!(
+            text.contains("widen for more"),
+            "the clipped command says so: {text}"
+        );
+        assert!(
+            text.contains("part of this compound command matches no allow rule"),
+            "the reason is on its own line: {text}"
+        );
+        assert!(text.contains("Run this in E:\\GLS_Marketing?"), "{text}");
+        assert!(text.contains("[y approve]"), "{text}");
+        assert!(text.contains("[n reject]"), "{text}");
+        assert!(text.contains("[esc reject]"), "{text}");
+    }
+
+    /// Key labels are words, not colour or glyphs: the same card reads the same
+    /// with a screen reader as it does on a themed terminal.
+    #[test]
+    fn an_approval_card_reads_the_same_in_screen_reader_mode() {
+        let mut app = App::new("s", false);
+        app.screen_reader = crate::tui::app::ScreenReaderMode::Plain;
+        app.approval = Some(
+            "run this command?\n\n  git push --force\n\nno allow rule names this command\n\n\
+             y run · n or esc cancel"
+                .to_string(),
+        );
+        let text = screen(&mut app, 100, 30);
+        for word in [
+            "APPROVAL",
+            "awaiting approval",
+            "git push --force",
+            "y run",
+            "[n cancel]",
+            "[esc cancel]",
+        ] {
+            assert!(text.contains(word), "{word:?} is not on screen: {text}");
+        }
+    }
+
+    /// At the narrowest width the compositor still draws, the card must fit
+    /// without panicking and must keep its words rather than turn into glyphs.
+    #[test]
+    fn an_approval_card_fits_a_narrow_terminal() {
+        let mut app = App::new("s", false);
+        app.approval = Some(format!(
+            "{}\n\n{}\n\n{}\n\n{}",
+            "run a very long command that cannot fit in a narrow card",
+            "part of this compound command matches no allow rule; confirmation required",
+            "Run this in E:\\GLS_Marketing?",
+            "y approve · n or esc reject"
+        ));
+        let text = screen(&mut app, 40, 14);
+        assert!(text.contains("APPROVAL"), "{text}");
+        assert!(text.contains("widen for more"), "{text}");
+        assert!(text.contains("y approve"), "the keys survive: {text}");
+        assert!(text.contains("n reject"), "the keys survive: {text}");
+        // 40 columns leaves no room for the bracketed chips; the compact row
+        // is used instead, with each key still followed by its label.
+        assert!(!text.contains("[esc reject]"), "{text}");
     }
 
     /// At the bottom of a long transcript the newest line is the one on screen.
@@ -2727,15 +3592,21 @@ mod tests {
         // The draw spends two columns on the gutter and one on the scrollbar
         // column it reserves; `visual_lines` then takes the glyph off that.
         let wrapped = crate::tui::app::wrap_text(long, 60 - 2 - 1 - crate::tui::app::GUTTER);
+        // The masthead is the first row on a wide screen and absent on a narrow
+        // one, so the transcript starts after a row only when there is one.
+        let first = usize::from(text.lines().next().is_some_and(|line| line.contains('▌')));
         let rows: Vec<&str> = text
             .lines()
-            .skip(1)
+            .skip(first)
             .take_while(|line| !line.trim().is_empty())
             .collect();
         assert_eq!(rows.len(), wrapped.len(), "{text}");
-        // Four columns is the screen's gutter plus the row's glyph.
-        for (row, chunk) in rows.iter().zip(&wrapped) {
-            assert_eq!(row.trim_end(), format!("    {chunk}"), "{text}");
+        // Four columns is the screen's gutter plus the row's glyph. The first
+        // line carries the answer's `◆`; its continuation lines keep the
+        // gutter blank so a wrapped paragraph still reads as one block.
+        for (index, (row, chunk)) in rows.iter().zip(&wrapped).enumerate() {
+            let lead = if index == 0 { "  ◆ " } else { "    " };
+            assert_eq!(row.trim_end(), format!("{lead}{chunk}"), "{text}");
         }
     }
 
@@ -2747,12 +3618,17 @@ mod tests {
         app.push_tool("kg refs   RETRY_CAP");
 
         let running = screen(&mut app, 100, 24);
-        assert!(running.contains("searching code graph"), "{running}");
+        assert!(running.contains("Querying the code graph"), "{running}");
 
         app.resolve_tools(from);
         let done = screen(&mut app, 100, 24);
         assert!(done.contains("interrupted (result not observed)"), "{done}");
-        assert!(!done.contains('▌'), "no row is left running: {done}");
+        assert!(
+            !crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| done.contains(frame)),
+            "no row is left running: {done}"
+        );
     }
 
     #[test]
@@ -2927,13 +3803,16 @@ mod tests {
         );
 
         app.start_tool_call("call-1", "read_file");
+        app.append_tool_input("call-1", "{\"path\":\"src/lib.rs\"}");
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Running tools"), "{text}");
-        assert!(text.contains("read_file"), "{text}");
+        // The row names the work in the present tense instead of naming the
+        // category it belongs to: one producer, same tense as the transcript.
+        assert!(text.contains("Reading src/lib.rs"), "{text}");
+        assert!(!text.contains("Running tools"), "{text}");
 
         app.approval = Some("write src/lib.rs".to_string());
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Waiting for approval"), "{text}");
+        assert!(text.contains("Waiting on you"), "{text}");
         assert!(text.contains("y approve"), "{text}");
     }
 
@@ -2944,13 +3823,100 @@ mod tests {
         app.turn_started_ms = crate::session::now_ms() - 2_000;
         app.motion = crate::motion::MotionPolicy::default();
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("Waiting for model"), "{text}");
+        assert!(text.contains("Reaching the model"), "{text}");
         assert!(text.contains("2s"), "{text}");
         assert!(
             !crate::motion::SPINNER_FRAMES
                 .iter()
                 .any(|frame| text.contains(frame)),
             "reduced motion must not draw a braille frame: {text}"
+        );
+    }
+
+    #[test]
+    fn the_rail_names_the_session_root() {
+        // A refusal that says "outside the workspace" is only understood when the
+        // screen says where that workspace is.
+        let mut app = App::new("s", false);
+        app.root = "E:/memnoth-prod/CLI".into();
+        let text = screen(&mut app, 160, 50);
+        assert!(text.contains("root "), "{text}");
+        assert!(
+            text.contains("memnoth-prod"),
+            "the root is on screen: {text}"
+        );
+
+        // A path too long for the rail keeps its end: the tail is what tells
+        // two checkouts apart.
+        let mut long = App::new("s", false);
+        long.root = format!("{}/CLI", "x".repeat(240));
+        let text = screen(&mut long, 160, 50);
+        assert!(
+            text.contains("…"),
+            "a long root is clipped, not wrapped: {text}"
+        );
+        assert!(text.contains("x/CLI"), "the end survives: {text}");
+    }
+
+    #[test]
+    fn a_stalled_stream_says_so_instead_of_spinning() {
+        // A frozen spinner beside "Thinking" is the one status lie this row can
+        // tell: it cannot distinguish a model that is working from one whose
+        // connection is gone. Past the threshold the row says what is true.
+        let mut app = App::new("s", false);
+        app.busy = true;
+        app.turn_started_ms = crate::session::now_ms() - 9_000;
+        app.motion = crate::motion::MotionPolicy::from_signals(crate::motion::MotionSignals {
+            is_tty: true,
+            screen_reader: false,
+            ci: false,
+            term_dumb: false,
+            no_color: false,
+            no_motion: false,
+            motion_opt_in: false,
+        });
+        app.append_reasoning_delta("a thought");
+        app.stream_last_ms = crate::session::now_ms() - crate::tui::app::STALL_AFTER_MS - 1;
+        let text = screen(&mut app, 120, 30);
+        assert!(text.contains("Waiting on the model"), "{text}");
+        assert!(
+            !crate::motion::SPINNER_FRAMES
+                .iter()
+                .any(|frame| text.contains(frame)),
+            "a stalled turn must not keep a moving frame: {text}"
+        );
+    }
+
+    #[test]
+    fn the_progress_strip_names_stages_and_never_a_percentage() {
+        // The old layer was a rounded modal that printed a fraction assembled
+        // from "which stage printed last". Motion's rule is stages and counts,
+        // and a box in this design is the danger chrome.
+        let mut app = App::new("s", false);
+        app.running_verb = Some("/kg index".to_string());
+        app.turn_started_ms = crate::session::now_ms() - 1_500;
+        app.progress_lines
+            .push_back("walking E:\\memnoth-prod".to_string());
+        app.progress_lines
+            .push_back("extracting symbols from 12 file(s)".to_string());
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("/kg index"), "{text}");
+        assert!(text.contains("Walk files"), "{text}");
+        assert!(text.contains("Extract symbols"), "{text}");
+        assert!(!text.contains('%'), "no invented fraction: {text}");
+        // Plain rows on the content gutter, not a box: the box is the danger
+        // chrome here, and a frame also claims a height the run does not own.
+        let walk = text
+            .lines()
+            .find(|line| line.contains("Walk files"))
+            .expect("the walk stage is drawn");
+        assert!(
+            !walk.contains('│') && !walk.contains('╭'),
+            "the strip is not a modal box: {walk:?}"
+        );
+        assert!(
+            walk.starts_with("    "),
+            "the strip sits on the content gutter: {walk:?}"
         );
     }
 
@@ -2996,7 +3962,7 @@ mod tests {
         app.home = Some(example_home());
         app.push(EntryRole::User, "what changed?");
         app.open_home();
-        app.plan_mode = true;
+        app.mode = crate::mode::Mode::Plan;
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -3007,6 +3973,162 @@ mod tests {
                 allowed.contains(&cell.fg) && allowed.contains(&cell.bg),
                 "a colour outside the token set reached the frame: {cell:?}"
             );
+        }
+    }
+
+    #[test]
+    fn user_turns_carry_an_ash_band_and_answers_stay_ink_only() {
+        let t = tokens();
+        let mut app = App::new("s", false);
+        app.push(EntryRole::User, "a question from you");
+        app.push(EntryRole::Answer, "an answer from memnoth");
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 80, 14), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let row_with = |needle: &str| -> Option<u16> {
+            for y in 0..buffer.area.height {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect();
+                if row.contains(needle) {
+                    return Some(y);
+                }
+            }
+            None
+        };
+        let user_row = row_with("a question from you").expect("user row was drawn");
+        let answer_row = row_with("an answer from memnoth").expect("answer row was drawn");
+        // Column 79 is the reserved scrollbar track; the band fills the text
+        // area (x=2..=78), exactly as the wrapped rows do.
+        let bg_at = |y: u16| buffer[(buffer.area.width - 2, y)].bg;
+        assert_eq!(
+            bg_at(user_row),
+            t.surface,
+            "the user band reaches the right edge of the row"
+        );
+        assert_ne!(
+            bg_at(answer_row),
+            t.surface,
+            "only the user's words get a surface band"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_user_turn_has_one_glyph_one_label_and_banded_padding_rows() {
+        let t = tokens();
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Answer, "an answer before the question");
+        app.push(
+            EntryRole::User,
+            "can u write a html file here, about car deisgn using html css js, more design and beautiful ones",
+        );
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 60, 12), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect();
+        let screen = rows.join("\n");
+
+        // One prompt, one marker, no author word. The answer's `◆` is not the
+        // user's `❯`, so the count is exact.
+        assert_eq!(
+            screen.matches('❯').count(),
+            1,
+            "a wrapped message must not look like several prompts: {screen}"
+        );
+        assert!(
+            !screen.contains("you"),
+            "the user turn is identified by the band and glyph, not a label: {screen}"
+        );
+        let first = rows
+            .iter()
+            .position(|row| row.contains("can u write"))
+            .expect("the first user row was drawn");
+        let continuation = rows
+            .iter()
+            .position(|row| row.contains("beautiful ones"))
+            .expect("the wrapped user row was drawn");
+        assert!(continuation > first, "the message really wrapped");
+        // The transcript inset is two columns; the gutter starts after it.
+        // The cell after `❯` is a written, banded space, so the joined row
+        // reads `❯ can…`: assert the marker cell, and let the dedicated
+        // alignment test pin the text column by x and the banded space.
+        assert!(
+            rows[first][2..].starts_with("❯"),
+            "one white marker in the gutter, then the message: {:?}",
+            rows[first]
+        );
+        assert!(
+            rows[continuation][2..].starts_with("  "),
+            "continuation has a blank gutter aligned under the text: {:?}",
+            rows[continuation]
+        );
+        // The separator above and the row we added below are the card's
+        // padding: both are blank, both are banded, and both text rows are
+        // banded to the right edge.
+        for y in [first - 1, first, continuation, continuation + 1] {
+            assert!(
+                rows[y].trim().is_empty() || y == first || y == continuation,
+                "padding row {y} carries no words: {:?}",
+                rows[y]
+            );
+            assert_eq!(
+                buffer[(buffer.area.width - 2, y as u16)].bg,
+                t.surface,
+                "row {y} is inside the user card's band"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_notice_is_compact_and_names_no_url_path() {
+        let mut app = App::new("s", false);
+        app.push(
+            EntryRole::Error,
+            "the stream from https://ai-gateway.kilo.ai/api/v1/chat/completions ended without \
+             an answer. Retry the turn, or check the provider in /connect.",
+        );
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 80, 10), &mut app))
+            .expect("transcript must draw");
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+
+        assert!(!screen.contains("https://"), "no scheme: {screen}");
+        assert!(!screen.contains("/api/"), "no provider path: {screen}");
+        assert!(
+            screen.contains("ai-gateway.kilo.ai"),
+            "the host still says who failed: {screen}"
+        );
+        assert!(
+            screen.contains("Retry the turn"),
+            "the next action is shown"
+        );
+        assert!(
+            !screen.contains('─') && !screen.contains('│'),
+            "a notice, not a framed box or a long rule: {screen}"
+        );
+        for cell in buffer.content() {
+            assert_eq!(cell.bg, Color::Reset, "no fill on the notice: {cell:?}");
         }
     }
 
@@ -3181,6 +4303,56 @@ mod tests {
             active.spans[0].style.fg,
             Some(Color::Reset),
             "NO_COLOR spends no ink"
+        );
+    }
+
+    /// The thumb is the visible window's share of the transcript: it starts at
+    /// the top when scrolled up and sits on the last track cell at the end.
+    #[test]
+    fn scrollbar_thumb_matches_the_visible_window() {
+        let mut app = App::new("s", false);
+        for index in 0..60 {
+            app.push(EntryRole::Answer, format!("answer line {index:02}"));
+        }
+        let terminal = |app: &mut App| {
+            let backend = TestBackend::new(70, 10);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| draw_transcript(frame, Rect::new(0, 0, 70, 10), app))
+                .expect("transcript must draw");
+            terminal
+        };
+        let thumb_rows = |terminal: &Terminal<TestBackend>| -> Vec<u16> {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .filter(|y| buffer[(buffer.area.width - 1, *y)].symbol() == "▏")
+                .collect()
+        };
+
+        // Following: the newest line is on screen and the thumb touches the
+        // bottom of the track.
+        app.to_bottom();
+        let drawn = terminal(&mut app);
+        let rows = thumb_rows(&drawn);
+        assert!(!rows.is_empty(), "an overflowing transcript shows a thumb");
+        assert_eq!(rows.last(), Some(&9), "the thumb ends at the last row");
+
+        // Scrolled to the oldest line, the thumb starts at the top and no
+        // longer covers the bottom.
+        app.to_top();
+        let drawn = terminal(&mut app);
+        let rows = thumb_rows(&drawn);
+        assert_eq!(rows.first(), Some(&0), "the thumb starts at the first row");
+        assert!(!rows.contains(&9), "the bottom is track again");
+
+        // A transcript shorter than the viewport has nothing to scroll, so no
+        // thumb is painted at all rather than a misleading full-height rail.
+        let mut short = App::new("s", false);
+        short.push(EntryRole::Answer, "a single answer");
+        let drawn = terminal(&mut short);
+        assert!(
+            thumb_rows(&drawn).is_empty(),
+            "no scrollbar when the content fits"
         );
     }
 }

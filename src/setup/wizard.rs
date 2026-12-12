@@ -18,7 +18,7 @@
 use anyhow::{Context, Result, bail};
 use memnoth_capability::Profile;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
 use crate::mcp::clients::{self, ClientKind};
@@ -274,14 +274,23 @@ fn backup_if_exists(path: &Path) -> Result<Option<std::path::PathBuf>> {
 /// directly rather than a temp-file-plus-rename atomic replace. Making the
 /// write itself atomic belongs in those writers, which this phase must not
 /// edit. Until then the wizard backs up every config it is about to touch.
+///
+/// `home` is the directory the configs are written under. The caller passes the
+/// directory it already resolved and showed rows for; `None` reads
+/// HOME/USERPROFILE. Tests pass a temp dir, so a parallel test that rewrites the
+/// process environment can never steer a write into the real user profile.
 pub(crate) fn apply_selected(
     ctx: &AppContext,
+    home: Option<PathBuf>,
     selected: &[HostRow],
     dry_run: bool,
 ) -> Result<WizardReport> {
-    let home = clients::home_dir().context(
-        "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
-    )?;
+    let home = match home {
+        Some(home) => home,
+        None => clients::home_dir().context(
+            "cannot find a home directory (set HOME or USERPROFILE); no client config can be written",
+        )?,
+    };
     let mut results = Vec::new();
 
     if !dry_run && !selected.is_empty() {
@@ -319,11 +328,13 @@ pub(crate) fn apply_selected(
                 profile: Some(profile),
                 url: None,
                 token: None,
+                token_env: None,
                 db: Some(ctx.vault_path.clone()),
                 team: None,
                 local: true,
                 allow_writes: false,
                 dry_run: false,
+                home: Some(home.clone()),
             };
             match crate::mcp::add(ctx, options) {
                 Ok(report) => {
@@ -559,13 +570,17 @@ mod tests {
     use super::*;
     use crate::context::Config;
     use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
-    /// Tests change HOME/USERPROFILE because `mcp::add` resolves client configs
-    /// from the environment. Host-CLI interception is blocked by
-    /// `MEMNOTH_TEST_NO_HOST_CLI` (in `clients::find_binary`) rather than by
-    /// clobbering PATH — a global empty PATH also broke unrelated tests that
-    /// spawn `git`. Hold a static lock and restore every override on drop.
+    /// Only `setup::run` needs HOME rewritten: it resolves the home directory
+    /// from the environment itself. Every test that writes a client config
+    /// passes an explicit home to `apply_selected`, so a process-wide variable
+    /// another test owns can never redirect the write. Host-CLI interception is
+    /// blocked by `MEMNOTH_TEST_NO_HOST_CLI` (in `clients::find_binary`) rather
+    /// than by clobbering PATH — a global empty PATH also broke unrelated tests
+    /// that spawn `git`. The lock is `setup`'s, shared with the web guard, so
+    /// neither can restore the real home while the other believes it is
+    /// isolated.
     struct EnvGuard {
         _lock: MutexGuard<'static, ()>,
         home: Option<OsString>,
@@ -575,8 +590,9 @@ mod tests {
 
     impl EnvGuard {
         fn set(dir: &Path) -> Self {
-            static LOCK: Mutex<()> = Mutex::new(());
-            let lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            let lock = crate::setup::HOME_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let home = std::env::var_os("HOME");
             let userprofile = std::env::var_os("USERPROFILE");
             let no_host_cli = std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI");
@@ -616,6 +632,9 @@ mod tests {
     fn test_ctx(dir: &Path) -> AppContext {
         AppContext {
             root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.join("state"),
             vault_path: dir.join("state").join("vault.db"),
             namespace: "default".to_string(),
@@ -686,7 +705,6 @@ mod tests {
     #[test]
     fn selection_applies_only_chosen_hosts() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = EnvGuard::set(dir.path());
         fake_hosts(dir.path());
         let ctx = test_ctx(dir.path());
         let detected = clients::detect(dir.path());
@@ -699,7 +717,13 @@ mod tests {
         }
         let before =
             std::fs::read(dir.path().join(".codex").join("config.toml")).expect("read codex");
-        let report = apply_selected(&ctx, &selected_rows(&rows), false).expect("apply");
+        let report = apply_selected(
+            &ctx,
+            Some(dir.path().to_path_buf()),
+            &selected_rows(&rows),
+            false,
+        )
+        .expect("apply");
 
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].client, "claude");
@@ -724,7 +748,6 @@ mod tests {
     #[test]
     fn dry_run_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let _guard = EnvGuard::set(dir.path());
         fake_hosts(dir.path());
         let ctx = test_ctx(dir.path());
         let detected = clients::detect(dir.path());
@@ -736,7 +759,13 @@ mod tests {
         assert!(plan.contains("restart claude to load tools"), "{plan}");
 
         let before = std::fs::read(dir.path().join(".claude.json")).expect("read claude");
-        let report = apply_selected(&ctx, &selected_rows(&rows), true).expect("dry run");
+        let report = apply_selected(
+            &ctx,
+            Some(dir.path().to_path_buf()),
+            &selected_rows(&rows),
+            true,
+        )
+        .expect("dry run");
         assert!(report.dry_run);
         assert_eq!(report.verdict, "not configured");
         assert_eq!(

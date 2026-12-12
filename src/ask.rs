@@ -2,17 +2,20 @@
 //!
 //! The session is the product's face, but a pipe cannot use a face. This verb
 //! is the same turn without the TUI: it resolves one prompt from the command
-//! line or stdin, runs the provider with the same toolbox and system prompt,
-//! and renders the answer as text, one JSON envelope, or one event per line.
+//! line or stdin, runs the provider with a read-only toolbox and the same
+//! system prompt, and renders the answer as text, one JSON envelope, or one
+//! event per line.
 //!
 //! Two rules are deliberate:
 //!
 //! * **No prompt, no hang.** With no argument and a terminal on stdin, the verb
 //!   refuses and names the three forms. It only reads stdin when it is a pipe,
 //!   so a script with a closed stdin gets a typed usage error rather than a wait.
-//! * **No approver, no writes.** The toolbox refuses every write when nobody can
+//! * **No approver, no writes.** Only the read-only tools are offered
+//!   (`READ_ONLY_TOOLS`) and the toolbox refuses every write when nobody can
 //!   approve it, so an unattended `ask` can read the vault and the graph but
-//!   cannot record a belief or edit a file.
+//!   cannot record a belief or edit a file — and there is no `ask_user` to
+//!   ask with, so the prompt tells the model to state its assumptions.
 
 use std::io::{IsTerminal, Read};
 
@@ -32,6 +35,46 @@ enum Format {
     Text,
     Json,
     Jsonl,
+}
+
+/// The only tools a headless `ask` turn may call: reads over the vault, the
+/// code graph and the workspace files. Write tools, `ask_user`, `delegate`,
+/// `run_command` and every `mcp_*` / `web_*` tool are excluded — there is
+/// nobody on this surface to approve a write or answer a question.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "vault_recall",
+    "vault_history",
+    "vault_asof",
+    "vault_contradictions",
+    "kg_search",
+    "kg_explore",
+    "kg_impact",
+    "kg_callers",
+    "kg_callees",
+    "kg_def",
+    "kg_refs",
+    "kg_status",
+    "read_file",
+    "search_text",
+];
+
+fn read_only_tools() -> Vec<String> {
+    READ_ONLY_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+/// The prompt as the model sees it: the caller's words, with the headless
+/// rule in front of them. With no `ask_user` on the wire and nobody reading
+/// a follow-up question out of a pipe, ambiguity is answered by stating the
+/// assumption made, never by asking.
+fn turn_prompt(prompt: &str) -> String {
+    format!(
+        "This is a headless `mn ask` turn with nobody to ask: do not ask the user a question \
+         and do not request approval. If the request is ambiguous or blocked, state the \
+         assumption you are making and answer on that basis.\n\n{prompt}"
+    )
 }
 
 pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
@@ -61,8 +104,20 @@ pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
         }
     };
 
-    let answer = provider::run_turn(&settings, &ctx.root, &[], &prompt, &mut tools, &mut on_note)
-        .map_err(|error| {
+    let prompt = turn_prompt(&prompt);
+    let allowed = read_only_tools();
+    let answer = provider::run_turn_scoped(
+        &settings,
+        &ctx.root,
+        &[],
+        &prompt,
+        &mut tools,
+        &mut on_note,
+        "",
+        &mut |_| {},
+        &allowed,
+    )
+    .map_err(|error| {
         let outcome = failure(&error);
         if streaming {
             let mut event = json!({
@@ -286,6 +341,64 @@ mod tests {
         assert_eq!(outcome.code, 3);
         assert!(outcome.fix.unwrap().contains("mn connect add"));
         assert!(!outcome.message.contains("sk-"), "no key in the sentence");
+    }
+
+    #[test]
+    fn ask_offers_only_the_read_only_tools() {
+        let allowed = read_only_tools();
+        let expected: Vec<String> = [
+            "vault_recall",
+            "vault_history",
+            "vault_asof",
+            "vault_contradictions",
+            "kg_search",
+            "kg_explore",
+            "kg_impact",
+            "kg_callers",
+            "kg_callees",
+            "kg_def",
+            "kg_refs",
+            "kg_status",
+            "read_file",
+            "search_text",
+        ]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+        assert_eq!(allowed, expected);
+        for forbidden in [
+            "ask_user",
+            "edit_file",
+            "create_dir",
+            "vault_remember",
+            "run_command",
+            "delegate",
+        ] {
+            assert!(
+                !allowed.iter().any(|name| name == forbidden),
+                "{forbidden} must not be offered to a headless ask"
+            );
+        }
+        assert!(
+            allowed
+                .iter()
+                .all(|name| !name.starts_with("mcp_") && !name.starts_with("web_")),
+            "no mcp_* or web_* tool may be offered: {allowed:?}"
+        );
+    }
+
+    #[test]
+    fn the_headless_prompt_states_assumptions_instead_of_asking() {
+        let prompt = turn_prompt("what changed?");
+        assert!(
+            prompt.contains("do not ask the user a question"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("state the assumption"), "{prompt}");
+        assert!(
+            prompt.ends_with("what changed?"),
+            "the caller's prompt is carried verbatim after the rule: {prompt}"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Memnoth CLI Command Reference
 
-Version: 0.2.0
+Version: 0.2.8
 
 ---
 
@@ -378,6 +378,26 @@ memnoth budget
 ```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## CD
+
+### `memnoth cd`
+
+Change this session's working directory
+
+**Examples:**
+
+```bash
+memnoth cd ../other
+```
+
+**Optional arguments:**
+
+- `--directory` (string) — Absolute path, path relative to the session root, ~, leading %VAR%/$VAR, or - for previous
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 
 ---
 
@@ -1526,6 +1546,8 @@ memnoth org invite new@example.com
 **Optional arguments:**
 
 - `--role` (enum) — Role the invite carries: admin or member (default: "member")
+- `--project` (string) — Guest invite only: the one project it reaches (requires --access-level) (default: "")
+- `--access_level` (string) — Guest invite only: level on that project (viewer, developer or admin) (default: "")
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -1544,6 +1566,57 @@ memnoth org withdraw inv_1
 **Required arguments:**
 
 - `--id` (string) — Invite id, as `mn org invites` reports it
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth org audit`
+
+Show the org audit log (owner or admin)
+
+**Examples:**
+
+```bash
+memnoth org audit --limit 50
+```
+
+**Optional arguments:**
+
+- `--limit` (string) — Maximum entries to return (server clamps to 1-500) (default: "")
+- `--action` (string) — Only entries whose action matches exactly, e.g. project.created (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
+
+---
+
+### `memnoth org orgs`
+
+List the organizations this credential belongs to
+
+**Examples:**
+
+```bash
+memnoth org orgs
+```
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
+
+---
+
+### `memnoth org switch-org`
+
+Switch the active organization, by slug as `mn org orgs` reports it
+
+**Examples:**
+
+```bash
+memnoth org switch-org astrivya
+```
+
+**Required arguments:**
+
+- `--slug` (string) — Organization slug, as `mn org orgs` reports it
 
 **Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
@@ -2056,6 +2129,90 @@ memnoth projects file sess_123
 
 ---
 
+### `memnoth projects access list`
+
+List a project's grants and each member's effective level
+
+**Examples:**
+
+```bash
+memnoth projects access list prj_123
+```
+
+**Required arguments:**
+
+- `--id` (string) — Project id, as `mn projects list` reports it
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
+
+---
+
+### `memnoth projects access grant`
+
+Grant a person or a team one level on a project (exactly one of --user/--team)
+
+**Examples:**
+
+```bash
+memnoth projects access grant prj_123 --user user_1 --level developer
+```
+
+**Required arguments:**
+
+- `--id` (string) — Project id, as `mn projects list` reports it
+- `--level` (string) — Level to grant: viewer, developer or admin
+
+**Optional arguments:**
+
+- `--user` (string) — User id to grant (exactly one of --user/--team) (default: "")
+- `--team` (string) — Team id to grant (exactly one of --user/--team) (default: "")
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth projects access revoke`
+
+Revoke a person's or a team's grant on a project (exactly one of --user/--team)
+
+**Examples:**
+
+```bash
+memnoth projects access revoke prj_123 --team team_1
+```
+
+**Required arguments:**
+
+- `--id` (string) — Project id, as `mn projects list` reports it
+
+**Optional arguments:**
+
+- `--user` (string) — User id to revoke (exactly one of --user/--team) (default: "")
+- `--team` (string) — Team id to revoke (exactly one of --user/--team) (default: "")
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth projects set-visibility`
+
+Change who can see a project without a grant: org or restricted
+
+**Examples:**
+
+```bash
+memnoth projects set-visibility prj_123 restricted
+```
+
+**Required arguments:**
+
+- `--id` (string) — Project id, as `mn projects list` reports it
+- `--visibility` (string) — New visibility: org or restricted
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
 ## PROVIDER
 
 ### `memnoth connect add`
@@ -2125,6 +2282,22 @@ memnoth connect test
 **Optional arguments:**
 
 - `--provider` (string) — Provider name to test (defaults to the configured provider) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+## PWD
+
+### `memnoth pwd`
+
+Print this session's working directory, its trust state, and the previous directory
+
+**Examples:**
+
+```bash
+memnoth pwd
+```
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
@@ -2778,6 +2951,86 @@ memnoth teams members team_1
 - `--id` (string) — Team id, as `mn teams list` reports it
 
 **Overlay:** `None` | **Danger:** `Safe` | **Auth:** `Cloud`
+
+---
+
+### `memnoth teams rename`
+
+Rename a team you manage
+
+**Examples:**
+
+```bash
+memnoth teams rename team_1 platform-infra
+```
+
+**Required arguments:**
+
+- `--id` (string) — Team id, as `mn teams list` reports it
+- `--name` (string) — The new name
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth teams delete`
+
+Delete a team you manage; its projects are untouched
+
+**Examples:**
+
+```bash
+memnoth teams delete team_1 --yes
+```
+
+**Required arguments:**
+
+- `--id` (string) — Team id, as `mn teams list` reports it
+
+**Optional arguments:**
+
+- `--yes` (bool) — Delete without asking for confirmation (default: false)
+- `--dry_run` (bool) — Report what would be deleted; write nothing (default: false)
+
+**Overlay:** `Confirm` | **Danger:** `Destructive` | **Auth:** `Cloud`
+
+---
+
+### `memnoth teams add-member`
+
+Add an existing org account to a team by email
+
+**Examples:**
+
+```bash
+memnoth teams add-member team_1 new@example.com
+```
+
+**Required arguments:**
+
+- `--id` (string) — Team id, as `mn teams list` reports it
+- `--email` (string) — Email of an account that is already a member of the org
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
+
+---
+
+### `memnoth teams remove-member`
+
+Remove a member from a team by user id
+
+**Examples:**
+
+```bash
+memnoth teams remove-member team_1 user_1
+```
+
+**Required arguments:**
+
+- `--id` (string) — Team id, as `mn teams list` reports it
+- `--user-id` (string) — User id of the member to remove, as `mn teams members` reports it
+
+**Overlay:** `None` | **Danger:** `CloudWrite` | **Auth:** `Cloud`
 
 ---
 

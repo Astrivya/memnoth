@@ -48,6 +48,12 @@ pub async fn probe(db_path: PathBuf) -> Result<Probe> {
             "the agent profile needs the HTTP transport; --selftest covers the stdio surface"
         );
     }
+    // A fresh install's vault directory may not exist yet; the selftest
+    // creates it rather than failing on a missing parent nobody created.
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create the vault directory {}", parent.display()))?;
+    }
     let engine = memnoth_engine::open_vault(&db_path)?;
     let coord = Coord::open(&db_path)?;
 

@@ -1,0 +1,114 @@
+//! What is actually installed, named component by component.
+//!
+//! A release is one archive but not one binary: `mn` carries the code graph and
+//! the vault in the CLI, and ships a separate `memnoth-mcp` server beside it.
+//! Saying "memnoth 1.2.3" after an update does not tell a person whether the
+//! server moved with it. These rows are the answer, shared by `mn version
+//! --components` and the update receipt so the two cannot disagree.
+
+use crate::context::AppContext;
+use serde::Serialize;
+
+/// One installed component and where its version came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Component {
+    /// The name people see in `mn version --components` and update receipts.
+    pub name: &'static str,
+    /// `None` means no version could be read, never "the same version".
+    pub version: Option<String>,
+    /// Where the component lives: a platform target, the CLI binary, or the
+    /// resolution source of the MCP server.
+    pub source: String,
+}
+
+/// The components an installed release owns.
+///
+/// `kg` and `vault` are not separate binaries. They are compiled into the CLI,
+/// so they move with it; naming them here is what makes that explicit instead
+/// of leaving people to guess whether a `vault` update exists.
+pub fn installed(ctx: &AppContext) -> Vec<Component> {
+    let cli = env!("CARGO_PKG_VERSION").to_string();
+    let bundled = "bundled in the CLI binary".to_string();
+    let server = ctx.mcp_server();
+    let mcp_version = server
+        .as_ref()
+        .and_then(|server| server.version().map(str::to_string));
+    let mcp_source = server
+        .as_ref()
+        .map(|server| server.source.name().to_string())
+        .unwrap_or_else(|| "not installed".to_string());
+
+    vec![
+        Component {
+            name: "cli",
+            version: Some(cli.clone()),
+            source: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        },
+        Component {
+            name: "kg",
+            version: Some(cli.clone()),
+            source: bundled.clone(),
+        },
+        Component {
+            name: "vault",
+            version: Some(cli.clone()),
+            source: bundled,
+        },
+        Component {
+            name: "mcp",
+            version: mcp_version,
+            source: mcp_source,
+        },
+    ]
+}
+
+/// The same rows as aligned text, for a terminal that is not asking for JSON.
+pub fn text(rows: &[Component]) -> String {
+    rows.iter()
+        .map(|row| {
+            format!(
+                "{:<5} {} · {}",
+                row.name,
+                row.version.as_deref().unwrap_or("not installed"),
+                row.source
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_component_is_named_even_when_a_version_is_unknown() {
+        let rows = vec![
+            Component {
+                name: "cli",
+                version: Some("1.2.3".into()),
+                source: "x86_64-windows".into(),
+            },
+            Component {
+                name: "mcp",
+                version: None,
+                source: "not installed".into(),
+            },
+        ];
+        let rendered = text(&rows);
+        assert!(
+            rendered.lines().next().is_some_and(|line| {
+                line.starts_with("cli") && line.contains("1.2.3") && line.contains("x86_64")
+            }),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .nth(1)
+                .is_some_and(|line| { line.starts_with("mcp") && line.contains("not installed") }),
+            "{rendered}"
+        );
+        assert_eq!(rendered.lines().count(), 2);
+    }
+}

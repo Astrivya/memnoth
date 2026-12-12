@@ -15,6 +15,13 @@ The launcher resolution order is:
 The bundled standalone binary is used when `MEMNOTH_BIN` is unset. If the package has no bundled
 binary for the current platform, the launcher falls back to `memnoth` on `PATH`.
 
+`npx -y @astrivya/memnoth-mcp@latest --version` prints the package version without
+starting a server. If `memnoth --version` in the same shell reports a different
+number, check `where memnoth` / `which memnoth`: an older install earlier on
+`PATH` is a separate binary, not this package's server. Upgrade it with
+`npm install -g @astrivya/memnoth@latest` or the installer at
+<https://memnoth.astrivya.ai/download>.
+
 ## Install
 
 ```bash
@@ -236,10 +243,10 @@ The `--version` flag works completely offline without spawning the binary.
 | `MEMNOTH_MCP_PROFILE` | Tools | What it is for |
 |---|---|---|
 | `memory` | 22 | The vault, the temporal quartet (`vault_history`, `vault_asof`, `vault_contradictions`, `vault_top`), the invariant gate (`vault_invariants`), vault hygiene (`mem_duplicates`), index health |
-| `code` | 20 | Code-graph navigation, the filesystem/git toolbox, and local receipt verification |
+| `code` | 22 | Code-graph navigation, the filesystem/git toolbox, and local receipt verification |
 | `coord` | 14 | Multi-agent claims, tasks, messaging |
 | `micro` | 4 | Smallest useful set |
-| `full` | 49 | Everything |
+| `full` | 51 | Everything |
 
 A tool you expected but cannot see is a profile setting, not a missing
 capability — the server reports the active profile and its tool count in the

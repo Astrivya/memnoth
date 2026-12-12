@@ -154,3 +154,124 @@ json_string "$input"
     assert_eq!(decoded, expected);
     let _ = std::fs::remove_file(&fixture_file);
 }
+
+/// dist.sh end-to-end (R-05/R-20): predecessors already serving from --out
+/// must be snapshotted BEFORE --force empties the tree, emitted in previous_versions
+/// sorted by version (0.2.0 before 0.10.0 — numeric, not lexicographic),
+/// de-duplicated, with latest/ excluded. And the bundle must be exactly the
+/// five published artifacts: a four-artifact input fails.
+#[cfg(not(windows))]
+#[test]
+fn dist_sh_snapshots_sorted_predecessors_and_requires_five_targets() {
+    use sha2::Digest;
+    use std::process::Command;
+
+    let Some(sh) = find_sh() else {
+        panic!("no POSIX sh found to exercise scripts/dist.sh");
+    };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root =
+        std::env::temp_dir().join(format!("memnoth-dist-snapshot-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let packaged = root.join("packaged");
+    std::fs::create_dir_all(&packaged).expect("packaged dir");
+
+    let artifacts = [
+        "memnoth-x86_64-unknown-linux-gnu.tar.gz",
+        "memnoth-aarch64-unknown-linux-gnu.tar.gz",
+        "memnoth-x86_64-apple-darwin.tar.gz",
+        "memnoth-aarch64-apple-darwin.tar.gz",
+        "memnoth-x86_64-pc-windows-msvc.zip",
+    ];
+    for name in artifacts {
+        let bytes = format!("artifact {name}\n");
+        std::fs::write(packaged.join(name), &bytes).expect("write artifact");
+        let digest = format!("{:x}", sha2::Sha256::digest(bytes.as_bytes()));
+        std::fs::write(
+            packaged.join(format!("{name}.sha256")),
+            format!("{digest}  {name}\n"),
+        )
+        .expect("write sidecar");
+    }
+
+    // Predecessors in the tree being replaced: created out of order on
+    // purpose, plus a duplicate version and a latest/ that must be excluded.
+    let out = root.join("dist");
+    for (dir, version) in [
+        ("v0.10.0", "0.10.0"),
+        ("v0.2.0", "0.2.0"),
+        ("v0.2.0-alt", "0.2.0"),
+        ("latest", "9.9.9"),
+    ] {
+        let dir_path = out.join(dir);
+        std::fs::create_dir_all(&dir_path).expect("predecessor dir");
+        std::fs::write(
+            dir_path.join("manifest.json"),
+            format!("{{\n  \"version\": \"{version}\"\n}}\n"),
+        )
+        .expect("predecessor manifest");
+    }
+
+    let run_dist = |from: &std::path::Path, out_dir: &std::path::Path, force: bool| {
+        let mut cmd = Command::new(&sh);
+        cmd.current_dir(&repo)
+            .env("MEMNOTH_ALLOW_UNSIGNED", "1")
+            .arg("scripts/dist.sh")
+            .arg("--from")
+            .arg(from)
+            .arg("--version")
+            .arg("v0.3.0")
+            .arg("--out")
+            .arg(out_dir);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.output().expect("run dist.sh")
+    };
+
+    let output = run_dist(&packaged, &out, true);
+    assert!(
+        output.status.success(),
+        "dist.sh failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest_text =
+        std::fs::read_to_string(out.join("v0.3.0").join("manifest.json")).expect("manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_text).expect("manifest must parse");
+    let previous: Vec<String> = manifest["previous_versions"]
+        .as_array()
+        .expect("previous_versions array")
+        .iter()
+        .filter_map(|entry| entry["version"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        previous,
+        ["0.2.0", "0.10.0"],
+        "predecessors must survive --force, de-duplicated, sorted by version:\n{manifest_text}"
+    );
+    assert_eq!(
+        manifest["targets"].as_array().expect("targets").len(),
+        5,
+        "manifest must name exactly the five targets"
+    );
+
+    // Four artifacts is not a release bundle.
+    let packaged4 = root.join("packaged4");
+    std::fs::create_dir_all(&packaged4).expect("packaged4 dir");
+    for name in artifacts.iter().take(4) {
+        std::fs::copy(packaged.join(name), packaged4.join(name)).expect("copy artifact");
+        std::fs::copy(
+            packaged.join(format!("{name}.sha256")),
+            packaged4.join(format!("{name}.sha256")),
+        )
+        .expect("copy sidecar");
+    }
+    let output = run_dist(&packaged4, &root.join("dist4"), false);
+    assert!(
+        !output.status.success(),
+        "dist.sh accepted a four-artifact bundle"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

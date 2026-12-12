@@ -14,11 +14,27 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-/// One request/response exchange. The stateless revision has no
-/// `notifications/initialized` to send, so there is no notify path.
+/// One request/response exchange.
+///
+/// The stateless (2026-07-28) revision has no handshake, so most callers only
+/// need `round_trip`. A host that speaks the older lifecycle needs to send
+/// `notifications/initialized`, which has no id and therefore no reply; that is
+/// what `notify` is for.
 pub trait Transport: Send {
     /// Send one message and wait at most `timeout` for its reply.
     fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value>;
+
+    /// Send a JSON-RPC notification (no id, no reply) and return once it is on
+    /// the wire. The default is a no-op for stateless transports that never
+    /// need one; stdio and HTTP override it.
+    fn notify(&mut self, _message: &Value, _timeout: Duration) -> Result<()> {
+        Ok(())
+    }
+
+    /// Use a protocol version negotiated by `initialize` on later requests.
+    /// Stdio carries the version in `_meta` per request; HTTP also needs it on
+    /// the `MCP-Protocol-Version` header. Default: keep the stateless revision.
+    fn set_protocol_version(&mut self, _version: &str) {}
 
     /// Where this transport goes, for a diagnostic line.
     fn describe(&self) -> String;
@@ -27,6 +43,58 @@ pub trait Transport: Send {
     fn stderr_tail(&self) -> Vec<String> {
         Vec::new()
     }
+}
+
+/// The process to start for `command`.
+///
+/// On Windows a package runner is a `.cmd` shim, not an executable, and
+/// `CreateProcess` refuses it directly. Resolve it through `PATHEXT` and run it
+/// under `cmd /D /C`, which is what a shell would do. Every other platform (and
+/// a real `.exe`) keeps the plain spawn.
+fn command_for(command: &str) -> Command {
+    #[cfg(windows)]
+    if let Some(script) = windows_batch(command) {
+        let mut process = Command::new("cmd");
+        process.arg("/D").arg("/C").arg(script);
+        return process;
+    }
+    Command::new(command)
+}
+
+#[cfg(windows)]
+fn windows_batch(command: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+
+    let path = Path::new(command);
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "cmd" | "bat") {
+        return path.is_file().then_some(path.to_path_buf());
+    }
+    // A path with an extension or a separator is already an answer: it is
+    // either a real executable or something we must not guess about.
+    if !ext.is_empty() || command.contains('\\') || command.contains('/') {
+        return None;
+    }
+    let path_env = std::env::var_os("PATH")?;
+    let candidates = [
+        format!("{command}.cmd"),
+        format!("{command}.CMD"),
+        format!("{command}.bat"),
+        format!("{command}.BAT"),
+    ];
+    for dir in std::env::split_paths(&path_env) {
+        for candidate in &candidates {
+            let path: PathBuf = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn reply_id(message: &Value) -> Result<u64> {
@@ -63,7 +131,7 @@ impl StdioTransport {
     /// `env` is additive: the child inherits the parent's environment, and a configured key wins.
     /// That is what lets a user keep `PATH` and still point one server at a different store.
     pub fn spawn(command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<Self> {
-        let mut child = Command::new(command)
+        let mut child = command_for(command)
             .args(args)
             .envs(env)
             .stdin(Stdio::piped())
@@ -183,6 +251,11 @@ impl Transport for StdioTransport {
         }
     }
 
+    fn notify(&mut self, message: &Value, _timeout: Duration) -> Result<()> {
+        // A notification has no id: write it and do not wait for a reply.
+        self.write_line(message)
+    }
+
     fn describe(&self) -> String {
         format!("stdio:{}", self.label)
     }
@@ -226,10 +299,20 @@ pub struct HttpTransport {
     client: reqwest::blocking::Client,
     url: String,
     label: String,
+    /// Static headers pasted from a host config.
+    headers: BTreeMap<String, String>,
+    /// Env var holding the bearer token, resolved at request time.
+    token_env: Option<String>,
+    /// Version negotiated by `initialize`, or the stateless revision by default.
+    protocol_version: String,
 }
 
 impl HttpTransport {
-    pub fn new(url: impl Into<String>) -> Result<Self> {
+    pub fn new(
+        url: impl Into<String>,
+        headers: BTreeMap<String, String>,
+        token_env: Option<String>,
+    ) -> Result<Self> {
         let url = url.into();
         let client = reqwest::blocking::Client::builder()
             .build()
@@ -238,7 +321,66 @@ impl HttpTransport {
             label: url.clone(),
             client,
             url,
+            headers,
+            token_env,
+            protocol_version: crate::protocol::PROTOCOL_VERSION.to_string(),
         })
+    }
+
+    /// Build the headers for one request. Pure apart from reading the token
+    /// env var, so the auth shape is testable without opening a socket.
+    ///
+    /// A token is never placed in an error message or in `describe()`: the only
+    /// thing a log may learn is that a token was expected and absent.
+    pub(crate) fn request_headers(&self) -> Result<reqwest::header::HeaderMap> {
+        let mut map = reqwest::header::HeaderMap::new();
+        map.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        // The spec requires both: a server may answer either way, per request.
+        map.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        map.insert(
+            reqwest::header::HeaderName::from_static("mcp-protocol-version"),
+            reqwest::header::HeaderValue::from_str(&self.protocol_version)
+                .context("cannot encode the protocol version as a header value")?,
+        );
+        for (name, value) in &self.headers {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid header name `{name}`"))?;
+            let value = reqwest::header::HeaderValue::from_str(value)
+                .with_context(|| format!("invalid value for header `{name}`"))?;
+            map.insert(name, value);
+        }
+        if let Some(env_name) = &self.token_env {
+            let token = std::env::var(env_name)
+                .ok()
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "MCP server `{}` expects its token in ${env_name}, which is unset or empty",
+                        self.label
+                    )
+                })?;
+            let authorization = format!("Bearer {token}");
+            map.insert(
+                reqwest::header::AUTHORIZATION,
+                reqwest::header::HeaderValue::from_str(&authorization)
+                    .context("cannot encode the bearer token as a header value")?,
+            );
+            // The hosted MCP server requires same-origin proof when called by a
+            // browser-driven host. Sending it unconditionally is harmless for a
+            // bearer-only client and keeps one code path for every endpoint.
+            map.insert(
+                reqwest::header::HeaderName::from_static("x-memnoth-csrf"),
+                reqwest::header::HeaderValue::from_static("1"),
+            );
+        }
+        Ok(map)
     }
 
     fn post(&mut self, message: &Value, timeout: Duration) -> Result<reqwest::blocking::Response> {
@@ -246,10 +388,7 @@ impl HttpTransport {
             .client
             .post(&self.url)
             .timeout(timeout)
-            .header("content-type", "application/json")
-            // The spec requires both: a server may answer either way, per request.
-            .header("accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", crate::protocol::PROTOCOL_VERSION)
+            .headers(self.request_headers()?)
             .json(message);
         let response = request
             .send()
@@ -282,6 +421,17 @@ impl Transport for HttpTransport {
         }
         parse_http_body(&body, &content_type, id)
             .with_context(|| format!("`{}` sent a reply this client cannot read", self.label))
+    }
+
+    fn notify(&mut self, message: &Value, timeout: Duration) -> Result<()> {
+        // A notification gets an empty 202 from a stateless server. Send it and
+        // ignore the body; there is no id to correlate a reply with.
+        let _ = self.post(message, timeout)?;
+        Ok(())
+    }
+
+    fn set_protocol_version(&mut self, version: &str) {
+        self.protocol_version = version.to_string();
     }
 
     fn describe(&self) -> String {

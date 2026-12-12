@@ -105,8 +105,12 @@ impl Sandbox {
             .env("APPDATA", self.home.join("AppData").join("Roaming"))
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("PATH", &self.bin)
-            // Present but not a file: the CLI skips its own server probe, so
-            // `add` writes the config without trying to spawn a real server.
+            // Present but not a file, by design: the gate drives its own fake
+            // server below and must not depend on a built `memnoth-mcp`. The
+            // post-add verification probe therefore runs against the stored
+            // argv and fails honestly (exit 1, `verification.ok == false`)
+            // while the config itself is written — the checks below assert
+            // exactly that instead of a silent skip.
             .env("MEMNOTH_MCP_BIN", self.bin.join("no-server-here"))
             .output()
             .expect("run mn mcp add")
@@ -351,8 +355,13 @@ fn m0_gate_local_read_only_sidecar_observation() {
         &mut recorder,
         &sandbox,
         "add_local_memory_registration",
-        output.status.code() == Some(0)
-            && report["ok"] == true
+        // No server binary exists in this sandbox (by design, see `add`), so
+        // verification is attempted, fails, and the exit code says so — while
+        // the registration itself is written and reported.
+        output.status.code() == Some(1)
+            && data["results"][0]["ok"] == true
+            && data["verification"]["attempted"] == true
+            && data["verification"]["ok"] == false
             && data["local"] == true
             && data["profile"] == "memory"
             && data["url"] == ""
@@ -487,8 +496,9 @@ fn m0_gate_local_read_only_sidecar_observation() {
         &mut recorder,
         &sandbox,
         "add_local_allow_writes_registration",
-        output.status.code() == Some(0)
-            && report["ok"] == true
+        output.status.code() == Some(1)
+            && data["results"][0]["ok"] == true
+            && data["verification"]["ok"] == false
             && data["read_only"] == false
             && data["token_used"] == false,
         format!("mn mcp add --local --allow-writes; {}", combined(&output)),

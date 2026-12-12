@@ -84,6 +84,9 @@ impl SymbolSubject for KgSubject<'_> {
 fn context_at(root: &Path) -> AppContext {
     AppContext {
         root: root.to_path_buf(),
+        previous_root: None,
+        added_roots: Vec::new(),
+        trust_folder: false,
         home: root.to_path_buf(),
         vault_path: root.join("vault.db"),
         namespace: "default".to_string(),

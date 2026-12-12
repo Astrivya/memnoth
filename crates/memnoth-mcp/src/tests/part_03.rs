@@ -24,7 +24,22 @@ fn prompts_list_get_and_errors() {
     let (e, c) = setup();
     let resp = handle_message(&e, &c, rpc(1, "prompts/list", json!({}))).unwrap();
     let prompts = resp["result"]["prompts"].as_array().unwrap();
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 7, "{prompts:?}");
+    assert!(prompts.iter().any(|p| p["name"] == "context_package"));
+    let memory_prompts = handle_message_for_profile(
+        &e,
+        &c,
+        Profile::Memory,
+        rpc(6, "prompts/list", json!({})),
+        None,
+        None,
+    )
+    .unwrap();
+    let memory = memory_prompts["result"]["prompts"].as_array().unwrap();
+    assert!(
+        !memory.iter().any(|p| p["name"] == "handoff"),
+        "memory profile must not advertise a coord-only recipe: {memory:?}"
+    );
 
     let resp = handle_message(
         &e,
@@ -54,8 +69,35 @@ fn prompts_list_get_and_errors() {
             .unwrap()
             .contains("coord_status")
     );
+    let denied = handle_message_for_profile(
+        &e,
+        &c,
+        Profile::Memory,
+        rpc(4, "prompts/get", json!({"name": "handoff"})),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(denied["error"]["code"], -32602);
 
-    let resp = handle_message(&e, &c, rpc(4, "prompts/get", json!({"name": "bogus"}))).unwrap();
+    let package = handle_message(
+        &e,
+        &c,
+        rpc(
+            7,
+            "prompts/get",
+            json!({"name": "context_package", "arguments": {"task": "fix auth"}}),
+        ),
+    )
+    .unwrap();
+    let text = package["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("fix auth"), "{text}");
+    assert!(text.contains("provenance"), "{text}");
+    assert!(text.contains("omitted"), "{text}");
+
+    let resp = handle_message(&e, &c, rpc(5, "prompts/get", json!({"name": "bogus"}))).unwrap();
     assert_eq!(resp["error"]["code"], -32602);
 
     let resp = handle_message(&e, &c, rpc(5, "prompts/get", json!({"name": "ingest"}))).unwrap();
@@ -858,8 +900,10 @@ fn index_status_without_an_index_is_an_error_not_a_fresh_verdict() {
 /// store (`kg.db`) the server reads when the CLI's `graph.db` is absent, plus a
 /// one-commit git repo so `kg_changes` has a diff to map.
 fn typed_workspace() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("memnoth-typed-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // A private directory under the process' one trusted root (see
+    // `shared_workspace_root`): no env-var mutation, so a parallel test cannot
+    // redirect this walk's graph calls to a workspace it is about to delete.
+    let dir = task_workspace();
     std::fs::create_dir_all(dir.join(".memnoth")).expect("temp workspace");
     std::fs::write(
         dir.join("lib.rs"),
@@ -961,8 +1005,11 @@ fn typed_outputs_match_their_declared_schemas() {
             "vault_proposals" => json!({}),
             "coord_heartbeat" | "coord_leave" => json!({"session_id": session_id.clone()}),
             "coord_task_create" => json!({"title": "typed-task"}),
-            "kg_impact" | "kg_def" | "kg_refs" => json!({"symbol": "typed-entity"}),
-            "kg_search" => json!({"query": "typed"}),
+            "kg_impact" | "kg_def" | "kg_refs" => json!({
+                "workspace": code_arg.clone(),
+                "symbol": "typed-entity"
+            }),
+            "kg_search" => json!({"workspace": code_arg.clone(), "query": "typed"}),
             "kg_status" => json!({"workspace": code_arg.clone()}),
             "kg_index" => json!({"workspace": code_arg.clone(), "embed": false}),
             "kg_trace" | "kg_callees" => {

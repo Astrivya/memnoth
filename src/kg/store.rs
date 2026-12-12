@@ -550,6 +550,48 @@ impl Graph {
         Ok(out)
     }
 
+    /// Mentions of `names` inside one declaration, capped at `limit`.
+    ///
+    /// This is the callee half of the graph: `refs.container` is the innermost
+    /// declaration a mention sits in, so filtering on it is what keeps a call
+    /// made in `caller()` from being reported as a call made by `callee()` just
+    /// because both names appear in the same file.
+    pub fn refs_in_container(
+        &self,
+        names: &[String],
+        container: &str,
+        limit: usize,
+    ) -> Result<Vec<RefRow>> {
+        if names.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT DISTINCT name, path, line, COALESCE(container, '')
+             FROM refs WHERE name IN ({}) AND COALESCE(container, '') = ?
+             ORDER BY path, line LIMIT {}",
+            placeholders(names.len()),
+            limit
+        );
+        let container = container.to_string();
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(names.iter().chain(std::iter::once(&container))),
+            |row| {
+                Ok(RefRow {
+                    name: row.get(0)?,
+                    path: row.get(1)?,
+                    line: row.get::<_, i64>(2)?.max(0) as usize,
+                    container: empty_to_none(row.get(3)?),
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// A bounded, deterministic slice of reference rows for the local graph viewer.
     pub fn visualization_refs(&self, limit: usize) -> Result<Vec<RefRow>> {
         let mut statement = self.conn.prepare(

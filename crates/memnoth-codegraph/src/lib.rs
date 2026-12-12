@@ -59,11 +59,18 @@ impl IndexScope {
 pub struct IndexReport {
     /// Number of files indexed.
     pub files_indexed: usize,
+    /// Files the walk found, even when the budget stopped the run early.
+    pub files_total: usize,
+    /// Files actually read before the run ended.
+    pub files_processed: usize,
     /// Number of symbols extracted.
     pub symbols_extracted: usize,
     /// Number of relations created.
     pub relations_created: usize,
     /// Whether the index was truncated due to budget.
+    ///
+    /// True means `files_processed < files_total`: the graph is a prefix of
+    /// the tree, and the answer says so rather than reporting a short tree.
     pub truncated: bool,
 }
 
@@ -133,8 +140,14 @@ pub enum IndexPhase {
 pub struct StalenessReport {
     /// The store generation the report was read from.
     pub generation: u64,
-    /// Number of stale files.
+    /// Number of indexed files whose bytes changed or that vanished.
     pub stale_files: u64,
+    /// Source files on disk that the ledger has never seen.
+    pub added_files: u64,
+    /// Indexed files that no longer exist on disk.
+    pub deleted_files: u64,
+    /// Files actually compared; less than the ledger when `max_checks` applied.
+    pub checked: u64,
     /// Whether the index is current.
     pub is_current: bool,
     /// Number of parse failures.
@@ -458,6 +471,29 @@ impl Store {
         &self.conn
     }
 
+    /// Begin one transaction for a file's symbols, relations and ledger row.
+    ///
+    /// A single file update removes the old rows and writes the new ones
+    /// atomically: a crash between the two used to leave a symbol that no
+    /// longer existed answering queries, or no symbol at all for a file the
+    /// ledger said was indexed.
+    pub fn transaction(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction()
+            .map_err(|error| anyhow::anyhow!("beginning a graph transaction: {error}"))
+    }
+
+    /// Remove every row a full rebuild is about to replace.
+    ///
+    /// Only a full (`IndexScope::All`) run calls this: a scoped index must not
+    /// delete the declarations of codebases it did not touch.
+    pub fn clear_index(&mut self) -> Result<()> {
+        let tx = self.transaction()?;
+        tx.execute_batch("DELETE FROM relations; DELETE FROM symbols; DELETE FROM files;")?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Get a mutable reference to the connection.
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
@@ -552,25 +588,38 @@ pub fn update_file(store: &mut Store, root: &Path, file: &str) -> Result<IndexRe
 
     let mut report = IndexReport {
         files_indexed: 1,
+        files_total: 1,
+        files_processed: 1,
         symbols_extracted: 0,
         relations_created: 0,
         truncated: false,
     };
 
     let symbols = extract_symbols(&content, file);
+    // One transaction: an edit that removes a function used to leave the old
+    // declaration (and its call edges) in the graph, because the updater only
+    // ever inserted rows. The ledger row and the symbols now move together.
+    let tx = store.transaction()?;
+    tx.execute(
+        "DELETE FROM relations WHERE source_id IN (SELECT id FROM symbols WHERE file_path = ?1)
+            OR target_id IN (SELECT id FROM symbols WHERE file_path = ?1)",
+        params![file],
+    )?;
+    tx.execute("DELETE FROM symbols WHERE file_path = ?1", params![file])?;
     for (qname, kind, span_start, span_end, signature) in symbols {
-        store.conn.execute(
-            "INSERT OR REPLACE INTO symbols (qname, kind, file_path, span_start, span_end, signature) VALUES (?, ?, ?, ?, ?, ?)",
+        tx.execute(
+            "INSERT INTO symbols (qname, kind, file_path, span_start, span_end, signature) VALUES (?, ?, ?, ?, ?, ?)",
             params![qname, kind, file, span_start as i64, span_end as i64, signature],
         )?;
         report.symbols_extracted += 1;
     }
 
     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
-    store.conn.execute(
+    tx.execute(
         "INSERT OR REPLACE INTO files (path, language, hash, last_indexed) VALUES (?, ?, ?, ?)",
         params![file, detect_language(&file_path), hash, 0],
     )?;
+    tx.commit()?;
 
     Ok(report)
 }
@@ -599,6 +648,12 @@ where
         elapsed_ms: start.elapsed().as_millis() as u64,
     });
 
+    // A full rebuild removes rows for files that have been deleted since the
+    // last run. A scoped run must keep the other codebases' rows, so it never
+    // clears.
+    if scope.is_all() {
+        store.clear_index()?;
+    }
     let files = collect_source_files(root, scope);
     let total = files.len();
 
@@ -616,15 +671,25 @@ where
 
     let mut report = IndexReport {
         files_indexed: 0,
+        files_total: total,
+        files_processed: 0,
         symbols_extracted: 0,
         relations_created: 0,
         truncated: false,
     };
 
-    for (i, file) in files.iter().enumerate() {
+    for file in &files {
+        // Stop before reading a file over the budget, and say that the run
+        // stopped. The old code broke after the over-budget file had been
+        // written while reporting `files_seen: total` to progress listeners.
+        if report.symbols_extracted >= DEFAULT_BUDGET {
+            report.truncated = true;
+            break;
+        }
+        let done = report.files_processed + 1;
         progress(&IndexProgress {
             phase: IndexPhase::Extracting,
-            files_seen: i + 1,
+            files_seen: done,
             current_file: Some(
                 file.strip_prefix(root)
                     .unwrap_or(file)
@@ -633,7 +698,7 @@ where
             ),
             symbols_embedded: 0,
             symbols_to_embed: 0,
-            files_processed: i + 1,
+            files_processed: done,
             files_total: total,
             symbols_extracted: report.symbols_extracted,
             elapsed_ms: start.elapsed().as_millis() as u64,
@@ -648,20 +713,16 @@ where
             report.files_indexed += file_report.files_indexed;
             report.symbols_extracted += file_report.symbols_extracted;
         }
-
-        if report.symbols_extracted > DEFAULT_BUDGET {
-            report.truncated = true;
-            break;
-        }
+        report.files_processed = done;
     }
 
     progress(&IndexProgress {
         phase: IndexPhase::Relations,
-        files_seen: total,
+        files_seen: report.files_processed,
         current_file: None,
         symbols_embedded: 0,
         symbols_to_embed: 0,
-        files_processed: total,
+        files_processed: report.files_processed,
         files_total: total,
         symbols_extracted: report.symbols_extracted,
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -671,11 +732,11 @@ where
 
     progress(&IndexProgress {
         phase: IndexPhase::Complete,
-        files_seen: total,
+        files_seen: report.files_processed,
         current_file: None,
         symbols_embedded: 0,
         symbols_to_embed: 0,
-        files_processed: total,
+        files_processed: report.files_processed,
         files_total: total,
         symbols_extracted: report.symbols_extracted,
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -697,13 +758,15 @@ where
     f()
 }
 
-/// Collect source files under a root within a scope.
-/// Directories that never hold this project's own source.
+/// Directories neither the CLI indexer nor this one ever reads.
 ///
 /// The walker used to descend into everything, so a single `kg_index` call on a
 /// frontend workspace read 978 files from `node_modules` and 48 of the project's
 /// own — the graph the agent then queried was almost entirely third-party code.
-const SKIP_DIRS: [&str; 12] = [
+/// This list, the hidden-file rule and `.gitignore` are the one collector's
+/// rules now: `kg index`, `kg status` and `CliGraph::staleness` all call
+/// [`indexable_files`] rather than keeping three walking configurations.
+pub const SKIP_DIRS: [&str; 12] = [
     "node_modules",
     ".git",
     "target",
@@ -718,69 +781,208 @@ const SKIP_DIRS: [&str; 12] = [
     "coverage",
 ];
 
-fn collect_source_files(root: &Path, scope: &IndexScope) -> Vec<PathBuf> {
+/// Largest file either indexer reads, in bytes. A bigger file is machine
+/// output, not something whose declarations a person would search for.
+pub const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Whether a workspace-relative path sits in a directory the graph skips.
+pub fn skipped_path(relative: &str) -> bool {
+    let normalized = relative.replace('\\', "/");
+    let wrapped = format!("/{}/", normalized.trim_matches('/'));
+    SKIP_DIRS
+        .iter()
+        .any(|segment| wrapped.contains(&format!("/{segment}/")))
+}
+
+/// The one tree walk behind every graph consumer.
+///
+/// Hidden files are skipped, `.gitignore` is honoured, generated/vendor trees
+/// are pruned, and only readable files under the size cap are returned. Paths
+/// are relative to `root` with `/` separators — exactly the spelling stored in
+/// the graph's `files.path` — so a status check and an index cannot disagree
+/// about what exists.
+fn walk_indexable(base: &Path, root: &Path) -> Vec<String> {
     let mut files = Vec::new();
+    let mut builder = ignore::WalkBuilder::new(base);
+    // A scratch checkout (or a worktree without `.git`) still has its ignore
+    // rules; a status answer must not change with the presence of git metadata.
+    builder.require_git(false);
+    for entry in builder.build().flatten() {
+        let path = entry.path();
+        let is_file = match entry.file_type() {
+            Some(kind) => kind.is_file(),
+            None => path.is_file(),
+        };
+        if !is_file {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if skipped_path(&relative) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_INDEX_FILE_BYTES {
+            continue;
+        }
+        // A binary file has no declarations. Skipping it here means a new
+        // lockfile or image never counts as an unindexed source file.
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue;
+        }
+        files.push(relative);
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Every file this build would index under `root`, as workspace-relative `/`
+/// paths. `kg index`, stale-file checks and both MCP readers share this answer.
+pub fn indexable_files(root: &Path) -> Vec<String> {
+    walk_indexable(root, root)
+}
+
+/// Whether a file's extension is one the indexer extracts declarations from.
+///
+/// `tsx`/`jsx` were missing, which is why a React app indexed as zero symbols
+/// per component file.
+pub fn is_source_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "py"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "go"
+            | "rb"
+            | "java"
+            | "kt"
+            | "swift"
+            | "cs"
+            | "php"
+            | "cpp"
+            | "cc"
+            | "c"
+            | "h"
+            | "hpp"
+    )
+}
+
+fn collect_source_files(root: &Path, scope: &IndexScope) -> Vec<PathBuf> {
     let dirs = match scope {
         IndexScope::All => vec![root.to_path_buf()],
         IndexScope::Dirs(dirs) => dirs.clone(),
     };
-
+    let mut files = Vec::new();
     for dir in dirs {
-        let walker = WalkDir::new(&dir).into_iter().filter_entry(|entry| {
-            if !entry.file_type().is_dir() {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref())
-        });
-        for entry in walker.flatten() {
-            if entry.file_type().is_file()
-                && let Some(ext) = entry.path().extension().and_then(|e| e.to_str())
+        for relative in walk_indexable(&dir, root) {
+            let path = root.join(&relative);
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(is_source_extension)
             {
-                // `tsx`/`jsx` were missing, which is why a React app indexed
-                // as zero symbols per component file.
-                if matches!(
-                    ext,
-                    "rs" | "py"
-                        | "js"
-                        | "jsx"
-                        | "mjs"
-                        | "cjs"
-                        | "ts"
-                        | "tsx"
-                        | "mts"
-                        | "cts"
-                        | "go"
-                        | "rb"
-                        | "java"
-                        | "kt"
-                        | "swift"
-                        | "cs"
-                        | "php"
-                        | "cpp"
-                        | "cc"
-                        | "c"
-                        | "h"
-                        | "hpp"
-                ) {
-                    files.push(entry.path().to_path_buf());
-                }
+                files.push(path);
             }
         }
     }
+    files.sort();
+    files.dedup();
     files
 }
 
-/// List source files the indexer would include for a full workspace scan.
-/// Paths are workspace-relative and use `/` separators, matching the graph's
-/// `files.path` values. This lets readers report newly added, unindexed files
-/// without maintaining a second extension/ignore list.
+/// Source files a full scan would include, as workspace-relative `/` paths.
+///
+/// A projection of [`indexable_files`], not a second walker: readers that need
+/// to name new source files cannot drift from the files an index run reads.
 pub fn source_files(root: &Path) -> Vec<String> {
-    collect_source_files(root, &IndexScope::All)
+    indexable_files(root)
         .into_iter()
-        .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
-        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .filter(|relative| {
+            Path::new(relative)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(is_source_extension)
+        })
         .collect()
+}
+
+/// Whether a source line mentions `name` in a call position.
+///
+/// The graph stores where a name appears, not what it binds to, so this is a
+/// lexical reading of one line: `name(` and `name::<T>(` are call sites, while
+/// `fn name(` and a comment are not. The CLI's `kg` verbs and the MCP `kg_*`
+/// tools both use this rule so the same checkout answers the same way on each
+/// surface. It does not try to resolve shadowing.
+pub fn is_call_shaped(source: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut from = 0usize;
+    while let Some(found) = source[from..].find(name) {
+        let start = from + found;
+        let end = start + name.len();
+        from = end;
+
+        let before = source[..start].chars().last();
+        if before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+            continue;
+        }
+        let prefix = source[..start].trim_end();
+        if prefix.ends_with("fn") || prefix.ends_with("def") || prefix.ends_with("function") {
+            continue;
+        }
+
+        let mut cursor = end;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b':')
+        {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'<') {
+            let mut depth = 0usize;
+            while let Some(&byte) = bytes.get(cursor) {
+                match byte {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            cursor += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            while bytes
+                .get(cursor)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                cursor += 1;
+            }
+        }
+        if bytes.get(cursor) == Some(&b'(') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract symbols from source code (very basic implementation).
@@ -1306,29 +1508,48 @@ pub fn staleness_report(store: &Store, root: &Path, max_checks: usize) -> Result
     let mut stmt = store
         .conn
         .prepare("SELECT path, hash FROM files ORDER BY path")?;
-    let mut cursor = stmt.query(params![])?;
+    let ledger: Vec<(String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
 
     let mut stale_files: u64 = 0;
-    let mut checked = 0usize;
-    while let Some(row) = cursor.next()? {
-        if max_checks > 0 && checked >= max_checks {
+    let mut deleted_files: u64 = 0;
+    let mut checked = 0u64;
+    for (path, recorded) in &ledger {
+        if max_checks > 0 && checked >= max_checks as u64 {
             break;
         }
-        let path: String = row.get(0)?;
-        let recorded: Option<String> = row.get(1)?;
         checked += 1;
-        let current = std::fs::read(root.join(&path))
-            .ok()
-            .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
-        if current != recorded {
-            stale_files += 1;
+        match std::fs::read(root.join(path)) {
+            Ok(bytes) if recorded.as_deref() == Some(blake3::hash(&bytes).to_hex().as_str()) => {}
+            Ok(_) => stale_files += 1,
+            // A deleted indexed file is stale, but it is a different problem
+            // from an edited one: its rows still answer for a file that is gone.
+            Err(_) => {
+                stale_files += 1;
+                deleted_files += 1;
+            }
         }
     }
+
+    // A source file that was never indexed is just as much a reason to doubt a
+    // miss as a changed one. This uses the same walker as the indexer, so an
+    // ignored or hidden file cannot make the count permanently non-zero.
+    let indexed: std::collections::HashSet<&str> =
+        ledger.iter().map(|(path, _)| path.as_str()).collect();
+    let added_files = source_files(root)
+        .into_iter()
+        .filter(|path| !indexed.contains(path.as_str()))
+        .count() as u64;
 
     Ok(StalenessReport {
         generation: store.generation()?,
         stale_files,
-        is_current: stale_files == 0,
+        added_files,
+        deleted_files,
+        checked,
+        is_current: stale_files == 0 && added_files == 0,
         parse_failures: 0,
         oversized_files: 0,
         watcher_pending: 0,
@@ -1489,18 +1710,15 @@ pub fn compute_clusters(store: &Store, limit: usize) -> Result<MapReport> {
 
 /// Freshness of the index.
 pub fn freshness_of(store: &Store, root: &Path, max_checks: usize) -> Option<Freshness> {
-    Some(Freshness {
-        report: StalenessReport {
-            generation: store.generation().unwrap_or(0),
-            stale_files: 0,
-            is_current: true,
-            parse_failures: 0,
-            oversized_files: 0,
-            watcher_pending: 0,
-        },
-        _root: root.to_path_buf(),
-        _max_checks: max_checks,
-    })
+    // A cache hint built from a constant zero was a lie: every read looked
+    // fresh, including the ones after an edit. Ask the ledger instead.
+    staleness_report(store, root, max_checks)
+        .ok()
+        .map(|report| Freshness {
+            report,
+            _root: root.to_path_buf(),
+            _max_checks: max_checks,
+        })
 }
 
 /// Freshness result.
@@ -1512,6 +1730,158 @@ pub struct Freshness {
 
 impl Freshness {
     pub fn notice(&self) -> Option<String> {
-        None
+        if self.report.stale_files == 0 && self.report.added_files == 0 {
+            return None;
+        }
+        Some(format!(
+            "{} indexed file(s) changed and {} source file(s) were added since the last index — run kg_index",
+            self.report.stale_files, self.report.added_files
+        ))
+    }
+}
+
+#[cfg(test)]
+mod unified_collector_tests {
+    use super::*;
+
+    #[test]
+    fn one_walker_honours_gitignore_hidden_and_skip_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(root.join("src/kept.rs"), "fn kept() {}\n").unwrap();
+        std::fs::write(root.join("ignored.rs"), "fn ignored() {}\n").unwrap();
+        std::fs::write(root.join(".hidden/secret.rs"), "fn secret() {}\n").unwrap();
+        std::fs::write(root.join(".dot.rs"), "fn dot() {}\n").unwrap();
+        std::fs::write(root.join("node_modules/pkg/lib.rs"), "fn vendored() {}\n").unwrap();
+        std::fs::write(root.join("notes.md"), "not source\n").unwrap();
+
+        let files = indexable_files(root);
+        assert!(
+            files.contains(&"src/kept.rs".to_string()),
+            "the real source is present: {files:?}"
+        );
+        assert!(!files.iter().any(|path| path.contains("ignored.rs")));
+        assert!(!files.iter().any(|path| path.contains(".hidden/")));
+        assert!(!files.iter().any(|path| path.contains(".dot.rs")));
+        assert!(!files.iter().any(|path| path.contains("node_modules/")));
+        assert!(
+            files.contains(&"notes.md".to_string()),
+            "the index reads text of every kind, not just source extensions: {files:?}"
+        );
+        assert!(
+            !source_files(root).iter().any(|path| path == "notes.md"),
+            "source_files is only a projection: it still filters by extension"
+        );
+    }
+
+    #[test]
+    fn a_file_update_removes_symbols_and_edges_it_no_longer_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("graph.db");
+        let mut store = open_store(&db).unwrap();
+        let file = "src/a.rs";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(file), "fn alpha() {}\nfn beta() { alpha(); }\n").unwrap();
+        update_file(&mut store, root, file).unwrap();
+        build_relations(&mut store).unwrap();
+        let before: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM symbols", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(before, 2);
+
+        // Same size, changed content: only the declaration that remains may
+        // still be in the graph, and its old call edge must be gone.
+        std::fs::write(root.join(file), "fn alpha() {}\nfn gamma() { alpha(); }\n").unwrap();
+        update_file(&mut store, root, file).unwrap();
+        let names: Vec<String> = store
+            .conn
+            .prepare("SELECT qname FROM symbols ORDER BY qname")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.contains("beta")),
+            "a removed declaration must not keep answering: {names:?}"
+        );
+        assert!(names.iter().any(|name| name.contains("gamma")));
+        let beta_edges: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM relations WHERE source_id IN
+                 (SELECT id FROM symbols WHERE qname LIKE '%beta%')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(beta_edges, 0, "edges of a deleted symbol are deleted too");
+    }
+
+    #[test]
+    fn staleness_report_names_added_and_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn alpha() {}\n").unwrap();
+        let mut store = open_store(&root.join("graph.db")).unwrap();
+        index_full(&mut store, root).unwrap();
+
+        let fresh = staleness_report(&store, root, 0).unwrap();
+        assert_eq!(fresh.stale_files, 0);
+        assert_eq!(fresh.added_files, 0, "the walker sees its own index");
+
+        std::fs::write(root.join("src/b.rs"), "fn beta() {}\n").unwrap();
+        let added = staleness_report(&store, root, 0).unwrap();
+        assert_eq!(
+            added.added_files, 1,
+            "a new source file is not a fresh graph"
+        );
+        assert!(!added.is_current);
+
+        std::fs::remove_file(root.join("src/a.rs")).unwrap();
+        let deleted = staleness_report(&store, root, 0).unwrap();
+        assert_eq!(deleted.deleted_files, 1);
+        assert!(deleted.stale_files >= 1);
+    }
+
+    #[test]
+    fn a_full_index_clears_rows_for_files_that_disappeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn beta() {}\n").unwrap();
+        let mut store = open_store(&root.join("graph.db")).unwrap();
+        index_full(&mut store, root).unwrap();
+        std::fs::remove_file(root.join("src/b.rs")).unwrap();
+        let report = index_full(&mut store, root).unwrap();
+        assert!(!report.truncated);
+        let files: Vec<String> = store
+            .conn
+            .prepare("SELECT path FROM files ORDER BY path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(files, vec!["src/a.rs".to_string()], "{files:?}");
+    }
+
+    #[test]
+    fn call_shape_is_the_shared_lexical_rule() {
+        assert!(is_call_shaped("truth_probe(1)", "truth_probe"));
+        assert!(is_call_shaped("store::open::<u32>(1)", "open"));
+        assert!(!is_call_shaped("fn truth_probe(x: u32)", "truth_probe"));
+        assert!(!is_call_shaped(
+            "let x = truth_probe, y = 1;",
+            "truth_probe"
+        ));
     }
 }

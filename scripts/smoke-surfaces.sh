@@ -17,12 +17,23 @@
 #     is answered by nothing at all.)
 #   * A missing prerequisite is skipped by name, never counted as a pass.
 #
-# Usage: scripts/smoke-surfaces.sh [path-to-mn]
+# Usage: scripts/smoke-surfaces.sh [path-to-mn] [--strict]
 # Exit: 0 when every surface answered, 1 otherwise (with the reason named).
+# --strict (used by CI) turns a missing prerequisite — no curl, no memnoth-mcp
+# binary — from a named skip into a failure: in CI a skip is an unproven
+# surface reporting green, which is exactly how a missing server shipped.
 
 set -uo pipefail
 
-BIN="${1:-target/debug/mn}"
+BIN="target/debug/mn"
+STRICT=0
+for arg in "$@"; do
+  case "$arg" in
+    --strict) STRICT=1 ;;
+    -h | --help) echo "usage: scripts/smoke-surfaces.sh [path-to-mn] [--strict]"; exit 0 ;;
+    *) BIN="$arg" ;;
+  esac
+done
 if [ ! -x "$BIN" ]; then
   echo "no binary at $BIN — run: cargo build --bin mn" >&2
   exit 1
@@ -45,8 +56,18 @@ cleanup() {
 trap cleanup EXIT
 
 FAILED=0
+SKIPPED=0
 pass() { echo "ok    $*"; }
-skip() { echo "skip  $*"; }
+skip() { SKIPPED=$((SKIPPED + 1)); echo "skip  $*"; }
+# In --strict mode a missing prerequisite is a failure, not a skip: CI must
+# prove every surface or go red naming the missing piece.
+skip_or_fail() {
+  if [ "$STRICT" -eq 1 ]; then
+    fail "$1 (missing prerequisite in --strict mode)"
+  else
+    skip "$*"
+  fi
+}
 fail() {
   echo "FAIL  $*" >&2
   FAILED=1
@@ -103,7 +124,7 @@ echo "smoke: $("$BIN" --version 2>&1 | head -1)"
 
 # 1. serve: the port it announces must answer, and so must a real query.
 if [ -z "$CURL" ]; then
-  skip "serve: no curl to make an HTTP request with"
+  skip_or_fail "serve: no curl to make an HTTP request with"
 else
   "$BIN" --trust-folder --root "$WORK" serve --host 127.0.0.1 --port 0 >"$WORK/serve.log" 2>&1 &
   PIDS+=($!)
@@ -136,7 +157,7 @@ fi
 #    `--once` is deliberately absent: it indexes and exits before the stream is
 #    bound, so probing it would be asserting a mode that has no server.
 if [ -z "$CURL" ]; then
-  skip "watch: no curl to make an HTTP request with"
+  skip_or_fail "watch: no curl to make an HTTP request with"
 else
   "$BIN" --trust-folder --root "$WORK" watch --port 0 >"$WORK/watch.log" 2>&1 &
   WATCH_PID=$!
@@ -178,9 +199,9 @@ if [ -z "$MCP_BIN" ]; then
 fi
 
 if [ -z "$MCP_BIN" ]; then
-  skip "mcp selftest: no memnoth-mcp binary (build crates/memnoth-mcp or set MEMNOTH_MCP_BIN)"
+  skip_or_fail "mcp selftest: no memnoth-mcp binary (build crates/memnoth-mcp or set MEMNOTH_MCP_BIN)"
   for profile in micro memory coord code full agent; do
-    skip "mcp test --profile $profile: no memnoth-mcp binary"
+    skip_or_fail "mcp test --profile $profile: no memnoth-mcp binary"
   done
 else
   if out="$("$BIN" --trust-folder --root "$WORK" mcp selftest 2>&1)"; then
@@ -218,5 +239,9 @@ echo
 if [ "$FAILED" -ne 0 ]; then
   echo "smoke: at least one surface did not answer" >&2
   exit 1
+fi
+if [ "$SKIPPED" -ne 0 ]; then
+  echo "smoke: every probed surface answered; $SKIPPED prerequisite(s) skipped and NOT proven (run with --strict in CI)"
+  exit 0
 fi
 echo "smoke: every surface answered"

@@ -74,7 +74,11 @@ impl HomeLayout {
 }
 
 /// Draw the brief inside `area`.
-pub(crate) fn draw(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
+///
+/// `plain` is the caller's screen-reader mode (ui.rs owns that spelling):
+/// in plain mode the decorative section rules are suppressed, because a
+/// rule of `─` reads as nothing but noise to a text lineariser.
+pub(crate) fn draw(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, plain: bool) {
     // Two columns of left inset, no border and no title: the screen already is
     // the home, and a box drawn around it costs two rows to say so.
     let inner = Rect {
@@ -88,15 +92,15 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
     }
 
     match HomeLayout::for_size(inner.width, inner.height) {
-        HomeLayout::Strip => strip(frame, inner, home, cursor),
-        HomeLayout::Compact => column(frame, inner, home, cursor, false),
-        HomeLayout::Portrait => column(frame, inner, home, cursor, true),
+        HomeLayout::Strip => strip(frame, inner, home, cursor, plain),
+        HomeLayout::Compact => column(frame, inner, home, cursor, false, plain),
+        HomeLayout::Portrait => column(frame, inner, home, cursor, true, plain),
     }
 }
 
 // ── one column: compact and portrait ──────────────────────────────────────
 
-fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bool) {
+fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bool, plain: bool) {
     let width = area.width as usize;
     let height = area.height as usize;
 
@@ -106,7 +110,7 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
     }
     top.extend(identity_rows(home, width));
     top.push(Line::from(""));
-    top.push(section_heading("status", width));
+    top.push(section_heading("status", width, plain));
 
     let groups = if stacked {
         stacked_groups(&home.facts, width)
@@ -162,7 +166,7 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
         if has_facts {
             lines.push(Line::from(""));
         }
-        lines.push(section_heading("team", width));
+        lines.push(section_heading("team", width, plain));
         for group in team {
             lines.extend(group);
         }
@@ -176,7 +180,7 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
         for _ in 0..gap {
             lines.push(Line::from(""));
         }
-        lines.push(section_heading("suggested", width));
+        lines.push(section_heading("suggested", width, plain));
         for group in actions {
             lines.extend(group);
         }
@@ -186,7 +190,7 @@ fn column(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, stacked: bo
 
 // ── two columns ──────────────────────────────────────────────────────────
 
-fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
+fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize, plain: bool) {
     let width = area.width as usize;
     let height = area.height as usize;
     let mut lines = vec![masthead(home, width)];
@@ -220,7 +224,7 @@ fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
         // knows the workspace and wants the next step without a wall of text.
         let mut used = lines.len() + 2; // the blank row and the heading
         lines.push(Line::from(""));
-        lines.push(section_heading(label, width));
+        lines.push(section_heading(label, width, plain));
         for group in groups {
             if used + group.len() > height {
                 break;
@@ -233,16 +237,32 @@ fn strip(frame: &mut Frame, area: Rect, home: &Home, cursor: usize) {
 }
 
 /// One row: the workspace, then the facts whose state needs a person.
+///
+/// Whole facts come and go; a value is ellipsized only when it is the one
+/// fact kept and still does not fit alone. The old per-fact share cut every
+/// value to a quarter of the row, so at 80 columns each fact arrived at the
+/// frame already halved — whole-fact dropping keeps the facts that remain
+/// readable to their last character.
 fn status_row(home: &Home, width: usize) -> Line<'static> {
     let t = tokens();
-    let share = (width / 4).max(12);
     let mut spans: Vec<Span<'static>> = Vec::new();
-    for label in ["workspace", "graph", "vault", "sandbox"] {
+    let mut used = 0usize;
+    for label in ["workspace", "graph", "vault"] {
         let Some(fact) = home.facts.iter().find(|fact| fact.label == label) else {
             continue;
         };
+        let badge_text = badge(fact)
+            .map(|(mark, _)| format!("{mark} "))
+            .unwrap_or_default();
+        let segment =
+            label.chars().count() + 1 + badge_text.chars().count() + fact.value.chars().count();
+        let separator = if spans.is_empty() { 0 } else { 3 };
+        if !spans.is_empty() && used + separator + segment > width {
+            break;
+        }
         if !spans.is_empty() {
             spans.push(Span::styled(" · ", Style::default().fg(t.muted)));
+            used += separator;
         }
         spans.push(Span::styled(
             format!("{label} "),
@@ -251,10 +271,14 @@ fn status_row(home: &Home, width: usize) -> Line<'static> {
         if let Some((mark, style)) = badge(fact) {
             spans.push(Span::styled(format!("{mark} "), style));
         }
+        // The first kept fact is ellipsized only if it alone overflows.
+        let room =
+            width.saturating_sub(used + label.chars().count() + 1 + badge_text.chars().count());
         spans.push(Span::styled(
-            ellipsize(&fact.value, share),
+            ellipsize(&fact.value, room.max(1)),
             value_style(fact),
         ));
+        used += label.chars().count() + 1 + badge_text.chars().count() + fact.value.chars().count();
     }
     Line::from(spans)
 }
@@ -324,18 +348,30 @@ fn attention_summary(home: &Home) -> Option<(String, Style)> {
     // Silence is the healthy state. A right-aligned `● ready` spends the most
     // valuable row on saying nothing is wrong, every launch, forever.
     if attention == 0 {
-        None
-    } else if attention == 1 {
-        Some((
-            "! 1 needs attention".to_string(),
-            Style::default().fg(t.warning),
-        ))
-    } else {
-        Some((
-            format!("! {attention} need attention"),
-            Style::default().fg(t.warning),
-        ))
+        return None;
     }
+    // The count alone was dead noise — a warning with no door. Name the
+    // first fix instead: the suggested steps below carry one runnable step
+    // per missing fact, numbered, and Enter (or its number) runs the
+    // highlighted one. The masthead points at that step by its command.
+    let fix = home
+        .steps
+        .iter()
+        .find(|step| {
+            step.runnable
+                && matches!(
+                    step.command.as_str(),
+                    "/vault init" | "/kg index" | "/model" | "/doctor"
+                )
+        })
+        .map(|step| step.command.clone());
+    let text = match (attention, fix) {
+        (1, Some(fix)) => format!("! 1 needs attention · {fix}"),
+        (1, None) => "! 1 needs attention".to_string(),
+        (n, Some(fix)) => format!("! {n} need attention · enter runs {fix}"),
+        (n, None) => format!("! {n} need attention"),
+    };
+    Some((text, Style::default().fg(t.warning)))
 }
 
 /// The identity is a caption, so it may be cut at the frame edge — but the
@@ -399,10 +435,10 @@ fn tagline(width: usize) -> Option<Line<'static>> {
 
 /// A named section: the label, then a rule to the edge. One row of structure
 /// instead of the old bare lowercase word, and no box to pay for it.
-fn section_heading(label: &str, width: usize) -> Line<'static> {
+fn section_heading(label: &str, width: usize, plain: bool) -> Line<'static> {
     let t = tokens();
     let used = label.chars().count() + 1;
-    let rule = width.saturating_sub(used);
+    let rule = if plain { 0 } else { width.saturating_sub(used) };
     let mut spans = vec![Span::styled(
         label.to_string(),
         Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
@@ -431,7 +467,7 @@ fn value_style(fact: &Fact) -> Style {
 /// colour only emphasises it, so `NO_COLOR` loses nothing a reader needs.
 fn badge(fact: &Fact) -> Option<(char, Style)> {
     let t = tokens();
-    if !matches!(fact.label, "graph" | "vault" | "model" | "sandbox") {
+    if !matches!(fact.label, "graph" | "vault" | "model") {
         return None;
     }
     let (mark, colour) = match fact.state {
@@ -580,7 +616,7 @@ fn update_row(update: &TeamUpdate, width: usize, selected: bool) -> Line<'static
 }
 
 fn visible_fact(fact: &Fact) -> bool {
-    matches!(fact.label, "workspace" | "vault" | "graph" | "sandbox")
+    matches!(fact.label, "workspace" | "vault" | "graph")
 }
 
 fn inline_fact(fact: &Fact, width: usize) -> Vec<Line<'static>> {
@@ -950,6 +986,26 @@ mod tests {
         assert!(row.contains("empty"), "{row}");
     }
 
+    /// D22: the strip row drops whole facts at a narrow width instead of
+    /// ellipsizing every value to a quarter-share of the row.
+    #[test]
+    fn the_strip_row_drops_whole_facts_before_ellipsizing() {
+        let row = status_row(&home(), 56).to_string();
+        assert!(row.contains("E:/memnoth-prod"), "kept whole: {row}");
+        assert!(!row.contains('…'), "no value is halved: {row}");
+    }
+
+    /// D12: plain mode suppresses the decorative section rule; the label
+    /// itself stays.
+    #[test]
+    fn plain_mode_suppresses_the_section_rule() {
+        let ruled = section_heading("status", 60, false).to_string();
+        assert!(ruled.contains('─'), "{ruled}");
+        let plain = section_heading("status", 60, true).to_string();
+        assert!(plain.contains("status"), "{plain}");
+        assert!(!plain.contains('─'), "no rule in plain mode: {plain}");
+    }
+
     /// A short window drops a fact whole. Half a value is a sentence that stops
     /// mid-word, which is what the old renderer did with `…`.
     #[test]
@@ -1090,7 +1146,7 @@ mod tests {
         // The cursor sits on the first step, so the update rows keep their own
         // markers: `●` on the unread message, none on the read task.
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 2))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 2, false))
             .expect("draw must not fail");
         let rows: Vec<String> = (0..30)
             .map(|y| {
@@ -1150,7 +1206,7 @@ mod tests {
         // With the cursor on a team row that row carries the step marker: the
         // marker is the promise that Enter opens something here.
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0, false))
             .expect("draw must not fail");
         let first_team_row: String = (0..100)
             .map(|x| {
@@ -1198,7 +1254,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let brief = home();
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0, false))
             .expect("draw must not fail");
         for cell in terminal.backend().buffer().content() {
             assert_ne!(
@@ -1229,7 +1285,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let brief = home();
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0, false))
             .expect("draw must not fail");
         for cell in terminal.backend().buffer().content() {
             assert!(
@@ -1250,7 +1306,7 @@ mod tests {
         let mut brief = home();
         brief.invitation = None;
         terminal
-            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0))
+            .draw(|frame| draw(frame, Rect::new(0, 0, 100, 30), &brief, 0, false))
             .expect("draw must not fail");
         let rows: Vec<String> = (0..30)
             .map(|y| {

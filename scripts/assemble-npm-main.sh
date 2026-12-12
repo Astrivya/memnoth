@@ -47,8 +47,23 @@ unzip -p "$windows_archive" memnoth-mcp.exe \
 
 # Run the binaries users of this release receive, not the PATH fallback. This
 # catches a missing or mismatched vendor file before npm is allowed to publish.
-"$STAGE/vendor/linux-x64/memnoth" --version
+reported="$("$STAGE/vendor/linux-x64/memnoth" --version)"
+printf '%s\n' "$reported"
 "$STAGE/vendor/linux-x64/memnoth-mcp" --version
+# A real binary reports `memnoth <semver>`; a fixture reports a name. Refuse to
+# publish a package that claims one version while carrying another build — the
+# npm version is the only version a package install can see after release.
+VERSION_NUM="${VERSION#v}"
+if printf '%s\n' "$reported" | grep -Eq '^memnoth [0-9]+\.[0-9]+\.[0-9]+'; then
+  case "$reported" in
+    *"$VERSION_NUM"*) ;;
+    *)
+      printf 'assembled CLI reports %s but npm package version is %s; refusing to publish\n' \
+        "$reported" "$VERSION" >&2
+      exit 2
+      ;;
+  esac
+fi
 # A fixture vendor file is a shell script, which Node cannot spawn on Windows;
 # the launcher smoke runs on the Unix release runner that publishes this file.
 if [ "$(node -p 'process.platform')" != "win32" ]; then

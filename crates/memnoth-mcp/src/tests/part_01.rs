@@ -191,7 +191,7 @@ fn tools_list_full_surface_has_49() {
 #[test]
 fn schemas_declare_required_and_descriptions() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 40);
+    assert_eq!(defs.len(), 42);
     for def in &defs {
         let name = def["name"].as_str().unwrap();
         let s = &def["inputSchema"];
@@ -251,7 +251,7 @@ fn kg_index_advertises_the_embed_opt_out() {
 #[test]
 fn annotations_classify_all_tools() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 40);
+    assert_eq!(defs.len(), 42);
     let mut read_only = Vec::new();
     for def in &defs {
         let name = def["name"].as_str().unwrap().to_string();
@@ -303,6 +303,8 @@ fn annotations_classify_all_tools() {
             "mem_related",
             "mem_search",
             "mem_stats",
+            "web_fetch",
+            "web_search",
         ]
     );
     assert_eq!(
@@ -633,11 +635,14 @@ async fn serve_loop_end_to_end_over_in_memory_pipes() {
     )
     .await;
     interleaved.extend(extra);
+    // A micro-profile server cannot run coord_status, so it must not hand out
+    // a prompt recipe that tells a host to call it.
+    assert_eq!(prompt["error"]["code"], -32602);
     assert!(
-        prompt["result"]["messages"][0]["content"]["text"]
+        prompt["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("coord_status")
+            .contains("handoff")
     );
 
     let (stats, extra) = rpc(

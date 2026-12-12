@@ -3,6 +3,7 @@
 //! Every key binding is a projection of a command, not a second command.
 //! Conflicts are errors, not help typos.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -59,7 +60,7 @@ impl Keymap {
             KeyBinding {
                 key: "ctrl+4".into(),
                 action: "surface: memory".into(),
-                description: "switch to memory surface".into(),
+                description: "switch to the memory surface and open the vault browser".into(),
             },
         );
         global.insert(
@@ -203,6 +204,11 @@ impl Keymap {
         self.global.insert(binding.key.clone(), binding);
     }
 
+    /// Look up the action for a key event (the spelling [`chord_for`] names).
+    pub fn lookup_event(&self, key: &KeyEvent) -> Option<&KeyBinding> {
+        self.lookup(&chord_for(key)?, None)
+    }
+
     /// Look up the action for a key, preferring surface-scoped over global.
     pub fn lookup(&self, key: &str, surface: Option<&str>) -> Option<&KeyBinding> {
         if let Some(s) = surface
@@ -213,6 +219,109 @@ impl Keymap {
         }
         self.global.get(key)
     }
+}
+
+/// The chord name for one key event, in the table's spelling (`ctrl+4`,
+/// `alt+a`, `esc`). Letters are lower-cased and a `shift` that only explains
+/// an upper-case letter is folded away when a real modifier is present, so
+/// `alt+a` and `alt+shift+a` from different terminals name the same binding.
+pub fn chord_for(key: &KeyEvent) -> Option<String> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let named = match key.code {
+        KeyCode::Char(' ') => Some("space".to_string()),
+        KeyCode::Char(ch) => {
+            let letter = ch.to_ascii_lowercase();
+            let mut parts: Vec<String> = Vec::new();
+            if ctrl {
+                parts.push("ctrl".into());
+            }
+            if alt {
+                parts.push("alt".into());
+            }
+            if parts.is_empty() && ch.is_ascii_uppercase() {
+                parts.push("shift".into());
+            }
+            parts.push(letter.to_string());
+            Some(parts.join("+"))
+        }
+        KeyCode::Enter => Some("enter".into()),
+        KeyCode::Esc => Some("esc".into()),
+        KeyCode::Tab => Some("tab".into()),
+        KeyCode::BackTab => Some("shift+tab".into()),
+        KeyCode::Backspace => Some("backspace".into()),
+        KeyCode::Delete => Some("delete".into()),
+        KeyCode::Home => Some("home".into()),
+        KeyCode::End => Some("end".into()),
+        KeyCode::PageUp => Some("pageup".into()),
+        KeyCode::PageDown => Some("pagedown".into()),
+        KeyCode::Up => Some("up".into()),
+        KeyCode::Down => Some("down".into()),
+        KeyCode::Left => Some("left".into()),
+        KeyCode::Right => Some("right".into()),
+        _ => None,
+    };
+    match named {
+        Some(name)
+            if ctrl && !name.starts_with("ctrl+") && !matches!(key.code, KeyCode::Char(_)) =>
+        {
+            Some(format!("ctrl+{name}"))
+        }
+        other => other,
+    }
+}
+
+/// The surface an action names (`surface: memory`), if it names one.
+pub fn surface_for_action(action: &str) -> Option<crate::tui::surface::Surface> {
+    let target = action
+        .trim()
+        .strip_prefix("surface:")?
+        .trim()
+        .to_ascii_lowercase();
+    match target.as_str() {
+        "chat" => Some(crate::tui::surface::Surface::Chat),
+        "review" => Some(crate::tui::surface::Surface::Review),
+        "agents" | "agent" => Some(crate::tui::surface::Surface::Agents),
+        "memory" => Some(crate::tui::surface::Surface::Memory),
+        "context" => Some(crate::tui::surface::Surface::Context),
+        "tasks" => Some(crate::tui::surface::Surface::Tasks),
+        "sessions" => Some(crate::tui::surface::Surface::Sessions),
+        "brief" | "home" => Some(crate::tui::surface::Surface::Brief),
+        _ => None,
+    }
+}
+
+/// The overlay an action names (`open: agent deck`), if it names one.
+pub fn open_kind_for_action(action: &str) -> Option<crate::tui::overlays::OverlayKind> {
+    use crate::tui::overlays::OverlayKind as K;
+    let target = action
+        .trim()
+        .strip_prefix("open:")?
+        .trim()
+        .to_ascii_lowercase();
+    Some(match target.as_str() {
+        "agent deck" | "deck" => K::Deck,
+        "trace" | "agent trace" => K::Trace,
+        "models" | "model browser" => K::Models,
+        "vault" | "vault browser" | "memory browser" => K::Vault,
+        "help" => K::Help,
+        "sessions" => K::Sessions,
+        "search" => K::Search,
+        "stats" => K::Stats,
+        "activity" | "work" => K::Activity,
+        "palette" | "command palette" => K::Palette,
+        "commands" => K::Commands,
+        "connect" => K::Connect,
+        "permissions" => K::Permissions,
+        "onboarding" | "tour" => K::Onboarding,
+        "mcps" => K::Mcps,
+        "context" => K::Context,
+        "diff" => K::Diff,
+        "checkpoints" => K::Checkpoints,
+        "theme picker" => K::ThemePicker,
+        "evidence" => K::Evidence,
+        _ => return None,
+    })
 }
 
 /// Persist/load a keymap to/from TOML text.
@@ -331,6 +440,44 @@ mod tests {
         let text = "[[keybindings]]\nkey = \"alt+d\"\naction = \"a\"\ndescription = \"x\"\n\n[[keybindings]]\nkey = \"alt+d\"\naction = \"b\"\ndescription = \"y\"\n";
         let error = persist::from_string(text).unwrap_err();
         assert!(error.contains("duplicate key"), "{error}");
+    }
+
+    #[test]
+    fn chords_name_the_table_spelling() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let chord = |code, modifiers| chord_for(&KeyEvent::new(code, modifiers)).unwrap();
+        assert_eq!(chord(KeyCode::Char('4'), KeyModifiers::CONTROL), "ctrl+4");
+        assert_eq!(chord(KeyCode::Char('a'), KeyModifiers::ALT), "alt+a");
+        assert_eq!(
+            chord(KeyCode::Char('A'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            "alt+a",
+            "an upper-case alt letter is the same binding"
+        );
+        assert_eq!(chord(KeyCode::Char('d'), KeyModifiers::ALT), "alt+d");
+        assert_eq!(chord(KeyCode::Esc, KeyModifiers::NONE), "esc");
+    }
+
+    #[test]
+    fn surface_and_open_actions_name_their_targets() {
+        use crate::tui::overlays::OverlayKind;
+        assert_eq!(
+            surface_for_action("surface: memory"),
+            Some(crate::tui::surface::Surface::Memory)
+        );
+        assert_eq!(
+            surface_for_action("surface:review"),
+            Some(crate::tui::surface::Surface::Review)
+        );
+        assert_eq!(surface_for_action("act on focus"), None);
+        assert_eq!(
+            open_kind_for_action("open: agent deck"),
+            Some(OverlayKind::Deck)
+        );
+        assert_eq!(
+            open_kind_for_action("open: trace"),
+            Some(OverlayKind::Trace)
+        );
+        assert_eq!(open_kind_for_action("surface: chat"), None);
     }
 
     #[test]

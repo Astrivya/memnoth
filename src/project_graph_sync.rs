@@ -946,6 +946,9 @@ mod tests {
     fn test_context(root: &Path, home: &Path, graph_path: PathBuf) -> AppContext {
         AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: home.to_path_buf(),
             vault_path: home.join("vault.db"),
             namespace: "default".into(),

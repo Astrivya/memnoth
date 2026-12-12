@@ -131,7 +131,7 @@ pub fn bundle(ctx: &AppContext, out: &str, as_json: bool) -> Result<Outcome> {
     } else {
         format!(
             "Wrote redacted support bundle to {out} ({} bytes)\n\
-             Included: versions, platform, workspace label, store sizes, audit counts, profile.\n\
+             Included: versions, platform, workspace label, store sizes, audit counts, profile, MCP call counts.\n\
              Excluded: absolute paths, credentials, prompts, session rows and vault content.",
             body.len()
         )
@@ -152,6 +152,11 @@ fn bundle_document(ctx: &AppContext) -> Result<Value> {
             reason: None,
         }
     };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mcp = crate::stats::read_mcp(&ctx.home, now_ms);
     let generated_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -197,6 +202,14 @@ fn bundle_document(ctx: &AppContext) -> Result<Value> {
             "exists": audit_path.is_file(),
             "events": audit.events,
             "ok": audit.ok,
+        },
+        // Counts and distinct names, never tool arguments, callers or paths.
+        "mcp": {
+            "recorded": crate::stats::activity_path(&ctx.home).is_file(),
+            "calls": mcp.calls,
+            "errors": mcp.errors,
+            "distinct_tools": mcp.top_tools.len(),
+            "distinct_callers": mcp.top_clients.len(),
         },
         "profile": ctx.profile(),
     }))
@@ -833,6 +846,19 @@ fn keyring_fix(_ctx: &AppContext) -> Result<Applied> {
             .with_context(|| format!("set permissions on {}", path.display()))?;
     }
 
+    // On Windows there is no std-only ACL tightening to apply, and claiming
+    // "fixed" for a no-op made every `doctor --fix` re-apply the same
+    // non-fix forever. Say so honestly and apply nothing.
+    #[cfg(not(unix))]
+    {
+        return Ok(Applied::Skipped(
+            "cannot verify or tighten NTFS ACLs from here; the keyring is the primary store - \
+             delete the fallback file to rely on it alone"
+                .to_string(),
+        ));
+    }
+
+    #[allow(unreachable_code)]
     Ok(Applied::Done(format!(
         "fixed permissions on {}",
         path.display()
@@ -1128,6 +1154,17 @@ fn graph_section(ctx: &AppContext) -> Section {
             data["symbols"] = json!(status.symbols);
             data["references"] = json!(status.references);
             data["stale_files"] = json!(status.stale_files);
+            data["stale_check_truncated"] = json!(status.truncated);
+            data["wrong_root"] = json!(status.wrong_root);
+            if status.truncated {
+                text.push_str("  checked    capped — the stale count is a lower bound\n");
+            }
+            if status.wrong_root {
+                text.push_str(&format!(
+                    "  root       mismatch — graph built from {}, not {}\n",
+                    status.root, status.workspace
+                ));
+            }
         }
         Err(error) => {
             text.push_str(&format!("  unreadable {error}\n"));
@@ -1432,6 +1469,9 @@ mod bundle_tests {
     fn context(root: &std::path::Path) -> AppContext {
         AppContext {
             root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: root.join("home"),
             vault_path: root.join("home").join("vault.db"),
             namespace: "default".to_string(),
@@ -1461,6 +1501,10 @@ mod bundle_tests {
         assert!(text.contains("<workspace>"), "{text}");
         assert!(text.contains("<state>"), "{text}");
         assert!(text.contains("\"exists\":true"), "{text}");
+        assert!(
+            text.contains("\"mcp\""),
+            "MCP counts belong in the bundle: {text}"
+        );
     }
 
     #[test]

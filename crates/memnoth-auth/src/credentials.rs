@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -211,6 +211,24 @@ impl KeyringCredentialStore {
             .ok()
             .filter(|value| !value.trim().is_empty())
     }
+
+    /// Write one credential without an executor, so synchronous callers
+    /// (`MultiCredentialStore::set_sync`) can keep the keyring-first order
+    /// instead of silently writing only the file.
+    pub fn set_blocking(&self, key: &str, value: &str) -> Result<()> {
+        let entry = keyring::Entry::new(&self.service, key)?;
+        entry
+            .set_password(value)
+            .context("failed to set credential in keyring")
+    }
+
+    /// Delete one credential without an executor.
+    pub fn delete_blocking(&self, key: &str) -> Result<()> {
+        let entry = keyring::Entry::new(&self.service, key)?;
+        entry
+            .delete_credential()
+            .context("failed to delete credential from keyring")
+    }
 }
 
 #[async_trait::async_trait]
@@ -247,13 +265,62 @@ impl CredentialStoreTrait for KeyringCredentialStore {
 
 /// File-based credential store with secure permissions.
 ///
-/// Stores credentials in ~/.memnoth/credentials as JSON with 0600 permissions.
-/// On Windows, verifies ACL restricts access to current user.
+/// Stores credentials in ~/.memnoth/credentials as JSON. On Unix the file is
+/// created `0600` *at creation* (before any secret byte is written) and the
+/// store is the fallback behind the keyring. On Windows no ACL tightening or
+/// verification is done from here: the file inherits its directory's ACL, so
+/// it is only as private as `~/.memnoth` — exactly why the keyring is tried
+/// first and this store should usually stay empty there.
+/// `credential_file_state` in the CLI reports that honestly instead of
+/// claiming verified permissions it never checked.
 #[derive(Clone)]
 pub struct FileCredentialStore {
     path: std::path::PathBuf,
     // In-memory cache for performance
     cache: Arc<tokio::sync::RwLock<HashMap<String, CredentialEntry>>>,
+}
+
+/// Write `entries` to `path` via a per-process temp file and rename.
+///
+/// On Unix the temp file is created with mode `0600` at creation and
+/// tightened again before the first write, so no window exists in which
+/// credential bytes sit in a world-readable file (the old flow created with
+/// the umask default — typically `0644` — wrote the secrets, and only then
+/// chmodded). The temp name carries the pid so concurrent processes do not
+/// share one predictable staging path.
+fn write_credentials_file(path: &Path, entries: &HashMap<String, CredentialEntry>) -> Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_path = path.with_extension(format!("tmp-{}-{nanos}", std::process::id()));
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&temp_path).with_context(|| {
+            format!(
+                "failed to create temp credentials file: {}",
+                temp_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .context("failed to restrict temp credentials file")?;
+        }
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, entries)
+            .context("failed to serialize credentials")?;
+        writer.flush().context("failed to flush credentials file")?;
+    }
+    fs::rename(&temp_path, path).context("failed to rename credentials file")?;
+    Ok(())
 }
 
 impl FileCredentialStore {
@@ -311,29 +378,7 @@ impl FileCredentialStore {
     /// Persist credentials to disk with secure permissions.
     async fn persist(&self) -> Result<()> {
         let cache = self.cache.read().await;
-
-        // Write to temp file first, then atomic rename
-        let temp_path = self.path.with_extension("tmp");
-        {
-            let file =
-                File::create(&temp_path).context("failed to create temp credentials file")?;
-            let mut writer = BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, &*cache)
-                .context("failed to serialize credentials")?;
-            writer.flush().context("failed to flush credentials file")?;
-        }
-
-        // Set secure permissions before rename
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&temp_path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&temp_path, perms)?;
-        }
-
-        fs::rename(&temp_path, &self.path).context("failed to rename credentials file")?;
-        Ok(())
+        write_credentials_file(&self.path, &cache)
     }
 
     /// Get the credentials file path.
@@ -365,29 +410,7 @@ impl FileCredentialStore {
         };
 
         entries.insert(key.to_string(), CredentialEntry::new(value));
-
-        // Write to temp file first, then atomic rename
-        let temp_path = self.path.with_extension("tmp");
-        {
-            let file = std::fs::File::create(&temp_path)
-                .context("failed to create temp credentials file")?;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, &entries)
-                .context("failed to serialize credentials")?;
-            writer.flush().context("failed to flush credentials file")?;
-        }
-
-        // Set secure permissions before rename
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&temp_path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&temp_path, perms)?;
-        }
-
-        fs::rename(&temp_path, &self.path).context("failed to rename credentials file")?;
-        Ok(())
+        write_credentials_file(&self.path, &entries)
     }
 
     /// Synchronously delete a credential from the file store.
@@ -403,29 +426,7 @@ impl FileCredentialStore {
         };
 
         entries.remove(key);
-
-        // Write to temp file first, then atomic rename
-        let temp_path = self.path.with_extension("tmp");
-        {
-            let file = std::fs::File::create(&temp_path)
-                .context("failed to create temp credentials file")?;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, &entries)
-                .context("failed to serialize credentials")?;
-            writer.flush().context("failed to flush credentials file")?;
-        }
-
-        // Set secure permissions before rename
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&temp_path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&temp_path, perms)?;
-        }
-
-        fs::rename(&temp_path, &self.path).context("failed to rename credentials file")?;
-        Ok(())
+        write_credentials_file(&self.path, &entries)
     }
 }
 
@@ -499,20 +500,50 @@ impl MultiCredentialStore {
         Ok(None)
     }
 
-    /// Store a credential - writes to all stores (best effort).
+    /// Store a credential — keyring-first: the first store that accepts it
+    /// is the only one written.
+    ///
+    /// This used to write to *every* store, so a key the OS keychain accepted
+    /// was also copied into the plaintext file fallback — defeating the
+    /// keyring for no reason — and an earlier version swallowed every error
+    /// and reported "key stored" with a locked keychain and an unwritable
+    /// file. The file copy now happens only when the keyring (or an earlier
+    /// store) refused. Writing to none is a failure.
     pub async fn set(&self, key: &str, value: String) -> Result<()> {
+        let mut first_error = None;
         for store in &self.stores {
-            let _ = store.set(key, value.clone()).await;
+            match store.set(key, value.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
     }
 
-    /// Delete a credential from all stores.
+    /// Delete a credential from all stores, failing only when none accepted
+    /// the delete.
     pub async fn delete(&self, key: &str) -> Result<()> {
+        let mut deleted = false;
+        let mut first_error = None;
         for store in &self.stores {
-            let _ = store.delete(key).await;
+            match store.delete(key).await {
+                Ok(()) => deleted = true,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        if deleted {
+            Ok(())
+        } else {
+            Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
+        }
     }
 
     /// List all credential keys from all stores.
@@ -545,38 +576,73 @@ impl MultiCredentialStore {
             .await
     }
 
-    /// Synchronously get a credential by key - tries each store in priority order.
-    /// Uses the file store directly for blocking contexts.
+    /// Synchronously get a credential by key, in store priority order:
+    /// keyring first (blocking read), then the file store.
     pub fn get_sync(&self, key: &str) -> Result<Option<String>> {
-        // Try file store directly (synchronous)
         for store in &self.stores {
-            if let CredentialStore::File(file_store) = store
-                && let Some(value) = file_store.get_sync(key)?
-            {
-                return Ok(Some(value));
+            match store {
+                CredentialStore::Keyring(keyring) => {
+                    if let Some(value) = keyring.get_blocking(key) {
+                        return Ok(Some(value));
+                    }
+                }
+                CredentialStore::File(file_store) => {
+                    if let Some(value) = file_store.get_sync(key)? {
+                        return Ok(Some(value));
+                    }
+                }
             }
         }
         Ok(None)
     }
 
-    /// Synchronously store a credential - writes to file store.
+    /// Synchronously store a credential, keyring-first: the first store that
+    /// accepts it wins, and the plaintext file is written only on refusal.
+    /// Fails when no store accepted it.
     pub fn set_sync(&self, key: &str, value: String) -> Result<()> {
+        let mut first_error = None;
         for store in &self.stores {
-            if let CredentialStore::File(file_store) = store {
-                file_store.set_sync(key, value.clone())?;
+            let result = match store {
+                CredentialStore::Keyring(keyring) => keyring.set_blocking(key, &value),
+                CredentialStore::File(file_store) => file_store.set_sync(key, value.clone()),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
-        Ok(())
+        Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
     }
 
-    /// Synchronously delete a credential from all stores.
+    /// Synchronously delete a credential from *all* stores, so a stale copy
+    /// in a lower-priority store cannot resurrect a logged-out key. Every
+    /// store is attempted; failure is reported only when none accepted.
     pub fn delete_sync(&self, key: &str) -> Result<()> {
+        let mut deleted = false;
+        let mut first_error = None;
         for store in &self.stores {
-            if let CredentialStore::File(file_store) = store {
-                file_store.delete_sync(key)?;
+            let result = match store {
+                CredentialStore::Keyring(keyring) => keyring.delete_blocking(key),
+                CredentialStore::File(file_store) => file_store.delete_sync(key),
+            };
+            match result {
+                Ok(()) => deleted = true,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
         }
-        Ok(())
+        if deleted {
+            Ok(())
+        } else {
+            Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no credential store is available")))
+        }
     }
 }
 
@@ -618,6 +684,31 @@ mod tests {
             let mode = metadata.mode() & 0o777;
             assert_eq!(mode, 0o600, "credentials file should be 0600");
         }
+    }
+
+    #[tokio::test]
+    async fn multi_store_set_writes_only_the_first_accepting_store() {
+        // Keyring-first means exactly this shape with the keyring in front:
+        // once a store accepts the secret, later (plaintext) stores must not
+        // receive a copy.
+        let dir = tempdir().unwrap();
+        let first_path = dir.path().join("first-credentials");
+        let second_path = dir.path().join("second-credentials");
+        let first = CredentialStore::File(FileCredentialStore::at_path(&first_path).await.unwrap());
+        let second =
+            CredentialStore::File(FileCredentialStore::at_path(&second_path).await.unwrap());
+        let store = MultiCredentialStore::new(vec![first, second]);
+
+        store.set("api_key", "only-here".to_string()).await.unwrap();
+
+        assert_eq!(
+            store.get("api_key").await.unwrap(),
+            Some("only-here".to_string())
+        );
+        assert!(
+            !second_path.exists(),
+            "the second store must not receive a plaintext copy"
+        );
     }
 
     #[tokio::test]

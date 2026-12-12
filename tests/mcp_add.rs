@@ -201,7 +201,9 @@ fn local_registration_writes_all_four_advertised_clients() {
         "claude,cursor,codex,zed",
         "--json",
     ]);
-    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    // The sandbox server binary is deliberately bogus, so the per-client
+    // verification probe is attempted and fails: exit 1, config still written.
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
     let value = Sandbox::json(&output);
     let data = &value["data"];
     assert_eq!(data["local"], true);
@@ -209,6 +211,8 @@ fn local_registration_writes_all_four_advertised_clients() {
     assert_eq!(data["token_used"], false);
     assert_eq!(data["read_only"], true);
     assert_eq!(data["profile"], "memory");
+    assert_eq!(data["verification"]["ok"], false, "{data}");
+    assert_eq!(data["verification"]["attempted"], true, "{data}");
 
     let results = data["results"].as_array().unwrap();
     assert_eq!(results.len(), 4, "{results:?}");
@@ -284,7 +288,8 @@ fn allow_writes_changes_the_config_and_the_report() {
         "--allow-writes",
     ]);
     let text = Sandbox::text(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED"), "{text}");
     assert!(
         text.contains("writes     allowed (--allow-writes)"),
         "{text}"
@@ -346,7 +351,8 @@ fn dry_run_changes_nothing_including_team_directory() {
         "acme",
         "--json",
     ]);
-    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    // Bogus sandbox server: verification attempted and failed -> exit 1.
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
     assert!(
         sandbox
             .home
@@ -413,6 +419,116 @@ fn claude_registration_uses_the_host_cli_with_stdio_arguments() {
     }
 }
 
+/// A machine that already has a `memnoth` entry cannot just add it again:
+/// Claude Code refuses the second add and has no `--force`. `mcp add` must
+/// remove the user-scope entry and register again instead of failing, or a
+/// second `mn setup` reports every configured host as "not configured".
+#[test]
+fn existing_claude_registration_is_replaced_instead_of_failing() {
+    let sandbox = Sandbox::new();
+    let log = sandbox.home.join("claude-args.txt");
+    let marker = sandbox.home.join("claude-has-memnoth");
+    std::fs::write(&marker, "seeded\n").unwrap();
+    install_stateful_claude(&sandbox.bin, &log, &marker);
+
+    let output = Command::new(BIN)
+        .arg("--trust-folder")
+        .arg("--root")
+        .arg(&sandbox.root)
+        .args(["mcp", "add", "--local", "--clients", "claude", "--json"])
+        .env("MEMNOTH_HOME", sandbox.home.join(".memnoth"))
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("APPDATA", sandbox.home.join("AppData").join("Roaming"))
+        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+        .env("PATH", &sandbox.bin)
+        .env("MEMNOTH_MCP_BIN", sandbox.bin.join("not-a-server"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    let args = std::fs::read_to_string(&log).expect("fake claude was not called");
+    let removed = args
+        .find("mcp remove memnoth --scope user")
+        .unwrap_or_else(|| panic!("no remove between the two adds: {args:?}"));
+    let readded = args
+        .rfind("mcp add memnoth")
+        .unwrap_or_else(|| panic!("the add was never retried: {args:?}"));
+    assert!(
+        removed < readded,
+        "the remove must come before the retried add: {args:?}"
+    );
+    assert!(
+        marker_is_taken(&marker),
+        "the retried add must leave the name registered: {args:?}"
+    );
+    assert!(
+        Sandbox::text(&output).contains("replaced the existing `memnoth` entry"),
+        "{}",
+        Sandbox::text(&output)
+    );
+}
+
+/// The seeded marker says "already registered"; an empty or missing marker says
+/// "not registered". Windows deletes the file, POSIX truncates it.
+fn marker_is_taken(marker: &Path) -> bool {
+    std::fs::read_to_string(marker)
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn install_stateful_claude(bin: &Path, log: &Path, marker: &Path) {
+    let script = bin.join("claude.cmd");
+    // Only cmd builtins: PATH is the sandbox, so `findstr` would not resolve.
+    let body = format!(
+        "@echo off\r\n\
+         echo %*>>\"{}\"\r\n\
+         if \"%1 %2 %3\"==\"mcp remove memnoth\" goto remove\r\n\
+         if exist \"{}\" (\r\n\
+         \x20 echo MCP server memnoth already exists in user config 1>&2\r\n\
+         \x20 exit /b 1\r\n\
+         )\r\n\
+         >\"{}\" echo seeded\r\n\
+         exit /b 0\r\n\
+         :remove\r\n\
+         if exist \"{}\" del \"{}\"\r\n\
+         exit /b 0\r\n",
+        log.display(),
+        marker.display(),
+        marker.display(),
+        marker.display(),
+        marker.display()
+    );
+    std::fs::write(&script, body).unwrap();
+}
+
+#[cfg(not(windows))]
+fn install_stateful_claude(bin: &Path, log: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = bin.join("claude");
+    // Only shell builtins: PATH is the sandbox, so `rm` would not resolve.
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{log}\"\n\
+         case \"$*\" in\n\
+         \x20 *\"mcp remove\"*) : > \"{marker}\"; exit 0 ;;\n\
+         esac\n\
+         if [ -s \"{marker}\" ]; then\n\
+         \x20 echo \"MCP server memnoth already exists in user config\" >&2\n\
+         \x20 exit 1\n\
+         fi\n\
+         echo seeded > \"{marker}\"\n\
+         exit 0\n",
+        log = log.display(),
+        marker = marker.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+}
+
 #[cfg(windows)]
 fn install_fake_claude(bin: &Path, log: &Path) {
     let script = bin.join("claude.cmd");
@@ -446,7 +562,7 @@ fn zed_jsonc_is_written_with_comments_and_unrelated_settings_preserved() {
     sandbox.write_zed_settings(ZED_JSONC);
 
     let output = sandbox.run(&["mcp", "add", "--local", "--clients", "zed", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
     let data = &Sandbox::json(&output)["data"];
     let results = data["results"].as_array().unwrap();
     assert_eq!(results.len(), 1, "{results:?}");
@@ -484,11 +600,11 @@ fn zed_jsonc_re_add_is_idempotent() {
     sandbox.write_zed_settings(ZED_JSONC);
 
     let first = sandbox.run(&["mcp", "add", "--local", "--clients", "zed", "--json"]);
-    assert_eq!(first.status.code(), Some(0), "{}", Sandbox::text(&first));
+    assert_eq!(first.status.code(), Some(1), "{}", Sandbox::text(&first));
     let once = std::fs::read_to_string(sandbox.zed_settings()).unwrap();
 
     let second = sandbox.run(&["mcp", "add", "--local", "--clients", "zed", "--json"]);
-    assert_eq!(second.status.code(), Some(0), "{}", Sandbox::text(&second));
+    assert_eq!(second.status.code(), Some(1), "{}", Sandbox::text(&second));
     let twice = std::fs::read_to_string(sandbox.zed_settings()).unwrap();
     assert_eq!(once, twice, "a second add must not change the file");
 
@@ -508,7 +624,7 @@ fn zed_jsonc_updates_an_existing_entry_without_touching_its_neighbours() {
     );
 
     let output = sandbox.run(&["mcp", "add", "--local", "--clients", "zed", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
 
     let written = std::fs::read_to_string(sandbox.zed_settings()).unwrap();
     assert!(written.contains("// top note"), "{written}");
@@ -586,8 +702,329 @@ fn zed_jsonc_comment_markers_inside_strings_are_data() {
     sandbox.write_zed_settings(original);
 
     let output = sandbox.run(&["mcp", "add", "--local", "--clients", "zed", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
     let root = parse_jsonc(&std::fs::read_to_string(sandbox.zed_settings()).unwrap());
     assert_eq!(root["note"], "http://example.test//path /* still data */");
     assert!(root["context_servers"]["memnoth"].is_object());
+}
+
+/// `mcp remove` actually removes, per shape: peers and comments survive,
+/// and `mcp list` afterwards reports every client unregistered.
+#[test]
+fn remove_round_trip_preserves_peers_and_comments_per_client() {
+    let sandbox = Sandbox::new();
+
+    // Cursor: strict JSON with a peer.
+    let cursor = sandbox.home.join(".cursor").join("mcp.json");
+    std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cursor,
+        r#"{"theme":"dark","mcpServers":{"memnoth":{"command":"memnoth","args":["mcp","serve"]},"other":{"url":"https://other.example/mcp"}}}"#,
+    )
+    .unwrap();
+
+    // Codex: TOML with a comment and a peer table.
+    let codex = sandbox.home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    std::fs::write(
+        &codex,
+        "# keep this comment\nmodel = \"o3\"\n\n[mcp_servers.memnoth]\ncommand = \"memnoth\"\n\n[mcp_servers.other]\ncommand = \"node\"\n",
+    )
+    .unwrap();
+
+    // VS Code workspace file with a peer.
+    let vscode = sandbox.root.join(".vscode").join("mcp.json");
+    std::fs::create_dir_all(vscode.parent().unwrap()).unwrap();
+    std::fs::write(
+        &vscode,
+        r#"{"servers":{"memnoth":{"command":"memnoth"},"other":{"command":"node"}}}"#,
+    )
+    .unwrap();
+
+    // Zed: JSONC with comments, a trailing comma, and a peer.
+    sandbox.write_zed_settings(
+        "{\n  // keep: theme note\n  \"context_servers\": {\n    \"memnoth\": { \"command\": \"memnoth\", \"args\": [\"mcp\", \"serve\"], },\n    /* peer we do not own */\n    \"other\": { \"command\": \"node\", \"args\": [\"other.js\"], },\n  },\n}\n",
+    );
+
+    let output = sandbox.run(&[
+        "mcp",
+        "remove",
+        "--clients",
+        "cursor,codex,zed,vscode",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    let data = &Sandbox::json(&output)["data"];
+    let results = data["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "{results:?}");
+    for row in results {
+        assert_eq!(row["ok"], true, "{}", row["detail"]);
+        assert_eq!(row["registered"], false, "{}", row["detail"]);
+    }
+
+    let cursor_root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cursor).unwrap()).unwrap();
+    assert_eq!(cursor_root["theme"], "dark");
+    assert_eq!(
+        cursor_root["mcpServers"]["other"]["url"],
+        "https://other.example/mcp"
+    );
+    assert!(
+        cursor_root["mcpServers"].get("memnoth").is_none(),
+        "{cursor_root}"
+    );
+
+    let codex_text = std::fs::read_to_string(&codex).unwrap();
+    assert!(codex_text.contains("# keep this comment"), "{codex_text}");
+    assert!(codex_text.contains("[mcp_servers.other]"), "{codex_text}");
+    assert!(
+        !codex_text.contains("[mcp_servers.memnoth]"),
+        "{codex_text}"
+    );
+
+    let vscode_root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&vscode).unwrap()).unwrap();
+    assert_eq!(vscode_root["servers"]["other"]["command"], "node");
+    assert!(
+        vscode_root["servers"].get("memnoth").is_none(),
+        "{vscode_root}"
+    );
+
+    let zed_text = std::fs::read_to_string(sandbox.zed_settings()).unwrap();
+    assert!(zed_text.contains("// keep: theme note"), "{zed_text}");
+    assert!(zed_text.contains("peer we do not own"), "{zed_text}");
+    let zed_root = parse_jsonc(&zed_text);
+    assert_eq!(zed_root["context_servers"]["other"]["command"], "node");
+    assert!(
+        zed_root["context_servers"].get("memnoth").is_none(),
+        "{zed_root}"
+    );
+
+    // And `list` agrees: nothing registered anywhere we removed from.
+    let output = sandbox.run(&["mcp", "list", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    let clients = Sandbox::json(&output)["data"]["clients"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for name in ["cursor", "codex", "zed", "vscode"] {
+        let row = clients
+            .iter()
+            .find(|row| row["client"] == name)
+            .unwrap_or_else(|| panic!("{name} row missing: {clients:?}"));
+        assert_eq!(row["found"], false, "{name}: {row}");
+        assert_eq!(row["registered"], false, "{name}: {row}");
+    }
+}
+
+/// Add then remove a single client end to end through the real binary.
+#[test]
+fn add_then_remove_leaves_the_client_unregistered() {
+    let sandbox = Sandbox::new();
+    let added = sandbox.run(&["mcp", "add", "--local", "--clients", "cursor", "--json"]);
+    // Exit 1 is the bogus-server verification failure; the write must hold.
+    assert_eq!(added.status.code(), Some(1), "{}", Sandbox::text(&added));
+    let cursor = sandbox.home.join(".cursor").join("mcp.json");
+    assert!(cursor.exists());
+
+    let removed = sandbox.run(&["mcp", "remove", "--clients", "cursor", "--json"]);
+    assert_eq!(
+        removed.status.code(),
+        Some(0),
+        "{}",
+        Sandbox::text(&removed)
+    );
+    let root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cursor).unwrap()).unwrap();
+    assert!(root["mcpServers"].get("memnoth").is_none(), "{root}");
+}
+
+/// Claude removal goes through its CLI with `--scope user`; a dry run calls
+/// nothing and prints no `Would run:` line of its own.
+#[test]
+fn claude_remove_uses_scope_user_and_dry_run_calls_nothing() {
+    let sandbox = Sandbox::new();
+    let log = sandbox.home.join("claude-args.txt");
+    let marker = sandbox.home.join("claude-has-memnoth");
+    std::fs::write(&marker, "seeded\n").unwrap();
+    install_stateful_claude(&sandbox.bin, &log, &marker);
+
+    let run_remove = |extra: &[&str]| {
+        let mut args = vec![
+            "--trust-folder",
+            "--root",
+            sandbox.root.to_str().unwrap(),
+            "mcp",
+            "remove",
+            "--clients",
+            "claude",
+        ];
+        args.extend_from_slice(extra);
+        args.push("--json");
+        Command::new(BIN)
+            .args(&args)
+            .env("MEMNOTH_HOME", sandbox.home.join(".memnoth"))
+            .env("HOME", &sandbox.home)
+            .env("USERPROFILE", &sandbox.home)
+            .env("APPDATA", sandbox.home.join("AppData").join("Roaming"))
+            .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+            .env("PATH", &sandbox.bin)
+            .env("MEMNOTH_MCP_BIN", sandbox.bin.join("not-a-server"))
+            .output()
+            .unwrap()
+    };
+
+    let dry = run_remove(&["--dry-run"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", Sandbox::text(&dry));
+    assert!(
+        !Sandbox::text(&dry).contains("Would run:"),
+        "dry run must not println: {}",
+        Sandbox::text(&dry)
+    );
+    let dry_data = &Sandbox::json(&dry)["data"];
+    assert!(
+        dry_data["results"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--scope user"),
+        "{dry_data}"
+    );
+    assert!(
+        !log.exists() || std::fs::read_to_string(&log).unwrap().is_empty(),
+        "dry run must not call the host CLI"
+    );
+    assert!(marker_is_taken(&marker), "dry run must not remove");
+
+    let real = run_remove(&[]);
+    assert_eq!(real.status.code(), Some(0), "{}", Sandbox::text(&real));
+    let calls = std::fs::read_to_string(&log).expect("fake claude was called");
+    assert!(
+        calls.contains("mcp remove memnoth --scope user"),
+        "remove argv must carry --scope user: {calls:?}"
+    );
+    assert!(!marker_is_taken(&marker), "real remove must unregister");
+}
+
+/// `--local --profile agent` is refused before any config is written.
+#[test]
+fn local_agent_profile_is_refused() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&[
+        "mcp",
+        "add",
+        "--local",
+        "--profile",
+        "agent",
+        "--clients",
+        "cursor",
+    ]);
+    assert_ne!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert!(
+        Sandbox::text(&output).contains("agent profile needs the HTTP transport"),
+        "{}",
+        Sandbox::text(&output)
+    );
+    assert!(!sandbox.home.join(".cursor").join("mcp.json").exists());
+}
+
+/// `--local` with a token indirection is refused: there is no bearer to
+/// indirect in a stdio registration.
+#[test]
+fn local_with_token_env_is_refused() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&[
+        "mcp",
+        "add",
+        "--local",
+        "--clients",
+        "cursor",
+        "--url",
+        "https://example.test/mcp",
+        "--token-env",
+        "MEMNOTH_MCP_TOKEN",
+    ]);
+    assert_ne!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert!(
+        Sandbox::text(&output).contains("--token-env"),
+        "{}",
+        Sandbox::text(&output)
+    );
+}
+
+/// An unknown client on `remove` is an error, never a silent no-op.
+#[test]
+fn unknown_client_on_remove_is_refused() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["mcp", "remove", "--clients", "zen"]);
+    assert_ne!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+    assert!(
+        Sandbox::text(&output).contains("unknown client"),
+        "{}",
+        Sandbox::text(&output)
+    );
+}
+
+/// Protocol purity: a clean stdio `serve` exit writes no prose to stdout.
+/// Every non-empty stdout line must parse as JSON-RPC; the stopped note,
+/// if any, belongs on stderr.
+#[test]
+fn stdio_serve_clean_exit_keeps_stdout_pure() {
+    let sandbox = Sandbox::new();
+    let fake = install_exiting_fake_server(&sandbox.bin);
+    let vault = sandbox.home.join(".memnoth").join("vault.db");
+    let output = Command::new(BIN)
+        .arg("--trust-folder")
+        .arg("--root")
+        .arg(&sandbox.root)
+        .args(["mcp", "serve", "--db"])
+        .arg(&vault)
+        .env("MEMNOTH_HOME", sandbox.home.join(".memnoth"))
+        .env("HOME", &sandbox.home)
+        .env("USERPROFILE", &sandbox.home)
+        .env("APPDATA", sandbox.home.join("AppData").join("Roaming"))
+        .env("XDG_CONFIG_HOME", sandbox.home.join(".config"))
+        .env("PATH", &sandbox.bin)
+        .env("MEMNOTH_MCP_BIN", &fake)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run serve");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !stdout.contains("MCP server stopped"),
+        "prose leaked onto the wire: {stdout:?}"
+    );
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        assert!(
+            serde_json::from_str::<serde_json::Value>(line).is_ok(),
+            "stdout line is not JSON-RPC: {line:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+fn install_exiting_fake_server(bin: &Path) -> PathBuf {
+    let script = bin.join("fake-exiting-server.cmd");
+    std::fs::write(&script, "@echo off\r\nexit /b 0\r\n").unwrap();
+    script
+}
+
+#[cfg(not(windows))]
+fn install_exiting_fake_server(bin: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = bin.join("fake-exiting-server");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    script
 }

@@ -2,6 +2,8 @@
 //! which keeps access to the type's private fields while cutting the file's size.
 
 use super::*;
+use crate::store::belief_events::{BeliefEventInput, append_belief_event};
+use serde_json::json;
 
 impl MemoryEngine {
     /// Supersede an entity: close the current row's validity at `at`, append its
@@ -207,6 +209,29 @@ impl MemoryEngine {
              VALUES (?1, ?2, 'supersedes', ?3, ?4)",
             params![new_id, entity_id, reason, at],
         )?;
+        // The decision that made this change travels in the SAME commit as the
+        // rows it describes. A rolled-back supersede leaves no event; a
+        // committed one always has proof of who/what/when/why.
+        let author = self.audit_actor();
+        append_belief_event(
+            &tx,
+            &BeliefEventInput::new(
+                "belief.superseded",
+                &author,
+                &new_name,
+                "applied",
+                at,
+                json!({
+                    "superseded_id": entity_id,
+                    "successor_id": new_id,
+                    "generation": old_gen + 1,
+                }),
+            )
+            .entity_id(new_id)
+            .supersedes_id(entity_id)
+            .successor_id(new_id)
+            .reason(reason),
+        )?;
         tx.commit()?;
         // W2: fresh checksums on both rows (successor generation+1).
         let _ = self.refresh_checksum(new_id);
@@ -248,15 +273,69 @@ impl MemoryEngine {
 
     /// Explicitly contradict a fact: mark revoked at `at` and journal.
     pub fn revoke_entity(&self, entity_id: i64, reason: &str, at: i64) -> Result<()> {
+        self.revoke_entity_inner(entity_id, reason, at, None, None)
+    }
+
+    /// Fenced revoke: the caller passes the checksum/generation it read, and the
+    /// fence is re-checked *inside* the write transaction so a writer that
+    /// committed in between cannot be overwritten silently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_entity_checked(
+        &self,
+        entity_id: i64,
+        reason: &str,
+        at: i64,
+        expected_checksum: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
+        self.check_write_fence(entity_id, expected_checksum, expected_generation)?;
+        self.revoke_entity_inner(
+            entity_id,
+            reason,
+            at,
+            expected_checksum,
+            expected_generation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_entity_inner(
+        &self,
+        entity_id: i64,
+        reason: &str,
+        at: i64,
+        expected_checksum: Option<&str>,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
         let at = normalize_instant(at);
+        let tx = self.conn.unchecked_transaction()?;
+        // The first fence check happens before the caller reaches this method;
+        // this one is against the rows as they stand when the write actually
+        // lands. Same connection, same transaction, so it sees uncommitted rows.
+        self.check_write_fence(entity_id, expected_checksum, expected_generation)?;
         let old = self
             .entity_at(entity_id, at)?
             .with_context(|| format!("entity {entity_id} not found"))?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE entities SET valid_to = ?1 WHERE id = ?2",
             params![at, entity_id],
         )?;
         self.journal_entity(&old, Some(at), &format!("revoked: {reason}"))?;
+        let author = self.audit_actor();
+        append_belief_event(
+            &tx,
+            &BeliefEventInput::new(
+                "belief.revoked",
+                &author,
+                &old.name,
+                "applied",
+                at,
+                json!({"entity_id": entity_id}),
+            )
+            .entity_id(entity_id)
+            .reason(reason),
+        )?;
+        tx.commit()?;
         self.emit_audit(
             "entity.revoke",
             &old.name,

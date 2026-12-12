@@ -32,6 +32,15 @@ use crate::provider::{ProviderConfig, Settings};
 mod web;
 mod wizard;
 
+/// One lock for every test guard that rewrites HOME/USERPROFILE.
+///
+/// It lives in the parent module because a guard per test module means two
+/// locks: one guard can then restore the real home while the other is still
+/// writing into what it believes is an isolated one. One lock makes that
+/// interleaving impossible.
+#[cfg(test)]
+pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Step identifier for the setup wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Step {
@@ -441,7 +450,7 @@ fn run_mcp_wizard_step(
         return Ok(wizard::dry_run_report(&selected));
     }
 
-    let report = wizard::apply_selected(ctx, &selected, false)?;
+    let report = wizard::apply_selected(ctx, None, &selected, false)?;
     eprintln!("{}", report.summary());
     state.print_progress(Step::Mcp, &format!("wizard: {}", report.verdict));
     if report
@@ -549,6 +558,21 @@ fn run_completions_step(_ctx: &AppContext, state: &mut SetupState) -> Result<()>
     Ok(())
 }
 
+/// The only kinds `setup` may write. A cloud/account token is deliberately
+/// absent: `memnoth` is a retired wire shape that `Settings::load` rejects, so
+/// an account sign-in can never be turned into a provider row here.
+fn default_provider_kind(anthropic: bool, openai: bool, kilo: bool) -> Option<&'static str> {
+    if openai {
+        Some("openai")
+    } else if kilo {
+        Some("kilo")
+    } else if anthropic {
+        Some("anthropic")
+    } else {
+        None
+    }
+}
+
 fn run_provider_step(_ctx: &AppContext, state: &mut SetupState) -> Result<()> {
     state.print_progress(Step::Provider, "checking model provider...");
 
@@ -582,50 +606,66 @@ fn run_provider_step(_ctx: &AppContext, state: &mut SetupState) -> Result<()> {
         state.print_progress(Step::Provider, "configuring provider...");
 
         if !state.quiet {
-            eprintln!("    Available providers: anthropic, openai, memnoth, kilo");
-            eprintln!("    Run `memnoth config set provider.kind <kind>` to set the provider.");
-            eprintln!("    Run `memnoth config set provider.model <model>` to set the model.");
-            eprintln!("    Run `memnoth config set provider.base_url <url>` for custom endpoints.");
             eprintln!(
-                "    Set your API key via environment: MEMNOTH_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or KILO_API_KEY"
+                "    Wire kinds: anthropic, openai, kilo (use `mn connect add` for a preset)."
+            );
+            eprintln!("    Run `mn config set provider.kind <kind>` to set the wire shape.");
+            eprintln!("    Run `mn config set provider.name <preset>` to pick a preset identity.");
+            eprintln!("    Run `mn config set provider.model <model>` to set the model.");
+            eprintln!("    Run `mn config set provider.base_url <url>` for custom endpoints.");
+            eprintln!(
+                "    Keys: ANTHROPIC_API_KEY, OPENAI_API_KEY, KILO_API_KEY, MISTRAL_API_KEY, OPENCODE_API_KEY, CMD_API_KEY"
             );
         }
 
-        // Set a default provider config if none exists
+        // Set a default provider config if none exists. `memnoth` is not a
+        // valid `kind`: managed inference is retired, and writing it here used
+        // to leave a config that `Settings::load` rejected on every later run.
+        // An account token alone therefore never writes a provider table.
+        let mut wrote_provider = has_config;
         if !has_config {
-            let default_kind = if std::env::var("ANTHROPIC_API_KEY").is_ok() {
-                "anthropic"
-            } else if std::env::var("OPENAI_API_KEY").is_ok() {
-                "openai"
-            } else if std::env::var("KILO_API_KEY").is_ok()
-                || std::env::var("KILOCODE_API_KEY").is_ok()
-            {
-                "kilo"
-            } else if std::env::var("MEMNOTH_API_KEY").is_ok()
-                || memnoth_auth::account_key_sync().is_some()
-            {
-                "memnoth"
-            } else {
-                "anthropic"
-            };
-
-            state.config.provider = Some(ProviderConfig {
-                kind: Some(default_kind.to_string()),
-                model: None,
-                base_url: None,
-                max_tokens: None,
-                input_per_mtok: None,
-                output_per_mtok: None,
-                ..Default::default()
-            });
-            state.config_dirty = true;
-            state.print_progress(
-                Step::Provider,
-                &format!("default provider set to {}", default_kind),
+            let default_kind = default_provider_kind(
+                std::env::var_os("ANTHROPIC_API_KEY").is_some(),
+                std::env::var_os("OPENAI_API_KEY").is_some(),
+                std::env::var_os("KILO_API_KEY").is_some()
+                    || std::env::var_os("KILOCODE_API_KEY").is_some(),
             );
+
+            if let Some(default_kind) = default_kind {
+                state.config.provider = Some(ProviderConfig {
+                    kind: Some(default_kind.to_string()),
+                    model: None,
+                    base_url: None,
+                    max_tokens: None,
+                    input_per_mtok: None,
+                    output_per_mtok: None,
+                    ..Default::default()
+                });
+                state.config_dirty = true;
+                wrote_provider = true;
+                state.print_progress(
+                    Step::Provider,
+                    &format!("default provider set to {default_kind}"),
+                );
+            } else {
+                // MEMNOTH_API_KEY and a signed-in account are cloud/account
+                // credentials, not model keys: say why nothing was written.
+                state.print_progress(
+                    Step::Provider,
+                    "no BYOK key found; no provider kind written",
+                );
+                state.note(
+                    Step::Provider,
+                    "managed inference is not offered; export a provider key or run `mn connect add <preset>`",
+                );
+            }
         }
 
-        state.mark_completed(Step::Provider);
+        // Only a written (or already present) provider completes the step;
+        // the no-BYOK-key branch above recorded why nothing was written.
+        if wrote_provider {
+            state.mark_completed(Step::Provider);
+        }
     } else {
         state.print_progress(Step::Provider, "skipped (no provider configured)");
         state.note(
@@ -804,6 +844,25 @@ mod tests {
     }
 
     #[test]
+    fn setup_never_writes_a_retired_managed_inference_kind() {
+        assert_eq!(default_provider_kind(false, false, false), None);
+        assert_eq!(default_provider_kind(true, false, false), Some("anthropic"));
+        assert_eq!(default_provider_kind(false, true, false), Some("openai"));
+        assert_eq!(default_provider_kind(false, false, true), Some("kilo"));
+        for anthropic in [false, true] {
+            for openai in [false, true] {
+                for kilo in [false, true] {
+                    let kind = default_provider_kind(anthropic, openai, kilo);
+                    assert_ne!(kind, Some("memnoth"));
+                    if let Some(kind) = kind {
+                        assert!(crate::provider::Kind::parse(kind).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn completions_is_a_first_class_skip_name() {
         let state = SetupState::new(&args(&["completions", "auth", "not-a-step"], true));
         assert!(state.is_skipped(Step::Completions));
@@ -867,6 +926,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = crate::context::AppContext {
             root: dir.path().to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
             home: dir.path().join("state"),
             vault_path: dir.path().join("state").join("vault.db"),
             namespace: "default".to_string(),

@@ -24,16 +24,17 @@
 //!
 //! # Tool Profiles
 //!
-//! memnoth exposes 49 tools on the full profile (plus 6 agent-mode tools)
-//! across 6 profiles:
+//! memnoth exposes 51 tools on the full profile (49 advertised by default;
+//! the two `MEMNOTH_WEB_RESEARCH=1` egress tools and seven secondary KG tools
+//! are hidden from `tools/list`), plus 6 agent-mode tools, across 6 profiles:
 //!
 //! | Profile | Tools | Use Case |
 //! |---------|-------|----------|
 //! | `micro` | 4 | Minimal context (coding agents) |
 //! | `memory` | 22 | Memory-focused workflows, incl. the temporal quartet |
-//! | `code` | 20 | Code intelligence: KG navigation + fs/git toolbox + receipt verification |
+//! | `code` | 22 | Code intelligence: KG navigation + fs/git toolbox; 20 advertised by default |
 //! | `coord` | 14 | Multi-agent coordination |
-//! | `full` | 49 | Complete feature set (no allowlist: Full means all) |
+//! | `full` | 51 | Complete feature set; 49 advertised by default |
 //! | `agent` | 6 | Agent session management (HTTP transport only) |
 //!
 //! Membership is declared once per tool in `TOOL_PROFILES`; the counts above
@@ -71,6 +72,10 @@ mod cli_graph;
 // dispatcher.
 mod kg_more;
 mod visible;
+// Opt-in web research (egress): `web_search` / `web_fetch`. Defined and
+// registration-gated here; never advertised or callable without
+// MEMNOTH_WEB_RESEARCH=1, even in code/full.
+mod web;
 
 use catalog::tool_definitions;
 pub use visible::{compose_toolset, declared_names, visible_tools};
@@ -358,14 +363,18 @@ pub enum Profile {
     /// quartet**, vault hygiene (`mem_duplicates` / `mem_merge`), the
     /// index-health verbs that let a host check its own index, and the clock.
     Memory,
-    /// Coordination profile with 11 tools
+    /// Coordination profile with 14 tools
     Coord,
     /// Code-intelligence profile: the KG navigation verbs, the same index
-    /// health set, and the filesystem/git toolbox.
+    /// health set, the filesystem/git toolbox, and (with
+    /// `MEMNOTH_WEB_RESEARCH=1`) the two web-research egress tools.
     Code,
-    /// Full profile: every non-agent tool (49). There is deliberately NO
-    /// allowlist for Full — `allows` is unconditional for it, so a new tool
-    /// is reachable the moment it is defined; never a second list.
+    /// Full profile: 49 advertised non-agent tools by default, 51 when
+    /// `MEMNOTH_WEB_RESEARCH=1` opts in the two egress tools. Eight more `kg_*` tools
+    /// are defined behind `kg_more` (`visible.rs`), so "defined" and
+    /// "advertised" are different counts. There is deliberately NO allowlist
+    /// for Full — `allows` is unconditional, so a new tool is reachable the
+    /// moment it is defined; never a second list.
     Full,
     /// Agent profile with 6 tools for session management. The agent family is
     /// gated on the HTTP transport and is not part of Full.
@@ -640,7 +649,9 @@ pub async fn doctor(db: &Path) -> Result<DoctorReport> {
     use std::io::{BufRead, BufReader, Write};
 
     let profile = Profile::from_env()?;
-    let promise = visible_tools(profile).len();
+    // The probe must count what tools/list actually serves: the web tools are
+    // definition-visible in code/full but exposure-gated on the env switch.
+    let promise = crate::web::advertised_tools(profile).len();
 
     let mut command = std::process::Command::new("memnoth-mcp");
     command.arg("--db").arg(db);
@@ -843,7 +854,24 @@ where
         }
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(error) => {
+                // A malformed line is a JSON-RPC parse error, not silence:
+                // the host is waiting on an id it will never see otherwise.
+                // Reply -32700 with a null id and keep serving.
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {error}"),
+                    }
+                });
+                let resp = if legacy { legacy_response(resp) } else { resp };
+                stdout.write_all(resp.to_string().as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+                continue;
+            }
         };
         match msg.get("method").and_then(Value::as_str) {
             Some("initialize") => {
@@ -950,6 +978,19 @@ fn legacy_initialize(msg: &Value) -> Option<Value> {
     {
         return Some(invalid("clientInfo requires string name and version"));
     }
+    // Remember who opened the connection. The ledger needs an agent name to
+    // answer "which coding agent used memnoth?", and clientInfo is the only
+    // identity a stdio host supplies. Validation above guarantees both strings.
+    activity::set_client(
+        client_info
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        client_info
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
     let result = json!({
         "protocolVersion": LEGACY_PROTOCOL_VERSION,
         "capabilities": base_capabilities(),
@@ -1036,6 +1077,42 @@ async fn maybe_agent_response(
     Some(json!({"jsonrpc": "2.0", "id": id, "result": response}))
 }
 
+/// The identity carried on a stateless `server/discover` probe, when present.
+/// A missing or blank field names itself as `unknown` rather than inventing an
+/// identity; the ledger needs a label, not a guess.
+fn discover_client_info(params: &Value) -> Option<(String, String)> {
+    let info = params.get("clientInfo")?.as_object()?;
+    let field = |key: &str| {
+        info.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    Some((field("name"), field("version")))
+}
+
+#[cfg(test)]
+mod discover_identity_tests {
+    use super::*;
+
+    #[test]
+    fn discover_client_info_reads_the_host_name_without_inventing_one() {
+        let params = json!({
+            "clientInfo": { "name": "cursor", "version": "2.1.0" }
+        });
+        assert_eq!(
+            discover_client_info(&params),
+            Some(("cursor".to_string(), "2.1.0".to_string()))
+        );
+        assert_eq!(
+            discover_client_info(&json!({"clientInfo": {"version": "1"}})),
+            Some(("unknown".to_string(), "1".to_string()))
+        );
+        assert_eq!(discover_client_info(&json!({})), None);
+    }
+}
+
 /// Handle one JSON-RPC message at the default (full) profile.
 #[cfg(test)]
 pub(crate) fn handle_message(engine: &MemoryEngine, coord: &Coord, msg: Value) -> Option<Value> {
@@ -1110,17 +1187,26 @@ pub(crate) fn handle_message_for_profile(
         // without a version declaration because it is how a client learns
         // which version to declare. Legacy lifecycle negotiation is supported
         // separately by the stdio adapter for older MCP hosts.
-        "server/discover" => Ok(json!({
-            "protocolVersions": supported_protocol_versions(),
-            "capabilities": server_capabilities(),
-            "serverInfo": server_info(),
-            // Agent playbook: MCP clients surface this in the system
-            // prompt, steering the agent to explore-first behavior
-            // before it sees individual tool descriptions.
-            "instructions": SERVER_INSTRUCTIONS,
-        })),
+        "server/discover" => {
+            // The stateless revision has no `initialize`, so `clientInfo` on
+            // the discover probe is the only identity a modern host supplies.
+            // Record it before any tool is callable; the ledger's "which
+            // coding agent called memnoth?" question must include these hosts.
+            if let Some((name, version)) = discover_client_info(&params) {
+                activity::set_client(&name, &version);
+            }
+            Ok(json!({
+                "protocolVersions": supported_protocol_versions(),
+                "capabilities": server_capabilities(),
+                "serverInfo": server_info(),
+                // Agent playbook: MCP clients surface this in the system
+                // prompt, steering the agent to explore-first behavior
+                // before it sees individual tool descriptions.
+                "instructions": SERVER_INSTRUCTIONS,
+            }))
+        }
         "tools/list" => Ok(cacheable(
-            json!({ "tools": visible_tools(profile) }),
+            json!({ "tools": crate::web::advertised_tools(profile) }),
             cache_ttl(CacheKind::Definitions),
         )),
         "tools/call" => {
@@ -1216,10 +1302,10 @@ pub(crate) fn handle_message_for_profile(
             outcome
         }
         "prompts/list" => Ok(cacheable(
-            json!({ "prompts": prompt_definitions() }),
+            json!({ "prompts": prompt_definitions(profile) }),
             cache_ttl(CacheKind::Definitions),
         )),
-        "prompts/get" => prompts_get(&params),
+        "prompts/get" => prompts_get(&params, profile),
         // Autocompletion for prompt arguments and resource templates (spec
         // `server/utilities/completion`), declared in the capabilities above.
         "completion/complete" => completions_complete(engine, coord, profile, &params),
@@ -2333,6 +2419,24 @@ tool_def!(
     CacheClass::Session,
 );
 
+// ── opt-in web research (egress, MEMNOTH_WEB_RESEARCH=1) ─────────────────
+tool_def!(
+    TOOL_WEB_SEARCH,
+    "web_search",
+    "Discover current facts outside the local vault/code graph",
+    Approval::ReadOnly,
+    CostClass::Expensive,
+    CacheClass::NoStore,
+);
+tool_def!(
+    TOOL_WEB_FETCH,
+    "web_fetch",
+    "Read one remote page as bounded text",
+    Approval::ReadOnly,
+    CostClass::Expensive,
+    CacheClass::NoStore,
+);
+
 // ── coordination surface ─────────────────────────────────────────────────
 tool_def!(
     TOOL_COORD_JOIN,
@@ -3086,6 +3190,19 @@ fn mcp_registry() -> Registry {
         call: |args, _surface| tools_agent::git_log(args),
     });
 
+    // ── opt-in web research (egress) ─────────────────────────────────────
+    // The bodies are synchronous shims over a short-lived runtime; the
+    // opt-in and profile gates live in `tools_call` so no alias can reach
+    // them without passing the same check as tools/list.
+    registry.add(McpTool {
+        def: &TOOL_WEB_SEARCH,
+        call: |args, _surface| crate::web::web_search(args),
+    });
+    registry.add(McpTool {
+        def: &TOOL_WEB_FETCH,
+        call: |args, _surface| crate::web::web_fetch(args),
+    });
+
     // ── coordination surface ─────────────────────────────────────────────
     registry.add(McpTool {
         def: &TOOL_COORD_JOIN,
@@ -3390,7 +3507,7 @@ fn tools_call(
             .into_iter()
             .map(|row| {
                 let profile = crate::Profile::parse(Some(row.profile));
-                let definitions = visible_tools(profile);
+                let definitions = crate::web::advertised_tools(profile);
                 json!({
                     "profile": row.profile,
                     "tools": row.tool_count,
@@ -3414,6 +3531,15 @@ fn tools_call(
     } else {
         name
     };
+    // Web research is network egress, not a local read. Opt-in is checked
+    // before the profile gate so a direct call cannot browse just because it
+    // guessed a name that `tools/list` is hiding. The memory profile is also
+    // refused below by `profile.allows`.
+    if crate::web::is_web_tool(name) && !crate::web::enabled() {
+        anyhow::bail!(
+            "web tools are disabled: set MEMNOTH_WEB_RESEARCH=1 to allow web research egress"
+        );
+    }
     let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
     // `kg_more` carries the KG tools that are not advertised; it hands the
     // call back to this function so the inner tool passes the same gate.
@@ -6989,7 +7115,27 @@ pub(crate) fn workspace_root_for_vault(vault: Option<&Path>) -> Option<PathBuf> 
     if dir.file_name()? != ".memnoth" {
         return None;
     }
-    Some(dir.parent()?.to_path_buf())
+    let root = dir.parent()?.to_path_buf();
+    // A personal vault at `~/.memnoth/vault.db` derives no workspace: the
+    // home directory is not a project, and pinning graph tools to it would
+    // silently answer `kg_*` questions about the wrong tree. Only a
+    // workspace-local vault (`<ws>/.memnoth/vault.db`, ws != home) counts.
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        let normalize = |path: &Path| {
+            path.display()
+                .to_string()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        };
+        if normalize(&root) == normalize(&home) {
+            return None;
+        }
+    }
+    Some(root)
 }
 
 fn db_parent_display(_args: &Value) -> String {
@@ -7228,7 +7374,26 @@ fn agent_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn prompt_definitions() -> Vec<Value> {
+/// A prompt is a recipe over tools. Advertising one whose tools the server
+/// refuses is a broken affordance: `handoff` needs the coord profile and
+/// `ingest` needs a server that was started with writes enabled.
+fn prompt_available(name: &str, profile: Profile, read_only: bool) -> bool {
+    match name {
+        "handoff" | "maintenance" | "decision_review" => {
+            matches!(profile, Profile::Coord | Profile::Full)
+        }
+        "context_package" => matches!(profile, Profile::Code | Profile::Full),
+        "ingest" => !read_only,
+        _ => true,
+    }
+}
+
+fn prompt_read_only() -> bool {
+    std::env::var("MEMNOTH_MCP_READ_ONLY").is_ok_and(|value| value == "1")
+}
+
+fn prompt_definitions(profile: Profile) -> Vec<Value> {
+    let read_only = prompt_read_only();
     vec![
         json!({
             "name": "recall",
@@ -7256,14 +7421,53 @@ fn prompt_definitions() -> Vec<Value> {
                 {"name": "name", "description": "Skill name as shown in the skills registry", "required": true}
             ],
         }),
+        json!({
+            "name": "context_package",
+            "description": "Assemble a bounded, provenance-stamped context package for a task",
+            "arguments": [
+                {"name": "task", "description": "The task the package must support", "required": true}
+            ],
+        }),
+        json!({
+            "name": "decision_review",
+            "description": "Review living decisions and contradictions before accepting or superseding one",
+            "arguments": [
+                {"name": "subject", "description": "Subject or entity to review", "required": true}
+            ],
+        }),
+        json!({
+            "name": "maintenance",
+            "description": "Propose low-risk context maintenance as tasks, never apply it silently",
+            "arguments": [
+                {"name": "scope", "description": "Area to inspect for stale or contradictory context", "required": true}
+            ],
+        }),
     ]
+    .into_iter()
+    .filter(|prompt| {
+        prompt
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| prompt_available(name, profile, read_only))
+    })
+    .collect()
 }
 
-fn prompts_get(params: &Value) -> std::result::Result<Value, Value> {
+fn prompts_get(params: &Value, profile: Profile) -> std::result::Result<Value, Value> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| json!({"code": -32602, "message": "missing prompt name"}))?;
+    let read_only = prompt_read_only();
+    if !prompt_available(name, profile, read_only) {
+        return Err(json!({
+            "code": -32602,
+            "message": format!(
+                "prompt {name} needs tools this server does not expose (profile {}, read_only {read_only})",
+                profile.name()
+            )
+        }));
+    }
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let text = match name {
         "recall" => {
@@ -7288,7 +7492,11 @@ fn prompts_get(params: &Value) -> std::result::Result<Value, Value> {
              claimed, and which tasks are open or claimed.\n\
              2. Check coord_inbox for unread direct and broadcast messages.\n\
              3. Write a concise handoff: current claims (with owners), in-flight tasks, unread \
-             messages that need action, and recommended next steps. Flag any stale sessions."
+             messages that need action, and recommended next steps. Flag any stale sessions.\n\
+             4. Record only observed verification results with their receipts. A planned or \
+             intended change is not an accomplished one; say `unverified` when no receipt exists.\n\
+             5. State the constraints and pending approvals the next agent must respect, and \
+             never transfer hidden reasoning as if it were evidence."
             .to_string(),
         "skill" => {
             let name = prompt_arg(&args, "name")?;
@@ -7303,12 +7511,43 @@ fn prompts_get(params: &Value) -> std::result::Result<Value, Value> {
                  of invoking /{name} in the TUI."
             )
         }
+        "context_package" => {
+            let task = prompt_arg(&args, "task")?;
+            format!(
+                "Build a bounded context package for this task: {task}\n\n\
+                 1. Use mem_search, mem_find_facts and kg_explore/kg_search to gather candidates.\n\
+                 2. For every kept item record provenance: source, scope, revision/freshness and why it was kept.\n\
+                 3. State omitted candidates and the budget you stayed inside; never silently drop evidence.\n\
+                 4. Return facts, symbols, open questions and omissions as separate sections.\n\
+                 An empty section must say it is empty; do not fill it with guesses."
+            )
+        }
+        "decision_review" => {
+            let subject = prompt_arg(&args, "subject")?;
+            format!(
+                "Review living decisions about: {subject}\n\n\
+                 1. Read vault_proposals and vault_contradictions for the subject.\n\
+                 2. Use vault_asof to compare accepted facts with their superseding versions.\n\
+                 3. Report proposed -> accepted -> needs-review -> superseded/retracted, with owners and timestamps.\n\
+                 4. Propose the next review action; do not promote a proposal into policy without a human decision."
+            )
+        }
+        "maintenance" => {
+            let scope = prompt_arg(&args, "scope")?;
+            format!(
+                "Inspect {scope} for stale or contradictory context and PROPOSE maintenance.\n\n\
+                 1. Read vault_contradictions, kg_status and coord_status.\n\
+                 2. Write each low-risk suggestion as a coord_task_create with a dry-run description.\n\
+                 3. Name the exact evidence that would justify the change and who should approve it.\n\
+                 4. Never write a belief, delete evidence or claim the change was applied: proposals only."
+            )
+        }
         other => {
             return Err(json!({"code": -32602, "message": format!("unknown prompt: {other}")}));
         }
     };
     Ok(json!({
-        "description": prompt_definitions()
+        "description": prompt_definitions(profile)
             .into_iter()
             .find(|p| p["name"] == name)
             .and_then(|p| p["description"].as_str().map(str::to_string))
@@ -7326,6 +7565,29 @@ fn prompt_arg(args: &Value, key: &str) -> std::result::Result<String, Value> {
         .ok_or_else(
             || json!({"code": -32602, "message": format!("missing required argument '{key}'")}),
         )
+}
+
+#[cfg(test)]
+mod prompt_profile_tests {
+    use super::*;
+
+    #[test]
+    fn prompts_only_offer_tools_the_server_can_run() {
+        assert!(!prompt_available("handoff", Profile::Memory, false));
+        assert!(!prompt_available("handoff", Profile::Code, false));
+        assert!(prompt_available("handoff", Profile::Coord, false));
+        assert!(prompt_available("handoff", Profile::Full, false));
+        assert!(!prompt_available("ingest", Profile::Memory, true));
+        assert!(prompt_available("ingest", Profile::Memory, false));
+        assert!(prompt_available("recall", Profile::Memory, true));
+        assert!(prompt_available("skill", Profile::Micro, true));
+        assert!(!prompt_available("context_package", Profile::Memory, false));
+        assert!(prompt_available("context_package", Profile::Code, true));
+        assert!(!prompt_available("decision_review", Profile::Memory, false));
+        assert!(prompt_available("decision_review", Profile::Coord, true));
+        assert!(!prompt_available("maintenance", Profile::Code, false));
+        assert!(prompt_available("maintenance", Profile::Full, true));
+    }
 }
 
 const ENTITY_LIST_CAP: usize = 100;
@@ -7880,6 +8142,9 @@ fn kg_impact_schema() -> Value {
             },
             "impacted": {"type": "array"},
             "risk": {"type": "object"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "target", "precision", "counts"],
     )
@@ -7894,6 +8159,9 @@ fn kg_def_schema() -> Value {
             "resolved": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
             "definitions": {"type": "array"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "symbol", "resolved", "precision"],
     )
@@ -7909,6 +8177,9 @@ fn kg_refs_schema() -> Value {
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
             "references": {"type": "array"},
             "references_direct": {"type": "integer"},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "symbol", "resolved", "precision"],
     )
@@ -7922,6 +8193,9 @@ fn kg_search_schema() -> Value {
             "query": {"type": "string"},
             "hits": {"type": "array"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
+            "instead": {"type": "string"},
+            "reason": {"type": "string"},
+            "tool": {"type": "string"},
         }),
         &["supported", "query", "hits", "precision"],
     )
@@ -8033,6 +8307,8 @@ fn kg_index_schema() -> Value {
             "codebases": {"type": "array"},
             "files_indexed": {"type": "integer"},
             "files": {"type": "integer"},
+            "files_total": {"type": "integer"},
+            "files_processed": {"type": "integer"},
             "symbols": {"type": "integer"},
             "symbols_extracted": {"type": "integer"},
             "references": {"type": "integer"},
@@ -8056,6 +8332,8 @@ fn kg_status_schema() -> Value {
             "symbols": {"type": "integer"},
             "references": {"type": "integer"},
             "stale_files": {"type": "integer"},
+            "truncated": {"type": "boolean"},
+            "wrong_root": {"type": "boolean"},
             "precision": {"type": "string", "enum": ["lexical", "tree-sitter", "lsp"]},
         }),
         &[

@@ -157,3 +157,53 @@ pub fn require_team_vault_scope(ctx: &AuthContext) -> Result<(), AuthError> {
 pub fn may_access_team_vault(ctx: &AuthContext) -> bool {
     ctx.is_per_user() && ctx.scopes.iter().any(|s| s == TEAM_VAULT_SCOPE)
 }
+
+/// The tenant key a team-vault token routes to: the org scope the control
+/// plane minted into the token (`org:<slug>`), suffixed `+team`.
+///
+/// The token carries the org but no team id, so hosted routing is org-keyed,
+/// not per-team-id: every team in the org shares one hosted team vault file.
+/// `None` when the team scope is absent or no org scope is present — the
+/// caller then falls back to its per-user key (or refuses, per its gate),
+/// never to an org guessed from anything else.
+pub fn team_vault_tenant_key(scopes: &[String]) -> Option<String> {
+    if !scopes.iter().any(|s| s == TEAM_VAULT_SCOPE) {
+        return None;
+    }
+    scopes
+        .iter()
+        .find(|s| s.starts_with("org:"))
+        .map(|org| format!("{org}+team"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_team_token_routes_to_its_org_keyed_team_vault() {
+        let scopes = vec![
+            "org:acme".to_string(),
+            "mcp:read".to_string(),
+            TEAM_VAULT_SCOPE.to_string(),
+        ];
+        assert_eq!(
+            team_vault_tenant_key(&scopes).as_deref(),
+            Some("org:acme+team")
+        );
+    }
+
+    #[test]
+    fn no_team_scope_or_no_org_scope_means_no_team_key() {
+        assert_eq!(
+            team_vault_tenant_key(&["org:acme".to_string(), "mcp:read".to_string()]),
+            None
+        );
+        assert_eq!(
+            team_vault_tenant_key(&[TEAM_VAULT_SCOPE.to_string()]),
+            None,
+            "a team scope with no org cannot name a tenant vault"
+        );
+        assert_eq!(team_vault_tenant_key(&[]), None);
+    }
+}

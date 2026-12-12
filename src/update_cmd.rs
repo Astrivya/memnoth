@@ -13,8 +13,8 @@
 
 use anyhow::{Result, anyhow, bail};
 use memnoth_update::{
-    Channel, Manifest, UpdateConfig, check_for_update, detect_managed_install, fetch_manifest,
-    fetch_manifest_at,
+    Channel, Manifest, UpdateCheckResult, UpdateConfig, check_for_update, detect_managed_install,
+    fetch_manifest, fetch_manifest_at, running_from_npm_package,
 };
 use std::env;
 use std::fs;
@@ -29,20 +29,30 @@ fn failure(error: impl std::fmt::Display) -> ErrorOutcome {
     ErrorOutcome::new(ExitCode::Unexpected, error.to_string())
 }
 
+/// The release host the one-line installers and `/download` use.
+const CANONICAL_DIST_BASE: &str = "https://memnoth.astrivya.ai/dist";
+
+/// The npm command that replaces a package-managed binary with a newer build.
+const NPM_UPGRADE_COMMAND: &str = "npm install -g @astrivya/memnoth@latest";
+
 /// The configuration every branch shares.
 ///
 /// `MEMNOTH_UPDATE_BASE` exists so a staging host — the same one the installer
 /// already accepts — can be tested end to end. Without it the only reachable
 /// release host was the production one, which made the update path untestable
-/// except in production.
+/// except in production. The npm launcher passes its environment through
+/// untouched, so the same override works for a package install; a stale value
+/// in the shell is the other way someone can end up reading an old manifest.
 fn config_for(channel: Channel) -> UpdateConfig {
     UpdateConfig {
         channel,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
-        minisign_pubkey: std::env::var("MEMNOTH_MINISIGN_PUBKEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .or_else(memnoth_update::compiled_in_pubkey),
+        // The compiled-in key only. A runtime `MEMNOTH_MINISIGN_PUBKEY` env
+        // override would let whoever sets the environment (a folder `.env`,
+        // a wrapper script, a CI step) choose the key that "verifies" the
+        // release it also serves — verification against a supplied key
+        // proves nothing. `option_env!` at compile time is the only door.
+        minisign_pubkey: memnoth_update::compiled_in_pubkey(),
         ..Default::default()
     }
 }
@@ -87,12 +97,15 @@ pub fn execute_update(
             },
         )));
     }
-    let result = run_update(args);
+    let result = run_update(ctx, args);
     memnoth_update::set_progress_handler(None);
     result
 }
 
-fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
+fn run_update(
+    ctx: &crate::context::AppContext,
+    args: &UpdateArgs,
+) -> Result<Outcome, ErrorOutcome> {
     let channel = match args.channel.as_deref() {
         Some(name) => Channel::parse(name).map_err(|e| ErrorOutcome::usage(e.to_string()))?,
         None => Channel::Stable,
@@ -110,11 +123,19 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
         // exact bytes the last update replaced and needs no network at all.
         let backup = memnoth_update::backup_path(&running);
         if backup.exists() {
-            let restored = memnoth_update::rollback_binary(&running).map_err(failure)?;
+            let restored = memnoth_update::rollback_install(&running).map_err(failure)?;
+            let components = restored
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let from = restored
+                .iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Ok(Outcome::text(format!(
-                "Restored {} from {}.\nStart it again to run the previous build.",
-                running.display(),
-                restored.display()
+                "Restored {components} from {from}.\nStart it again to run the previous build."
             )));
         }
 
@@ -129,7 +150,7 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
     }
 
     if args.check {
-        return check_update(&config);
+        return check_update(ctx, &config);
     }
 
     if let Some(version) = args.version.as_deref() {
@@ -140,12 +161,7 @@ fn run_update(args: &UpdateArgs) -> Result<Outcome, ErrorOutcome> {
         Ok(result) if result.update_available => {
             apply(&config, &result.manifest, "latest", false, args)
         }
-        Ok(result) => Ok(Outcome::text(status_text(
-            &config.current_version,
-            &result.manifest.version,
-            result.manifest.channel.dist_subdir(),
-            result.latest_version < result.current_version,
-        ))),
+        Ok(result) => Ok(Outcome::text(status_for(&config, &result))),
         Err(e) => Err(failure(e)),
     }
 }
@@ -639,7 +655,9 @@ const COMPLETION_SHELLS: [Shell; 5] = [
 /// file is `memnoth.exe`, and looking for `memnoth` removed nothing and then
 /// reported success. `memnoth-mcp` is installed beside the CLI by both
 /// installers; `.old` is the copy `memnoth_update::backup_path` keeps for
-/// `update --rollback`; `mn.ps1` is the Windows alias.
+/// `update --rollback`; `mn.ps1` and `mn.cmd` are the Windows aliases
+/// (`install.ps1` emits both: a `.ps1` is invisible to cmd, so `mn.cmd`
+/// carries the short name there).
 fn installed_files(install_dir: &Path) -> Vec<PathBuf> {
     let suffix = env::consts::EXE_SUFFIX;
     let mut names: Vec<String> = Vec::new();
@@ -648,6 +666,7 @@ fn installed_files(install_dir: &Path) -> Vec<PathBuf> {
         names.push(format!("{name}{suffix}.old"));
     }
     names.push("mn.ps1".to_string());
+    names.push("mn.cmd".to_string());
     names
         .into_iter()
         .map(|name| install_dir.join(name))
@@ -676,45 +695,52 @@ fn remove_installation(
     running: &Path,
 ) -> Result<Vec<String>, ErrorOutcome> {
     let mut removed = Vec::new();
-    let mut deferred: Option<&Path> = None;
+    let mut deferred: Vec<&Path> = Vec::new();
 
     for path in files {
-        // Only Windows locks the image it is running from; elsewhere the
-        // running binary is unlinked like any other file.
+        // Only Windows locks images that a process is running from; elsewhere
+        // the running binary is unlinked like any other file. On Windows the
+        // MCP server can be held by an editor and an `.old` copy by another
+        // CLI, so any permission-denied removal is deferred, not just our own
+        // image. One deferred helper then cleans up all of them after exit.
         if cfg!(windows) && path == running {
-            deferred = Some(path);
+            deferred.push(path);
             continue;
         }
-        fs::remove_file(path).map_err(failure)?;
-        removed.push(file_label(path, install_dir));
+        match fs::remove_file(path) {
+            Ok(()) => removed.push(file_label(path, install_dir)),
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                deferred.push(path);
+            }
+            Err(error) => return Err(failure(error)),
+        }
     }
 
-    match deferred {
-        Some(running) => {
-            // It cannot go before this process exits, and neither can the
-            // directory that holds it, so one helper does both afterwards.
-            let mut dirs = vec![install_dir.to_path_buf()];
-            if let Some(parent) = install_dir.parent()
-                && parent
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case("memnoth"))
-            {
-                dirs.push(parent.to_path_buf());
-            }
-            defer_removal(running, &dirs)?;
-            removed.push(file_label(running, install_dir));
-            removed.push("install directory (after this process exits)".to_string());
+    if !deferred.is_empty() {
+        // The locked files cannot go before their processes exit, and neither
+        // can the directory that holds them, so one helper does both after.
+        let mut dirs = vec![install_dir.to_path_buf()];
+        if let Some(parent) = install_dir.parent()
+            && parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("memnoth"))
+        {
+            dirs.push(parent.to_path_buf());
         }
-        None => {
-            for dir in empty_dirs_to_remove(install_dir) {
-                fs::remove_dir(&dir).map_err(failure)?;
-                removed.push(if dir == install_dir {
-                    "install directory".to_string()
-                } else {
-                    dir.display().to_string()
-                });
-            }
+        defer_removal(&deferred, &dirs)?;
+        for path in &deferred {
+            removed.push(file_label(path, install_dir));
+        }
+        removed.push("install directory (after this process exits)".to_string());
+    } else {
+        for dir in empty_dirs_to_remove(install_dir) {
+            fs::remove_dir(&dir).map_err(failure)?;
+            removed.push(if dir == install_dir {
+                "install directory".to_string()
+            } else {
+                dir.display().to_string()
+            });
         }
     }
 
@@ -763,19 +789,35 @@ fn empty_dirs_to_remove(install_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Delete a running image (and the directories it blocks) after this process
-/// exits. The updater's rollback uses the same shape: a short-lived shell with
-/// a wait long enough for the image handle to close.
-#[cfg(windows)]
-fn defer_removal(running: &Path, dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
-    use std::os::windows::process::CommandExt;
-    let mut script = format!(
-        "ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\"",
-        running.display()
-    );
+/// The command line a deferred uninstall runs after this process exits.
+///
+/// Every locked file is retried for a few seconds: an MCP client can hold the
+/// server open longer than the old single `ping -n 3` waited, and a second CLI
+/// can hold an `.old` copy. `rd /Q` removes the directory only once it is
+/// empty, so a file that is still locked leaves the directory in place rather
+/// than taking anything else with it.
+#[cfg(any(windows, test))]
+fn deferred_removal_script(files: &[&Path], dirs: &[PathBuf]) -> String {
+    let mut script = String::from("ping -n 2 127.0.0.1 >NUL");
+    for file in files {
+        script.push_str(&format!(
+            " & for /L %i in (1,1,30) do @(if exist \"{0}\" del /F /Q \"{0}\" & ping -n 1 127.0.0.1 >NUL)",
+            file.display()
+        ));
+    }
     for dir in dirs {
         script.push_str(&format!(" & rd /Q \"{}\"", dir.display()));
     }
+    script
+}
+
+/// Delete files a live process is holding (and the directories they block)
+/// after this process exits. The updater's rollback uses the same shape: a
+/// short-lived shell with a wait long enough for the image handle to close.
+#[cfg(windows)]
+fn defer_removal(files: &[&Path], dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
+    use std::os::windows::process::CommandExt;
+    let script = deferred_removal_script(files, dirs);
     std::process::Command::new("cmd")
         .arg("/C")
         .raw_arg(script)
@@ -785,11 +827,14 @@ fn defer_removal(running: &Path, dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
 }
 
 #[cfg(not(windows))]
-fn defer_removal(_running: &Path, _dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
+fn defer_removal(_files: &[&Path], _dirs: &[PathBuf]) -> Result<(), ErrorOutcome> {
     Ok(())
 }
 
-fn check_update(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
+fn check_update(
+    ctx: &crate::context::AppContext,
+    config: &UpdateConfig,
+) -> Result<Outcome, ErrorOutcome> {
     match check_for_update(config) {
         Ok(result) if result.update_available => {
             let manifest = &result.manifest;
@@ -805,23 +850,40 @@ fn check_update(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
                         .join("\n")
                 );
             }
-            Ok(Outcome::text(format!(
-                "Update available: {} → {} (channel: {})\nPublished: {}\n\n{}{}\n\n\
-                 Run `memnoth update` to install it.",
-                config.current_version,
-                manifest.version,
-                manifest.channel.dist_subdir(),
-                manifest.published_at.format("%Y-%m-%d %H:%M UTC"),
-                manifest.notes.as_deref().unwrap_or("No release notes"),
-                previous
-            )))
+            let installed = crate::components::installed(ctx);
+            let mcp_now = installed
+                .iter()
+                .find(|row| row.name == "mcp")
+                .and_then(|row| row.version.clone())
+                .unwrap_or_else(|| "not installed".to_string());
+            let components = format!(
+                "Components this update replaces:\n  \
+                 cli, kg, vault  {} → {}  (one CLI binary)\n  \
+                 mcp             {} → {}  (bundled server)",
+                config.current_version, manifest.version, mcp_now, manifest.version
+            );
+            Ok(Outcome::new(
+                "update.check",
+                format!(
+                    "Update available: {} → {} (channel: {})\nPublished: {}\n\n{}{}\n\n\
+                     {}\n\nRun `memnoth update` to install it.",
+                    config.current_version,
+                    manifest.version,
+                    manifest.channel.dist_subdir(),
+                    manifest.published_at.format("%Y-%m-%d %H:%M UTC"),
+                    manifest.notes.as_deref().unwrap_or("No release notes"),
+                    previous,
+                    components
+                ),
+                serde_json::json!({
+                    "current_version": config.current_version,
+                    "latest_version": manifest.version,
+                    "channel": manifest.channel.dist_subdir(),
+                    "components": ["cli", "kg", "vault", "mcp"],
+                }),
+            ))
         }
-        Ok(result) => Ok(Outcome::text(status_text(
-            &config.current_version,
-            &result.manifest.version,
-            result.manifest.channel.dist_subdir(),
-            result.latest_version < result.current_version,
-        ))),
+        Ok(result) => Ok(Outcome::text(status_for(config, &result))),
         Err(e) => Err(failure(e)),
     }
 }
@@ -888,21 +950,64 @@ fn apply(
         )));
     }
 
-    memnoth_update::apply_update(config, manifest, explicit, artifact_dir, args.no_verify)
-        .map_err(failure)?;
+    let applied =
+        memnoth_update::apply_update(config, manifest, explicit, artifact_dir, args.no_verify)
+            .map_err(failure)?;
+    // A cache failure is not an update failure: the binaries are already in
+    // place. The only cost is that the next launch may repeat the notice.
+    let _ = memnoth_update::record_installed_version(&applied.version);
+    // The swap already refreshes the sibling alias; do it once more from the
+    // canonical running path so a symlinked `mn` invocation cannot leave its
+    // copy-alias (`mn.exe` on Windows) on the previous build. Best-effort:
+    // the update has landed either way.
+    if let Ok(running) = env::current_exe()
+        && let Ok(canonical) = fs::canonicalize(&running)
+    {
+        let _ = memnoth_update::refresh_sibling_alias(&canonical);
+    }
+    let components = applied.components();
+    let installed = components.join(", ");
 
-    Ok(Outcome::text(format!(
-        "Updated to memnoth {} (channel: {}){}\n\n\
-         This process is the old binary until it exits. Run `memnoth --version` \
-         to confirm the new one, then restart any open session.",
-        manifest.version,
-        manifest.channel.dist_subdir(),
-        if args.no_verify {
-            "\nThe release signature was not checked (--no-verify); the artifact checksum was."
-        } else {
-            ""
-        }
-    )))
+    Ok(Outcome::new(
+        "update",
+        format!(
+            "Updated {installed} to memnoth {} (channel: {}){}\n\n\
+             This process is the old binary until it exits. Run \
+             `memnoth version --components` to confirm what is now installed, \
+             then restart any open session.",
+            applied.version,
+            manifest.channel.dist_subdir(),
+            if args.no_verify {
+                "\nThe release signature was not checked (--no-verify); the artifact checksum was."
+            } else {
+                ""
+            }
+        ),
+        serde_json::json!({
+            "installed_version": applied.version,
+            "channel": manifest.channel.dist_subdir(),
+            "components": components,
+        }),
+    ))
+}
+
+/// Whether a plain shell should ask about releases after this verb.
+///
+/// The TUI has its own notice on the home screen. In a terminal a person who
+/// only runs `mn` verbs would otherwise never hear about a release until they
+/// thought to ask. The gate keeps that notice off pipes, JSON, and the two
+/// verbs that already talk about versions — a notice before `mn version` is
+/// noise, and one before `mn update` is an answer to a question not asked.
+pub fn wants_shell_notice(verb: &crate::cli::Verb, interactive: bool, json: bool) -> bool {
+    interactive
+        && !json
+        && !matches!(
+            verb,
+            crate::cli::Verb::Update(_)
+                | crate::cli::Verb::Version(_)
+                | crate::cli::Verb::Completion(_)
+                | crate::cli::Verb::Help(_)
+        )
 }
 
 /// One sentence about a newer release, for a screen that has already opened.
@@ -952,20 +1057,65 @@ impl UpdateNotice {
 
 /// What `/update` says when it did not install anything.
 ///
-/// A mirror that advertises an older build than the one running is not the
-/// same thing as being current: it means the release host is behind. Calling
-/// that "up to date" is how a stale `/dist` (0.1.1 while 0.1.7 was on npm)
-/// stayed invisible for four releases. Say which side is older, so the next
-/// report names the actual failure.
-fn status_text(current: &str, latest: &str, channel: &str, mirror_is_older: bool) -> String {
-    if mirror_is_older {
-        format!(
-            "memnoth {current} is newer than the latest published build ({latest}) on channel \
-             {channel}; the release mirror is stale. No update is available."
-        )
-    } else {
-        format!("memnoth {current} is up to date (channel: {channel})")
+/// A release host that serves an older build than the one running is not the
+/// same thing as being current: calling it "up to date" is how a stale `/dist`
+/// (0.2.0 while 0.2.4 was on npm) stayed invisible for four releases.
+///
+/// The old wording said the *latest published build* was 0.2.0, which stops
+/// being true the moment npm carries a newer package, and told a
+/// package-managed install that "no update is available" when its package
+/// manager has one. State only what was checked — the manifest this channel
+/// actually served — and name a door that can deliver an update.
+fn status_text(
+    current: &str,
+    latest: &str,
+    channel: &str,
+    channel_is_older: bool,
+    base: &str,
+    from_npm: bool,
+) -> String {
+    if !channel_is_older {
+        return format!("memnoth {current} is up to date (channel: {channel})");
     }
+
+    let mut text = format!(
+        "memnoth {current} is newer than the build served by {base} ({latest}, channel \
+         {channel}), so there is no self-update from this release channel."
+    );
+    if from_npm {
+        text.push_str("\n\nThis build was installed by npm. Upgrade the package instead:\n  ");
+        text.push_str(NPM_UPGRADE_COMMAND);
+        text.push_str("\nor use the one-line installer at https://memnoth.astrivya.ai/download.");
+    } else {
+        text.push_str(
+            "\n\nInstall the signed release with the one-line installer at \
+             https://memnoth.astrivya.ai/download.",
+        );
+    }
+    if base != CANONICAL_DIST_BASE {
+        text.push_str(
+            "\n\nMEMNOTH_UPDATE_BASE points at a non-canonical release host; unset it to use ",
+        );
+        text.push_str(CANONICAL_DIST_BASE);
+        text.push('.');
+    }
+    text
+}
+
+/// Build the no-update answer from the facts the check actually observed.
+///
+/// Both versions were semver-parsed in `check_for_update`, so this branch only
+/// decides which side is older; the number printed is the manifest's own, not
+/// a literal that goes stale on the next release.
+fn status_for(config: &UpdateConfig, result: &UpdateCheckResult) -> String {
+    status_text(
+        &config.current_version,
+        &result.manifest.version,
+        result.manifest.channel.dist_subdir(),
+        result.latest_version < result.current_version,
+        &config.dist_base_url,
+        running_from_npm_package(),
+    )
 }
 
 /// The sentence a session shows when a newer release exists.
@@ -987,6 +1137,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deferred_uninstall_retries_every_locked_image_then_removes_the_dir() {
+        let cli = Path::new(r"C:\apps\memnoth\memnoth.exe");
+        let server = Path::new(r"C:\apps\memnoth\memnoth-mcp.exe");
+        let script = deferred_removal_script(&[cli, server], &[PathBuf::from(r"C:\apps\memnoth")]);
+        assert!(
+            script.contains("(1,1,30)"),
+            "retry loop is missing: {script}"
+        );
+        assert_eq!(
+            script.matches("del /F /Q").count(),
+            2,
+            "both locked images must be scheduled: {script}"
+        );
+        assert!(script.contains("memnoth-mcp.exe"), "{script}");
+        assert!(
+            script.contains("rd /Q"),
+            "the install directory must be removed: {script}"
+        );
+    }
+
+    #[test]
     fn the_notice_names_both_versions_and_the_door_to_use() {
         let text = notice_text("0.1.0-beta.4", "0.1.0-beta.5");
         assert!(text.contains("0.1.0-beta.5"), "{text}");
@@ -998,17 +1169,132 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_mirror_is_not_reported_as_up_to_date() {
-        let text = status_text("0.1.3", "0.1.1", "stable", true);
-        assert!(text.contains("newer than"), "{text}");
-        assert!(text.contains("0.1.1"), "{text}");
-        assert!(text.contains("mirror is stale"), "{text}");
-        assert!(!text.contains("is up to date"), "{text}");
+    fn the_shell_notice_stays_off_pipes_and_version_verbs() {
+        use clap::Parser;
+
+        let doctor = crate::cli::Cli::try_parse_from(["memnoth", "doctor"])
+            .unwrap()
+            .verb
+            .unwrap();
+        let version = crate::cli::Cli::try_parse_from(["memnoth", "version"])
+            .unwrap()
+            .verb
+            .unwrap();
+        let update = crate::cli::Cli::try_parse_from(["memnoth", "update"])
+            .unwrap()
+            .verb
+            .unwrap();
+
+        assert!(wants_shell_notice(&doctor, true, false));
+        assert!(!wants_shell_notice(&doctor, false, false));
+        assert!(!wants_shell_notice(&doctor, true, true));
+        assert!(!wants_shell_notice(&version, true, false));
+        assert!(!wants_shell_notice(&update, true, false));
+    }
+
+    const FIXTURE_V0_2_0: &str = r#"{
+  "version": "0.2.0",
+  "channel": "stable",
+  "targets": [],
+  "checksums": {"sha256": ""},
+  "signatures": {"minisign": null, "cosign": null},
+  "previous_versions": [],
+  "published_at": "2026-12-05T12:25:31Z",
+  "notes": null
+}"#;
+
+    const FIXTURE_V0_2_4: &str = r#"{
+  "version": "0.2.4",
+  "channel": "stable",
+  "targets": [],
+  "checksums": {"sha256": ""},
+  "signatures": {"minisign": null, "cosign": null},
+  "previous_versions": [],
+  "published_at": "2026-12-09T20:00:00Z",
+  "notes": null
+}"#;
+
+    fn stage_fixture_manifest(version: &str, json: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("latest")).unwrap();
+        fs::write(dir.path().join("latest").join("manifest.json"), json).unwrap();
+        let parsed: Manifest = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.version, version);
+        dir
+    }
+
+    #[test]
+    fn a_stale_release_channel_is_reported_with_its_actual_version() {
+        // The exact answer a 0.2.3 build saw from the 0.2.0 mirror. It names
+        // what was checked and a way forward; it does not claim 0.2.0 is the
+        // newest build anywhere, or that no update exists.
+        let dir = stage_fixture_manifest("0.2.0", FIXTURE_V0_2_0);
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.3".into(),
+            ..Default::default()
+        };
+        let result = check_for_update(&config).unwrap();
+        assert!(!result.update_available);
+
+        let text = status_for(&config, &result);
+        let expected = format!(
+            "memnoth 0.2.3 is newer than the build served by {} (0.2.0, channel stable), so there is no self-update from this release channel.\n\nInstall the signed release with the one-line installer at https://memnoth.astrivya.ai/download.\n\nMEMNOTH_UPDATE_BASE points at a non-canonical release host; unset it to use https://memnoth.astrivya.ai/dist.",
+            config.dist_base_url
+        );
+        assert_eq!(text, expected);
+        assert!(!text.contains("latest published build"), "{text}");
+        assert!(!text.contains("No update is available"), "{text}");
+    }
+
+    #[test]
+    fn a_fixture_manifest_for_0_2_4_is_never_reported_as_0_2_0() {
+        let dir = stage_fixture_manifest("0.2.4", FIXTURE_V0_2_4);
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.5".into(),
+            ..Default::default()
+        };
+        let result = check_for_update(&config).unwrap();
+        let text = status_for(&config, &result);
+        assert!(text.contains("0.2.4"), "{text}");
+        assert!(!text.contains("0.2.0"), "{text}");
+
+        // A 0.2.3 build on the same channel sees an update, not a stale answer.
+        let older = UpdateConfig {
+            current_version: "0.2.3".into(),
+            ..config
+        };
+        assert!(check_for_update(&older).unwrap().update_available);
+    }
+
+    #[test]
+    fn an_npm_install_is_told_to_upgrade_the_package() {
+        let text = status_text("0.2.3", "0.2.0", "stable", true, CANONICAL_DIST_BASE, true);
+        assert!(text.contains("installed by npm"), "{text}");
+        assert!(text.contains(NPM_UPGRADE_COMMAND), "{text}");
+        assert!(!text.contains("mirror is stale"), "{text}");
+        assert!(!text.contains("No update is available"), "{text}");
+        assert!(!text.contains("MEMNOTH_UPDATE_BASE"), "{text}");
+    }
+
+    #[test]
+    fn the_no_update_answer_names_the_manifest_channel() {
+        let text = status_text("0.2.3", "0.2.0", "beta", true, CANONICAL_DIST_BASE, false);
+        assert!(text.contains("channel beta"), "{text}");
+        assert!(!text.contains("channel stable"), "{text}");
     }
 
     #[test]
     fn a_current_build_still_gets_the_ordinary_message() {
-        let text = status_text("0.1.7", "0.1.7", "stable", false);
+        let text = status_text(
+            "0.1.7",
+            "0.1.7",
+            "stable",
+            false,
+            CANONICAL_DIST_BASE,
+            false,
+        );
         assert_eq!(text, "memnoth 0.1.7 is up to date (channel: stable)");
     }
 
@@ -1040,6 +1326,7 @@ mod tests {
             fs::write(dir.join(format!("{name}{suffix}.old")), b"ours").unwrap();
         }
         fs::write(dir.join("mn.ps1"), b"ours").unwrap();
+        fs::write(dir.join("mn.cmd"), b"ours").unwrap();
         fs::write(dir.join("someone-elses-tool.exe"), b"theirs").unwrap();
 
         let found: Vec<String> = installed_files(dir)
@@ -1052,6 +1339,7 @@ mod tests {
             format!("memnoth-mcp{suffix}"),
             format!("memnoth{suffix}.old"),
             "mn.ps1".to_string(),
+            "mn.cmd".to_string(),
         ] {
             assert!(
                 found.contains(&expected),

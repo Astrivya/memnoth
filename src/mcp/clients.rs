@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -78,8 +78,19 @@ pub struct Registration {
     pub transport: Transport,
     /// The URL the entry names, when it names one.
     pub url: Option<String>,
-    /// Whether the entry carries an `Authorization` header.
+    /// Whether the entry carries an `Authorization` header, or names a bearer
+    /// token env var the host resolves (`bearer_token_env_var`).
     pub authorized: bool,
+    /// The program a stdio entry launches (first argv token), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Whether [`Registration::command`] resolves on this machine right now.
+    ///
+    /// A registered entry whose binary was moved or uninstalled still reads
+    /// `registered: true`; this is the stale-path flag `doctor` and `/mcps`
+    /// surface with a re-register hint instead of a green "linked".
+    #[serde(default)]
+    pub command_exists: bool,
     /// Whether the host's own config has the server switched on.
     ///
     /// `None` means this host has no config-level switch — the server is
@@ -364,8 +375,12 @@ fn vscode_project_config_path(workspace: &Path) -> PathBuf {
 pub struct Entry {
     /// The MCP endpoint. Empty for a stdio registration.
     pub url: String,
-    /// Bearer token. Written into the client's config only.
+    /// Bearer token. Written into the client's config only, unless the host
+    /// supports an environment indirection and `token_env` is set.
     pub token: Option<String>,
+    /// Env var a supporting host should read the bearer from instead of
+    /// storing the token in its config. `None` keeps the legacy inline form.
+    pub token_env: Option<String>,
     /// Local command to launch. `Some` means stdio, and `url` is ignored.
     pub command: Option<String>,
     /// Arguments passed to `command`.
@@ -380,6 +395,7 @@ impl Entry {
         Self {
             url: url.into(),
             token,
+            token_env: None,
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -397,6 +413,7 @@ impl Entry {
         Self {
             url: String::new(),
             token: None,
+            token_env: None,
             command: Some(command.into()),
             args,
             env,
@@ -455,6 +472,17 @@ pub fn status_for_workspace(
     status_with_registration(kind, home, workspace, expected_url).0
 }
 
+/// The status of one named entry in a host config.
+pub fn status_named_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+    name: &str,
+) -> ClientStatus {
+    status_named_with_registration(kind, home, workspace, expected_url, name).0
+}
+
 /// The status, plus what the registered entry type-checks to.
 ///
 /// One parse answers both, so a caller never has to read the prose in
@@ -464,6 +492,18 @@ pub fn status_with_registration(
     home: &Path,
     workspace: Option<&Path>,
     expected_url: &str,
+) -> (ClientStatus, Option<Registration>) {
+    status_named_with_registration(kind, home, workspace, expected_url, SERVER_NAME)
+}
+
+/// The status of one named entry (Memnoth's is `memnoth`), for catalog
+/// read-back verification that must not confuse a third-party entry with ours.
+pub fn status_named_with_registration(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    expected_url: &str,
+    name: &str,
 ) -> (ClientStatus, Option<Registration>) {
     let path = kind.config_path_for(home, workspace);
     let path_text = path.display().to_string();
@@ -500,14 +540,14 @@ pub fn status_with_registration(
     };
 
     let parsed = match kind {
-        ClientKind::Codex => read_codex_entry(&text).map(|entry| ParsedJson {
+        ClientKind::Codex => read_codex_entry_named(&text, name).map(|entry| ParsedJson {
             entry,
             jsonc: false,
         }),
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            read_json_entry(&text, SERVER_NAME, kind.container_key())
+            read_json_entry_case_insensitive(&text, name, kind.container_key())
         }
-        ClientKind::OpenCode => read_opencode_entry(&text),
+        ClientKind::OpenCode => read_opencode_entry_named(&text, name),
     };
 
     // A JSONC file still answers whether Memnoth is registered. Keep the format
@@ -551,7 +591,7 @@ pub fn status_with_registration(
                 registered: false,
                 found: false,
                 ok: true,
-                detail: format!("no `{SERVER_NAME}` entry{note}"),
+                detail: format!("no `{name}` entry{note}"),
             },
             None,
         ),
@@ -565,10 +605,20 @@ pub fn status_with_registration(
                 ClientKind::Codex => entry.get("http_headers"),
                 _ => entry.get("headers"),
             };
-            let authorized = headers
+            let bearer_token = entry
+                .get("bearer_token_env_var")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            let authorization = headers
                 .and_then(|headers| headers.get("Authorization"))
-                .is_some();
-            let detail = if local {
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let authorized = authorization.is_some() || bearer_token.is_some();
+            let command = stdio_command(&entry);
+            let command_exists = command.as_deref().is_some_and(command_program_exists);
+            let mut detail = if local {
                 format!("registered (local stdio){note}")
             } else {
                 match url {
@@ -581,6 +631,30 @@ pub fn status_with_registration(
                     },
                 }
             };
+            if local
+                && let Some(program) = command.as_deref()
+                && !command_exists
+            {
+                detail.push_str(&format!(
+                    " (command `{program}` not found on this machine; stale registration — re-run `mn mcp add --local --clients {}`)",
+                    kind.name()
+                ));
+            }
+            if let Some(env_name) = bearer_token.as_deref()
+                && std::env::var(env_name)
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true)
+            {
+                detail.push_str(&format!(
+                    " (bearer_token_env_var=${env_name} is not set in this environment; the host must resolve it)"
+                ));
+            }
+            if let Some(expired_at) = embedded_bearer_expiry(&authorization) {
+                detail.push_str(&format!(
+                    " (embedded bearer expired at epoch {expired_at}; re-register with `mn mcp add --clients {}` to refresh it)",
+                    kind.name()
+                ));
+            }
             let registration = Registration {
                 transport: if local {
                     Transport::Stdio
@@ -589,7 +663,13 @@ pub fn status_with_registration(
                 },
                 url: url.map(str::to_string),
                 authorized,
-                enabled: enabled_state(kind, home, workspace),
+                command,
+                command_exists,
+                enabled: if name.eq_ignore_ascii_case(SERVER_NAME) {
+                    enabled_state(kind, home, workspace)
+                } else {
+                    None
+                },
             };
             (
                 ClientStatus {
@@ -605,6 +685,105 @@ pub fn status_with_registration(
             )
         }
     }
+}
+
+/// The program token a stdio entry launches: a plain `command` string, or the
+/// first element of OpenCode's command vector.
+fn stdio_command(entry: &Value) -> Option<String> {
+    match entry.get("command") {
+        Some(Value::String(command)) if !command.trim().is_empty() => {
+            Some(command.trim().to_string())
+        }
+        Some(Value::Array(argv)) => argv
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Whether a registered program resolves now.
+///
+/// A path-like command is checked as a file; a bare name goes through the same
+/// `PATH` lookup host detection uses. Under `cfg!(test)` that lookup is
+/// disabled by design (see [`find_binary`]), so unit tests see `false` for
+/// bare names — the production binary resolves them normally.
+pub fn command_program_exists(program: &str) -> bool {
+    if program.contains(['/', '\\']) {
+        Path::new(program).is_file()
+    } else {
+        find_binary(program).is_some()
+    }
+}
+
+/// The `exp` claim of an embedded bearer, when it is a JWT that has expired.
+pub(crate) fn embedded_bearer_expiry(authorization: &Option<String>) -> Option<i64> {
+    let header = authorization.as_deref()?;
+    let token = header.strip_prefix("Bearer ").unwrap_or(header).trim();
+    let exp = jwt_exp(token)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    (exp <= now).then_some(exp)
+}
+
+/// Parse the `exp` claim of a JWT without verifying it — expiry display only,
+/// never an authorization decision.
+pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    if parts.next().is_none() || parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64url_decode(payload)?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("exp").and_then(Value::as_i64).or_else(|| {
+        value
+            .get("exp")
+            .and_then(Value::as_u64)
+            .map(|exp| exp.min(i64::MAX as u64) as i64)
+    })
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    fn value_of(byte: u8) -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some((byte - b'A') as u32),
+            b'a'..=b'z' => Some((byte - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((byte - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            b'=' => Some(0),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 3);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (index, byte) in chunk.iter().enumerate() {
+            vals[index] = value_of(*byte)?;
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Whether the host's own config switches the Memnoth server off.
@@ -809,7 +988,7 @@ fn set_opencode_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<Stri
     }
     let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
     text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &text, false)?;
     Ok(path.display().to_string())
 }
 
@@ -873,7 +1052,7 @@ fn set_codex_enabled(path: PathBuf, name: &str, enabled: bool) -> Result<String>
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    std::fs::write(&path, out).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &out, false)?;
     Ok(path.display().to_string())
 }
 
@@ -924,7 +1103,7 @@ fn set_claude_enabled(
     }
     let mut text = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
     text.push('\n');
-    std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+    atomic_write(&path, &text, false)?;
     Ok(path.display().to_string())
 }
 
@@ -958,15 +1137,34 @@ fn read_json_entry(text: &str, name: &str, container: &str) -> Result<ParsedJson
         },
     };
     Ok(ParsedJson {
-        entry: root
-            .get(container)
-            .and_then(|servers| servers.get(name))
-            .cloned(),
+        entry: entry_in_container(&root, container, name),
         jsonc,
     })
 }
 
+/// One entry by name, exact spelling first, then case-insensitive: hosts
+/// treat `Context7` and `context7` as the same server, and so do the
+/// writers that reuse the existing spelling instead of duplicating it.
+fn entry_in_container(root: &Value, container: &str, name: &str) -> Option<Value> {
+    let servers = root.get(container).and_then(Value::as_object)?;
+    if let Some(entry) = servers.get(name) {
+        return Some(entry.clone());
+    }
+    servers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+fn read_json_entry_case_insensitive(text: &str, name: &str, container: &str) -> Result<ParsedJson> {
+    read_json_entry(text, name, container)
+}
+
 fn read_opencode_entry(text: &str) -> Result<ParsedJson> {
+    read_opencode_entry_named(text, SERVER_NAME)
+}
+
+fn read_opencode_entry_named(text: &str, name: &str) -> Result<ParsedJson> {
     let (root, jsonc) = match serde_json::from_str::<Value>(text) {
         Ok(root) => (root, false),
         Err(error) => match serde_json::from_str::<Value>(&strip_jsonc(text)) {
@@ -974,14 +1172,17 @@ fn read_opencode_entry(text: &str) -> Result<ParsedJson> {
             Err(_) => return Err(error).context("not valid JSONC"),
         },
     };
-    Ok(ParsedJson {
-        entry: root
-            .get("mcp")
-            .and_then(|mcp| mcp.get("servers"))
-            .and_then(|servers| servers.get(SERVER_NAME))
-            .cloned(),
-        jsonc,
-    })
+    let servers = root
+        .get("mcp")
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(Value::as_object);
+    let entry = servers.and_then(|servers| {
+        servers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    });
+    Ok(ParsedJson { entry, jsonc })
 }
 
 /// A JSONC text with comments and trailing commas removed, **for reading only**.
@@ -1099,11 +1300,22 @@ fn strip_trailing_commas(text: &str) -> String {
 }
 
 fn read_codex_entry(text: &str) -> Result<Option<Value>> {
+    read_codex_entry_named(text, SERVER_NAME)
+}
+
+fn read_codex_entry_named(text: &str, name: &str) -> Result<Option<Value>> {
     let root: toml::Value = toml::from_str(text).context("not valid TOML")?;
     let Some(servers) = root.get("mcp_servers") else {
         return Ok(None);
     };
-    let Some(entry) = servers.get(SERVER_NAME) else {
+    let Some(table) = servers.as_table() else {
+        return Ok(None);
+    };
+    let Some(entry) = table
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+    else {
         return Ok(None);
     };
     let table = entry
@@ -1121,6 +1333,12 @@ fn read_codex_entry(text: &str) -> Result<Option<Value>> {
             }
         }
         object.insert("http_headers".into(), Value::Object(map));
+    }
+    if let Some(env_var) = table
+        .get("bearer_token_env_var")
+        .and_then(toml::Value::as_str)
+    {
+        object.insert("bearer_token_env_var".into(), json!(env_var));
     }
     if let Some(command) = table.get("command").and_then(toml::Value::as_str) {
         object.insert("command".into(), json!(command));
@@ -1210,6 +1428,67 @@ pub fn registered_launch(
     Some(RegisteredLaunch { argv, env })
 }
 
+/// The HTTP endpoint a client config actually names, exactly as a host reads
+/// it: url, static headers, and any bearer-token env indirection.
+#[derive(Debug, Clone)]
+pub struct RegisteredHttp {
+    /// The endpoint URL.
+    pub url: String,
+    /// Static headers the host sends (may hold an embedded bearer).
+    pub headers: BTreeMap<String, String>,
+    /// Env var the host resolves its bearer from, when indirection is used.
+    pub token_env: Option<String>,
+}
+
+/// Read the registered HTTP entry for one client. `None` for a stdio entry,
+/// a missing entry, or an unparseable file.
+pub fn registered_http(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Option<RegisteredHttp> {
+    let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
+    let entry = match kind {
+        ClientKind::Codex => read_codex_entry(&text).ok()??,
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+            entry_in_container_from_text(&text, kind)?
+        }
+        ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
+    };
+    let url = entry.get("url")?.as_str()?.to_string();
+    let header_key = if kind == ClientKind::Codex {
+        "http_headers"
+    } else {
+        "headers"
+    };
+    let headers = entry
+        .get(header_key)
+        .and_then(Value::as_object)
+        .map(|headers| {
+            headers
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let token_env = entry
+        .get("bearer_token_env_var")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(RegisteredHttp {
+        url,
+        headers,
+        token_env,
+    })
+}
+
+fn entry_in_container_from_text(text: &str, _kind: ClientKind) -> Option<Value> {
+    let parsed = read_json_entry(text, SERVER_NAME, _kind.container_key()).ok()?;
+    parsed.entry
+}
+
 /// Write (or, with `dry_run`, only compose) one client's entry.
 /// Write the host registration, choosing project scope for OpenCode.
 pub fn write_for_workspace(
@@ -1240,11 +1519,11 @@ pub fn write_named_for_workspace(
     let existed = path.exists();
 
     match kind {
-        ClientKind::Codex => write_codex(&path, name, entry, dry_run)?,
+        ClientKind::Codex => write_codex_backup(&path, name, entry, dry_run, true)?,
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            write_json(&path, kind.container_key(), name, entry, dry_run)?
+            write_json_backup(&path, kind.container_key(), name, entry, dry_run, true)?
         }
-        ClientKind::OpenCode => write_opencode(&path, name, entry, dry_run)?,
+        ClientKind::OpenCode => write_opencode_backup(&path, name, entry, dry_run, true)?,
     }
 
     let detail = if entry.is_stdio() {
@@ -1277,12 +1556,81 @@ pub fn write_named_for_workspace(
     })
 }
 
+/// Write a host config atomically: temp file in the same directory, then
+/// rename over the target, preserving the existing file's mode on Unix.
+///
+/// With `backup_once`, the current file is copied to `<path>.bak` first — but
+/// only when no `.bak` exists yet, so the backup always holds the file as it
+/// was before Memnoth first touched it, never an intermediate state.
+pub(crate) fn atomic_write(path: &Path, text: &str, backup_once: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    #[cfg(unix)]
+    let mode = std::fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    });
+    if backup_once && path.is_file() {
+        let backup = backup_path(path);
+        if !backup.exists() {
+            std::fs::copy(path, &backup).with_context(|| {
+                format!("cannot back up {} to {}", path.display(), backup.display())
+            })?;
+        }
+    }
+    let temp = temp_sibling(path);
+    std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode));
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(())
+}
+
+/// `<path>.bak`, appended rather than replacing the extension (`mcp.json.bak`).
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let temp_name = format!(".{file_name}.tmp{}", std::process::id());
+    match path.parent() {
+        Some(parent) => parent.join(temp_name),
+        None => PathBuf::from(temp_name),
+    }
+}
+
+#[cfg(test)]
 fn write_json(
     path: &Path,
     container: &str,
     name: &str,
     entry: &Entry,
     dry_run: bool,
+) -> Result<()> {
+    write_json_backup(path, container, name, entry, dry_run, false)
+}
+
+fn write_json_backup(
+    path: &Path,
+    container: &str,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
 ) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -1360,21 +1708,28 @@ fn write_json(
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let mut text =
         serde_json::to_string_pretty(&*root).context("cannot serialize the client config")?;
     text.push('\n');
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &text, backup_once)
 }
 
 /// OpenCode's local server format is a command vector, nested in `mcp.servers`.
 /// The host CLI is preferred by `mcp add`; this writer is the deterministic
 /// fallback when OpenCode itself is not installed. JSONC is readable for
 /// status, but deliberately not rewritten so comments cannot be lost.
+#[cfg(test)]
 fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
+    write_opencode_backup(path, name, entry, dry_run, false)
+}
+
+fn write_opencode_backup(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
+) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             serde_json::from_str::<Value>(&text).with_context(|| {
@@ -1458,14 +1813,10 @@ fn write_opencode(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Resu
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let mut output =
         serde_json::to_string_pretty(&root).context("cannot serialize OpenCode config")?;
     output.push('\n');
-    std::fs::write(path, output).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &output, backup_once)
 }
 
 /// Remove Memnoth from OpenCode's project config without disturbing peers.
@@ -1512,8 +1863,15 @@ pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: boo
     let Some(servers) = servers else {
         return status(true, false, "not configured".into());
     };
-    if servers.remove(SERVER_NAME).is_none() {
-        return status(true, false, "not configured".into());
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(SERVER_NAME))
+        .cloned();
+    match key {
+        Some(key) => {
+            servers.remove(&key);
+        }
+        None => return status(true, false, "not configured".into()),
     }
     if dry_run {
         return status(
@@ -1527,13 +1885,300 @@ pub fn remove_opencode_for_workspace(home: &Path, workspace: &Path, dry_run: boo
         Err(error) => return status(false, true, format!("cannot serialize config: {error}")),
     };
     output.push('\n');
-    if let Err(error) = std::fs::write(&path, output) {
-        return status(false, true, format!("cannot write config: {error}"));
+    if let Err(error) = atomic_write(&path, &output, false) {
+        return status(false, true, format!("cannot write config: {error:#}"));
     }
     status(true, false, "removed from project OpenCode config".into())
 }
 
+/// Remove the `memnoth` entry from one host's config, shape-aware per host.
+///
+/// Peers and unrelated keys survive: JSON containers lose only our key,
+/// Codex loses only its `[mcp_servers.memnoth]` table (surgical line delete,
+/// so comments elsewhere in the TOML survive), and OpenCode keeps its
+/// refusal to rewrite JSONC. Zed's JSONC file is handled by the surgical
+/// writer in `super` (`remove_zed_jsonc`); a strict-JSON Zed file lands here.
+pub fn remove_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    dry_run: bool,
+) -> ClientStatus {
+    remove_named_for_workspace(kind, home, workspace, SERVER_NAME, dry_run)
+}
+
+/// Remove one named entry from one host's config.
+pub fn remove_named_for_workspace(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    dry_run: bool,
+) -> ClientStatus {
+    if kind == ClientKind::OpenCode && name.eq_ignore_ascii_case(SERVER_NAME) {
+        let ws = workspace.unwrap_or(home);
+        return remove_opencode_for_workspace(home, ws, dry_run);
+    }
+    let path = kind.config_path_for(home, workspace);
+    let path_text = path.display().to_string();
+    let was = status_named_for_workspace(kind, home, workspace, name, "").registered;
+    let result = match kind {
+        ClientKind::Codex => remove_codex(&path, name, dry_run),
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+            remove_json_entry(&path, kind.container_key(), name, dry_run)
+        }
+        ClientKind::OpenCode => remove_opencode_entry(&path, name, dry_run),
+    };
+    match result {
+        Ok(true) if dry_run => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: true,
+            found: true,
+            ok: true,
+            detail: format!("would remove `{name}` from {}", kind.name()),
+        },
+        Ok(true) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text.clone(),
+            present: path.exists(),
+            registered: false,
+            found: false,
+            ok: true,
+            detail: format!("removed `{name}` from {path_text}"),
+        },
+        Ok(false) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: false,
+            found: false,
+            ok: true,
+            detail: "not configured".to_string(),
+        },
+        Err(error) => ClientStatus {
+            client: kind.name().to_string(),
+            path: path_text,
+            present: path.exists(),
+            registered: was,
+            found: was,
+            ok: false,
+            detail: format!("not removed: {error:#}"),
+        },
+    }
+}
+
+/// Remove one key from a JSON container file. Returns whether it was there.
+/// A JSONC file is refused rather than reserialized (comments would die);
+/// the Zed surgical path in `super` owns that shape.
+fn remove_json_entry(path: &Path, container: &str, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut root: Value = match serde_json::from_str(&text) {
+        Ok(root) => root,
+        Err(error) => {
+            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
+                bail!(
+                    "{} is JSON with comments; refusing to rewrite it to remove `{name}` (use the host's surgical writer)",
+                    path.display()
+                );
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "{} is not valid JSON; refusing to rewrite it",
+                    path.display()
+                )
+            });
+        }
+    };
+    let servers = root
+        .as_object_mut()
+        .with_context(|| format!("{} does not hold a JSON object", path.display()))?
+        .get_mut(container)
+        .and_then(Value::as_object_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    out.push('\n');
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// OpenCode removal for a strict-JSON file, for any entry name.
+fn remove_opencode_entry(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let mut root: Value = match serde_json::from_str(&text) {
+        Ok(root) => root,
+        Err(error) => {
+            if serde_json::from_str::<Value>(&strip_jsonc(&text)).is_ok() {
+                bail!(
+                    "{} is JSONC; remove mcp.servers.{name} manually to preserve comments",
+                    path.display()
+                );
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "{} is not valid JSON; refusing to rewrite it",
+                    path.display()
+                )
+            });
+        }
+    };
+    let servers = root
+        .as_object_mut()
+        .and_then(|root| root.get_mut("mcp"))
+        .and_then(Value::as_object_mut)
+        .and_then(|mcp| mcp.get_mut("servers"))
+        .and_then(Value::as_object_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let mut out = serde_json::to_string_pretty(&root).context("cannot serialize the config")?;
+    out.push('\n');
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// Remove `[mcp_servers.<name>]` (and any sub-table) from a Codex TOML file
+/// by deleting its lines, so comments and peer tables survive byte-for-byte.
+/// An inline `memnoth = {...}` entry under `[mcp_servers]` has no table to
+/// delete surgically and falls back to a reserializing remove.
+fn remove_codex(path: &Path, name: &str, dry_run: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if let Some(out) = remove_codex_table_lines(&text, name) {
+        toml::from_str::<toml::Value>(&out).with_context(|| {
+            format!(
+                "{} would no longer be valid TOML; refusing to rewrite it",
+                path.display()
+            )
+        })?;
+        if dry_run {
+            return Ok(true);
+        }
+        atomic_write(path, &out, false)?;
+        return Ok(true);
+    }
+    // No such table header: the entry may be an inline table, or absent.
+    let mut root: toml::Value = toml::from_str(&text).with_context(|| {
+        format!(
+            "{} is not valid TOML; refusing to rewrite it",
+            path.display()
+        )
+    })?;
+    let servers = root
+        .as_table_mut()
+        .and_then(|table| table.get_mut("mcp_servers"))
+        .and_then(toml::Value::as_table_mut);
+    let Some(servers) = servers else {
+        return Ok(false);
+    };
+    let key = servers
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned();
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    servers.remove(&key);
+    if dry_run {
+        return Ok(true);
+    }
+    let out = toml::to_string_pretty(&root).context("cannot serialize the Codex config")?;
+    atomic_write(path, &out, false)?;
+    Ok(true)
+}
+
+/// The TOML text with one server table's lines deleted, or `None` when no
+/// such table header exists. Pure, so the shape is testable without a file.
+fn remove_codex_table_lines(text: &str, name: &str) -> Option<String> {
+    let targets = [
+        format!("[mcp_servers.{name}]"),
+        format!("[mcp_servers.\"{name}\"]"),
+    ];
+    let sub_prefix = format!("[mcp_servers.{name}.");
+    let sub_prefix_quoted = format!("[mcp_servers.\"{name}\".");
+    let is_target = |trimmed: &str| {
+        targets.iter().any(|target| trimmed == target.as_str())
+            || trimmed.starts_with(&sub_prefix)
+            || trimmed.starts_with(&sub_prefix_quoted)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut skipping = false;
+    let mut removed_any = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            skipping = is_target(trimmed);
+            if skipping {
+                removed_any = true;
+            }
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !removed_any {
+        return None;
+    }
+    // Preserve a missing trailing newline distinction is not worth bytes:
+    // TOML writers in this module always terminate the file with one.
+    Some(out)
+}
+
+#[cfg(test)]
 fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<()> {
+    write_codex_backup(path, name, entry, dry_run, false)
+}
+
+fn write_codex_backup(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    dry_run: bool,
+    backup_once: bool,
+) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
             toml::from_str::<toml::Value>(&text).with_context(|| {
@@ -1597,7 +2242,14 @@ fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<
         server.remove("command");
         server.remove("args");
         server.remove("env");
-        if let Some(authorization) = entry.authorization() {
+        server.remove("bearer_token_env_var");
+        if let Some(name) = entry.token_env.as_deref() {
+            server.insert(
+                "bearer_token_env_var".to_string(),
+                toml::Value::String(name.to_string()),
+            );
+            server.remove("http_headers");
+        } else if let Some(authorization) = entry.authorization() {
             let headers = server
                 .entry("http_headers".to_string())
                 .or_insert_with(|| toml::Value::Table(Default::default()))
@@ -1621,12 +2273,8 @@ fn write_codex(path: &Path, name: &str, entry: &Entry, dry_run: bool) -> Result<
     if dry_run {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
     let text = toml::to_string_pretty(&*root).context("cannot serialize the Codex config")?;
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+    atomic_write(path, &text, backup_once)
 }
 
 /// Whether this host's own config file or config directory exists.
@@ -1658,10 +2306,18 @@ pub fn detect(home: &Path) -> Vec<ClientKind> {
 /// (`.cmd`/`.bat`) is returned as-is and the caller wraps it, because
 /// `CreateProcess` cannot start one directly.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    // Test isolation: the setup-wizard tests set this so a real `claude` /
-    // `opencode` shim on PATH cannot intercept a write to a temp config. It does
-    // not touch PATH, so unrelated tests (e.g. kg's `git` calls) keep working.
-    if std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI").is_some() {
+    // Unit tests never resolve a host CLI: Claude Code reads its user config
+    // from the OS rather than from HOME/USERPROFILE, so a test that redirects a
+    // home can still run the real `claude mcp add` and write the real
+    // `~/.claude.json` — which is how a test-binary `memnoth` entry ended up
+    // registered for every project on a developer machine. Integration tests
+    // (`tests/mcp_add.rs`) still exercise the host-CLI path by putting a fake
+    // shim on a private PATH.
+    //
+    // The variable stays as a second latch so a guard can also cover a shim that
+    // a test put on a shared PATH. It does not touch PATH itself, so unrelated
+    // tests (e.g. kg's `git` calls) keep working.
+    if cfg!(test) || std::env::var_os("MEMNOTH_TEST_NO_HOST_CLI").is_some() {
         return None;
     }
     let path = std::env::var_os("PATH")?;
@@ -2287,6 +2943,30 @@ mod tests {
     }
 
     #[test]
+    fn codex_can_reference_a_token_by_env_instead_of_storing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[mcp_servers.other]\nurl = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        let mut entry = Entry::http("https://memnoth.astrivya.ai/mcp", Some("secret".into()));
+        entry.token_env = Some("MEMNOTH_MCP_TOKEN".into());
+        write_codex(&path, "memnoth", &entry, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""),
+            "{text}"
+        );
+        assert!(
+            !text.contains("secret"),
+            "the bearer must not be written: {text}"
+        );
+        assert!(!text.contains("http_headers"), "{text}");
+    }
+
+    #[test]
     fn a_local_entry_in_codex_is_a_command_not_a_url() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".codex").join("config.toml");
@@ -2666,5 +3346,111 @@ mod tests {
             user.ends_with(Path::new("Code").join("User").join("mcp.json")),
             "{user:?}"
         );
+    }
+
+    #[test]
+    fn jwt_expiry_is_parsed_and_only_past_expiries_are_flagged() {
+        // Header {"alg":"none"} . Payload {"exp":1} . Signature "x".
+        let expired = "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.x";
+        assert_eq!(jwt_exp(expired), Some(1));
+        assert_eq!(
+            embedded_bearer_expiry(&Some(format!("Bearer {expired}"))),
+            Some(1)
+        );
+        let future = "eyJhbGciOiJub25lIn0.eyJleHAiOjk5OTk5OTk5OTl9.x";
+        assert_eq!(jwt_exp(future), Some(9_999_999_999));
+        assert_eq!(
+            embedded_bearer_expiry(&Some(format!("Bearer {future}"))),
+            None,
+            "a future expiry is not a stale flag"
+        );
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+        assert_eq!(embedded_bearer_expiry(&None), None);
+    }
+
+    #[test]
+    fn codex_remove_deletes_only_its_table_and_preserves_comments_and_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "# top comment\nmodel = \"o3\"\n\n[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\" # ours\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n\n[notice]\na = 1\n",
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
+        assert!(status.ok, "{}", status.detail);
+        assert!(!status.registered);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"), "{text}");
+        assert!(text.contains("[mcp_servers.other]"), "{text}");
+        assert!(text.contains("[notice]"), "{text}");
+        assert!(!text.contains("example.test/mcp"), "{text}");
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert!(parsed["mcp_servers"].get("other").is_some(), "{parsed:?}");
+        // Idempotent: a second remove is "not configured", still ok.
+        let again = remove_for_workspace(ClientKind::Codex, dir.path(), None, false);
+        assert!(again.ok && !again.registered, "{}", again.detail);
+    }
+
+    #[test]
+    fn json_remove_preserves_peers_and_top_level_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","mcpServers":{"memnoth":{"url":"https://old.example/mcp"},"other":{"url":"https://other.example/mcp"}}}"#,
+        )
+        .unwrap();
+        let status = remove_for_workspace(ClientKind::Cursor, dir.path(), None, false);
+        assert!(status.ok, "{}", status.detail);
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["theme"], "dark");
+        assert_eq!(
+            root["mcpServers"]["other"]["url"],
+            "https://other.example/mcp"
+        );
+        assert!(root["mcpServers"].get("memnoth").is_none());
+    }
+
+    #[test]
+    fn codex_bearer_token_env_var_counts_as_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\nbearer_token_env_var = \"MEMNOTH_MCP_TOKEN\"\n",
+        )
+        .unwrap();
+        let (status, registration) = status_with_registration(
+            ClientKind::Codex,
+            dir.path(),
+            None,
+            "https://example.test/mcp",
+        );
+        assert!(status.registered, "{}", status.detail);
+        let registration = registration.expect("a registration");
+        assert!(
+            registration.authorized,
+            "token_env indirection is authorized"
+        );
+        assert!(!status.detail.contains("Bearer "));
+    }
+
+    #[test]
+    fn an_add_writes_one_backup_holding_the_pre_add_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".cursor").join("mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"mcpServers":{"other":{"url":"https://other.example/mcp"}}}"#;
+        std::fs::write(&path, original).unwrap();
+        write_for_workspace(ClientKind::Cursor, dir.path(), None, &entry(), false).unwrap();
+        let backup = backup_path(&path);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        // A second add must not overwrite the one-time backup.
+        write_for_workspace(ClientKind::Cursor, dir.path(), None, &entry(), false).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     }
 }

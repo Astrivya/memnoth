@@ -1,19 +1,33 @@
 //! Workspace trust: the gate in front of every project read.
 //!
 //! A repository can carry a `.env`, an `AGENTS.md`, a `sandbox.toml`, hooks, and
-//! MCP configuration. Reading any of them before the person has said this folder
-//! is theirs is how a checkout turns into code execution. So the first launch in
-//! a folder asks, and nothing about the folder is read until the answer is yes.
+//! MCP configuration. Reading any of them before this folder is the person's own
+//! workspace is how a checkout turns into code execution. Opening a folder in a
+//! terminal *is* that statement, so the first interactive launch trusts it
+//! without a y/n screen: memnoth may read and edit files there, and the trust is
+//! remembered for the next launch. A headless run has nobody to consent, so it
+//! still refuses unless `--trust-folder` says this one run may read the folder.
+//!
+//! Trust is about *which folder* memnoth may touch. What it may *change* in that
+//! folder is the mode's contract, enforced at the tool boundary — see
+//! [`crate::mode`] and [`crate::provider`].
 //!
 //! The store is `~/.memnoth/trust.json`, keyed by the canonical path so a
 //! symlink cannot smuggle in a different folder. It is written atomically
 //! (temporary file, then rename) and parsed fail-closed: a corrupt or
 //! future-version file means *no folder is trusted*, never "trust them all".
 //!
-//! Four locations are session-only by construction, because trusting them would
+//! Three locations are session-only by construction, because trusting them would
 //! mean trusting everything below them: the home directory, a filesystem root,
-//! a network share, and a removable volume. `--trust-folder` is the headless
-//! escape and also never persists; a script that needs one run says so per run.
+//! and a network share. They are allowed for the run that
+//! opened them without a write. `--trust-folder` is the headless escape and also
+//! never persists; a script that needs one run says so per run.
+//!
+//! A removable volume is **not** detected as session-only: there is no portable
+//! std-only way to tell one from a fixed disk, and claiming otherwise would be
+//! a promise the check cannot keep. Trusting a folder on removable media
+//! persists like any other folder; unplug it and the entry simply matches
+//! nothing until the same path returns.
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -24,13 +38,6 @@ use crate::cli::{TrustArgs, TrustCommand};
 use crate::context::AppContext;
 use crate::output::Outcome;
 use anyhow::{Context, Result, bail};
-use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::execute;
-use crossterm::queue;
-use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
 use serde::{Deserialize, Serialize};
 
 /// The shape of the file this build writes. A file with any other version is
@@ -64,9 +71,9 @@ impl Default for Store {
 /// What happened when a folder was trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
-    /// Written to `trust.json`; the next launch will not ask.
+    /// Written to `trust.json`; the next launch trusts it again without a note.
     Persisted,
-    /// Allowed for this run only, with the reason named.
+    /// Allowed for this run only, with the reason named; nothing was written.
     SessionOnly(&'static str),
 }
 
@@ -160,10 +167,30 @@ fn write_store_to(path: &Path, store: &Store) -> Result<()> {
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(store).context("cannot serialise the trust store")?;
-    let temporary = path.with_extension("json.tmp");
+    // Unique per process and run, so two launches cannot write through the
+    // same predictable `trust.json.tmp` (and a pre-planted symlink there has
+    // no fixed name to aim at). Created 0600 on Unix *at creation*, before a
+    // byte is written: chmod-after-write would leave a window in which the
+    // temp file carries the allowlist at the umask default.
+    let temporary = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), now_ms()));
     {
-        let mut file = fs::File::create(temporary.as_path())
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(temporary.as_path())
             .with_context(|| format!("cannot write {}", temporary.display()))?;
+        #[cfg(unix)]
+        {
+            // A leftover temp from an older build may pre-exist with looser
+            // mode (`mode()` only applies to creation): tighten before writing.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
@@ -212,22 +239,27 @@ fn session_only_reason_with_home(root: &Path, home: Option<PathBuf>) -> Option<&
 
 /// Trust `root`, persisting it unless the location is session-only.
 pub fn grant(root: &Path) -> Result<Grant> {
+    grant_in(root, &store_path()?)
+}
+
+/// [`grant`] with the store named, so a test never touches the machine's own
+/// `~/.memnoth/trust.json`.
+fn grant_in(root: &Path, store_path: &Path) -> Result<Grant> {
     let canonical = canonical(root);
     if let Some(reason) = session_only_reason(&canonical) {
         return Ok(Grant::SessionOnly(reason));
     }
     let key = key_of(&canonical);
     // An unreadable store arrives empty and fail-closed, and the write below
-    // replaces it whole, so this yes is also the repair. The problem is not
-    // swallowed silently: `mn trust list` reports it, and the person is here
-    // because the gate already refused to read the folder.
-    let (mut store, _problem) = read_store();
+    // replaces it whole, so this trust is also the repair. The problem is not
+    // swallowed silently: `mn trust list` reports it.
+    let (mut store, _problem) = read_store_from(store_path);
     store.folders.retain(|entry| entry.path != key);
     store.folders.push(Entry {
         path: key,
         trusted_at_ms: now_ms(),
     });
-    write_store(&store)?;
+    write_store_to(store_path, &store)?;
     Ok(Grant::Persisted)
 }
 
@@ -262,11 +294,32 @@ fn sort_folders(store: Store, problem: Option<String>) -> (Vec<Entry>, Option<St
 
 /// Decide whether this run may read the project at `root`.
 ///
-/// `trust_folder` is the non-persistent escape: it allows this run and says so
-/// on stderr, but writes nothing. Without a terminal there is nobody to ask, so
-/// the answer is no and the message names both ways forward.
+/// An interactive launch in an untrusted folder trusts it without a screen: a
+/// person who opened a terminal in that folder has already said it is theirs.
+/// Ordinary folders are remembered through [`grant`]; a session-only location
+/// is allowed for this run and writes nothing.
+///
+/// `trust_folder` is the non-persistent escape for a run with no terminal.
+/// Without one there is nobody to consent, so the answer is no and the message
+/// names the way forward.
 pub fn check(root: &Path, trust_folder: bool) -> Result<()> {
-    if is_trusted(root) {
+    check_in(
+        root,
+        trust_folder,
+        io::stdin().is_terminal(),
+        store_path().ok().as_deref(),
+    )
+}
+
+/// [`check`] with the terminal state and store named, so a test can cover both
+/// the interactive grant and the headless refusal without touching a real tty.
+fn check_in(
+    root: &Path,
+    trust_folder: bool,
+    interactive: bool,
+    store: Option<&Path>,
+) -> Result<()> {
+    if is_trusted_in(root, &store.map(Path::to_path_buf)) {
         return Ok(());
     }
     if trust_folder {
@@ -275,62 +328,25 @@ pub fn check(root: &Path, trust_folder: bool) -> Result<()> {
         // explicit and writes nothing, which is the whole contract.
         return Ok(());
     }
-    if !io::stdin().is_terminal() {
+    if !interactive {
         bail!(
             "refusing to read {}: the folder is not trusted and this is not a terminal. \
-             Run `mennoth trust` in a terminal, or pass --trust-folder for this run only",
+             Run memnoth in a terminal, or pass --trust-folder for this run only",
             canonical(root).display()
         );
     }
-    if confirm(root)? {
-        return Ok(());
-    }
-    bail!(
-        "{} is not trusted; nothing was read",
-        canonical(root).display()
-    )
-}
-
-/// The 80×24 question. `true` means the person trusted the folder.
-fn confirm(root: &Path) -> Result<bool> {
-    let canonical = canonical(root);
-    let key = key_of(&canonical);
-    let mut out = io::stdout();
-    let screen = Screen::enter()?;
-    let look = Look::detect();
-    loop {
-        draw(&mut out, &canonical, &key, false, look)?;
-        match event::read()? {
-            Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
-                match key_event.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        drop(screen);
-                        match grant(&canonical)? {
-                            Grant::Persisted => {
-                                println!("Trusted {}.", canonical.display());
-                            }
-                            Grant::SessionOnly(reason) => {
-                                println!(
-                                    "Trusted {} for this session only: it is {reason}.",
-                                    canonical.display()
-                                );
-                            }
-                        }
-                        return Ok(true);
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        return Ok(false);
-                    }
-                    KeyCode::Char('?') => {
-                        draw(&mut out, &canonical, &key, true, look)?;
-                        let _ = event::read();
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+    // No question screen: opening the folder in a terminal is the consent. The
+    // grant decides whether that consent can be remembered (session-only
+    // locations are allowed for this run only).
+    match store {
+        Some(path) => {
+            grant_in(root, path)?;
+        }
+        None => {
+            grant(root)?;
         }
     }
+    Ok(())
 }
 
 /// `mn trust list` and `mn trust forget`.
@@ -341,7 +357,7 @@ pub fn run(_ctx: &AppContext, args: &TrustArgs) -> Result<Outcome> {
             let mut text = String::new();
             if folders.is_empty() {
                 text.push_str(
-                    "No folders are trusted. The first launch in a folder asks before it reads anything.\n",
+                    "No folders are trusted. The first interactive launch in a folder trusts it automatically.\n",
                 );
             } else {
                 text.push_str(&format!("Trusted folders ({}):\n", folders.len()));
@@ -369,344 +385,13 @@ pub fn run(_ctx: &AppContext, args: &TrustArgs) -> Result<Outcome> {
             let removed = forget(std::path::Path::new(&forget_args.path))?;
             let key = key_of(&canonical(std::path::Path::new(&forget_args.path)));
             let text = if removed {
-                format!("Forgot {key}. The next launch there asks again.\n")
+                format!("Forgot {key}. The next interactive launch there trusts it again.\n")
             } else {
                 format!("{key} was not trusted.\n")
             };
             let data = serde_json::json!({ "forgotten": removed, "path": key });
             Ok(Outcome::new("trust.forget", text, data))
         }
-    }
-}
-
-fn sandbox_line() -> &'static str {
-    if cfg!(windows) {
-        "Sandbox: policy-checked (Windows has no kernel sandbox)"
-    } else if cfg!(target_os = "macos") {
-        "Sandbox: seatbelt profile"
-    } else {
-        "Sandbox: landlock and seccomp"
-    }
-}
-
-/// Break a path into lines of at most `width` characters, at a separator when
-/// one is available. Character-based so a non-ASCII path cannot be split inside
-/// a code point.
-fn wrap_path(path: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut rest: Vec<char> = path.chars().collect();
-    while rest.len() > width {
-        let window: String = rest[..width].iter().collect();
-        let cut = window
-            .rfind(['/', '\\'])
-            .filter(|index| *index > 0)
-            .unwrap_or(width);
-        lines.push(rest[..cut].iter().collect());
-        rest = rest[cut..].to_vec();
-    }
-    lines.push(rest.into_iter().collect());
-    lines
-}
-
-/// How a run of text is drawn. Only what the card uses: a variant nothing
-/// paints is a colour nobody has tested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ink {
-    Bold,
-    Accent,
-    Dim,
-    Key,
-}
-
-/// What the card paints on: the width it was given and whether colour is
-/// welcome. Detection is kept out of [`draw`] so a test can fix both.
-#[derive(Debug, Clone, Copy)]
-struct Look {
-    width: usize,
-    color: bool,
-}
-
-impl Look {
-    fn detect() -> Self {
-        let width = crossterm::terminal::size()
-            .map(|(columns, _)| columns as usize)
-            .unwrap_or(80);
-        Look {
-            // A card narrower than this cannot hold a keycap row; wider than
-            // this is a wall of rule with four words on it.
-            width: width.clamp(56, 96),
-            // Asked of the same rule the session uses, so a person who set
-            // `NO_COLOR` gets it here too rather than only once the TUI opens.
-            color: !matches!(
-                crate::tui::theme::theme_from_env(),
-                Some(crate::tui::app::Theme::NoColor)
-            ),
-        }
-    }
-}
-
-/// Wrap `text` in one SGR sequence, or leave it alone when colour is off.
-/// A terminal that asked for no styling gets no escapes at all, not a bold it
-/// did not ask for.
-fn paint(text: &str, ink: Ink, color: bool) -> String {
-    if !color || text.is_empty() {
-        return text.to_string();
-    }
-    let code = match ink {
-        Ink::Bold => "1",
-        Ink::Accent => "1;36",
-        Ink::Dim => "90",
-        Ink::Key => "7;1",
-    };
-    format!("\u{1b}[{code}m{text}\u{1b}[0m")
-}
-
-/// Break prose at spaces. A word longer than the line is kept whole rather than
-/// split: a path or a flag cut in half is worse than an overlong line.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(16);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if line.is_empty() {
-            line.push_str(word);
-        } else if line.chars().count() + 1 + word.chars().count() <= width {
-            line.push(' ');
-            line.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut line));
-            line.push_str(word);
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-/// The three answers, safest first. `N` is the default and carries the
-/// recommendation, so the easy key is the one that writes nothing.
-const KEYS: [(&str, &str); 3] = [
-    ("N", "No, exit"),
-    ("Y", "Trust this folder"),
-    ("?", "Detail"),
-];
-
-/// Raw mode disables the terminal's newline translation. A bare `\n` then moves
-/// down without returning the carriage, which is why every line used to start
-/// where the previous one ended. Every newline this screen writes is CRLF.
-struct Crlf<W: Write> {
-    inner: W,
-}
-
-impl<W: Write> Write for Crlf<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut translated = Vec::with_capacity(buf.len() + 8);
-        for byte in buf {
-            if *byte == b'\n' {
-                translated.extend_from_slice(b"\r\n");
-            } else {
-                translated.push(*byte);
-            }
-        }
-        self.inner.write_all(&translated)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// The key row, packed instead of stretched. The first cap is reversed and the
-/// safe answer is named as the recommendation in words, not only in colour.
-fn keys_rows(color: bool, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut row_width = 0usize;
-    for (cap, label) in KEYS {
-        let suffix = if cap == "N" { " (recommended)" } else { "" };
-        let item_width = 5 + label.chars().count() + suffix.chars().count();
-        let extra = if row.is_empty() { 0 } else { 3 };
-        if !row.is_empty() && row_width + extra + item_width > width {
-            rows.push(std::mem::take(&mut row));
-            row_width = 0;
-        }
-        if !row.is_empty() {
-            row.push_str("   ");
-            row_width += 3;
-        }
-        row.push_str(&paint(&format!(" {cap} "), Ink::Key, color));
-        row.push_str("  ");
-        row.push_str(label);
-        row.push_str(suffix);
-        row_width += item_width;
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
-fn draw(out: &mut impl Write, canonical: &Path, key: &str, detail: bool, look: Look) -> Result<()> {
-    let _ = canonical;
-    let color = look.color;
-    let width = look.width;
-    let body = width.saturating_sub(6);
-    let rule = paint(&"─".repeat(width.saturating_sub(4)), Ink::Dim, color);
-
-    let mut crlf = Crlf { inner: out };
-    let out = &mut crlf;
-
-    queue!(out, Clear(ClearType::All), MoveTo(0, 0))?;
-    writeln!(
-        out,
-        "  {}{}{}",
-        paint("memnoth", Ink::Accent, color),
-        paint(" · ", Ink::Dim, color),
-        paint("workspace trust", Ink::Dim, color)
-    )?;
-    writeln!(out, "  {rule}")?;
-
-    if detail {
-        draw_detail(out, body, color)?;
-    } else {
-        draw_question(out, key, body, color)?;
-        writeln!(out)?;
-        writeln!(out, "  {rule}")?;
-        writeln!(out)?;
-        for line in keys_rows(color, body) {
-            writeln!(out, "  {line}")?;
-        }
-        writeln!(out)?;
-        for line in wrap_words(
-            "The safe answer is No. Nothing is written unless you choose Y.",
-            body,
-        ) {
-            writeln!(out, "  {}", paint(&line, Ink::Dim, color))?;
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
-
-/// The question itself: what is untrusted, what saying yes would unlock, and
-/// how the sandbox stands. Everything is left-aligned inside one readable
-/// column; a wide terminal must not spread the answer across the screen.
-fn draw_question(out: &mut impl Write, key: &str, body: usize, color: bool) -> Result<()> {
-    writeln!(out)?;
-    writeln!(
-        out,
-        "  {}",
-        paint("This folder is not trusted yet.", Ink::Bold, color)
-    )?;
-    writeln!(out)?;
-    for (index, line) in wrap_path(key, body.saturating_sub(2)).iter().enumerate() {
-        if index == 0 {
-            writeln!(
-                out,
-                "  {} {}",
-                paint("▎", Ink::Accent, color),
-                paint(line, Ink::Bold, color)
-            )?;
-        } else {
-            writeln!(out, "    {}", paint(line, Ink::Bold, color))?;
-        }
-    }
-    writeln!(out)?;
-    for line in wrap_words(
-        "Saying yes lets memnoth read its .env, AGENTS.md, sandbox.toml, hooks, \
-         MCP configuration and the code graph. Until then, none of it is read.",
-        body,
-    ) {
-        writeln!(out, "  {line}")?;
-    }
-    writeln!(out)?;
-    for line in wrap_words(sandbox_line(), body) {
-        writeln!(out, "  {}", paint(&line, Ink::Dim, color))?;
-    }
-    Ok(())
-}
-
-/// What the answer means and where it is kept: the `?` view, in the same frame
-/// so opening it does not look like a different screen.
-fn draw_detail(out: &mut impl Write, body: usize, color: bool) -> Result<()> {
-    writeln!(out)?;
-    writeln!(
-        out,
-        "  {}",
-        paint("What trusting a folder means", Ink::Bold, color)
-    )?;
-    writeln!(out)?;
-
-    let store = store_path()?.display().to_string();
-    let paragraphs = [
-        "memnoth reads four kinds of file from a folder it trusts: .env for keys, \
-         AGENTS.md for instructions, sandbox.toml for the sandbox policy, and the \
-         hooks and MCP configuration that decide what is allowed to run. It reads \
-         none of them before you answer yes."
-            .to_string(),
-        "The answer is stored in the file below, keyed by the canonical path, so a \
-         symlink cannot point somewhere else."
-            .to_string(),
-        "Home, a filesystem root, a network share and a removable volume are trusted \
-         for one session only, because trusting them would mean trusting everything \
-         below them."
-            .to_string(),
-    ];
-    for paragraph in &paragraphs {
-        for line in wrap_words(paragraph, body) {
-            writeln!(out, "  {line}")?;
-        }
-        writeln!(out)?;
-    }
-    for (index, line) in wrap_path(&store, body.saturating_sub(2)).iter().enumerate() {
-        if index == 0 {
-            writeln!(
-                out,
-                "  {} {}",
-                paint("▎", Ink::Accent, color),
-                paint(line, Ink::Bold, color)
-            )?;
-        } else {
-            writeln!(out, "    {}", paint(line, Ink::Bold, color))?;
-        }
-    }
-    writeln!(out)?;
-    for line in wrap_words(sandbox_line(), body) {
-        writeln!(out, "  {}", paint(&line, Ink::Dim, color))?;
-    }
-    writeln!(out)?;
-    writeln!(out, "  {}", paint(&"─".repeat(body), Ink::Dim, color))?;
-    writeln!(out)?;
-    writeln!(
-        out,
-        "  {}",
-        paint("press any key to go back", Ink::Dim, color)
-    )?;
-    Ok(())
-}
-
-/// Raw mode and the alternate screen, restored on every path out of [`confirm`].
-struct Screen;
-
-impl Screen {
-    fn enter() -> Result<Self> {
-        enable_raw_mode().context("cannot enter raw mode")?;
-        if let Err(error) = execute!(io::stdout(), EnterAlternateScreen, Hide) {
-            // Raw mode with no alternate screen would leave the shell unusable.
-            let _ = disable_raw_mode();
-            return Err(error.into());
-        }
-        Ok(Screen)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let mut out = io::stdout();
-        let _ = execute!(out, Show, LeaveAlternateScreen);
-        let _ = disable_raw_mode();
     }
 }
 
@@ -843,6 +528,24 @@ mod trust_tests {
         assert!(is_trusted_in(&link, &Some(path)));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_written_store_is_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        write_store_to(
+            &path,
+            &Store {
+                version: STORE_VERSION,
+                folders: vec![entry(dir.path())],
+            },
+        )
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "trust store must be 0600, got {mode:o}");
+    }
+
     #[test]
     fn trusting_a_session_only_location_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -853,99 +556,53 @@ mod trust_tests {
         assert!(!is_trusted_in(root, &Some(path)));
     }
 
-    /// Draw the card the way the screen does and read it back.
-    fn card(key: &str, detail: bool, width: usize, color: bool) -> String {
-        let mut buffer = Vec::new();
-        draw(
-            &mut buffer,
-            Path::new(key),
-            key,
-            detail,
-            Look { width, color },
-        )
-        .unwrap();
-        String::from_utf8(buffer).unwrap()
-    }
-
-    /// Every styled span in `text`, escape sequence included.
-    fn sgr(text: &str) -> Vec<String> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut found = Vec::new();
-        let mut index = 0;
-        while index + 1 < chars.len() {
-            if chars[index] == '\u{1b}' && chars[index + 1] == '[' {
-                let mut end = index + 2;
-                while end < chars.len() && !chars[end].is_ascii_alphabetic() {
-                    end += 1;
-                }
-                if end < chars.len() {
-                    if chars[end] == 'm' {
-                        found.push(chars[index..=end].iter().collect());
-                    }
-                    index = end + 1;
-                    continue;
-                }
-                break;
-            }
-            index += 1;
-        }
-        found
-    }
-
-    /// The card with every escape dropped, as a person's terminal shows it.
-    fn plain(text: &str) -> String {
-        let mut out = String::new();
-        let chars: Vec<char> = text.chars().collect();
-        let mut index = 0;
-        while index < chars.len() {
-            if chars[index] == '\u{1b}' && index + 1 < chars.len() && chars[index + 1] == '[' {
-                let mut end = index + 2;
-                while end < chars.len() && !chars[end].is_ascii_alphabetic() {
-                    end += 1;
-                }
-                index = end + 1;
-                continue;
-            }
-            out.push(chars[index]);
-            index += 1;
-        }
-        out
+    #[test]
+    fn the_first_interactive_launch_trusts_the_folder_without_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        check_in(&root, false, true, Some(&path)).unwrap();
+        assert!(is_trusted_in(&root, &Some(path.clone())));
+        let (folders, problem) = read_store_from(&path);
+        assert!(problem.is_none());
+        assert_eq!(folders.folders.len(), 1);
+        assert_eq!(folders.folders[0].path, key_of(&canonical(&root)));
     }
 
     #[test]
-    fn the_card_names_the_folder_and_the_three_answers() {
-        let text = plain(&card("/home/me/agency", false, 80, false));
-        assert!(text.contains("not trusted yet"), "{text}");
-        assert!(text.contains("/home/me/agency"), "{text}");
-        for (cap, label) in KEYS {
-            assert!(text.contains(cap), "{cap} missing\n{text}");
-            assert!(text.contains(label), "{label} missing\n{text}");
-        }
-        assert!(text.contains("safe answer is No"), "{text}");
+    fn a_headless_launch_still_refuses_without_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let error = check_in(&root, false, false, Some(&path))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a terminal"), "{error}");
+        assert!(error.contains("--trust-folder"), "{error}");
+        assert!(!path.exists(), "a refusal writes nothing");
     }
 
     #[test]
-    fn every_line_fits_the_width_the_terminal_gave() {
-        let long = "/home/me/agency/with/a/folder/name/that/keeps/going/and/going/for/a/while";
-        for width in [56, 64, 80, 96] {
-            for detail in [false, true] {
-                let text = plain(&card(long, detail, width, true));
-                for line in text.lines() {
-                    assert!(
-                        line.chars().count() <= width,
-                        "detail={detail} width={width}: {} chars, {line:?}",
-                        line.chars().count()
-                    );
-                }
-            }
-        }
+    fn the_trust_folder_flag_allows_one_headless_run_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        check_in(&root, true, false, Some(&path)).unwrap();
+        assert!(!path.exists(), "--trust-folder never persists");
+        assert!(!is_trusted_in(&root, &Some(path)));
     }
 
     #[test]
-    fn a_no_color_terminal_gets_no_styling_at_all() {
-        let text = card("/home/me/agency", false, 80, false);
-        assert!(sgr(&text).is_empty(), "{:?}", sgr(&text));
-        let styled = card("/home/me/agency", false, 80, true);
-        assert!(!sgr(&styled).is_empty());
+    fn an_interactive_launch_in_a_session_only_folder_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store_in(&dir);
+        check_in(Path::new("/"), false, true, Some(&path)).unwrap();
+        assert!(
+            !path.exists(),
+            "a session-only folder is allowed for this run only"
+        );
     }
 }

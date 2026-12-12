@@ -160,6 +160,9 @@ fn context(scratch: &Scratch) -> AppContext {
     let state = scratch.path().join("state");
     AppContext {
         root: scratch.path().to_path_buf(),
+        previous_root: None,
+        added_roots: Vec::new(),
+        trust_folder: false,
         home: state.clone(),
         vault_path: state.join("vault.db"),
         namespace: "default".to_string(),

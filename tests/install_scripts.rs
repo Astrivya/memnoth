@@ -225,6 +225,49 @@ fn run_installer(
         .expect("run install.sh")
 }
 
+/// Same installer, but with an isolated `HOME`/`SHELL` and extra overrides so
+/// the PATH-profile write can be observed without touching a real profile.
+fn run_installer_isolated(
+    sh: &Path,
+    dist: &Path,
+    install_dir: Option<&Path>,
+    temp_dir: &Path,
+    home: &Path,
+    shell: &str,
+    extra: &[(&str, &str)],
+) -> Output {
+    let script = repo_root().join("scripts").join("install.sh");
+    let mut cmd = Command::new(sh);
+    cmd.arg(posix(&script))
+        .env("MEMNOTH_INSTALL_BASE", posix(dist))
+        .env("MEMNOTH_VERSION", "latest")
+        .env("MEMNOTH_TARGET", "x86_64-unknown-linux-gnu")
+        .env_remove("MEMNOTH_INSTALL_DIR")
+        .env("MEMNOTH_TEMP_DIR", posix(temp_dir))
+        .env("HOME", posix(home))
+        .env("SHELL", shell)
+        .env("NO_COLOR", "1")
+        .env_remove("MEMNOTH_PROGRESS")
+        .env_remove("MEMNOTH_NO_PROGRESS");
+    if let Some(dir) = install_dir {
+        cmd.env("MEMNOTH_INSTALL_DIR", posix(dir));
+    }
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("run install.sh isolated")
+}
+
+fn assert_ok(output: &Output, what: &str) -> (String, String) {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "{what} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    (stdout, stderr)
+}
+
 #[test]
 fn install_from_local_dist_prefers_manifest_and_installs_both_names() {
     let Some((bash, sh)) = find_shells() else {
@@ -396,4 +439,339 @@ fn a_bare_semver_finds_the_v_prefixed_release_directory() {
     );
     assert!(bin.join("memnoth").is_file());
     assert!(bin.join("mn").exists());
+}
+
+// ---------------------------------------------------------------------------
+// PATH persistence. A message telling the user to edit their profile is not
+// persistence: a fresh shell must actually find `mn`. No real HOME is touched.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn posix_installer_uses_a_writable_directory_already_on_path() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let home = fixture.root.join("autopath-home");
+    let on_path = fixture.root.join("autopath-bin");
+    let tmp = fixture.root.join("autopath-tmp");
+    for dir in [&home, &on_path, &tmp] {
+        fs::create_dir_all(dir).expect("create isolated dir");
+    }
+    let path = format!(
+        "{}:{}",
+        posix(&on_path),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = run_installer_isolated(
+        &sh,
+        &dist,
+        None,
+        &tmp,
+        &home,
+        "/bin/bash",
+        &[("PATH", path.as_str())],
+    );
+    let (stdout, stderr) = assert_ok(&output, "auto-PATH install");
+
+    // Both names really landed in the directory that was already on PATH.
+    for name in ["memnoth", "mn"] {
+        assert!(
+            on_path.join(name).exists(),
+            "{name} was not installed into the on-PATH directory\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+    assert!(
+        !home.join(".bashrc").exists(),
+        "an on-PATH install must not touch the shell profile"
+    );
+    assert!(
+        stdout.contains("already on PATH") && stdout.contains("no terminal restart needed"),
+        "installer did not say the no-restart path was taken:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("mn works here and in new shells"),
+        "installer did not confirm mn works without a restart:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Verify with: mn --version"),
+        "the exact verification command is missing:\n{stdout}"
+    );
+    // And `mn` really resolves from that PATH in a clean shell.
+    let resolved = Command::new(&sh)
+        .arg("-c")
+        .arg("command -v mn")
+        .env("PATH", &path)
+        .output()
+        .expect("resolve mn");
+    assert!(
+        resolved.status.success(),
+        "mn is not on PATH after install: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+}
+
+#[test]
+fn posix_installer_auto_path_prefers_the_conventional_user_bin() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let home = fixture.root.join("localbin-home");
+    let localbin = home.join(".local/bin");
+    let tmp = fixture.root.join("localbin-tmp");
+    fs::create_dir_all(&localbin).expect("create ~/.local/bin");
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    let path = format!(
+        "{}:{}",
+        posix(&localbin),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = run_installer_isolated(
+        &sh,
+        &dist,
+        None,
+        &tmp,
+        &home,
+        "/bin/bash",
+        &[("PATH", path.as_str())],
+    );
+    let (stdout, stderr) = assert_ok(&output, "~/.local/bin auto-PATH install");
+    assert!(
+        localbin.join("mn").exists(),
+        "~/.local/bin should have been selected\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !home.join(".bashrc").exists(),
+        "no profile write should happen when ~/.local/bin is already on PATH"
+    );
+}
+
+#[test]
+fn posix_installer_writes_a_path_export_to_the_detected_shell_profile() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("path-bin");
+    let tmp = fixture.root.join("path-tmp");
+    let home = fixture.root.join("path-home");
+    fs::create_dir_all(&tmp).expect("temp dir");
+    fs::create_dir_all(&home).expect("home dir");
+    let profile = home.join(".bashrc");
+    fs::write(&profile, "# existing rc\n").expect("seed profile");
+
+    let output = run_installer_isolated(&sh, &dist, Some(&bin), &tmp, &home, "/bin/bash", &[]);
+    let (stdout, stderr) = assert_ok(&output, "posix PATH install");
+    let text = fs::read_to_string(&profile).expect("read profile");
+    let expected = format!("export PATH='{}':$PATH", posix(&bin));
+    assert!(
+        text.contains(&expected),
+        "profile did not get the PATH export\nexpected line: {expected}\nprofile:\n{text}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        text.contains("# existing rc"),
+        "the existing profile was clobbered"
+    );
+    assert!(
+        text.contains("memnoth: PATH"),
+        "no marker comment in profile"
+    );
+    assert!(
+        stdout.contains("added") && stdout.contains("PATH"),
+        "installer did not say it wrote PATH:\n{stdout}"
+    );
+    // A new shell is required: this one cannot reload the profile.
+    assert!(
+        stdout.contains("NEW terminal"),
+        "installer did not say a new shell is needed:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("Verify with: mn --version"),
+        "the exact verification command is missing:\n{stdout}"
+    );
+}
+
+#[test]
+fn posix_installer_path_write_is_idempotent_and_uses_a_zsh_override() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("idem-bin");
+    let tmp = fixture.root.join("idem-tmp");
+    let home = fixture.root.join("idem-home");
+    fs::create_dir_all(&tmp).expect("temp dir");
+    fs::create_dir_all(&home).expect("home dir");
+    let profile = home.join("custom-zshrc");
+    let profile_override = posix(&profile);
+
+    for _ in 0..2 {
+        let output = run_installer_isolated(
+            &sh,
+            &dist,
+            Some(&bin),
+            &tmp,
+            &home,
+            "/bin/zsh",
+            &[("MEMNOTH_SHELL_PROFILE", profile_override.as_str())],
+        );
+        let _ = assert_ok(&output, "idempotent posix install");
+    }
+
+    let text = fs::read_to_string(&profile).expect("read overridden profile");
+    let expected = format!("export PATH='{}':$PATH", posix(&bin));
+    assert_eq!(
+        text.matches(&expected).count(),
+        1,
+        "reinstall duplicated the PATH export:\n{text}"
+    );
+    assert!(
+        !text.contains(".bashrc"),
+        "the override was ignored and the wrong profile was written:\n{text}"
+    );
+}
+
+#[test]
+fn posix_installer_respects_no_path_optout_without_touching_a_profile() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("nop-path-bin");
+    let tmp = fixture.root.join("nop-path-tmp");
+    let home = fixture.root.join("nop-path-home");
+    fs::create_dir_all(&tmp).expect("temp dir");
+    fs::create_dir_all(&home).expect("home dir");
+
+    let output = run_installer_isolated(
+        &sh,
+        &dist,
+        Some(&bin),
+        &tmp,
+        &home,
+        "/bin/bash",
+        &[("MEMNOTH_NO_PATH", "1")],
+    );
+    let (stdout, stderr) = assert_ok(&output, "no-path install");
+    assert!(
+        !home.join(".bashrc").exists(),
+        "--no-path must not create a profile"
+    );
+    assert!(
+        stdout.contains("Add it yourself")
+            || stdout.contains("not on PATH")
+            || stderr.contains("Add it yourself"),
+        "no-path install gave no manual PATH guidance:\n{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+fn reinstalled_names_report_the_same_version() {
+    let Some((_bash, sh)) = find_shells() else {
+        eprintln!("skipping: no bash/sh found; install.sh needs a POSIX shell");
+        return;
+    };
+    let fixture = Fixture {
+        root: fixture_root(),
+    };
+    let dist = make_dist(&sh, &fixture.root, "9.8.7");
+    let bin = fixture.root.join("reinstall-bin");
+    let tmp = fixture.root.join("reinstall-tmp");
+    let home = fixture.root.join("reinstall-home");
+    fs::create_dir_all(&tmp).expect("temp dir");
+    fs::create_dir_all(&home).expect("home dir");
+
+    for _ in 0..2 {
+        let output = run_installer_isolated(&sh, &dist, Some(&bin), &tmp, &home, "/bin/bash", &[]);
+        let _ = assert_ok(&output, "reinstall");
+    }
+
+    let mut versions = Vec::new();
+    for name in ["memnoth", "mn"] {
+        let ran = Command::new(&sh)
+            .arg(posix(&bin.join(name)))
+            .arg("--version")
+            .output()
+            .expect("run installed name");
+        assert!(ran.status.success(), "{name} --version failed");
+        versions.push(String::from_utf8_lossy(&ran.stdout).trim().to_string());
+    }
+    assert_eq!(
+        versions[0], versions[1],
+        "memnoth and mn disagree after reinstall: {versions:?}"
+    );
+    assert!(versions[0].contains("9.8.7"), "wrong version: {versions:?}");
+}
+
+#[test]
+fn installers_use_stable_lines_and_never_clear_the_terminal() {
+    let sh = fs::read_to_string(repo_root().join("scripts").join("install.sh"))
+        .expect("read install.sh");
+    for code in ["printf '\\r", "\\033[K", "1049h", "1049l", "\\033[2J"] {
+        assert!(
+            !sh.contains(code),
+            "install.sh still uses a transient/clear sequence {code:?}"
+        );
+    }
+    assert!(
+        sh.contains("DP_LAST_MILESTONE"),
+        "no stable milestone progress left in install.sh"
+    );
+
+    let ps1 = fs::read_to_string(repo_root().join("scripts").join("install.ps1"))
+        .expect("read install.ps1");
+    assert!(
+        !ps1.contains("Write-Progress -Activity"),
+        "install.ps1 still draws a transient progress bar"
+    );
+    assert!(
+        ps1.contains("[Environment]::SetEnvironmentVariable('Path', $newPath, 'User')"),
+        "install.ps1 no longer persists the User PATH in the registry"
+    );
+    assert!(
+        ps1.contains("$env:Path = \"$env:Path;$installDirNormalized\""),
+        "install.ps1 no longer updates the current process PATH"
+    );
+    let bare_exits: Vec<&str> = ps1
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("exit ") && !trimmed.starts_with('#')
+        })
+        .collect();
+    assert!(
+        bare_exits.is_empty(),
+        "install.ps1 calls `exit` at top level (kills an iex host): {bare_exits:?}"
+    );
+    assert!(
+        ps1.contains("Verify with: mn --version"),
+        "PowerShell installer has no exact verification command"
+    );
+    assert!(
+        ps1.contains("open a new terminal"),
+        "PowerShell installer does not explain the new-shell requirement"
+    );
 }

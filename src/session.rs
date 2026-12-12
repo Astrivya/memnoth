@@ -130,6 +130,72 @@ impl SessionStore {
             .with_context(|| format!("cannot write the session under {}", self.dir.display()))
     }
 
+    /// The sidecar that remembers a session's working directory.
+    ///
+    /// Kept beside the JSONL record rather than inside `memnoth-session`: a
+    /// directory change is session state, and a malformed sidecar can be
+    /// ignored without refusing to open a conversation.
+    pub fn cwd_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.cwd", validate_name(name)?)))
+    }
+
+    /// Remember where a session last worked.
+    ///
+    /// The sessions directory is created first: on a first-ever `/cd` it may
+    /// not exist yet (nothing has saved a session), and a remembered directory
+    /// that needs the directory to exist is a failure exactly when the feature
+    /// is first used. The write is temp-then-rename with a pid-bearing temp
+    /// name, so two processes moving the same session cannot clobber each
+    /// other's temp file, and a failed rename leaves the old sidecar intact
+    /// (and no temp litter behind).
+    pub fn save_cwd(&self, name: &str, root: &Path) -> Result<()> {
+        let path = self.cwd_path(name)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let temporary = path.with_extension(format!("cwd.tmp-{}", std::process::id()));
+        // A canonical root arrives with the `\\?\` verbatim prefix (the form
+        // `fs::canonicalize` returns on Windows). The sidecar stores the plain
+        // spelling a person would type — `load_cwd`/`cd` still accept the
+        // verbatim form from older sidecars, but new ones stay readable.
+        let text = root.to_string_lossy();
+        let plain = text
+            .strip_prefix("\\\\?\\")
+            .or_else(|| text.strip_prefix("//?/"))
+            .unwrap_or(&text);
+        let windows_spelling;
+        let text = if cfg!(windows) {
+            windows_spelling = plain.replace('/', "\\");
+            windows_spelling.as_str()
+        } else {
+            plain
+        };
+        std::fs::write(&temporary, text.as_bytes())
+            .with_context(|| format!("cannot write {}", temporary.display()))?;
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("cannot replace {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// The last working directory, when the sidecar holds one.
+    ///
+    /// A sidecar holding anything but one trimmed path line (embedded
+    /// newlines, a NUL, binary junk) reads as *no* saved directory rather
+    /// than as a path a later resolve would misread: the fallback is the
+    /// launch root, which is a sane place to start and never a corrupt one.
+    pub fn load_cwd(&self, name: &str) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.cwd_path(name).ok()?).ok()?;
+        let text = text.trim();
+        if text.is_empty() || text.contains('\n') || text.contains('\r') || text.contains('\0') {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+
     /// The newest `limit` conversations, newest first.
     ///
     /// `list` parses every file because the picker draws them all. The home
@@ -315,6 +381,18 @@ impl SessionStore {
         }
         std::fs::rename(&source, &target)
             .with_context(|| format!("cannot rename {from} to {to}"))?;
+        // The remembered working directory belongs to the conversation, not
+        // to the name it happened to be saved under: a renamed session that
+        // loses it resumes at the launch root for no reason the person gave.
+        // Best-effort — the rename has already happened, and the old sidecar
+        // is removed so it cannot be inherited by a future session that
+        // reuses this name.
+        if let (Ok(old_sidecar), Ok(new_sidecar)) = (self.cwd_path(&from), self.cwd_path(&to))
+            && old_sidecar.exists()
+            && std::fs::rename(&old_sidecar, &new_sidecar).is_err()
+        {
+            let _ = std::fs::remove_file(&old_sidecar);
+        }
         Ok(to)
     }
 
@@ -328,7 +406,16 @@ impl SessionStore {
         if !path.exists() {
             bail!("no session named \"{name}\"");
         }
-        std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))
+        std::fs::remove_file(&path).with_context(|| format!("cannot delete {}", path.display()))?;
+        // The sidecar goes with the session: an orphaned one would hand this
+        // session's last working directory to the next session that reuses
+        // the name. Best-effort — the conversation itself is already gone.
+        if let Ok(sidecar) = self.cwd_path(&name)
+            && sidecar.exists()
+        {
+            let _ = std::fs::remove_file(&sidecar);
+        }
+        Ok(())
     }
 
     /// Append one exchange and write the file.
@@ -487,6 +574,73 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "broken");
         assert_eq!(rows[0].messages, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_cwd_creates_the_sessions_directory_and_round_trips() {
+        // Note the un-created nested directory: on a first-ever `/cd` nothing
+        // has saved a session yet, and the sidecar write used to fail there.
+        let base = std::env::temp_dir().join(format!("memnoth-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("sessions");
+        let store = SessionStore::new(&dir);
+        let root = base.join("work");
+        store.save_cwd("main", &root).unwrap();
+        assert_eq!(store.load_cwd("main"), Some(root));
+        // A second save replaces, it does not append or fail on the rename.
+        let other = base.join("elsewhere");
+        store.save_cwd("main", &other).unwrap();
+        assert_eq!(store.load_cwd("main"), Some(other));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_malformed_sidecar_reads_as_no_saved_directory() {
+        let dir = std::env::temp_dir().join(format!("memnoth-cwd-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for junk in ["", "   \n", "one\ntwo", "a\0b"] {
+            std::fs::write(store.cwd_path("main").unwrap(), junk).unwrap();
+            assert_eq!(store.load_cwd("main"), None, "{junk:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_cwd_writes_the_plain_spelling_of_a_verbatim_path() {
+        let dir = std::env::temp_dir().join(format!("memnoth-cwd-verbatim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        store
+            .save_cwd("main", Path::new(r"\\?\C:\some\work"))
+            .unwrap();
+        let raw = std::fs::read_to_string(store.cwd_path("main").unwrap()).unwrap();
+        assert_eq!(raw, r"C:\some\work");
+        assert_eq!(store.load_cwd("main"), Some(PathBuf::from(r"C:\some\work")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_delete_carry_or_discard_the_cwd_sidecar() {
+        let dir = std::env::temp_dir().join(format!("memnoth-cwd-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        let (mut session, _) = store.load_or_create("before").unwrap();
+        store.record(&mut session, "hi", "hello").unwrap();
+        let root = dir.join("work");
+        store.save_cwd("before", &root).unwrap();
+
+        store.rename("before", "after").unwrap();
+        assert_eq!(store.load_cwd("before"), None);
+        assert_eq!(store.load_cwd("after"), Some(root));
+
+        store.delete("after").unwrap();
+        assert!(!store.cwd_path("after").unwrap().exists());
+        // A session reusing the name starts with no inherited directory.
+        assert_eq!(store.load_cwd("after"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
