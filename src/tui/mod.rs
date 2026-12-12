@@ -59,7 +59,7 @@ use ratatui::backend::CrosstermBackend;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use memnoth_engine::now_ms;
 use memnoth_sandbox::profiles::{ProfileName, load_sandbox_config};
@@ -1098,6 +1098,11 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     let mut focused = true;
     let mut attention = false;
     let mut last_title = String::new();
+    // Windows has no bracketed paste, so a paste is recognised by its pace.
+    // One detector per session: a run of keys faster than a person types is a
+    // paste, and the newline such a run carries is an edit, never a send. It
+    // stays inert where the terminal reports a paste as one `Event::Paste`.
+    let mut paste = PasteBurst::default();
     // The first tool row of the turn in flight. Every running tool row from
     // here on belongs to it, so the answer can resolve them without guessing
     // from text.
@@ -1698,6 +1703,10 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                 // this one is unreachable, so this must stay the only one.
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     attention = false;
+                    // A terminal that drops Shift from Enter makes the two
+                    // chords identical; the physical key tells them apart
+                    // while the event is the newest thing that happened.
+                    let key = restore_shift_enter(key);
                     if let Some(pending) = app.pending_cd.take() {
                         // An untrusted `/cd` waits for one explicit key. Any
                         // other key leaves the decision standing, so a stray
@@ -1806,7 +1815,21 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                         // one is open it owns every key, so nothing it ignores
                         // can leak into the prompt behind it.
                         match action {
-                            None => handle_key(&mut app, key, &ctx.root),
+                            // A paste arrives here as a stream of key events on
+                            // Windows. It gets first refusal so its newline is
+                            // inserted as text; everything else is a keystroke.
+                            None => {
+                                let pasted = paste_burst_edit(
+                                    &mut app,
+                                    &mut paste,
+                                    key,
+                                    Instant::now(),
+                                    cfg!(windows),
+                                );
+                                if !pasted {
+                                    handle_key(&mut app, key, &ctx.root);
+                                }
+                            }
                             Some(crate::tui::overlays::OverlayAction::Close) => {
                                 app.overlay_stack.pop();
                             }
@@ -1830,6 +1853,9 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                 Event::Key(_) => {}
             }
         }
+        // The paste's keys have stopped: the newline the clipboard ended with
+        // is not part of the text the person meant to keep.
+        paste.settle(&mut app, Instant::now());
         // A cancel requested from the keyboard is honoured here, where the
         // in-flight receiver lives. Dropping it discards the answer instead of
         // letting a turn the person abandoned land in the transcript later.
@@ -2282,6 +2308,191 @@ fn restore_console_output_code_page(previous: Option<u32>) {
 #[cfg(not(windows))]
 fn restore_console_output_code_page(_: Option<u32>) {}
 
+/// Whether this key means "add a line" rather than "send the line".
+///
+/// Windows terminals have no Shift flag to attach to `Enter`, so the chord
+/// reaches the process in one of three shapes, all of which mean the same
+/// edit:
+///
+/// * `Enter` with SHIFT, when the terminal (or the physical-key sample in
+///   [`restore_shift_enter`]) supplies the modifier.
+/// * `Enter` with CONTROL, which is how ConPTY hands back the literal `\n` a
+///   Windows Terminal profile sends when the chord is rebound with `sendInput`.
+///   Without this arm that shape fell into the sending branch.
+/// * A literal newline character, on platforms whose input parser delivers
+///   text instead of a key code.
+///
+/// `Alt+Enter` is the steer chord only while a turn is running; idle, a
+/// terminal may encode the newline that way too, so it adds a line there and
+/// keeps its steering meaning while busy.
+fn newline_chord(key: &KeyEvent, busy: bool) -> bool {
+    match key.code {
+        KeyCode::Char('\n' | '\r') => true,
+        KeyCode::Enter => {
+            key.modifiers
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL)
+                || (key.modifiers.contains(KeyModifiers::ALT) && !busy)
+        }
+        _ => false,
+    }
+}
+
+/// Put Shift back on an `Enter` that lost it on the way in.
+///
+/// `Enter` is the one key Windows terminals encode without its modifier:
+/// Windows Terminal writes a bare carriage return to ConPTY, so `Shift+Enter`
+/// and `Enter` arrive identical and the composer sent the message instead of
+/// adding a line. The physical key is still measurable at the moment the event
+/// is read, so an unmodified `Enter` with Shift held is the newline the person
+/// asked for. A chord the terminal did report is never second-guessed, and
+/// Alt+Enter stays its own key (steering a running turn).
+#[cfg(windows)]
+fn restore_shift_enter(key: KeyEvent) -> KeyEvent {
+    if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+        return key;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
+    // SAFETY: `GetAsyncKeyState` reads global key state. It takes no pointer and
+    // borrows nothing, so there is no lifetime to get wrong. The sign bit is
+    // set while the key is down.
+    let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0;
+    enter_with_physical_shift(key, shift_down)
+}
+
+#[cfg(not(windows))]
+fn restore_shift_enter(key: KeyEvent) -> KeyEvent {
+    key
+}
+
+/// The decision [`restore_shift_enter`] makes, separated from the platform
+/// call so the rule is testable on every host.
+#[cfg(any(windows, test))]
+fn enter_with_physical_shift(key: KeyEvent, shift_down: bool) -> KeyEvent {
+    if key.code != KeyCode::Enter || !key.modifiers.is_empty() || !shift_down {
+        return key;
+    }
+    let mut key = key;
+    key.modifiers |= KeyModifiers::SHIFT;
+    key
+}
+
+/// How close two keys must be to be part of one paste.
+///
+/// A person types at roughly 100 ms per key or slower even when going fast;
+/// a terminal replaying a clipboard delivers the whole run with no gap worth
+/// measuring. The gap is wide enough to survive a slow frame between two
+/// pasted characters and still narrow enough that typing is never mistaken
+/// for a paste.
+const PASTE_BURST_GAP: Duration = Duration::from_millis(60);
+
+/// Recognises a clipboard paste that arrives as key events.
+///
+/// Unix terminals report a paste as one [`Event::Paste`] because the TUI asks
+/// for bracketed paste. Windows does not: `crossterm` reads the console's input
+/// records there, and a paste is a fast run of `Char` events whose final newline
+/// is an ordinary `Enter`. That `Enter` used to send the message before the
+/// person could read it, which is the one thing a paste must never do.
+///
+/// So the pace decides: three or more keys inside [`PASTE_BURST_GAP`] of each
+/// other are a paste, and the newline they carry is inserted at the cursor. The
+/// clipboard's trailing newline is dropped once the run ends, the same way
+/// [`App::insert_paste`] drops it, so a pasted line lands as a line and not as
+/// a line plus a blank one.
+#[derive(Default)]
+struct PasteBurst {
+    last: Option<Instant>,
+    /// Consecutive keys closer together than [`PASTE_BURST_GAP`].
+    run: u32,
+    /// Newlines inserted at the end of the run, dropped when it stops.
+    newlines: usize,
+}
+
+impl PasteBurst {
+    /// Record a key and report whether it continued a fast run.
+    fn observe(&mut self, now: Instant) -> bool {
+        let fast = self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < PASTE_BURST_GAP);
+        self.last = Some(now);
+        self.run = if fast { self.run.saturating_add(1) } else { 1 };
+        fast
+    }
+
+    /// Drop the newlines a finished paste ended with.
+    ///
+    /// Only newlines still at the very end of the line go: text pasted after
+    /// them, or a newline the person typed later, is untouched because the
+    /// count is cleared by every key that is not part of the run.
+    fn trim(&mut self, app: &mut App) {
+        for _ in 0..self.newlines {
+            if app.cursor == app.input.chars().count() && app.input.ends_with('\n') {
+                app.backspace();
+            }
+        }
+        self.newlines = 0;
+    }
+
+    /// Drop that newline as soon as the run has clearly stopped.
+    ///
+    /// Waiting for the next key would leave a blank line in the composer for
+    /// as long as the person reads it, so the idle loop settles the paste
+    /// itself. The counter keeps this a no-op for ordinary typing.
+    fn settle(&mut self, app: &mut App, now: Instant) {
+        if self.newlines == 0 {
+            return;
+        }
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= PASTE_BURST_GAP)
+        {
+            self.trim(app);
+        }
+    }
+}
+
+/// Handle one key that may be part of a paste. Returns true when it was that.
+///
+/// Only newlines are claimed: every other key is dispatched exactly as typed
+/// input always was, so a paste cannot change what a shortcut means. The
+/// `Enter` that sends a message is claimed only when a real run precedes it —
+/// a human reaching for `Enter` after a word has paused long enough that the
+/// run is shorter.
+///
+/// `paste_arrives_as_keys` is the platform fact: Windows hands a clipboard over
+/// as key events, so the pace decides, while a terminal with bracketed paste
+/// reports it as one event and the detector stays inert. Keeping that as a
+/// parameter lets the rule be exercised on every host.
+fn paste_burst_edit(
+    app: &mut App,
+    burst: &mut PasteBurst,
+    key: KeyEvent,
+    now: Instant,
+    paste_arrives_as_keys: bool,
+) -> bool {
+    if !paste_arrives_as_keys {
+        return false;
+    }
+    if !burst.observe(now) {
+        burst.trim(app);
+        return false;
+    }
+    let newline = match key.code {
+        // A pasted CR/LF is never a keystroke: `Enter` always arrives as
+        // `KeyCode::Enter`, so a literal newline character is text.
+        KeyCode::Char('\r' | '\n') => true,
+        KeyCode::Enter if key.modifiers.is_empty() => burst.run >= 3,
+        _ => false,
+    };
+    if !newline {
+        burst.newlines = 0;
+        return false;
+    }
+    app.insert_char('\n');
+    app.sync_slash();
+    burst.newlines += 1;
+    true
+}
+
 /// Switch the shell surface and name its focus owner in one place, so the
 /// hardcoded-looking ctrl+digit path and a `/keymap`-bound chord cannot
 /// disagree about what a switch does.
@@ -2392,7 +2603,7 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
 
     // Multiline editing has priority over surface shortcuts: without this,
     // the home and task panes can consume Enter before the composer sees it.
-    if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
+    if newline_chord(&key, app.busy) {
         app.insert_char('\n');
         app.sync_slash();
         return;
@@ -7622,6 +7833,89 @@ mod tests {
     }
 
     #[test]
+    fn an_enter_stripped_of_shift_inserts_a_line_instead_of_sending() {
+        let mut app = App::new("s", false);
+        app.input = "first line".to_string();
+        app.cursor = app.input.chars().count();
+        // What Windows Terminal delivers for Shift+Enter: the same bare Enter
+        // as the sending chord, with the modifier lost on the way to ConPTY.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let restored = enter_with_physical_shift(enter, true);
+        assert!(
+            restored.modifiers.contains(KeyModifiers::SHIFT),
+            "the held Shift is put back on the event"
+        );
+        handle_key(&mut app, restored, std::path::Path::new("."));
+        assert_eq!(app.input, "first line\n", "the new line is under the old");
+        assert!(!app.pending_submit, "shift-enter never sends");
+
+        // A chord the terminal did report is never second-guessed, and Shift
+        // that is not held leaves Enter the send it always was.
+        let alt = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(enter_with_physical_shift(alt, true), alt);
+        assert_eq!(enter_with_physical_shift(enter, false), enter);
+    }
+
+    #[test]
+    fn every_shape_a_newline_enter_takes_is_an_edit() {
+        // A Windows terminal has no Shift flag to put on Enter, so the chord
+        // arrives as one of these: the modifier in the record, the literal LF
+        // a rebinding sends (ConPTY hands it back as Ctrl+Enter), or text.
+        let chords = [
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('\n'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('\r'), KeyModifiers::NONE),
+        ];
+        for key in chords {
+            let mut app = App::new("s", false);
+            app.input = "first".to_string();
+            app.cursor = 5;
+            handle_key(&mut app, key, std::path::Path::new("."));
+            assert_eq!(app.input, "first\n", "{key:?} adds a line");
+            assert!(!app.pending_submit, "{key:?} never sends");
+        }
+
+        // Enter alone still sends.
+        let mut app = App::new("s", false);
+        app.input = "first".to_string();
+        app.cursor = 5;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            std::path::Path::new("."),
+        );
+        assert!(app.pending_submit);
+
+        // Alt+Enter is the newline when idle and keeps steering a running turn.
+        let mut idle = App::new("s", false);
+        idle.input = "first".to_string();
+        idle.cursor = 5;
+        handle_key(
+            &mut idle,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            std::path::Path::new("."),
+        );
+        assert_eq!(idle.input, "first\n");
+        assert!(!idle.pending_submit);
+
+        let mut busy = App::new("s", false);
+        busy.busy = true;
+        busy.input = "first".to_string();
+        busy.cursor = 5;
+        handle_key(
+            &mut busy,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            std::path::Path::new("."),
+        );
+        assert_eq!(
+            busy.input, "first",
+            "alt-enter steers, not edits, while busy"
+        );
+        assert!(busy.steer_next);
+    }
+
+    #[test]
     fn ctrl_g_runs_the_fix_the_header_names() {
         let mut app = App::new("s", false);
         app.graph_attention = Some(Attention {
@@ -7722,5 +8016,140 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(!app.slash.is_open());
         assert_eq!(app.input, "/", "closing the list must not clear the line");
+    }
+
+    /// One key through the paste detector at an explicit moment, falling
+    /// through to the real key handler exactly as the event loop does. Returns
+    /// true when the paste detector claimed the key.
+    fn paste_at(app: &mut App, burst: &mut PasteBurst, code: KeyCode, at_ms: u64) -> bool {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        if paste_burst_edit(
+            app,
+            burst,
+            key,
+            Instant::now() + Duration::from_millis(at_ms),
+            true,
+        ) {
+            return true;
+        }
+        handle_key(app, key, std::path::Path::new("."));
+        false
+    }
+
+    #[test]
+    fn a_pasted_line_lands_in_the_composer_and_never_sends() {
+        let mut app = App::new("s", false);
+        let mut burst = PasteBurst::default();
+        // What Windows delivers for a copied line: one key per character, then
+        // the clipboard's CRLF as a literal `\r` and a real `Enter`.
+        for (step, ch) in "pasted text".chars().enumerate() {
+            assert!(
+                !paste_at(&mut app, &mut burst, KeyCode::Char(ch), step as u64 * 4),
+                "{ch:?} is text, not a paste event"
+            );
+        }
+        assert!(paste_at(&mut app, &mut burst, KeyCode::Char('\r'), 60));
+        assert!(paste_at(&mut app, &mut burst, KeyCode::Enter, 64));
+        assert_eq!(
+            app.input, "pasted text\n\n",
+            "both halves of CRLF stay text"
+        );
+        assert!(
+            !app.pending_submit,
+            "a pasted newline is an edit, never a send"
+        );
+
+        // Once the keys stop, the clipboard's trailing newline goes too.
+        burst.settle(&mut app, Instant::now() + Duration::from_millis(300));
+        assert_eq!(app.input, "pasted text", "the copied line, not its Enter");
+        assert!(!app.pending_submit);
+
+        // A human Enter after the paste is the deliberate send it always was.
+        assert!(!paste_at(&mut app, &mut burst, KeyCode::Enter, 900));
+        assert!(app.pending_submit, "enter on a finished paste runs it");
+        assert_eq!(app.input, "pasted text", "nothing was sent before that");
+    }
+
+    #[test]
+    fn typing_at_a_human_pace_keeps_enter_a_send() {
+        let mut app = App::new("s", false);
+        let mut burst = PasteBurst::default();
+        for (step, ch) in "fix it".chars().enumerate() {
+            assert!(!paste_at(
+                &mut app,
+                &mut burst,
+                KeyCode::Char(ch),
+                step as u64 * 200
+            ));
+        }
+        // 200 ms between keys is a person, so Enter after a word is a send.
+        assert!(!paste_at(&mut app, &mut burst, KeyCode::Enter, 1_400));
+        assert!(app.pending_submit);
+    }
+
+    #[test]
+    fn a_pasted_block_keeps_its_inner_lines_and_drops_the_absent_tail() {
+        let mut app = App::new("s", false);
+        let mut burst = PasteBurst::default();
+        // "one\ntwo\r\n": the newline between the lines is content; the one
+        // after the last line is the clipboard's, and it is not.
+        for (step, ch) in "one".chars().enumerate() {
+            paste_at(&mut app, &mut burst, KeyCode::Char(ch), step as u64 * 3);
+        }
+        assert!(paste_at(&mut app, &mut burst, KeyCode::Char('\n'), 12));
+        for (step, ch) in "two".chars().enumerate() {
+            paste_at(
+                &mut app,
+                &mut burst,
+                KeyCode::Char(ch),
+                18 + step as u64 * 3,
+            );
+        }
+        assert!(paste_at(&mut app, &mut burst, KeyCode::Char('\r'), 30));
+        assert!(paste_at(&mut app, &mut burst, KeyCode::Enter, 33));
+        burst.settle(&mut app, Instant::now() + Duration::from_millis(400));
+        assert_eq!(app.input, "one\ntwo", "inner newlines stay");
+        assert!(!app.pending_submit, "pasting never sends");
+    }
+
+    #[test]
+    fn a_terminal_that_reports_paste_never_has_its_keys_guessed() {
+        let mut app = App::new("s", false);
+        let mut burst = PasteBurst::default();
+        let at = Instant::now();
+        // What a PTY or a bracketed-paste terminal delivers for a scripted
+        // slash command: every key, then Enter, with no human pace at all.
+        for (step, ch) in "/usage".chars().enumerate() {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(!paste_burst_edit(
+                &mut app,
+                &mut burst,
+                key,
+                at + Duration::from_millis(step as u64),
+                false
+            ));
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            !paste_burst_edit(
+                &mut app,
+                &mut burst,
+                enter,
+                at + Duration::from_millis(7),
+                false
+            ),
+            "Enter after fast keys is a send where the terminal reports paste"
+        );
+    }
+
+    #[test]
+    fn a_lone_fast_character_before_enter_does_not_eat_the_send() {
+        let mut app = App::new("s", false);
+        let mut burst = PasteBurst::default();
+        assert!(!paste_at(&mut app, &mut burst, KeyCode::Char('x'), 0));
+        // One fast key is a keystroke, not a paste: Enter still sends.
+        assert!(!paste_at(&mut app, &mut burst, KeyCode::Enter, 10));
+        assert_eq!(app.input, "x");
+        assert!(app.pending_submit, "a short run never swallows the Enter");
     }
 }
