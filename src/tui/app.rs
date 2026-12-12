@@ -969,6 +969,23 @@ pub enum SessionSwitch {
     Rename { from: String, to: String },
 }
 
+/// A sent message picked in `/rewind`: the one an edit replaces, or the one a
+/// fork starts from.
+///
+/// The screen and the session file are separate lists (slash commands are on
+/// screen but not in the file), so the message is found again by its text and
+/// by how many identical `you` lines came before it, and `entry` is checked to
+/// still hold that text before anything is cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEdit {
+    /// Index into `App::entries` of the original `you` line.
+    pub entry: usize,
+    /// The original text, as sent.
+    pub text: String,
+    /// How many earlier `you` lines had exactly this text.
+    pub occurrence: usize,
+}
+
 /// An untrusted `/cd` destination awaiting an explicit decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCd {
@@ -985,6 +1002,14 @@ pub struct App {
     pub resumed: bool,
     /// A session to open as soon as the loop can swap the file it records.
     pub pending_session: Option<SessionSwitch>,
+    /// A sent message that `/rewind`'s `e` put back in the composer. The next
+    /// submit cuts the session back to just before it, so the model does not
+    /// read the old answer beside the edited question.
+    pub pending_edit: Option<PendingEdit>,
+    /// A sent message `/rewind`'s `f` picked to start a new conversation from.
+    /// The run loop writes the fork and opens it, because only it holds the
+    /// session file.
+    pub pending_fork: Option<PendingEdit>,
     /// A line typed on the brief, waiting for the fresh conversation the loop
     /// opens for it. The brief can stand over a resumed file, and a question
     /// typed at it must not be filed into that file.
@@ -1951,6 +1976,8 @@ impl App {
             name: name.to_string(),
             resumed,
             pending_session: None,
+            pending_edit: None,
+            pending_fork: None,
             pending_prompt: None,
             home: None,
             home_cursor: 0,
@@ -2863,6 +2890,9 @@ impl App {
     /// what `/clear` does).
     pub fn clear(&mut self) {
         self.entries.clear();
+        // The line an edit pointed at is gone from the screen.
+        self.pending_edit = None;
+        self.pending_fork = None;
         self.scroll = 0;
         self.follow = true;
         self.home_visible = false;

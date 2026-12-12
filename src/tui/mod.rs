@@ -1862,6 +1862,20 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // Taken before the draw so the next frame is already the new session,
         // and never while a turn is in flight: the answer would land in a
         // conversation nobody is looking at.
+        // `/rewind`'s `f`: the fork is written here, where the session is, and
+        // opened by the switch just below in this same pass. Its note is shown
+        // after the switch, which clears the screen.
+        let mut fork_note = None;
+        if let Some(picked) = app.pending_fork.take() {
+            if busy.is_some() {
+                app.push(
+                    EntryRole::Info,
+                    "a turn is still running \u{2014} cancel it, then fork".to_string(),
+                );
+            } else {
+                fork_note = fork_at(&mut app, &store, &session, &picked);
+            }
+        }
         if let Some(switch) = app.pending_session.take() {
             if busy.is_some() {
                 app.push(
@@ -1888,6 +1902,9 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     }
                 }
             }
+        }
+        if let Some(note) = fork_note {
+            app.push(EntryRole::Info, note);
         }
     }
 
@@ -3408,6 +3425,135 @@ fn rename_session(app: &mut App, ctx: &AppContext, session: &mut Session, name: 
     }
 }
 
+/// The session turn (0-based) a message picked in `/rewind` was saved as.
+///
+/// The screen and the file are separate lists, so the row must still hold the
+/// picked text, and the turn is the `occurrence`-th saved prompt with exactly
+/// that text. Anything else is an error in words, never a guess.
+fn saved_turn_of(
+    app: &App,
+    session: &Session,
+    picked: &crate::tui::app::PendingEdit,
+) -> Result<usize, &'static str> {
+    let on_screen = app
+        .entries
+        .get(picked.entry)
+        .is_some_and(|entry| entry.role == EntryRole::User && entry.text == picked.text);
+    if !on_screen {
+        return Err("the message you picked is no longer on screen");
+    }
+    session
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .enumerate()
+        .filter(|(_, message)| message.content == picked.text)
+        .nth(picked.occurrence)
+        .map(|(turn, _)| turn)
+        .ok_or("the message you picked was never saved to this session")
+}
+
+/// Start a new conversation from a message picked in `/rewind`, and switch to it.
+///
+/// The fork keeps everything up to and including that message's turn and
+/// nothing after; the original file is not touched. Opening it reuses the
+/// `/sessions` switch, so a turn in flight refuses the move the same way.
+///
+/// Returns the line to show once the fork is open: the switch clears the
+/// screen, so a note pushed here would be wiped before it was ever drawn.
+fn fork_at(
+    app: &mut App,
+    store: &SessionStore,
+    session: &Session,
+    picked: &crate::tui::app::PendingEdit,
+) -> Option<String> {
+    let turn = match saved_turn_of(app, session, picked) {
+        Ok(turn) => turn,
+        Err(why) => {
+            app.push(EntryRole::Info, format!("{why} — nothing was forked"));
+            return None;
+        }
+    };
+    let mut forked = session.fork(&crate::session::now_ms().to_string());
+    // Past the last turn there is nothing to cut, which is not an error.
+    forked.cut_before_turn(turn + 1);
+    if let Err(error) = store.save(&forked) {
+        app.push(
+            EntryRole::Error,
+            format!("the fork was not saved: {error:#}"),
+        );
+        return None;
+    }
+    let note = format!(
+        "forked as {} — {} is unchanged (/sessions to go back)",
+        forked.id, session.id
+    );
+    app.pending_session = Some(SessionSwitch::Open(forked.id));
+    Some(note)
+}
+
+/// Cut the session back to just before the message `/rewind`'s `e` put in the
+/// composer, so the edited line is sent in its place.
+///
+/// The whole conversation is first saved as a fork and the fork's name is
+/// printed: an edit must never be the way a person loses history. Anything
+/// that does not line up (a command instead of a question, a screen that was
+/// cleared, a message that never reached the session file) cuts nothing and
+/// says so, and the line is sent as an ordinary new turn.
+fn edit_cut(
+    app: &mut App,
+    store: &SessionStore,
+    session: &mut Session,
+    edit: &crate::tui::app::PendingEdit,
+    line: &str,
+) {
+    let skip = |app: &mut App, why: &str| {
+        app.push(
+            EntryRole::Info,
+            format!("{why} — nothing was cut; this is sent as a new turn"),
+        );
+    };
+    if line.trim_start().starts_with('/') || line.trim_start().starts_with('!') {
+        skip(app, "the edited line is a command, not a message");
+        return;
+    }
+    let turn = match saved_turn_of(app, session, edit) {
+        Ok(turn) => turn,
+        Err(why) => {
+            skip(app, why);
+            return;
+        }
+    };
+
+    let backup = session.fork(&crate::session::now_ms().to_string());
+    if let Err(error) = store.save(&backup) {
+        // No copy, no cut: the original stays whole and the edit is a new turn.
+        app.push(
+            EntryRole::Error,
+            format!("could not keep a copy of the conversation, so nothing was cut: {error:#}"),
+        );
+        return;
+    }
+    session.cut_before_turn(turn);
+    if let Err(error) = store.save(session) {
+        app.push(
+            EntryRole::Error,
+            format!("the cut was not saved to the session: {error:#}"),
+        );
+    }
+    app.entries.truncate(edit.entry);
+    // A drag selection holds entry rows, and some of those rows are gone.
+    app.reset_selection();
+    app.touch_visual();
+    app.push(
+        EntryRole::Info,
+        format!(
+            "edited message — the turns after it were cut; the full conversation is kept as {} (/sessions or memnoth --resume {})",
+            backup.id, backup.id
+        ),
+    );
+}
+
 /// Run one submitted line, returning a turn that is now in flight.
 fn submit(
     app: &mut App,
@@ -3420,6 +3566,9 @@ fn submit(
         return None;
     }
     app.remember_history(&line);
+    if let Some(edit) = app.pending_edit.take() {
+        edit_cut(app, store, session, &edit, &line);
+    }
 
     // `/ext:<extension>:<command>` expands to the prompt the extension ships
     // and then takes the ordinary Ask path. An extension command is a prompt,
@@ -5668,6 +5817,12 @@ fn switch_session(
     session: &mut Session,
     switch: SessionSwitch,
 ) -> Result<()> {
+    // An edit names a row of the conversation being left; carried over, it
+    // could match a row of the next one and cut the wrong session.
+    if !matches!(switch, SessionSwitch::Rename { .. }) {
+        app.pending_edit = None;
+        app.pending_fork = None;
+    }
     match switch {
         SessionSwitch::New(requested) => {
             let name = if requested.trim().is_empty() {
@@ -6828,6 +6983,242 @@ mod tests {
     fn an_answer_with_no_follow_ups_is_left_alone() {
         let data = serde_json::json!({});
         assert_eq!(answer_with_next("done", &data), "done");
+    }
+
+    /// Two exchanges on screen and in the file, as a real session has them.
+    fn two_turns(app: &mut App, session: &mut Session) {
+        for (question, answer) in [("first", "one"), ("second", "two")] {
+            app.push(EntryRole::User, question);
+            app.push(EntryRole::Answer, answer);
+            session.user(question);
+            session.assistant(answer);
+        }
+    }
+
+    fn edit_of(entry: usize, text: &str) -> crate::tui::app::PendingEdit {
+        crate::tui::app::PendingEdit {
+            entry,
+            text: text.to_string(),
+            occurrence: 0,
+        }
+    }
+
+    /// The point of editing: the model must not read the old answer beside the
+    /// new question, and the person must not lose the original conversation.
+    #[test]
+    fn an_edited_message_cuts_the_turns_after_it_and_keeps_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+
+        edit_cut(
+            &mut app,
+            &store,
+            &mut session,
+            &edit_of(2, "second"),
+            "second, but better",
+        );
+
+        let texts: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first", "one"],
+            "the edited turn and its answer are gone"
+        );
+        assert_eq!(app.entries.len(), 3, "two kept rows and the note");
+        let note = &app.entries[2].text;
+        assert!(note.contains("-fork-"), "the note names the copy: {note}");
+
+        let copies: Vec<_> = store
+            .list()
+            .into_iter()
+            .filter(|s| s.name.contains("-fork-"))
+            .collect();
+        assert_eq!(copies.len(), 1, "the whole conversation was kept");
+        assert_eq!(copies[0].messages, 4);
+        assert_eq!(
+            Session::load(&store.path("s").unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            2,
+            "the cut is on disk, not only in memory"
+        );
+    }
+
+    #[test]
+    fn an_edit_that_became_a_command_cuts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+
+        edit_cut(
+            &mut app,
+            &store,
+            &mut session,
+            &edit_of(2, "second"),
+            "/help",
+        );
+
+        assert_eq!(session.messages.len(), 4);
+        assert!(app.entries.last().unwrap().text.contains("nothing was cut"));
+        assert!(
+            store.list().iter().all(|s| !s.name.contains("-fork-")),
+            "no copy for no cut"
+        );
+    }
+
+    /// The screen and the file can drift apart (a `/clear`, a command line
+    /// that was never saved); a guess there would cut the wrong turn.
+    #[test]
+    fn an_edit_that_no_longer_lines_up_cuts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+
+        // The row at 2 is no longer the message the edit started from.
+        edit_cut(
+            &mut app,
+            &store,
+            &mut session,
+            &edit_of(2, "something else"),
+            "new",
+        );
+        assert_eq!(session.messages.len(), 4);
+
+        // On screen, but never saved to the file.
+        app.push(EntryRole::User, "/help");
+        let entry = app.entries.len() - 1;
+        edit_cut(
+            &mut app,
+            &store,
+            &mut session,
+            &edit_of(entry, "/help"),
+            "new",
+        );
+        assert_eq!(session.messages.len(), 4);
+        assert!(app.entries.last().unwrap().text.contains("never saved"));
+    }
+
+    /// A fork keeps the picked turn and its answer, drops what came after,
+    /// leaves the original file whole, and asks the loop to open the fork.
+    #[test]
+    fn a_fork_keeps_the_picked_turn_and_leaves_the_original_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+        store.save(&session).unwrap();
+
+        let note = fork_at(&mut app, &store, &session, &edit_of(0, "first"))
+            .expect("a saved fork has a note to show once it is open");
+        assert!(note.contains("s is unchanged"), "{note}");
+
+        let Some(SessionSwitch::Open(name)) = app.pending_session.clone() else {
+            panic!(
+                "the fork is opened by the switch: {:?}",
+                app.pending_session
+            );
+        };
+        assert!(name.starts_with("s-fork-"), "{name}");
+        let forked = Session::load(&store.path(&name).unwrap()).unwrap();
+        let texts: Vec<&str> = forked.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["first", "one"]);
+        assert_eq!(session.messages.len(), 4, "the live session is untouched");
+        assert_eq!(
+            Session::load(&store.path("s").unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            4,
+            "and so is its file"
+        );
+    }
+
+    #[test]
+    fn a_fork_from_a_message_that_was_never_saved_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+        app.push(EntryRole::User, "/help");
+        let entry = app.entries.len() - 1;
+
+        assert_eq!(
+            fork_at(&mut app, &store, &session, &edit_of(entry, "/help")),
+            None
+        );
+
+        assert!(app.pending_session.is_none());
+        assert!(store.list().iter().all(|s| !s.name.contains("-fork-")));
+        assert!(
+            app.entries
+                .last()
+                .unwrap()
+                .text
+                .contains("nothing was forked")
+        );
+    }
+
+    /// A pending edit names a row of this conversation; after a switch it must
+    /// not be matched against a row of the next one.
+    #[test]
+    fn switching_sessions_drops_a_pending_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let store = SessionStore::new(ctx.sessions_dir.clone());
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        app.pending_edit = Some(edit_of(0, "first"));
+
+        switch_session(
+            &ctx,
+            &mut app,
+            &store,
+            &mut session,
+            SessionSwitch::New("t".into()),
+        )
+        .unwrap();
+
+        assert_eq!(app.pending_edit, None);
+    }
+
+    /// The same question asked twice: the edit cuts at the one that was picked.
+    #[test]
+    fn a_repeated_question_is_cut_at_the_copy_that_was_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        for answer in ["a", "b"] {
+            app.push(EntryRole::User, "again");
+            app.push(EntryRole::Answer, answer);
+            session.user("again");
+            session.assistant(answer);
+        }
+        let mut edit = edit_of(2, "again");
+        edit.occurrence = 1;
+
+        edit_cut(&mut app, &store, &mut session, &edit, "again, differently");
+
+        let texts: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(texts, vec!["again", "a"]);
     }
 
     /// A question typed on the brief is a new conversation, not a message in
