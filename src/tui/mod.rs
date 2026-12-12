@@ -1862,6 +1862,20 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // Taken before the draw so the next frame is already the new session,
         // and never while a turn is in flight: the answer would land in a
         // conversation nobody is looking at.
+        // `/rewind`'s `f`: the fork is written here, where the session is, and
+        // opened by the switch just below in this same pass. Its note is shown
+        // after the switch, which clears the screen.
+        let mut fork_note = None;
+        if let Some(picked) = app.pending_fork.take() {
+            if busy.is_some() {
+                app.push(
+                    EntryRole::Info,
+                    "a turn is still running \u{2014} cancel it, then fork".to_string(),
+                );
+            } else {
+                fork_note = fork_at(&mut app, &store, &session, &picked);
+            }
+        }
         if let Some(switch) = app.pending_session.take() {
             if busy.is_some() {
                 app.push(
@@ -1888,6 +1902,9 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     }
                 }
             }
+        }
+        if let Some(note) = fork_note {
+            app.push(EntryRole::Info, note);
         }
     }
 
@@ -3408,6 +3425,73 @@ fn rename_session(app: &mut App, ctx: &AppContext, session: &mut Session, name: 
     }
 }
 
+/// The session turn (0-based) a message picked in `/rewind` was saved as.
+///
+/// The screen and the file are separate lists, so the row must still hold the
+/// picked text, and the turn is the `occurrence`-th saved prompt with exactly
+/// that text. Anything else is an error in words, never a guess.
+fn saved_turn_of(
+    app: &App,
+    session: &Session,
+    picked: &crate::tui::app::PendingEdit,
+) -> Result<usize, &'static str> {
+    let on_screen = app
+        .entries
+        .get(picked.entry)
+        .is_some_and(|entry| entry.role == EntryRole::User && entry.text == picked.text);
+    if !on_screen {
+        return Err("the message you picked is no longer on screen");
+    }
+    session
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .enumerate()
+        .filter(|(_, message)| message.content == picked.text)
+        .nth(picked.occurrence)
+        .map(|(turn, _)| turn)
+        .ok_or("the message you picked was never saved to this session")
+}
+
+/// Start a new conversation from a message picked in `/rewind`, and switch to it.
+///
+/// The fork keeps everything up to and including that message's turn and
+/// nothing after; the original file is not touched. Opening it reuses the
+/// `/sessions` switch, so a turn in flight refuses the move the same way.
+///
+/// Returns the line to show once the fork is open: the switch clears the
+/// screen, so a note pushed here would be wiped before it was ever drawn.
+fn fork_at(
+    app: &mut App,
+    store: &SessionStore,
+    session: &Session,
+    picked: &crate::tui::app::PendingEdit,
+) -> Option<String> {
+    let turn = match saved_turn_of(app, session, picked) {
+        Ok(turn) => turn,
+        Err(why) => {
+            app.push(EntryRole::Info, format!("{why} — nothing was forked"));
+            return None;
+        }
+    };
+    let mut forked = session.fork(&crate::session::now_ms().to_string());
+    // Past the last turn there is nothing to cut, which is not an error.
+    forked.cut_before_turn(turn + 1);
+    if let Err(error) = store.save(&forked) {
+        app.push(
+            EntryRole::Error,
+            format!("the fork was not saved: {error:#}"),
+        );
+        return None;
+    }
+    let note = format!(
+        "forked as {} — {} is unchanged (/sessions to go back)",
+        forked.id, session.id
+    );
+    app.pending_session = Some(SessionSwitch::Open(forked.id));
+    Some(note)
+}
+
 /// Cut the session back to just before the message `/rewind`'s `e` put in the
 /// composer, so the edited line is sent in its place.
 ///
@@ -3433,28 +3517,12 @@ fn edit_cut(
         skip(app, "the edited line is a command, not a message");
         return;
     }
-    let on_screen = app
-        .entries
-        .get(edit.entry)
-        .is_some_and(|entry| entry.role == EntryRole::User && entry.text == edit.text);
-    if !on_screen {
-        skip(app, "the message you edited is no longer on screen");
-        return;
-    }
-    let turn = session
-        .messages
-        .iter()
-        .filter(|message| message.role == Role::User)
-        .enumerate()
-        .filter(|(_, message)| message.content == edit.text)
-        .nth(edit.occurrence)
-        .map(|(turn, _)| turn);
-    let Some(turn) = turn else {
-        skip(
-            app,
-            "the message you edited was never saved to this session",
-        );
-        return;
+    let turn = match saved_turn_of(app, session, edit) {
+        Ok(turn) => turn,
+        Err(why) => {
+            skip(app, why);
+            return;
+        }
     };
 
     let backup = session.fork(&crate::session::now_ms().to_string());
@@ -5753,6 +5821,7 @@ fn switch_session(
     // could match a row of the next one and cut the wrong session.
     if !matches!(switch, SessionSwitch::Rename { .. }) {
         app.pending_edit = None;
+        app.pending_fork = None;
     }
     match switch {
         SessionSwitch::New(requested) => {
@@ -7039,6 +7108,68 @@ mod tests {
         );
         assert_eq!(session.messages.len(), 4);
         assert!(app.entries.last().unwrap().text.contains("never saved"));
+    }
+
+    /// A fork keeps the picked turn and its answer, drops what came after,
+    /// leaves the original file whole, and asks the loop to open the fork.
+    #[test]
+    fn a_fork_keeps_the_picked_turn_and_leaves_the_original_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+        store.save(&session).unwrap();
+
+        let note = fork_at(&mut app, &store, &session, &edit_of(0, "first"))
+            .expect("a saved fork has a note to show once it is open");
+        assert!(note.contains("s is unchanged"), "{note}");
+
+        let Some(SessionSwitch::Open(name)) = app.pending_session.clone() else {
+            panic!(
+                "the fork is opened by the switch: {:?}",
+                app.pending_session
+            );
+        };
+        assert!(name.starts_with("s-fork-"), "{name}");
+        let forked = Session::load(&store.path(&name).unwrap()).unwrap();
+        let texts: Vec<&str> = forked.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["first", "one"]);
+        assert_eq!(session.messages.len(), 4, "the live session is untouched");
+        assert_eq!(
+            Session::load(&store.path("s").unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            4,
+            "and so is its file"
+        );
+    }
+
+    #[test]
+    fn a_fork_from_a_message_that_was_never_saved_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        let mut app = App::new("s", false);
+        two_turns(&mut app, &mut session);
+        app.push(EntryRole::User, "/help");
+        let entry = app.entries.len() - 1;
+
+        assert_eq!(
+            fork_at(&mut app, &store, &session, &edit_of(entry, "/help")),
+            None
+        );
+
+        assert!(app.pending_session.is_none());
+        assert!(store.list().iter().all(|s| !s.name.contains("-fork-")));
+        assert!(
+            app.entries
+                .last()
+                .unwrap()
+                .text
+                .contains("nothing was forked")
+        );
     }
 
     /// A pending edit names a row of this conversation; after a switch it must

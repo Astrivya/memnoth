@@ -15,10 +15,14 @@
 //! is not there: a non-`you` turn is refused in words rather than silently
 //! ignored. Sending an edited message cuts the session back to just before the
 //! original, after saving the whole conversation as a fork, so the model never
-//! reads the old answer beside the new question and nothing is lost.
+//! reads the old answer beside the new question and nothing is lost. `f` starts
+//! a new conversation from a `you` turn: it keeps that turn and everything
+//! before it, and the session is switched in place the way `/sessions` does.
 //!
-//! Switching sessions is `memnoth --resume <name>`: a process cannot swap the
-//! session it is recording, so the screen says that instead of pretending.
+//! The Sessions tab only lists; opening one is `/sessions` or
+//! `memnoth --resume <name>`. Only the run loop may swap the session it is
+//! recording, which is why `f` hands its pick to the loop instead of switching
+//! from here.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -28,7 +32,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
 use crate::session::SessionStore;
-use crate::tui::app::{App, EntryRole};
+use crate::tui::app::{App, EntryRole, PendingEdit};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::{Tokens, tokens};
 
@@ -247,54 +251,69 @@ impl RewindOverlay {
         });
     }
 
-    /// `e`: hand a `you` turn back to the composer.
+    /// The selected `you` turn, or `None` after writing why not to the footer.
     ///
-    /// Returns `None` when the key cannot act, after writing why to the footer
-    /// — a refused key must never look like a dead screen.
-    fn edit_selected(&mut self, app: &mut App) -> Option<OverlayAction> {
+    /// `verb` is the key's word (`edit`, `fork`), so each refusal names what
+    /// was refused — a refused key must never look like a dead screen.
+    fn picked_user_turn(&mut self, app: &App, verb: &str) -> Option<PendingEdit> {
         if self.tab() != RewindTab::Turns {
-            self.status =
-                Some("edit works on the Turns tab — tab to it and pick a turn".to_string());
-            return None;
-        }
-        let (index, role, is_user, text) = match self.turns.get(self.selected) {
-            Some(turn) => (turn.index, turn.role, turn.is_user(), turn.text.clone()),
-            None => {
-                self.status = Some("no turn is selected — there is nothing to edit".to_string());
-                return None;
-            }
-        };
-        if !is_user {
             self.status = Some(format!(
-                "only a `you` turn can be edited — #{} is `{}`",
-                index, role
+                "{verb} works on the Turns tab — tab to it and pick a turn"
             ));
             return None;
         }
+        let Some(turn) = self.turns.get(self.selected) else {
+            self.status = Some(format!("no turn is selected — there is nothing to {verb}"));
+            return None;
+        };
+        if !turn.is_user() {
+            self.status = Some(format!(
+                "only a `you` turn can be picked to {verb} — #{} is `{}`",
+                turn.index, turn.role
+            ));
+            return None;
+        }
+        // Which message this is in the session file: found again by text and
+        // by how many identical `you` lines came before it (see
+        // `saved_turn_of` in `tui/mod.rs`).
+        let occurrence = app.entries[..turn.index.min(app.entries.len())]
+            .iter()
+            .filter(|entry| entry.role == EntryRole::User && entry.text == turn.text)
+            .count();
+        Some(PendingEdit {
+            entry: turn.index,
+            text: turn.text.clone(),
+            occurrence,
+        })
+    }
+
+    /// `e`: hand a `you` turn back to the composer. The next submit cuts the
+    /// session back to just before it (`edit_cut` in `tui/mod.rs`).
+    fn edit_selected(&mut self, app: &mut App) -> Option<OverlayAction> {
+        let picked = self.picked_user_turn(app, "edit")?;
         // Replacing the composer would delete a half-written line without a
         // word; an edit key is not worth losing a draft over.
         if !app.input.is_empty() {
             self.status = Some(format!(
                 "the composer holds a draft — send or clear it before editing #{}",
-                index
+                picked.entry
             ));
             return None;
         }
-        // Remember which message this replaces: the next submit cuts the
-        // session back to just before it (see `edit_cut` in `tui/mod.rs`).
-        let occurrence = app.entries[..index.min(app.entries.len())]
-            .iter()
-            .filter(|entry| entry.role == EntryRole::User && entry.text == text)
-            .count();
-        app.pending_edit = Some(crate::tui::app::PendingEdit {
-            entry: index,
-            text: text.clone(),
-            occurrence,
-        });
-        app.input = text;
+        app.input = picked.text.clone();
         app.cursor = app.input.chars().count();
         // Offers under the last answer described that answer, not this line.
         app.clear_follow_ups();
+        app.pending_edit = Some(picked);
+        Some(OverlayAction::Close)
+    }
+
+    /// `f`: start a new conversation from a `you` turn. The run loop writes the
+    /// fork and opens it (`fork_at` in `tui/mod.rs`); this conversation is left
+    /// as it is.
+    fn fork_selected(&mut self, app: &mut App) -> Option<OverlayAction> {
+        let picked = self.picked_user_turn(app, "fork")?;
+        app.pending_fork = Some(picked);
         Some(OverlayAction::Close)
     }
 
@@ -568,6 +587,11 @@ impl Overlay for RewindOverlay {
                     return action;
                 }
             }
+            KeyCode::Char('f') if !ctrl && !self.detail_view => {
+                if let Some(action) = self.fork_selected(app) {
+                    return action;
+                }
+            }
             _ => {}
         }
         OverlayAction::None
@@ -651,7 +675,7 @@ impl Overlay for RewindOverlay {
             (true, _) => ("esc: back".to_string(), Style::default().fg(t.muted)),
             (false, Some(status)) => (status.to_string(), Style::default().fg(t.text)),
             (false, None) => (
-                "↑↓: move · enter: detail · c: copy · e: edit · tab: next tab · r: reread · esc: close"
+                "↑↓: move · enter: detail · c: copy · e: edit · f: fork · tab: next tab · r: reread · esc: close"
                     .to_string(),
                 Style::default().fg(t.muted),
             ),
@@ -672,6 +696,7 @@ impl Overlay for RewindOverlay {
             ("Enter", "Detail"),
             ("C", "Copy the selected turn's text"),
             ("E", "Edit a `you` turn in the composer"),
+            ("F", "Fork a new conversation from a `you` turn"),
             ("R", "Reread"),
             ("Esc", "Close / back from detail"),
         ]
@@ -963,6 +988,41 @@ mod tests {
             .as_deref()
             .expect("the refusal is written out");
         assert!(status.contains("draft"), "{status}");
+    }
+
+    #[test]
+    fn fork_hands_the_picked_message_to_the_run_loop() {
+        let mut overlay = on_turns(vec![turn(0, "you", "try it another way")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+        app.input = "a draft".to_string();
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('f')), &mut app);
+
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(
+            app.pending_fork.as_ref().map(|pick| pick.text.as_str()),
+            Some("try it another way")
+        );
+        assert_eq!(app.input, "a draft", "a fork leaves the composer alone");
+        assert!(app.pending_edit.is_none());
+    }
+
+    #[test]
+    fn fork_on_a_turn_the_person_did_not_type_is_refused_in_words() {
+        let mut overlay = on_turns(vec![turn(0, "answer", "the model said this")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('f')), &mut app);
+
+        assert!(matches!(action, OverlayAction::None));
+        assert!(app.pending_fork.is_none());
+        let status = overlay
+            .status
+            .as_deref()
+            .expect("the refusal is written out");
+        assert!(status.contains("to fork"), "{status}");
     }
 
     #[test]

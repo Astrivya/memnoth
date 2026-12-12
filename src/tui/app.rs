@@ -969,7 +969,8 @@ pub enum SessionSwitch {
     Rename { from: String, to: String },
 }
 
-/// Which sent message an edit replaces.
+/// A sent message picked in `/rewind`: the one an edit replaces, or the one a
+/// fork starts from.
 ///
 /// The screen and the session file are separate lists (slash commands are on
 /// screen but not in the file), so the message is found again by its text and
@@ -1005,6 +1006,10 @@ pub struct App {
     /// submit cuts the session back to just before it, so the model does not
     /// read the old answer beside the edited question.
     pub pending_edit: Option<PendingEdit>,
+    /// A sent message `/rewind`'s `f` picked to start a new conversation from.
+    /// The run loop writes the fork and opens it, because only it holds the
+    /// session file.
+    pub pending_fork: Option<PendingEdit>,
     /// A line typed on the brief, waiting for the fresh conversation the loop
     /// opens for it. The brief can stand over a resumed file, and a question
     /// typed at it must not be filed into that file.
@@ -1972,6 +1977,7 @@ impl App {
             resumed,
             pending_session: None,
             pending_edit: None,
+            pending_fork: None,
             pending_prompt: None,
             home: None,
             home_cursor: 0,
@@ -2886,6 +2892,7 @@ impl App {
         self.entries.clear();
         // The line an edit pointed at is gone from the screen.
         self.pending_edit = None;
+        self.pending_fork = None;
         self.scroll = 0;
         self.follow = true;
         self.home_visible = false;
