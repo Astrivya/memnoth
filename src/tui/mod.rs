@@ -745,7 +745,6 @@ pub(crate) struct LaunchPlan {
     pub first_frame_done: bool,
     pub vault: bool,
     pub graph: bool,
-    pub onboarding: bool,
     pub session_usage: bool,
     pub team_updates: bool,
     pub home: bool,
@@ -765,7 +764,6 @@ impl LaunchPlan {
             first_frame_done: false,
             vault: false,
             graph: false,
-            onboarding: false,
             session_usage: false,
             team_updates: false,
             home: false,
@@ -785,7 +783,6 @@ impl LaunchPlan {
             first_frame_done: true,
             vault: true,
             graph: true,
-            onboarding: true,
             session_usage: true,
             team_updates: true,
             home: true,
@@ -815,8 +812,12 @@ struct LaunchInputs<'a> {
 /// that appears *after* the person has already started typing steals those
 /// keystrokes: a `/org` typed into a fresh session becomes "next page" on the
 /// tour. The tour itself is I/O-free (`OnboardingOverlay::first_run`), so it
-/// belongs before the draw. The idempotent `top_is` guard keeps a replay or a
-/// deferred finish from opening it twice.
+/// belongs before the draw, and it is presented only there.
+///
+/// A second presentation after the first draw would reopen a tour the person
+/// has already dismissed: the `top_is` guard below only recognises a tour that
+/// is still on screen, and a loaded runner can finish the launch drain seconds
+/// after a quick Esc.
 fn present_launch_onboarding(app: &mut App, first_run: bool, tour: bool) {
     use crate::tui::overlays::OverlayKind;
     if app.overlay_stack.top_is(OverlayKind::Onboarding) {
@@ -1392,9 +1393,6 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                     format!("Vault could not be prepared: {error}"),
                     Duration::from_secs(5),
                 );
-            }
-            if plan.onboarding {
-                present_launch_onboarding(&mut app, first_run, tour);
             }
             if let Some(usage) = &compute.usage {
                 app.slash.adopt(usage.clone());
@@ -6286,7 +6284,6 @@ mod tests {
         assert!(
             !first.vault
                 && !first.graph
-                && !first.onboarding
                 && !first.session_usage
                 && !first.team_updates
                 && !first.home
@@ -6305,7 +6302,6 @@ mod tests {
         assert!(
             after.vault
                 && after.graph
-                && after.onboarding
                 && after.session_usage
                 && after.team_updates
                 && after.home
