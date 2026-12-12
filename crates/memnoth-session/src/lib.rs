@@ -571,6 +571,36 @@ impl Session {
         true
     }
 
+    /// Cut the conversation back to just before turn `turn` (0-based), dropping that turn's
+    /// prompt too. Returns whether anything was cut.
+    ///
+    /// This is the shape an edited message needs: the edited text is sent as a new turn in
+    /// the old one's place, so keeping the old prompt would leave the model reading both.
+    /// The ledger follows the messages, like [`Session::rewind_to_turn`]: receipts, writes,
+    /// approvals and checkpoints stamped at `turn` or later go with the turns they describe.
+    /// Callers that must keep the original should [`Session::fork`] and save it first.
+    pub fn cut_before_turn(&mut self, turn: usize) -> bool {
+        let Some(start) = self.turns().get(turn).copied() else {
+            return false;
+        };
+        self.messages.truncate(start);
+        self.receipts.truncate(turn);
+        let write_cutoff = self
+            .writes
+            .iter()
+            .position(|w| w.turn_id.is_some_and(|id| id >= turn))
+            .unwrap_or(self.writes.len());
+        self.writes.truncate(write_cutoff);
+        let approval_cutoff = self
+            .approvals
+            .iter()
+            .position(|a| a.turn_id.is_some_and(|id| id >= turn))
+            .unwrap_or(self.approvals.len());
+        self.approvals.truncate(approval_cutoff);
+        self.checkpoints.retain(|cp| cp.turn_id < turn);
+        true
+    }
+
     /// Add a checkpoint at the current turn boundary.
     pub fn add_checkpoint(&mut self, turn_id: usize, label: String) {
         self.checkpoints.push(Checkpoint {
@@ -1044,6 +1074,45 @@ mod tests {
         s.user("pasted again");
         assert!(!s.rewind_to_turn(1), "the prompt is the last row");
         assert!(!s.rewind_to_turn(9), "out of range is false, not a panic");
+    }
+
+    #[test]
+    fn a_cut_before_a_turn_drops_its_prompt_and_everything_after() {
+        let mut s = Session::new("m");
+        s.user("first");
+        s.assistant("one");
+        s.user("second");
+        s.assistant("two");
+        s.user("third");
+        s.assistant("three");
+        s.record_receipt(receipt(1, Some(10)));
+        s.record_receipt(receipt(2, Some(20)));
+        s.record_receipt(receipt(3, Some(30)));
+        s.add_checkpoint(0, "turn 0".into());
+        s.add_checkpoint(1, "turn 1".into());
+        s.add_checkpoint(2, "turn 2".into());
+        s.record_approval(ApprovalRecord::user("edit_file", "a.rs", true, "me").at_turn(0));
+        s.record_approval(ApprovalRecord::user("edit_file", "b.rs", true, "me").at_turn(1));
+
+        assert!(s.cut_before_turn(1));
+
+        let texts: Vec<&str> = s.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts, vec!["first", "one"], "the edited prompt goes too");
+        assert_eq!(s.receipts.len(), 1, "no spend for answers that are gone");
+        assert_eq!(s.checkpoints.len(), 1);
+        assert_eq!(s.approvals.len(), 1);
+        assert_eq!(s.approvals[0].subject, "a.rs");
+    }
+
+    #[test]
+    fn a_cut_before_the_first_turn_empties_the_conversation() {
+        let mut s = Session::new("m");
+        s.user("only");
+        s.assistant("answer");
+        assert!(s.cut_before_turn(0));
+        assert!(s.messages.is_empty());
+        assert!(!s.cut_before_turn(0), "nothing left to cut");
+        assert!(!s.cut_before_turn(9), "out of range is false, not a panic");
     }
 
     #[test]

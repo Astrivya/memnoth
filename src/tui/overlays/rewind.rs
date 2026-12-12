@@ -13,8 +13,9 @@
 //! selected turn's whole text to the system clipboard, and `e` refills the
 //! composer with a turn the person typed. Neither gestures at a feature that
 //! is not there: a non-`you` turn is refused in words rather than silently
-//! ignored, and nothing on disk is rewritten — sending an edited message is an
-//! ordinary new turn.
+//! ignored. Sending an edited message cuts the session back to just before the
+//! original, after saving the whole conversation as a fork, so the model never
+//! reads the old answer beside the new question and nothing is lost.
 //!
 //! Switching sessions is `memnoth --resume <name>`: a process cannot swap the
 //! session it is recording, so the screen says that instead of pretending.
@@ -279,6 +280,17 @@ impl RewindOverlay {
             ));
             return None;
         }
+        // Remember which message this replaces: the next submit cuts the
+        // session back to just before it (see `edit_cut` in `tui/mod.rs`).
+        let occurrence = app.entries[..index.min(app.entries.len())]
+            .iter()
+            .filter(|entry| entry.role == EntryRole::User && entry.text == text)
+            .count();
+        app.pending_edit = Some(crate::tui::app::PendingEdit {
+            entry: index,
+            text: text.clone(),
+            occurrence,
+        });
         app.input = text;
         app.cursor = app.input.chars().count();
         // Offers under the last answer described that answer, not this line.
@@ -922,6 +934,13 @@ mod tests {
             "the cursor sits at the end of the restored text"
         );
         assert!(overlay.status.is_none(), "a rescued turn needs no warning");
+        assert_eq!(
+            app.pending_edit
+                .as_ref()
+                .map(|edit| (edit.entry, edit.occurrence)),
+            Some((0, 0)),
+            "the next submit knows which message it replaces"
+        );
     }
 
     /// An edit replaces what is in the composer, so a draft is the one thing
