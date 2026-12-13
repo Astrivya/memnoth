@@ -23,30 +23,32 @@ use crate::cli::{
     CompactArgs, CompletionArgs, CompletionCommand, CompletionInstallArgs, CompletionShowArgs,
     CompletionUninstallArgs, ConfigArgs, ConfigCommand, ConfigEditArgs, ConfigExplainArgs,
     ConfigGetArgs, ConfigListArgs, ConfigSetArgs, CreditsArgs, DelegateArgs, DocsArgs, DoctorArgs,
-    DriftArgs, ExportArgs, GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs,
-    ImpactArgs, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs, KeysRevokeAllArgs,
-    KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, McpArgs, McpCommand, MergeArgs, OpenArgs,
-    OrgAddMemberArgs, OrgArgs, OrgAuditArgs, OrgCommand, OrgDpaClauseArgs, OrgExtensionInstallArgs,
-    OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs, OrgMembersArgs, OrgNamespaceAction,
-    OrgNamespaceArgs, OrgOrgsArgs, OrgRemoveMemberArgs, OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs,
-    OrgSsoArgs, OrgSwitchArgs, OrgWithdrawArgs, ParallelArgs, PlanArgs, PrivacyArgs,
-    PrivacyCommand, PrivacyModeArgs, PrivacyOffArgs, PrivacyOnArgs, PrivacyShowDataArgs,
-    PrivacyStatusArgs, ProfileArgs, ProfileCommand, ProfileSetArgs, ProfileShowArgs,
-    ProjectsAccessArgs, ProjectsAccessCommand, ProjectsAccessGrantArgs, ProjectsAccessListArgs,
-    ProjectsAccessRevokeArgs, ProjectsArgs, ProjectsCommand, ProjectsCreateArgs,
-    ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs, ProjectsRenameArgs,
-    ProjectsSetVisibilityArgs, ProjectsUnassignedArgs, ProjectsUseArgs, PwdArgs, ReceiptArgs,
-    ReceiptCommand, ReceiptShowArgs, ReceiptVerifyArgs, ReceiptWriteArgs, RenameArgs, SchemaArgs,
-    ServeArgs, SessionArgs, SessionCommand, SetupArgs, SimulateArgs, SkillAddArgs, SkillArgs,
-    SkillCommand, SkillEditArgs, SkillListArgs, SkillRemoveArgs, SkillRunArgs, StatusArgs,
-    SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs, TeamInboxArgs, TeamLockArgs,
-    TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs, TeamsAddMemberArgs,
-    TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDeleteArgs, TeamsDisputedArgs, TeamsEnforceArgs,
-    TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs, TeamsMembersArgs, TeamsNamespaceArgs,
-    TeamsProvenanceArgs, TeamsRemoveMemberArgs, TeamsRenameArgs, TelemetryArgs, TelemetryCommand,
-    TelemetryOffArgs, TelemetryOnArgs, TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand,
-    Verb, VersionArgs, WatchArgs, WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs,
-    WorktreeCommand, WorktreeCreateArgs, WorktreeDiffArgs, WorktreeListArgs,
+    DriftArgs, ExportArgs, ExternalImportAction, ExternalImportArgs, ExternalImportOptions,
+    GoalArgs, HandoffTopArgs, HookArgs, HookCommand, HookInstallArgs, ImpactArgs, ImportArgs,
+    ImportSourceCommand, InstallArgs, KeymapArgs, KeysArgs, KeysCommand, KeysListArgs,
+    KeysRevokeAllArgs, KeysRevokeArgs, KgArgs, KgCommand, LineageArgs, McpArgs, McpCommand,
+    MergeArgs, OpenArgs, OrgAddMemberArgs, OrgArgs, OrgAuditArgs, OrgCommand, OrgDpaClauseArgs,
+    OrgExtensionInstallArgs, OrgExtensionUninstallArgs, OrgInvitesArgs, OrgIpClauseArgs,
+    OrgMembersArgs, OrgNamespaceAction, OrgNamespaceArgs, OrgOrgsArgs, OrgRemoveMemberArgs,
+    OrgRenameArgs, OrgSetRoleArgs, OrgShowArgs, OrgSsoArgs, OrgSwitchArgs, OrgWithdrawArgs,
+    ParallelArgs, PlanArgs, PrivacyArgs, PrivacyCommand, PrivacyModeArgs, PrivacyOffArgs,
+    PrivacyOnArgs, PrivacyShowDataArgs, PrivacyStatusArgs, ProfileArgs, ProfileCommand,
+    ProfileSetArgs, ProfileShowArgs, ProjectsAccessArgs, ProjectsAccessCommand,
+    ProjectsAccessGrantArgs, ProjectsAccessListArgs, ProjectsAccessRevokeArgs, ProjectsArgs,
+    ProjectsCommand, ProjectsCreateArgs, ProjectsDeleteArgs, ProjectsFileArgs, ProjectsListArgs,
+    ProjectsRenameArgs, ProjectsSetVisibilityArgs, ProjectsUnassignedArgs, ProjectsUseArgs,
+    PwdArgs, ReceiptArgs, ReceiptCommand, ReceiptShowArgs, ReceiptVerifyArgs, ReceiptWriteArgs,
+    RenameArgs, SchemaArgs, ServeArgs, SessionArgs, SessionCommand, SetupArgs, SimulateArgs,
+    SkillAddArgs, SkillArgs, SkillCommand, SkillEditArgs, SkillListArgs, SkillRemoveArgs,
+    SkillRunArgs, StatusArgs, SyncArgs, TeamAuditArgs, TeamClaimArgs, TeamHandoffArgs,
+    TeamInboxArgs, TeamLockArgs, TeamPresenceArgs, TeamReleaseArgs, TeamReviewArgs, TeamTasksArgs,
+    TeamsAddMemberArgs, TeamsArgs, TeamsCommand, TeamsCreateArgs, TeamsDeleteArgs,
+    TeamsDisputedArgs, TeamsEnforceArgs, TeamsImportExportArgs, TeamsJoinArgs, TeamsListArgs,
+    TeamsMembersArgs, TeamsNamespaceArgs, TeamsProvenanceArgs, TeamsRemoveMemberArgs,
+    TeamsRenameArgs, TelemetryArgs, TelemetryCommand, TelemetryOffArgs, TelemetryOnArgs,
+    TelemetryStatusArgs, UninstallArgs, VaultArgs, VaultCommand, Verb, VersionArgs, WatchArgs,
+    WhoamiArgs, WhyArgs, WorktreeArgs, WorktreeCleanArgs, WorktreeCommand, WorktreeCreateArgs,
+    WorktreeDiffArgs, WorktreeListArgs,
 };
 use crate::tui::jobs::{JobStatus, Jobs};
 use crate::tui::panes::{DiffPane, TasksPane, TranscriptPane};
@@ -5170,6 +5172,7 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 path: flags.get("path").cloned(),
             }))
         }
+        "import" => parse_import(&args),
         "rename" => {
             let (_, positional) = split_flags(&args);
             if positional.is_empty() {
@@ -6080,6 +6083,79 @@ fn parse_skill(args: &[String]) -> Parsed {
         }
         other => Parsed::Unknown(format!("unknown skill command {other:?}\n{SKILL_USAGE}")),
     }
+}
+
+/// `/import <source> <action>` — the external import verb from inside the
+/// session. Options before the action sit at the source level, options after
+/// it at the action level; the nearer level wins when the verb resolves them,
+/// exactly as it does on the command line.
+const IMPORT_USAGE: &str = "usage: /import <source> <probe|dry-run|apply> [--from-file FILE] \
+     [--api-base URL] [--external-namespace NAME]";
+
+fn parse_import(args: &[String]) -> Parsed {
+    let Some(source) = args.first().map(String::as_str) else {
+        return Parsed::Usage(IMPORT_USAGE.to_string());
+    };
+    if source != "supermemory" {
+        return Parsed::Unknown(format!("unknown import source {source:?}\n{IMPORT_USAGE}"));
+    }
+
+    let mut source_options = ExternalImportOptions::default();
+    let mut action_options = ExternalImportOptions::default();
+    let mut action_word: Option<&str> = None;
+    let mut words = args[1..].iter();
+    while let Some(word) = words.next() {
+        if let Some(rest) = word.strip_prefix("--") {
+            let (key, inline) = match rest.split_once('=') {
+                Some((key, value)) => (key, Some(value.to_string())),
+                None => (rest, None),
+            };
+            let value = inline.or_else(|| {
+                if words
+                    .clone()
+                    .next()
+                    .is_some_and(|next| !next.starts_with("--"))
+                {
+                    words.next().cloned()
+                } else {
+                    None
+                }
+            });
+            let options = if action_word.is_some() {
+                &mut action_options
+            } else {
+                &mut source_options
+            };
+            match key {
+                "from-file" | "from" => options.from_file = value.map(PathBuf::from),
+                "api-base" => options.api_base = value,
+                "external-namespace" => options.external_namespace = value,
+                _ => {
+                    return Parsed::Unknown(format!(
+                        "unknown import option --{key}\n{IMPORT_USAGE}"
+                    ));
+                }
+            }
+        } else if action_word.is_none() && matches!(word.as_str(), "probe" | "dry-run" | "apply") {
+            action_word = Some(word);
+        } else {
+            return Parsed::Unknown(format!("unknown import argument {word:?}\n{IMPORT_USAGE}"));
+        }
+    }
+
+    let action = match action_word {
+        Some("probe") => Some(ExternalImportAction::Probe(action_options)),
+        Some("apply") => Some(ExternalImportAction::Apply(action_options)),
+        Some(_) => Some(ExternalImportAction::DryRun(action_options)),
+        None => None,
+    };
+    Parsed::Run(Verb::Import(ImportArgs {
+        source: Some(ImportSourceCommand::External(ExternalImportArgs {
+            shared: source_options,
+            action,
+        })),
+        shared: ExternalImportOptions::default(),
+    }))
 }
 
 fn parse_vault(args: &[String]) -> Parsed {
@@ -10634,5 +10710,38 @@ fn every_registry_command_without_arguments_resolves() {
             spec.id,
             spec.cli_path
         );
+    }
+}
+
+#[test]
+fn import_actions_resolve_to_the_external_import_verb() {
+    let Parsed::Run(Verb::Import(args)) = parse_line("/import supermemory probe") else {
+        panic!("/import supermemory probe must run the import verb");
+    };
+    let Some(ImportSourceCommand::External(source)) = &args.source else {
+        panic!("the import verb must carry the external source");
+    };
+    assert!(matches!(
+        source.action,
+        Some(ExternalImportAction::Probe(_))
+    ));
+
+    let Parsed::Run(Verb::Import(args)) =
+        parse_line("/import supermemory --from-file source.json apply --api-base http://local")
+    else {
+        panic!("/import supermemory ... apply must run the import verb");
+    };
+    let Some(ImportSourceCommand::External(source)) = &args.source else {
+        panic!("the import verb must carry the external source");
+    };
+    assert_eq!(
+        source.shared.from_file.as_deref(),
+        Some(Path::new("source.json"))
+    );
+    match &source.action {
+        Some(ExternalImportAction::Apply(options)) => {
+            assert_eq!(options.api_base.as_deref(), Some("http://local"));
+        }
+        other => panic!("expected the apply action, got {other:?}"),
     }
 }
