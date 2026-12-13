@@ -509,6 +509,11 @@ fn mean_of(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
+/// Render the single-line bench summary for a set of cases.
+pub fn render_bench_summary(cases: usize, passed: usize) -> String {
+    format!("bench cases={cases} passed={passed}")
+}
+
 /// Percentile-bootstrap CI on the mean of `scores`.
 fn bootstrap_ci(scores: &[f64], ci_level: f64, n_bootstrap: usize, seed: u64) -> (f64, f64) {
     let n = scores.len();
@@ -691,6 +696,23 @@ mod tests {
     #[test]
     fn mean_score_handles_empty() {
         assert_eq!(mean_score(&[]), 0.0);
+    }
+
+    #[test]
+    fn render_bench_summary_exact_cases() {
+        assert_eq!(render_bench_summary(10, 7), "bench cases=10 passed=7");
+        assert_eq!(render_bench_summary(1, 1), "bench cases=1 passed=1");
+        assert_eq!(render_bench_summary(3, 0), "bench cases=3 passed=0");
+        assert_eq!(render_bench_summary(0, 0), "bench cases=0 passed=0");
+        assert_eq!(render_bench_summary(256, 255), "bench cases=256 passed=255");
+    }
+
+    #[test]
+    fn render_bench_summary_is_single_line() {
+        let text = render_bench_summary(12, 9);
+        assert_eq!(text, "bench cases=12 passed=9");
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
     }
 
     #[test]

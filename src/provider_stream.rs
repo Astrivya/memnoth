@@ -88,6 +88,17 @@ pub fn average_chunks(rows: &[(usize, usize)]) -> usize {
     bytes_per_chunk(stream_row_count(rows), total)
 }
 
+/// Largest chunk count across stream rows, where each row is `(chunks, bytes)`.
+/// Pure: it reads only each row's chunk half and ignores every byte value, so
+/// the same slice always yields the same maximum without touching the wire or
+/// the clock. An empty slice has no chunks, so it is defined to be zero.
+pub fn max_chunks(rows: &[(usize, usize)]) -> usize {
+    rows.iter()
+        .map(|&(chunks, _bytes)| chunks)
+        .max()
+        .unwrap_or(0)
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1033,6 +1044,27 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(average_chunks(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn max_chunks_is_exact_for_empty_mixed_duplicates_and_limits() {
+        // (rows of (chunks, bytes), expected largest chunk count) — only the
+        // chunk half of each row contributes; the byte half is ignored. An
+        // empty slice has no chunks, so it is defined to be zero.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                          // empty: defined as zero
+            (&[(3, 10)], 3),                                   // single row
+            (&[(3, 10), (2, 20), (0, 5)], 3), // mixed: largest chunk wins, not the last row
+            (&[(1, 100), (4, 7), (2, 0)], 4), // bytes ignored; max is in the middle
+            (&[(5, 0), (5, 9), (5, 1)], 5),   // duplicates: repeated max
+            (&[(0, 0), (0, 0)], 0),           // all zero chunks
+            (&[(usize::MAX, 0)], usize::MAX), // single largest chunk count
+            (&[(usize::MAX, 1), (usize::MAX, 2)], usize::MAX), // repeated max, differing bytes
+            (&[(usize::MAX, 0), (1, 0)], usize::MAX), // largest alongside a small row
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(max_chunks(rows), *expected, "rows={rows:?}");
         }
     }
 
