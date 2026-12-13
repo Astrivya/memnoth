@@ -121,7 +121,33 @@ pub trait CredentialStoreTrait: Send + Sync {
     async fn delete(&self, key: &str) -> Result<()>;
 
     /// List all credential keys (without values).
+    ///
+    /// The OS keychain has no enumeration API (see the keyring store below),
+    /// so this cannot be complete for every backend; callers that know the
+    /// key names they care about should use [`Self::list_keys_among`].
     async fn list_keys(&self) -> Result<Vec<String>>;
+
+    /// Probe which of `candidates` are present, discarding every value.
+    ///
+    /// This is how a keyring-only credential is listed at all: the keychain
+    /// answers `get(name)` but offers no "list names" operation, so presence
+    /// is established one known name at a time and the value is dropped
+    /// unread beyond a blank check. A blank value counts as absent (the
+    /// same rule `get_blocking` applies), and a store that cannot answer for
+    /// a name — a locked or unavailable keychain — contributes nothing for
+    /// that name rather than failing the whole probe, so a working fallback
+    /// store is still consulted. The result is sorted and deduplicated.
+    async fn list_keys_among(&self, candidates: &[String]) -> Result<Vec<String>> {
+        let mut present = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            if let Ok(Some(value)) = self.get(candidate).await
+                && !value.trim().is_empty()
+            {
+                present.insert(candidate.clone());
+            }
+        }
+        Ok(present.into_iter().collect())
+    }
 
     /// Check if a credential exists.
     async fn exists(&self, key: &str) -> Result<bool> {
@@ -168,6 +194,15 @@ impl CredentialStore {
         match self {
             CredentialStore::Keyring(s) => s.list_keys().await,
             CredentialStore::File(s) => s.list_keys().await,
+        }
+    }
+
+    /// Probe which of `candidates` this store holds (see the trait method);
+    /// values are discarded, never returned.
+    pub async fn list_keys_among(&self, candidates: &[String]) -> Result<Vec<String>> {
+        match self {
+            CredentialStore::Keyring(s) => s.list_keys_among(candidates).await,
+            CredentialStore::File(s) => s.list_keys_among(candidates).await,
         }
     }
 
@@ -257,8 +292,12 @@ impl CredentialStoreTrait for KeyringCredentialStore {
     }
 
     async fn list_keys(&self) -> Result<Vec<String>> {
-        // keyring crate doesn't support listing keys directly
-        // Return empty list - callers should track keys themselves
+        // The OS keychain (and the `keyring` crate over it) can get, set and
+        // delete one named entry but offers no enumeration of the names it
+        // holds, so there is nothing truthful to return here. Callers that
+        // know the names they are looking for must probe them with
+        // `list_keys_among` instead of treating this empty list as "no
+        // credentials stored".
         Ok(Vec::new())
     }
 }
@@ -547,10 +586,30 @@ impl MultiCredentialStore {
     }
 
     /// List all credential keys from all stores.
+    ///
+    /// Incomplete by construction: the keyring store cannot enumerate, so
+    /// this only ever sees file-store keys. Use `list_keys_among` with the
+    /// known key names for a listing that includes keyring-only entries.
     pub async fn list_keys(&self) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         for store in &self.stores {
             keys.extend(store.list_keys().await?);
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    /// Probe which of `candidates` any store holds, discarding values.
+    ///
+    /// Stores are consulted in priority order but the union is returned, so
+    /// a key present only in the keyring (the usual case: `set` writes the
+    /// first accepting store only) is found even though the file store's
+    /// enumeration cannot see it.
+    pub async fn list_keys_among(&self, candidates: &[String]) -> Result<Vec<String>> {
+        let mut keys = Vec::new();
+        for store in &self.stores {
+            keys.extend(store.list_keys_among(candidates).await?);
         }
         keys.sort();
         keys.dedup();
@@ -724,5 +783,133 @@ mod tests {
             .unwrap();
         let value = store.get("api_key").await.unwrap();
         assert_eq!(value, Some("test_token".to_string()));
+    }
+
+    /// In-memory keychain stand-in: answers `get` by name like the OS
+    /// keychain, but — also like the OS keychain — cannot enumerate the
+    /// names it holds, so `list_keys` is always empty. Tests must use this
+    /// rather than the real keyring.
+    struct FakeKeyringStore {
+        entries: std::sync::Mutex<HashMap<String, String>>,
+        failing: std::collections::HashSet<String>,
+    }
+
+    impl FakeKeyringStore {
+        fn seeded(entries: HashMap<String, String>) -> Self {
+            Self {
+                entries: std::sync::Mutex::new(entries),
+                failing: std::collections::HashSet::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialStoreTrait for FakeKeyringStore {
+        async fn get(&self, key: &str) -> Result<Option<String>> {
+            if self.failing.contains(key) {
+                anyhow::bail!("store cannot answer for this name");
+            }
+            Ok(self.entries.lock().unwrap().get(key).cloned())
+        }
+
+        async fn set(&self, key: &str, value: String) -> Result<()> {
+            self.entries.lock().unwrap().insert(key.to_string(), value);
+            Ok(())
+        }
+
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.entries.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        async fn list_keys(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_finds_keys_a_non_enumerating_store_cannot_list() {
+        let store = FakeKeyringStore::seeded(HashMap::from([
+            (
+                "provider_api_key_anthropic".to_string(),
+                "probe-value".to_string(),
+            ),
+            ("provider_api_key_blank".to_string(), "  ".to_string()),
+        ]));
+
+        // The premise, stated plainly: enumeration sees nothing.
+        assert!(store.list_keys().await.unwrap().is_empty());
+
+        // Probing the known candidate names finds the stored key (and only
+        // it): the blank entry counts as absent, the duplicate candidate is
+        // reported once, and no value ever appears in the result.
+        let candidates = vec![
+            "provider_api_key_anthropic".to_string(),
+            "provider_api_key_blank".to_string(),
+            "provider_api_key_anthropic".to_string(),
+            "provider_api_key_missing".to_string(),
+        ];
+        let present = store.list_keys_among(&candidates).await.unwrap();
+        assert_eq!(present, vec!["provider_api_key_anthropic".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn probe_tolerates_a_name_the_store_cannot_answer_for() {
+        let mut store = FakeKeyringStore::seeded(HashMap::from([(
+            "provider_api_key_anthropic".to_string(),
+            "probe-value".to_string(),
+        )]));
+        store.failing.insert("provider_api_key_broken".to_string());
+
+        let candidates = vec![
+            "provider_api_key_broken".to_string(),
+            "provider_api_key_anthropic".to_string(),
+        ];
+        let present = store.list_keys_among(&candidates).await.unwrap();
+        assert_eq!(present, vec!["provider_api_key_anthropic".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn multi_probe_sees_first_store_only_key_and_delete_removes_it() {
+        // Same shape as `multi_store_set_writes_only_the_first_accepting_store`,
+        // exercised through the probe + delete path `mn connect list/remove`
+        // uses: the key lands in the first (keyring-position) store only, the
+        // probe must still find it there, and delete must remove it.
+        let dir = tempdir().unwrap();
+        let first_path = dir.path().join("first-credentials");
+        let second_path = dir.path().join("second-credentials");
+        let first = CredentialStore::File(FileCredentialStore::at_path(&first_path).await.unwrap());
+        let second =
+            CredentialStore::File(FileCredentialStore::at_path(&second_path).await.unwrap());
+        let store = MultiCredentialStore::new(vec![first, second]);
+
+        store
+            .set("provider_api_key_anthropic", "only-here".to_string())
+            .await
+            .unwrap();
+        assert!(
+            !second_path.exists(),
+            "the second store must not receive a plaintext copy"
+        );
+
+        let candidates = vec![
+            "provider_api_key_anthropic".to_string(),
+            "provider_api_key_missing".to_string(),
+        ];
+        let present = store.list_keys_among(&candidates).await.unwrap();
+        assert_eq!(present, vec!["provider_api_key_anthropic".to_string()]);
+
+        store.delete("provider_api_key_anthropic").await.unwrap();
+        assert!(
+            store.list_keys_among(&candidates).await.unwrap().is_empty(),
+            "the probed key must be gone after delete"
+        );
+        assert!(
+            store
+                .get("provider_api_key_anthropic")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -333,7 +333,9 @@ pub(crate) fn stored_provider_keys() -> BTreeMap<String, String> {
 }
 
 /// Remove a provider's API key from every slot it may read, so a legacy
-/// Go-only key cannot resurrect the provider after removal.
+/// Go-only key cannot resurrect the provider after removal. Deletion goes
+/// through `MultiCredentialStore::delete`, which attempts every store, so a
+/// keyring-only entry is deleted from the keyring too, not just the file.
 pub(crate) fn remove_provider_key(name: &str) -> Result<()> {
     let store = get_store()?;
     let rt = Runtime::new()?;
@@ -345,21 +347,33 @@ pub(crate) fn remove_provider_key(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// List the presets that have a stored key.
+/// Every credential key name a preset may have stored a key under.
+///
+/// The OS keychain cannot enumerate the names it holds, so a listing is
+/// built by probing these known names (see `list_keys_among` in
+/// `memnoth-auth`) rather than by asking the store to list itself — the
+/// previous approach only ever saw file-fallback keys, because the keyring
+/// store's `list_keys` is always empty and `set` writes the keyring first.
+fn provider_credential_key_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for info in known_providers() {
+        for account in credential_accounts(info.name) {
+            let key_name = format!("{PROVIDER_KEY_PREFIX}{account}");
+            if !names.contains(&key_name) {
+                names.push(key_name);
+            }
+        }
+    }
+    names
+}
+
+/// Map stored credential accounts to the preset rows they satisfy.
 ///
 /// Credentials are keyed by *slot*, not preset: `opencode-console` and
 /// `opencode-go` share one account. A single stored key therefore appears as
 /// both rows, which is honest — the same key works on both endpoints.
-fn list_provider_keys() -> Result<Vec<String>> {
-    let store = get_store()?;
-    let rt = Runtime::new()?;
-    let all_keys = rt.block_on(async { store.list_keys().await })?;
-    let accounts: Vec<String> = all_keys
-        .into_iter()
-        .filter(|k| k.starts_with(PROVIDER_KEY_PREFIX))
-        .map(|k| k[PROVIDER_KEY_PREFIX.len()..].to_string())
-        .collect();
-    Ok(known_providers()
+fn preset_names_for_accounts(accounts: &[String]) -> Vec<String> {
+    known_providers()
         .into_iter()
         .filter(|info| {
             credential_accounts(info.name)
@@ -367,7 +381,25 @@ fn list_provider_keys() -> Result<Vec<String>> {
                 .any(|account| accounts.contains(account))
         })
         .map(|info| info.name.to_string())
-        .collect())
+        .collect()
+}
+
+/// List the presets that have a stored key.
+///
+/// Presence is probed by key name (`list_keys_among` reads each candidate
+/// and discards the value), so a key held only by the OS keychain is listed
+/// exactly like one in the file fallback. `connect remove` gates on this
+/// same list, which is what lets it reach — and delete from — the keyring.
+fn list_provider_keys() -> Result<Vec<String>> {
+    let store = get_store()?;
+    let rt = Runtime::new()?;
+    let candidates = provider_credential_key_names();
+    let present = rt.block_on(async { store.list_keys_among(&candidates).await })?;
+    let accounts: Vec<String> = present
+        .into_iter()
+        .filter_map(|k| k.strip_prefix(PROVIDER_KEY_PREFIX).map(str::to_string))
+        .collect();
+    Ok(preset_names_for_accounts(&accounts))
 }
 
 /// Run `mn connect add` - add or update a provider configuration
@@ -1682,6 +1714,57 @@ mod tests {
             assert_ne!(info.alt_env_var, "COMMAND_CODE_API_KEY");
             assert_eq!(info.env_var, "OPENCODE_API_KEY");
         }
+    }
+
+    #[test]
+    fn provider_credential_key_names_cover_every_preset_slot_once() {
+        let names = provider_credential_key_names();
+        // Every known preset contributes at least its primary slot, so the
+        // probe in `list_provider_keys` can see a keyring-only key for it.
+        for info in known_providers() {
+            let primary = format!("{PROVIDER_KEY_PREFIX}{}", credential_accounts(info.name)[0]);
+            assert!(
+                names.contains(&primary),
+                "{primary} ({}) must be probed",
+                info.name
+            );
+        }
+        // The shared slot is probed once, and Go's legacy slot is probed too:
+        // a legacy-only Go key is invisible under either omission.
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "provider_api_key_opencode")
+                .count(),
+            1
+        );
+        assert!(names.contains(&"provider_api_key_opencode-go".to_string()));
+        assert!(names.contains(&"provider_api_key_command_code".to_string()));
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with(PROVIDER_KEY_PREFIX))
+        );
+    }
+
+    #[test]
+    fn preset_names_for_accounts_map_shared_and_legacy_slots() {
+        // One shared-slot key satisfies both rows that share the slot.
+        let shared = preset_names_for_accounts(&["opencode".to_string()]);
+        assert_eq!(shared.len(), 2);
+        assert!(shared.contains(&"opencode-console".to_string()));
+        assert!(shared.contains(&"opencode-go".to_string()));
+
+        // The Go legacy slot alone satisfies only the Go row, never Console.
+        let legacy = preset_names_for_accounts(&["opencode-go".to_string()]);
+        assert_eq!(legacy, vec!["opencode-go".to_string()]);
+
+        assert_eq!(
+            preset_names_for_accounts(&["anthropic".to_string()]),
+            vec!["anthropic".to_string()]
+        );
+        assert!(preset_names_for_accounts(&[]).is_empty());
+        assert!(preset_names_for_accounts(&["nope".to_string()]).is_empty());
     }
 
     #[test]
