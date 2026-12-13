@@ -29,7 +29,8 @@
 //! [`render_tournament_text`] renders a [`TournamentOutcome`] as
 //! deterministic plain text: election summary, then refusals, then
 //! lessons. [`outcome_counts`] summarises an outcome as refusal,
-//! lesson, and gated-out counts.
+//! lesson, and gated-out counts, and [`render_counts_text`] renders
+//! those counts as a single line.
 
 use std::collections::BTreeMap;
 
@@ -707,6 +708,20 @@ pub fn outcome_counts(outcome: &TournamentOutcome) -> TournamentCounts {
     }
 }
 
+/// Render `counts` as a single deterministic line:
+/// `refusals=<n> lessons=<n> gated_out=<n> clean=<true|false>`, where
+/// `clean` is [`TournamentCounts::is_clean`]. There is no trailing
+/// newline. Pure: identical counts render identically.
+pub fn render_counts_text(counts: &TournamentCounts) -> String {
+    format!(
+        "refusals={} lessons={} gated_out={} clean={}",
+        counts.refusals,
+        counts.lessons,
+        counts.gated_out,
+        counts.is_clean()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,5 +1236,39 @@ mod tests {
             .is_clean()
         );
         assert!(TournamentCounts::default().is_clean());
+    }
+
+    #[test]
+    fn render_counts_text_clean_exact() {
+        let counts = TournamentCounts {
+            refusals: 0,
+            lessons: 2,
+            gated_out: 1,
+        };
+        assert_eq!(
+            render_counts_text(&counts),
+            "refusals=0 lessons=2 gated_out=1 clean=true"
+        );
+    }
+
+    #[test]
+    fn render_counts_text_dirty_exact() {
+        let counts = TournamentCounts {
+            refusals: 1,
+            lessons: 1,
+            gated_out: 0,
+        };
+        assert_eq!(
+            render_counts_text(&counts),
+            "refusals=1 lessons=1 gated_out=0 clean=false"
+        );
+    }
+
+    #[test]
+    fn render_counts_text_zero_exact() {
+        assert_eq!(
+            render_counts_text(&TournamentCounts::default()),
+            "refusals=0 lessons=0 gated_out=0 clean=true"
+        );
     }
 }
