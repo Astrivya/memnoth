@@ -942,13 +942,14 @@ pub fn check_continuity(events: &[ContinuityEvent]) -> ContinuityReport {
             };
         }
         if let Some(expected_generation) = previous_generation.checked_add(1)
-            && found_generation != expected_generation {
-                return ContinuityReport::Gap {
-                    index,
-                    expected_generation,
-                    found_generation,
-                };
-            }
+            && found_generation != expected_generation
+        {
+            return ContinuityReport::Gap {
+                index,
+                expected_generation,
+                found_generation,
+            };
+        }
         if !current.version.continues(&previous.version) {
             return ContinuityReport::BrokenLink { index };
         }

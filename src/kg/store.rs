@@ -18,6 +18,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 
+#[cfg(test)]
 use super::shards::{CoverageEnvelope, PrecisionTier, ShardGeneration, ShardId};
 
 /// Bumped when the table shape changes; a different value forces a full rebuild.
@@ -443,6 +444,7 @@ impl Graph {
     /// writable open, but a read-only open of such a file has no table to
     /// read: the shard lookups below then answer as an empty shard set
     /// instead of failing on a missing table.
+    #[cfg(test)]
     fn shard_generations_present(&self) -> bool {
         let present: Option<i64> = self
             .conn
@@ -462,6 +464,7 @@ impl Graph {
     /// generation), so publishing a newer generation does not erase the
     /// older row; re-recording the same shard and generation replaces its
     /// root and publish time.
+    #[cfg(test)]
     pub fn record_shard_generation(
         &self,
         generation: &ShardGeneration,
@@ -490,6 +493,7 @@ impl Graph {
     /// "Current" is the highest generation recorded for a shard, so a reader
     /// pinning a generation never sees a shard move backwards when an older
     /// publish is recorded late.
+    #[cfg(test)]
     pub fn current_shard_generations(&self) -> Result<Vec<ShardGeneration>> {
         if !self.shard_generations_present() {
             return Ok(Vec::new());
@@ -534,6 +538,7 @@ impl Graph {
     /// expected shard is absent. Precision is stamped `lexical`: the rows in
     /// this store are name mentions, so no stronger tier may be claimed for
     /// them however complete the shard set is.
+    #[cfg(test)]
     pub fn coverage_envelope(&self, expected_shards: &[ShardId]) -> Result<CoverageEnvelope> {
         let present = self.current_shard_generations()?;
         let present_ids: std::collections::BTreeSet<&ShardId> =
