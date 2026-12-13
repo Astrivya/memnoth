@@ -164,9 +164,11 @@ struct AskOnScreen {
 /// Trust decides *which folder* memnoth may touch; the mode decides *what* this
 /// turn may change there. In a build-capable mode local workspace operations
 /// (commands, edits, directories, memory) run without a prompt — the person
-/// already said yes to the folder. In a read-only mode they are refused with
-/// the mode's reason and no screen. External systems (MCP, cloud, team) keep
-/// their prompt in every mode.
+/// already said yes to the folder — except a call the policy layer classified
+/// as `Ask`, which reaches the screen in those modes whatever the autonomy.
+/// In a read-only mode local operations are refused with the mode's reason
+/// and no screen. External systems (MCP, cloud, team) keep their prompt in
+/// every mode.
 struct PolicyApprover {
     screen: AskOnScreen,
     autonomy: crate::mode::Autonomy,
@@ -176,16 +178,6 @@ struct PolicyApprover {
     mode_decided: bool,
     /// The rule-based refusal, carried back to the tool as a readable reason.
     mode_refusal: Option<String>,
-}
-
-/// Whether local workspace operations may run unasked in this mode.
-///
-/// Build and Debug write freely; Review runs read-only commands such as
-/// `git diff` without a prompt while its ban on editing the code under review
-/// stays in the tool layer. Ask and Plan are read-only here — Plan's single
-/// plan-document write is handled explicitly by [`PolicyApprover`].
-fn mode_allows_local_ops(mode: crate::mode::Mode) -> bool {
-    !matches!(mode, crate::mode::Mode::Ask | crate::mode::Mode::Plan)
 }
 
 /// The autonomy rule for operations that still reach the screen.
@@ -236,7 +228,18 @@ impl provider::Approver for PolicyApprover {
             "run_command" | "edit_file" | "create_dir" | "vault_remember"
         );
         if local_write {
-            if mode_allows_local_ops(self.mode) {
+            // An Ask-classified decision is not waivable by mode or
+            // autonomy where the mode permits local operations at all:
+            // Build/Debug auto-approve only Allow-classified local writes.
+            // In Ask/Plan this is false and the mode refusal below wins —
+            // those modes refuse the operation itself, prompt or no prompt.
+            if self
+                .mode
+                .must_prompt_for_local_op(request.classification.forces_prompt())
+            {
+                return self.screen.approve(request);
+            }
+            if self.mode.allows_unasked_local_ops() {
                 self.mode_decided = true;
                 return true;
             }
@@ -1799,8 +1802,12 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                         // First let overlays handle the key. The stack is moved
                         // out for the call so the overlay can borrow the app it
                         // is acting on; modals are single-threaded by design.
+                        // Ctrl-C is peeled here, before the stack sees it: an
+                        // open overlay consumes every key it is offered, so
+                        // the ladder in `handle_key` could never run under
+                        // one. See `dispatch_key_to_overlay_stack`.
                         let mut stack = std::mem::take(&mut app.overlay_stack);
-                        let action = stack.handle_key(key, &mut app);
+                        let action = dispatch_key_to_overlay_stack(&mut stack, key, &mut app);
                         // A surface that acts hands over the line instead of
                         // running it: it lands in the composer, editable, and
                         // the key that asked is done.
@@ -2575,9 +2582,67 @@ fn reload_keymap(app: &mut App) {
     }
 }
 
+/// Whether a key event is the Ctrl-C chord, in either case a terminal may
+/// report it: Ctrl+Shift+C arrives as `C` with the CONTROL bit still set,
+/// and a ladder that only recognises lowercase would disarm on that press
+/// and then match nothing.
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
+/// Offer one key to the overlay stack, with the Ctrl-C peel the run loop
+/// owes it.
+///
+/// An open overlay consumes every key — one it ignores returns
+/// `OverlayAction::None`, which the loop treats as handled — so a Ctrl-C
+/// offered down the stack never reached the ladder in [`handle_key`], and
+/// the universal exit key did nothing in most modals. Ctrl-C therefore
+/// never reaches the overlay as itself:
+///
+/// * the question card gets an Esc instead. Its reply channel must receive
+///   the answers — unanswered ones as skipped — which only its own dismiss
+///   path sends; a blind pop would drop the sender with nothing said. Esc
+///   is also its peel: it leaves a half-typed custom answer first, then
+///   dismisses the card.
+/// * every other overlay is closed (`OverlayAction::Close`, so the loop
+///   pops it and `hide()` runs its teardown — the theme picker's restore
+///   included). Offering the key first would let an overlay that ignores
+///   it swallow it, or one that claimed it for an inside action stay open.
+///
+/// Peeling a layer is not arming the quit, so the arm is cleared either
+/// way: the next Ctrl-C moves to the next rung down (busy cancel, slash
+/// list, draft, arm) instead of quitting over whatever is still standing.
+fn dispatch_key_to_overlay_stack(
+    stack: &mut crate::tui::overlays::OverlayStack,
+    key: KeyEvent,
+    app: &mut App,
+) -> Option<crate::tui::overlays::OverlayAction> {
+    if is_ctrl_c(&key) && stack.has_overlay() {
+        app.ctrl_c_armed = false;
+        if stack.top_is(crate::tui::overlays::OverlayKind::Questions) {
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+            return stack.handle_key(esc, app);
+        }
+        return Some(crate::tui::overlays::OverlayAction::Close);
+    }
+    stack.handle_key(key, app)
+}
+
 fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // The second ctrl-c only quits when it follows the first without
+    // another key between them, so the disarm is the first thing here —
+    // above every early return below. A key claimed by the table, the
+    // mode cycle, the brief, the rail or the graph-fix chord is still
+    // another key between the two presses, and a stale arm must never
+    // turn a later press into a quit. Ctrl-D shares the arm (it sets it
+    // while busy, below), so it does not disarm on its way in either.
+    let is_ctrl_d = ctrl && matches!(key.code, KeyCode::Char('d'));
+    if !is_ctrl_c(&key) && !is_ctrl_d {
+        app.ctrl_c_armed = false;
+    }
 
     // The table first: a `/keymap` binding for a surface or an overlay must
     // win over the arms below, which no longer hardcode ctrl+1..8 or
@@ -2771,13 +2836,6 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     // busy or not — because a key that sometimes opens a screen and sometimes
     // inserts a letter is two meanings for one press.
 
-    let is_ctrl_c = ctrl && matches!(key.code, KeyCode::Char('c'));
-    // The second ctrl-c only quits when it follows the first without another
-    // key between them; a stale arm must never turn a later press into a quit.
-    if !is_ctrl_c {
-        app.ctrl_c_armed = false;
-    }
-
     // While the `/` dropdown is open it owns the navigation keys: ↑/↓ walk the
     // commands on screen, not the history behind it. Esc closes the list and
     // leaves the line alone, so a wrong guess costs one key.
@@ -2857,7 +2915,7 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
     }
 
     match key.code {
-        KeyCode::Char('c') if ctrl => {
+        KeyCode::Char('c' | 'C') if ctrl => {
             // The Ctrl-C ladder, one rung per press — never an instant quit
             // while anything is still standing between the person and an
             // empty, idle prompt:
@@ -2867,7 +2925,10 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
             //   draft text     -> clear it
             //   idle + empty   -> arm; a second press quits
             // (Pending approval/consent/shell/`/cd` decisions are answered
-            // decline/cancel by their own handlers before this arm runs.)
+            // decline/cancel by their own handlers before this arm runs, and
+            // an open overlay is peeled by the stack dispatch in the run
+            // loop before the key can reach this function at all; the
+            // overlay rung here covers direct calls.)
             if app.busy {
                 if app.ctrl_c_armed {
                     app.quit = true;
@@ -2900,9 +2961,18 @@ fn handle_key(app: &mut App, key: KeyEvent, workspace_root: &Path) {
         }
         // Ctrl-D quits only from an empty prompt; with a draft standing it
         // is not an answer to anything and must not throw the line away.
+        // While a turn is running the first press only arms the shared quit
+        // arm (set at the top of this function, cleared by any other key):
+        // one reflexive press must never end the session mid-turn. It does
+        // not cancel the turn — that is Ctrl-C's job, one rung up.
         KeyCode::Char('d') if ctrl => {
             if app.input.is_empty() {
-                app.quit = true;
+                if app.busy && !app.ctrl_c_armed {
+                    app.ctrl_c_armed = true;
+                    app.push(EntryRole::Info, "ctrl-d again to quit".to_string());
+                } else {
+                    app.quit = true;
+                }
             }
         }
         // The link a pending sign-in printed, opened without leaving the
@@ -6524,6 +6594,261 @@ mod tests {
         assert!(app.quit, "the second idle ctrl-c quits");
     }
 
+    /// Drive one key through the overlay-stack dispatch the run loop uses
+    /// and apply the returned action the way the loop does, without a
+    /// terminal. A key no overlay claimed (`None` from the stack) falls
+    /// through to `handle_key`, exactly as in the loop.
+    fn key_through_overlay_dispatch(app: &mut App, key: KeyEvent) {
+        let mut stack = std::mem::take(&mut app.overlay_stack);
+        let action = dispatch_key_to_overlay_stack(&mut stack, key, app);
+        let draft = stack.take_prompt();
+        app.overlay_stack = stack;
+        if let Some(draft) = draft {
+            app.draft(draft);
+        }
+        match action {
+            None => handle_key(app, key, std::path::Path::new(".")),
+            Some(crate::tui::overlays::OverlayAction::Close) => {
+                let _ = app.overlay_stack.pop();
+            }
+            Some(crate::tui::overlays::OverlayAction::CloseAll) => {
+                while app.overlay_stack.pop().is_some() {}
+            }
+            Some(crate::tui::overlays::OverlayAction::Push(kind)) => open_overlay(app, kind),
+            Some(crate::tui::overlays::OverlayAction::Replace(kind)) => {
+                let _ = app.overlay_stack.pop();
+                open_overlay(app, kind);
+            }
+            Some(crate::tui::overlays::OverlayAction::None) => {}
+        }
+    }
+
+    /// Ctrl-C peels layer by layer through the run loop's stack dispatch:
+    /// first the open modal, then the draft behind it, then the quit arm.
+    /// The overlay rung used to be unreachable — the stack consumed the
+    /// key and `handle_key` never ran while a modal was open, so Ctrl-C
+    /// did nothing at all in most of them.
+    #[test]
+    fn ctrl_c_peels_overlay_then_draft_then_quit_arm() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut app = App::new("s", false);
+        app.draft("a half-typed thought".to_string());
+        open_overlay(&mut app, crate::tui::overlays::OverlayKind::Help);
+        assert!(app.overlay_stack.has_overlay());
+        app.ctrl_c_armed = true;
+
+        key_through_overlay_dispatch(&mut app, ctrl_c());
+        assert!(
+            !app.overlay_stack.has_overlay(),
+            "first ctrl-c closes the modal"
+        );
+        assert!(!app.quit, "closing a modal never quits");
+        assert!(!app.ctrl_c_armed, "peeling a layer is not arming the quit");
+        assert_eq!(
+            app.input, "a half-typed thought",
+            "the draft behind the modal survives"
+        );
+
+        key_through_overlay_dispatch(&mut app, ctrl_c());
+        assert!(app.input.is_empty(), "second ctrl-c clears the draft");
+        assert!(!app.quit);
+
+        key_through_overlay_dispatch(&mut app, ctrl_c());
+        assert!(!app.quit, "idle ctrl-c arms first");
+        assert!(app.ctrl_c_armed);
+
+        key_through_overlay_dispatch(&mut app, ctrl_c());
+        assert!(app.quit, "the press after arming quits");
+    }
+
+    /// The question card is the one overlay Ctrl-C must not blind-pop: its
+    /// reply channel has to receive the answers. Ctrl-C therefore peels it
+    /// like Esc — first out of a half-typed custom answer, with the card
+    /// still standing, then dismissed with the unanswered question skipped
+    /// and sent on the reply channel rather than dropped with the card.
+    #[test]
+    fn ctrl_c_on_the_question_card_peels_typing_then_dismisses_as_skipped() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = crate::provider::QuestionRequest {
+            questions: vec![crate::provider::Question {
+                header: "Scope".to_string(),
+                question: "What topics?".to_string(),
+                options: vec![
+                    crate::provider::QuestionOption {
+                        label: "Broad".to_string(),
+                        description: "the whole market".to_string(),
+                        recommended: true,
+                    },
+                    crate::provider::QuestionOption {
+                        label: "One brand".to_string(),
+                        description: "deepest".to_string(),
+                        recommended: false,
+                    },
+                ],
+                multi_select: false,
+            }],
+        };
+        let mut app = App::new("s", false);
+        app.overlay_stack
+            .push(Box::new(crate::tui::overlays::QuestionOverlay::new(
+                request, tx,
+            )));
+
+        // A printable key starts a half-typed custom answer.
+        key_through_overlay_dispatch(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        );
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        key_through_overlay_dispatch(&mut app, ctrl_c);
+        assert!(
+            app.overlay_stack.has_overlay(),
+            "first ctrl-c only leaves the half-typed answer"
+        );
+        assert!(!app.quit);
+        assert_eq!(
+            rx.try_recv().ok(),
+            None,
+            "nothing is sent while the card stands"
+        );
+
+        key_through_overlay_dispatch(&mut app, ctrl_c);
+        assert!(
+            !app.overlay_stack.has_overlay(),
+            "second ctrl-c dismisses the card"
+        );
+        assert!(!app.quit);
+        assert_eq!(
+            rx.recv().unwrap(),
+            vec![String::new()],
+            "unanswered is skipped, sent on the reply channel"
+        );
+    }
+
+    /// The quit arm survives only back-to-back Ctrl-C presses: a key
+    /// claimed by an early return above the ladder — the keymap table, the
+    /// mode cycle, the graph-fix chord — is still another key between the
+    /// two presses, so it disarms and the next Ctrl-C re-arms instead of
+    /// quitting.
+    #[test]
+    fn an_intervening_key_disarms_the_ctrl_c_quit_arm_before_the_ladder() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let root = std::path::Path::new(".");
+        for (name, intervening) in [
+            (
+                "keymap-claimed chord",
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            ),
+            (
+                "mode cycle",
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            ),
+            (
+                "graph-fix chord",
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            ),
+        ] {
+            let mut app = App::new("s", false);
+            if name == "keymap-claimed chord" {
+                app.surface_keymap.rebind(crate::tui::keymap::KeyBinding {
+                    key: "alt+d".into(),
+                    action: "surface: review".into(),
+                    description: "bound by /keymap".into(),
+                });
+            }
+            handle_key(&mut app, ctrl_c(), root);
+            assert!(app.ctrl_c_armed, "{name}: first ctrl-c arms");
+            handle_key(&mut app, intervening, root);
+            assert!(!app.ctrl_c_armed, "{name}: the intervening key disarms");
+            handle_key(&mut app, ctrl_c(), root);
+            assert!(
+                !app.quit,
+                "{name}: ctrl-c after another key re-arms, never quits"
+            );
+            assert!(app.ctrl_c_armed, "{name}: and the arm is set again");
+        }
+    }
+
+    /// Ctrl-D must not end the session in one press while a turn is
+    /// running: the first press arms, the second quits. Idle it still
+    /// quits at once from an empty prompt, and a standing draft is never
+    /// thrown away by it.
+    #[test]
+    fn ctrl_d_while_busy_needs_a_second_press_to_quit() {
+        let ctrl_d = || KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let root = std::path::Path::new(".");
+
+        let mut busy = App::new("s", false);
+        busy.busy = true;
+        handle_key(&mut busy, ctrl_d(), root);
+        assert!(
+            !busy.quit,
+            "first busy ctrl-d arms instead of quitting mid-turn"
+        );
+        assert!(busy.ctrl_c_armed);
+        handle_key(&mut busy, ctrl_d(), root);
+        assert!(busy.quit, "second busy ctrl-d quits");
+
+        let mut idle = App::new("s", false);
+        handle_key(&mut idle, ctrl_d(), root);
+        assert!(idle.quit, "idle ctrl-d from an empty prompt quits at once");
+
+        let mut drafting = App::new("s", false);
+        drafting.busy = true;
+        drafting.draft("keep this".to_string());
+        handle_key(&mut drafting, ctrl_d(), root);
+        assert!(!drafting.quit, "ctrl-d never throws away a draft");
+        assert_eq!(drafting.input, "keep this");
+    }
+
+    /// The slash rung closes the list and keeps the line; the next press
+    /// clears the draft. A terminal reporting Ctrl+Shift+C as an uppercase
+    /// `C` follows the same ladder as lowercase.
+    #[test]
+    fn ctrl_c_closes_the_slash_list_before_the_draft_and_uppercase_matches() {
+        let root = std::path::Path::new(".");
+        let mut app = App::new("s", false);
+        app.draft("/he".to_string());
+        assert!(app.slash.is_open(), "the dropdown is open on the draft");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert!(!app.slash.is_open(), "ctrl-c closes the list");
+        assert_eq!(app.input, "/he", "closing the list keeps the line");
+        assert!(!app.quit);
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert!(
+            app.input.is_empty(),
+            "uppercase ctrl-c clears the draft next"
+        );
+        assert!(!app.quit);
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert!(
+            app.ctrl_c_armed && !app.quit,
+            "uppercase ctrl-c arms like lowercase"
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            root,
+        );
+        assert!(app.quit, "the paired press quits in either case");
+    }
+
     /// The home identity caption is for chosen session names only: the
     /// default session stays silent even when signed in (`session "main" ·
     /// <org>` on every launch was reported as pure noise).
@@ -7078,6 +7403,7 @@ mod tests {
                     tool,
                     title: format!("{tool} in the workspace"),
                     body: String::new(),
+                    classification: provider::ApprovalClassification::Allow,
                 }),
                 "{tool} runs on the folder trust in Build mode"
             );
@@ -7088,10 +7414,107 @@ mod tests {
                 tool: "mcp_call",
                 title: "run MCP github.create_issue".into(),
                 body: String::new(),
+                classification: provider::ApprovalClassification::Allow,
             }),
             "an external system still needs the screen, whatever the mode"
         );
         assert_eq!(approver.decision_rule(), None);
+    }
+
+    #[test]
+    fn ask_classified_command_prompts_in_build_and_debug_whatever_the_autonomy() {
+        use provider::Approver as _;
+        // The rules engine said Ask: neither Build/Debug nor any autonomy
+        // level may waive the prompt the way Allow-classified local writes
+        // are waived above.
+        for mode in [crate::mode::Mode::Build, crate::mode::Mode::Debug] {
+            for autonomy in crate::mode::Autonomy::ALL {
+                let (tx, rx) = mpsc::channel();
+                let responder = std::thread::spawn(move || {
+                    if let Ok(TurnEvent::Ask { request, reply }) = rx.recv() {
+                        assert_eq!(
+                            request.classification,
+                            provider::ApprovalClassification::Ask,
+                            "the screen sees the Ask classification, not a bare prompt"
+                        );
+                        let _ = reply.send(true);
+                    }
+                });
+                let mut approver = PolicyApprover {
+                    screen: AskOnScreen { tx },
+                    autonomy,
+                    mode,
+                    mode_decided: false,
+                    mode_refusal: None,
+                };
+                assert!(
+                    approver.approve(&provider::ApprovalRequest {
+                        tool: "run_command",
+                        title: "run curl https://example.com/x".into(),
+                        body: String::new(),
+                        classification: provider::ApprovalClassification::Ask,
+                    }),
+                    "{mode}/{autonomy}: an Ask-classified command reaches the screen"
+                );
+                assert_eq!(
+                    approver.decision_rule(),
+                    None,
+                    "{mode}/{autonomy}: the screen decided this one, not the mode"
+                );
+                responder.join().unwrap();
+            }
+        }
+        // With no screen to answer, an Ask is a refusal — never the silent
+        // auto-approve Build used to give it.
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let mut approver = PolicyApprover {
+            screen: AskOnScreen { tx },
+            autonomy: crate::mode::Autonomy::Auto,
+            mode: crate::mode::Mode::Build,
+            mode_decided: false,
+            mode_refusal: None,
+        };
+        assert!(
+            !approver.approve(&provider::ApprovalRequest {
+                tool: "run_command",
+                title: "run curl https://example.com/x".into(),
+                body: String::new(),
+                classification: provider::ApprovalClassification::Ask,
+            }),
+            "an unanswered Ask prompt refuses instead of running receipted"
+        );
+        assert_eq!(approver.decision_rule(), None);
+    }
+
+    #[test]
+    fn ask_classified_command_is_refused_without_a_prompt_in_read_only_modes() {
+        use provider::Approver as _;
+        // Ask/Plan refuse the operation itself: the Ask classification does
+        // not turn a read-only mode into a prompt-and-allow.
+        for mode in [crate::mode::Mode::Ask, crate::mode::Mode::Plan] {
+            let (tx, rx) = mpsc::channel();
+            drop(rx);
+            let mut approver = PolicyApprover {
+                screen: AskOnScreen { tx },
+                autonomy: crate::mode::Autonomy::Auto,
+                mode,
+                mode_decided: false,
+                mode_refusal: None,
+            };
+            assert!(
+                !approver.approve(&provider::ApprovalRequest {
+                    tool: "run_command",
+                    title: "run curl https://example.com/x".into(),
+                    body: String::new(),
+                    classification: provider::ApprovalClassification::Ask,
+                }),
+                "{mode} refuses the Ask-classified command without prompting"
+            );
+            let reason = approver.refusal_reason().expect("a rule-based refusal");
+            assert!(reason.contains("read-only"), "{reason}");
+            assert_eq!(approver.decision_rule(), Some("mode"));
+        }
     }
 
     #[test]
@@ -7112,6 +7535,7 @@ mod tests {
                     tool: "run_command",
                     title: "run cargo test".into(),
                     body: String::new(),
+                    classification: provider::ApprovalClassification::Allow,
                 }),
                 "{mode} must not ask the screen or run the command"
             );
@@ -7138,6 +7562,7 @@ mod tests {
             tool: "edit_file",
             title: "create plans/01-work.md".into(),
             body: String::new(),
+            classification: provider::ApprovalClassification::Allow,
         }));
         assert_eq!(approver.decision_rule(), None, "autonomy decided this one");
     }
@@ -7163,6 +7588,7 @@ mod tests {
                 tool: "edit_file",
                 title: "create plans/01-work.md".into(),
                 body: String::new(),
+                classification: provider::ApprovalClassification::Allow,
             }),
             "Ask autonomy screens the plan write instead of silently refusing it"
         );
