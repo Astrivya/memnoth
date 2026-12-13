@@ -20,6 +20,8 @@
 //!   adding the weight buckets of any pair present in both.
 //! * [`render_snapshot_text`] (slice 5) renders the snapshot's pairs as
 //!   text lines, in stored order.
+//! * [`render_open_offers_text`] (slice 6) renders every open offer,
+//!   grouped by candidate.
 //!
 //! Everything is pure and integer-based: no clocks, no files, no network.
 //! The weight constants below are the published parameters of this slice;
@@ -748,6 +750,42 @@ pub fn render_snapshot_text(snapshot: &RoutingWeightsSnapshot) -> String {
         .join("\n")
 }
 
+/// Render every open offer in `inbox` as text, grouped by candidate.
+///
+/// Candidate ids are taken from every offer the inbox holds, deduplicated
+/// and sorted ascending. Each candidate's still-open offers are then listed
+/// in creation order, as [`RoutingInbox::open_for`] returns them. One line
+/// is rendered per open offer: `<offer_id> candidate=<candidate>
+/// subject=<subject>`. A candidate whose offers are all decided contributes
+/// no lines. Lines are joined by `\n` with no trailing newline, and an
+/// inbox with no open offers at all renders as the single line
+/// `no open offers`.
+pub fn render_open_offers_text(inbox: &RoutingInbox) -> String {
+    let mut candidates: Vec<&str> = inbox
+        .offers()
+        .iter()
+        .map(|offer| offer.candidate.as_str())
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let lines: Vec<String> = candidates
+        .into_iter()
+        .flat_map(|candidate| {
+            inbox.open_for(candidate).into_iter().map(|offer| {
+                format!(
+                    "{} candidate={} subject={}",
+                    offer.id, offer.candidate, offer.subject
+                )
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        "no open offers".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,6 +1477,54 @@ mod tests {
     fn render_snapshot_text_of_an_empty_snapshot_is_empty() {
         assert_eq!(render_snapshot_text(&RoutingWeightsSnapshot::default()), "");
         assert_eq!(render_snapshot_text(&snapshot_with(vec![])), "");
+    }
+
+    #[test]
+    fn render_open_offers_text_groups_open_offers_by_sorted_candidate() {
+        let mut inbox = RoutingInbox::new();
+        let a1 = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        let m1 = inbox.offer("webhooks", "m.rivera", vec![]).id.clone();
+        let a2 = inbox.offer("webhooks", "a.okafor", vec![]).id.clone();
+        let m2 = inbox.offer("retry-backoff", "m.rivera", vec![]).id.clone();
+        // Decide one of m.rivera's two offers: decided offers are excluded,
+        // while the candidate still contributes its other open offer.
+        inbox
+            .respond(&m1, RoutingResponse::Accept)
+            .expect("accept lands");
+        // Candidates sort ascending (a.okafor before m.rivera); each
+        // candidate's open offers stay in creation order, and ids are spent
+        // in creation order even though the decided offer leaves no line.
+        assert_eq!(
+            render_open_offers_text(&inbox),
+            "offer-1 candidate=a.okafor subject=retry-backoff\n\
+             offer-3 candidate=a.okafor subject=webhooks\n\
+             offer-4 candidate=m.rivera subject=retry-backoff"
+        );
+        // Rendering is deterministic: the same inbox renders the same twice.
+        assert_eq!(
+            render_open_offers_text(&inbox),
+            render_open_offers_text(&inbox)
+        );
+        // The ids we captured are the ones rendered, in that order.
+        assert_eq!(a1, "offer-1");
+        assert_eq!(m1, "offer-2");
+        assert_eq!(a2, "offer-3");
+        assert_eq!(m2, "offer-4");
+    }
+
+    #[test]
+    fn render_open_offers_text_of_an_inbox_with_no_open_offers_is_the_sentinel() {
+        assert_eq!(
+            render_open_offers_text(&RoutingInbox::new()),
+            "no open offers"
+        );
+        // An inbox whose offers are all decided has no open offers either.
+        let mut inbox = RoutingInbox::new();
+        let id = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        inbox
+            .respond(&id, RoutingResponse::Accept)
+            .expect("accept lands");
+        assert_eq!(render_open_offers_text(&inbox), "no open offers");
     }
 
     #[test]

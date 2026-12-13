@@ -1622,6 +1622,21 @@ pub fn registered_launch(
     Some(RegisteredLaunch { argv, env, cwd })
 }
 
+/// The working directory a probe of `launch` should use: the directory the
+/// registered entry names, when it names a non-blank one, else `fallback`.
+///
+/// Pure: a blank `cwd` counts as missing, so a hand-built or hand-written
+/// launch with only whitespace falls back like one that names nothing.
+pub fn launch_cwd_for(launch: &RegisteredLaunch, fallback: &Path) -> PathBuf {
+    launch
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
 /// The HTTP endpoint a client config actually names, exactly as a host reads
 /// it: url, static headers, and any bearer-token env indirection.
 #[derive(Debug, Clone)]
@@ -4344,5 +4359,65 @@ mod tests {
             launch.env.get("MEMNOTH_MCP_READ_ONLY").map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn launch_cwd_for_prefers_a_named_cwd_and_treats_blank_as_missing() {
+        let fallback = Path::new("/fallback/workspace");
+        let launch = |cwd: Option<String>| RegisteredLaunch {
+            argv: vec!["memnoth".to_string()],
+            env: BTreeMap::new(),
+            cwd,
+        };
+
+        assert_eq!(
+            launch_cwd_for(&launch(Some("/repo".to_string())), fallback),
+            Path::new("/repo")
+        );
+        assert_eq!(
+            launch_cwd_for(&launch(Some("  /repo  ".to_string())), fallback),
+            Path::new("/repo")
+        );
+        for blank in [
+            None,
+            Some(String::new()),
+            Some("   ".to_string()),
+            Some("\t\n".to_string()),
+        ] {
+            assert_eq!(
+                launch_cwd_for(&launch(blank), fallback),
+                fallback,
+                "a missing or blank cwd keeps the fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_registered_launch_parses_the_written_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        let path = home.join(".gemini").join("settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "mcpServers": {
+                    "memnoth": {
+                        "command": "/usr/local/bin/memnoth",
+                        "args": ["mcp", "serve"],
+                        "cwd": workspace.display().to_string(),
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let launch =
+            registered_launch(ClientKind::Gemini, &home, Some(&workspace)).expect("a launch");
+        assert_eq!(launch.cwd.as_deref(), Some(workspace.to_str().unwrap()));
+        assert_eq!(launch_cwd_for(&launch, Path::new("/fallback")), workspace);
     }
 }
