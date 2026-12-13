@@ -1,6 +1,6 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
 //! an in-memory grant store, a prompt budget, and the pure grant/budget
-//! decision checks over them (HA-38 slices 1-4).
+//! decision checks over them (HA-38 slices 1-5).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -54,7 +54,11 @@
 //! grants that expired or were revoked at least a retention period ago.
 //! [`GrantStore::merge`] folds another store in first-wins per grant id,
 //! and [`GrantStore::retain_active`] drops every grant not live at a
-//! given time. Nothing here persists; durability belongs to a later slice.
+//! given time. [`GrantStore::from_grants`] builds a store by validating
+//! each grant through [`GrantStore::add_grant`] in order, and
+//! [`GrantStore::into_grants`] exports every stored grant back in
+//! insertion order. Nothing here persists; durability belongs to a later
+//! slice.
 //!
 //! # Decisions
 //!
@@ -322,6 +326,28 @@ impl GrantStore {
         Self::default()
     }
 
+    /// Build a store by inserting each grant through
+    /// [`GrantStore::add_grant`], in the order given, so the stored
+    /// grants keep that order and every grant passes the same validation
+    /// as a one-by-one insert (non-empty id and tool, no revocation yet,
+    /// an expiry on every persisted grant, an expiry after creation, and
+    /// no id already used).
+    ///
+    /// The first refusal — validation or duplicate id — is returned and
+    /// the partially built store is discarded: the caller gets the error
+    /// and no store, so grants inserted before the failing one are not
+    /// observable. An empty `grants` builds an empty store. Because
+    /// insertion goes through [`GrantStore::add_grant`], a grant that
+    /// arrives already revoked is refused
+    /// ([`GrantStoreError::AlreadyRevoked`]) here too.
+    pub fn from_grants(grants: Vec<RememberedGrant>) -> Result<Self, GrantStoreError> {
+        let mut store = Self::new();
+        for grant in grants {
+            store.add_grant(grant)?;
+        }
+        Ok(store)
+    }
+
     /// How many grants are stored, live or dead.
     pub fn len(&self) -> usize {
         self.grants.len()
@@ -336,6 +362,13 @@ impl GrantStore {
     /// slice to [`grant_allows`] to ask whether a concrete call is covered.
     pub fn grants(&self) -> &[RememberedGrant] {
         &self.grants
+    }
+
+    /// Export every stored grant, live or dead, in insertion order —
+    /// the owned counterpart of [`GrantStore::grants`]. Consumes the
+    /// store.
+    pub fn into_grants(self) -> Vec<RememberedGrant> {
+        self.grants
     }
 
     /// Look up one stored grant by id, live or dead.
@@ -1328,6 +1361,100 @@ mod tests {
         let mut empty = GrantStore::new();
         assert_eq!(empty.retain_active(5_000), 0);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn store_from_grants_round_trips_ids_and_insertion_order_and_into_grants_exports_them() {
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g1", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("g2", "web_fetch", GrantScope::Session, None),
+            // Structurally valid even though already expired at query
+            // time, so it round-trips like any other stored grant.
+            store_grant("g3", "web_search", GrantScope::Pattern, Some(1_500)),
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+
+        let rebuilt = GrantStore::from_grants(store.grants().to_vec()).expect("round-trip");
+        assert_eq!(rebuilt, store);
+        let ids: Vec<&str> = rebuilt
+            .grants()
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(ids, ["g1", "g2", "g3"], "ids and order are preserved");
+        assert_eq!(
+            rebuilt.into_grants(),
+            store.grants().to_vec(),
+            "the consuming export hands back every grant in insertion order"
+        );
+
+        let empty = GrantStore::from_grants(Vec::new()).expect("empty input");
+        assert!(empty.is_empty());
+        assert!(empty.into_grants().is_empty());
+    }
+
+    #[test]
+    fn store_from_grants_refuses_a_duplicate_id() {
+        assert_eq!(
+            GrantStore::from_grants(vec![
+                store_grant("g1", "run_command", GrantScope::Session, None),
+                store_grant("g2", "web_fetch", GrantScope::Session, None),
+                store_grant("g1", "web_search", GrantScope::Session, None),
+            ]),
+            Err(GrantStoreError::DuplicateId),
+            "the second use of an id refuses the whole build, with no \
+             partial store handed back"
+        );
+    }
+
+    #[test]
+    fn store_from_grants_refuses_an_invalid_grant_and_returns_the_first_error() {
+        let mut already_revoked = store_grant("g1", "run_command", GrantScope::Session, None);
+        already_revoked.revoked_at_ms = Some(1_200);
+        for (label, grants, expected) in [
+            (
+                "empty id",
+                vec![store_grant("", "run_command", GrantScope::Session, None)],
+                GrantStoreError::EmptyId,
+            ),
+            (
+                "persisted grant without an expiry",
+                vec![store_grant("g1", "run_command", GrantScope::Pattern, None)],
+                GrantStoreError::MissingExpiry,
+            ),
+            (
+                "expiry at the creation instant",
+                vec![store_grant(
+                    "g1",
+                    "run_command",
+                    GrantScope::Pattern,
+                    Some(1_000),
+                )],
+                GrantStoreError::ExpiresAtOrBeforeCreated,
+            ),
+            (
+                "already revoked",
+                vec![already_revoked],
+                GrantStoreError::AlreadyRevoked,
+            ),
+        ] {
+            assert_eq!(GrantStore::from_grants(grants), Err(expected), "{label}");
+        }
+
+        // Insertion goes in order, so an invalid grant after a valid one
+        // is the error reported — and the valid prefix is not handed
+        // back as a partial store.
+        assert_eq!(
+            GrantStore::from_grants(vec![
+                store_grant("g1", "run_command", GrantScope::Session, None),
+                store_grant("g2", "", GrantScope::Session, None),
+                store_grant("g1", "web_fetch", GrantScope::Session, None),
+            ]),
+            Err(GrantStoreError::EmptyTool),
+            "the first refusal in order wins over the later duplicate"
+        );
     }
 
     fn live_store() -> GrantStore {
