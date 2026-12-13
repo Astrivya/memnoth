@@ -679,3 +679,45 @@ pub fn run(_ctx: &AppContext, args: &McpVerifyArgs) -> Result<Outcome> {
     }
     Ok(outcome)
 }
+
+/// One-line, machine-readable summary of a derived MCP bench result. The
+/// arguments are the counts the result envelope already publishes:
+/// `summary.gates_total`, `metrics.tools_list.tools` and `summary.gates_failed`.
+/// Pure and self-contained: it only formats those counts, never spawns a
+/// server, reads a file or consults a clock. Counts are printed verbatim, so a
+/// saturated value (`usize::MAX`) reaches the output as its full decimal form
+/// instead of wrapping or panicking.
+pub fn render_mcp_bench_summary(gates: usize, tools: usize, failures: usize) -> String {
+    format!("mcp gates={gates} tools={tools} failures={failures}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_mcp_bench_summary_matches_exact_table() {
+        let overflow = format!(
+            "mcp gates={} tools={} failures={}",
+            usize::MAX,
+            usize::MAX,
+            usize::MAX
+        );
+        let cases = [
+            // zero: nothing measured yet
+            (0, 0, 0, "mcp gates=0 tools=0 failures=0".to_string()),
+            // mixed: some gates failed
+            (5, 12, 1, "mcp gates=5 tools=12 failures=1".to_string()),
+            // all failed: every gate failed
+            (5, 12, 5, "mcp gates=5 tools=12 failures=5".to_string()),
+            // saturating: maximum counts print in full, never wrap
+            (usize::MAX, usize::MAX, usize::MAX, overflow),
+        ];
+        for (gates, tools, failures, expected) in cases {
+            let rendered = render_mcp_bench_summary(gates, tools, failures);
+            assert_eq!(rendered, expected);
+            assert!(!rendered.contains('\n'), "multi-line: {rendered}");
+            assert!(!rendered.contains('\r'), "carriage return: {rendered}");
+        }
+    }
+}

@@ -59,6 +59,19 @@ pub fn alias_table_json() -> Value {
     })
 }
 
+/// Render the alias surface as one deterministic line: `compat targets=<n> aliases=<k>`.
+///
+/// Both counts come from the real data in this module — `NATIVE_TARGETS` and
+/// `aliases()` — with no I/O, no clock, and no verdict of any kind. Field order
+/// is fixed so repeated calls produce the identical line.
+pub fn render_alias_summary() -> String {
+    format!(
+        "compat targets={} aliases={}",
+        NATIVE_TARGETS.len(),
+        aliases().len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +131,44 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a["resolvedInProfile"], "full");
         assert_eq!(a["aliases"].as_array().unwrap().len(), aliases().len());
+    }
+
+    #[test]
+    fn alias_summary_pins_the_current_counts() {
+        assert_eq!(render_alias_summary(), "compat targets=3 aliases=6");
+        // The same line must be derivable from the live fields alone.
+        assert_eq!(
+            render_alias_summary(),
+            format!(
+                "compat targets={} aliases={}",
+                NATIVE_TARGETS.len(),
+                aliases().len()
+            )
+        );
+    }
+
+    #[test]
+    fn alias_summary_is_one_line() {
+        let line = render_alias_summary();
+        assert!(!line.contains('\n'), "summary must not contain a newline");
+        assert!(
+            !line.contains('\r'),
+            "summary must not contain a carriage return"
+        );
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    #[test]
+    fn resolve_agrees_with_the_alias_table() {
+        for (rival, native) in aliases() {
+            assert_eq!(
+                resolve(rival),
+                Some(*native),
+                "resolve({rival}) disagrees with the table"
+            );
+        }
+        // A known entry, read from the table rather than named twice.
+        let (rival, native) = aliases()[0];
+        assert_eq!(resolve(rival), Some(native));
     }
 }
