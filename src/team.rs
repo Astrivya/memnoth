@@ -845,9 +845,29 @@ pub fn team_disputed(ctx: &AppContext) -> Result<Outcome> {
     disputed(ctx)
 }
 
+/// Render a single-line team record for machine-readable output.
+///
+/// A blank name carries no label worth printing, so it is shown as `none`.
+/// This is a pure formatter: it reads no context and touches no state.
+fn render_team_record(name: &str, members: usize) -> String {
+    let label = if name.trim().is_empty() { "none" } else { name };
+    format!("team {label} members={members}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_team_record_prints_name_and_member_count() {
+        assert_eq!(render_team_record("core", 3), "team core members=3");
+    }
+
+    #[test]
+    fn render_team_record_uses_none_for_a_blank_name() {
+        assert_eq!(render_team_record("", 0), "team none members=0");
+        assert_eq!(render_team_record("   ", 7), "team none members=7");
+    }
 
     #[test]
     fn seat_text_never_promises_capacity_the_server_must_grant() {

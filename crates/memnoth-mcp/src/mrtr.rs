@@ -205,10 +205,34 @@ pub fn decision(tool: &str, args: &Value, params: &Value, principal: Option<&str
 /// Pure: no environment, no state, no I/O — the same inputs always give the
 /// same line. An empty reason is spelled `none` so the line never ends with a
 /// dangling `reason=`; a refusal carries the reason it was refused for.
+///
+/// Kept available for the dispatcher that will render MRTR outcomes; until that
+/// call site lands, it is exercised by the tests below.
+#[allow(dead_code)]
 pub fn render_mrtr_decision(refused: bool, reason: &str) -> String {
     let verdict = if refused { "refuse" } else { "allow" };
     let reason = if reason.is_empty() { "none" } else { reason };
     format!("mrtr {verdict} reason={reason}")
+}
+
+/// Render several decisions, one real line per row, `\n`-joined.
+///
+/// Pure and deterministic: every row goes through [`render_mrtr_decision`], so a
+/// blank reason is still a real `reason=none` line rather than a dangling or
+/// empty one. An empty input has no lines to join, so it spells the whole result
+/// as `no decisions` instead of returning an empty string.
+///
+/// Kept available for the dispatcher that will render a batch of MRTR outcomes;
+/// until that call site lands, it is exercised by the tests below.
+#[allow(dead_code)]
+pub fn render_mrtr_batch(rows: &[(bool, &str)]) -> String {
+    if rows.is_empty() {
+        return "no decisions".to_string();
+    }
+    rows.iter()
+        .map(|&(refused, reason)| render_mrtr_decision(refused, reason))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Build the `InputRequiredResult` for a bulk write.
@@ -662,5 +686,47 @@ mod tests {
             render_mrtr_decision(true, "none"),
             "mrtr refuse reason=none"
         );
+    }
+
+    #[test]
+    fn render_mrtr_batch_exact_cases() {
+        // Table-driven: each case names its exact whole string, so a change to
+        // either renderer breaks an assertion here rather than passing on a
+        // substring. Rows are rendered in order and joined with a single `\n`.
+        let cases: &[(&str, &[(bool, &str)], &str)] = &[
+            ("empty", &[], "no decisions"),
+            ("single allow", &[(false, "ok")], "mrtr allow reason=ok"),
+            (
+                "single refuse",
+                &[(true, "not confirmed")],
+                "mrtr refuse reason=not confirmed",
+            ),
+            (
+                "mixed verdicts",
+                &[(false, "accepted"), (true, "too large")],
+                "mrtr allow reason=accepted\nmrtr refuse reason=too large",
+            ),
+            // Blank reasons still produce a real line: `none`, never `reason=`.
+            (
+                "blank reasons",
+                &[(false, ""), (true, "")],
+                "mrtr allow reason=none\nmrtr refuse reason=none",
+            ),
+            // Repeats are preserved verbatim — the batch is not a set.
+            (
+                "repeated rows",
+                &[(true, "same"), (true, "same")],
+                "mrtr refuse reason=same\nmrtr refuse reason=same",
+            ),
+            // Reasons are passed through byte-for-byte, including non-ASCII.
+            (
+                "unicode reasons",
+                &[(true, "nicht bestätigt 🌍"), (false, "承認済み")],
+                "mrtr refuse reason=nicht bestätigt 🌍\nmrtr allow reason=承認済み",
+            ),
+        ];
+        for (name, rows, expected) in cases {
+            assert_eq!(render_mrtr_batch(rows), *expected, "case: {name}");
+        }
     }
 }

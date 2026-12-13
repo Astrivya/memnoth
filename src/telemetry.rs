@@ -56,6 +56,16 @@ fn telemetry_modes() -> Vec<&'static str> {
     vec!["metadata-only", "balanced", "open"]
 }
 
+/// Return the declaration index of an exact privacy-mode label in
+/// `telemetry_modes()`, or `None` when the label is not one of the three real
+/// modes. Matching is exact: no trimming, no case folding, no invented labels.
+/// Pure: it reads only `telemetry_modes()` — no config I/O, no clock, no egress.
+fn telemetry_mode_index(mode: &str) -> Option<usize> {
+    telemetry_modes()
+        .iter()
+        .position(|declared| *declared == mode)
+}
+
 /// A pure one-line summary of the telemetry state for logs and diagnostics.
 ///
 /// It reads only its arguments: no config I/O, no clock, no egress. Booleans
@@ -66,10 +76,9 @@ fn telemetry_modes() -> Vec<&'static str> {
 /// `metadata-only` mode or when the kill switch is off.
 fn render_telemetry_state(enabled: bool, consent: &str, redacted: bool) -> String {
     let modes = telemetry_modes();
-    let consent = match consent.trim() {
-        "" => "none",
-        mode if modes.iter().any(|m| *m == mode) => mode,
-        _ => "none",
+    let consent = match telemetry_mode_index(consent.trim()) {
+        Some(index) => modes[index],
+        None => "none",
     };
     format!("telemetry enabled={enabled} consent={consent} redacted={redacted}")
 }
@@ -161,7 +170,9 @@ fn set_telemetry(ctx: &AppContext, enabled: bool) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_telemetry_categories, render_telemetry_state, telemetry_modes};
+    use super::{
+        get_telemetry_categories, render_telemetry_state, telemetry_mode_index, telemetry_modes,
+    };
 
     #[test]
     fn the_status_discloses_the_senders_that_exist_and_no_others() {
@@ -322,6 +333,56 @@ mod tests {
                 render_telemetry_state(true, mode, false),
                 format!("telemetry enabled=true consent={mode} redacted=false"),
                 "{mode:?} is a mode but the summary did not accept it"
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_mode_index_maps_only_exact_labels_to_declaration_indices() {
+        // Table-driven: (input, expected declaration index). Matching is exact —
+        // no trim, no case folding, no invented labels. Expected indices are
+        // written out, not derived from the helper under test.
+        let cases = [
+            // The three real modes, in declaration order.
+            ("metadata-only", Some(0)),
+            ("balanced", Some(1)),
+            ("open", Some(2)),
+            // Blank inputs are not labels.
+            ("", None),
+            ("   ", None),
+            ("\t", None),
+            // Unknown labels are not modes.
+            ("strict", None),
+            ("bogus", None),
+            ("none", None),
+            ("off", None),
+            ("paranoid", None),
+            // Case variants are not exact matches.
+            ("OPEN", None),
+            ("Open", None),
+            ("METADATA-ONLY", None),
+            ("Metadata-Only", None),
+            ("Balanced", None),
+        ];
+        for (label, expected) in cases {
+            assert_eq!(
+                telemetry_mode_index(label),
+                expected,
+                "exact declaration index for {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_mode_index_agrees_with_declaration_order() {
+        // Every declared mode resolves to its own position and no other; this
+        // ties the helper's indices to `telemetry_modes()` itself.
+        let modes = telemetry_modes();
+        for (index, mode) in modes.iter().enumerate() {
+            assert_eq!(
+                telemetry_mode_index(*mode),
+                Some(index),
+                "{mode:?} must resolve to its declaration index {index}"
             );
         }
     }
