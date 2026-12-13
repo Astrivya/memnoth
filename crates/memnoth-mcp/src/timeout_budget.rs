@@ -150,6 +150,26 @@ impl TimeoutBudget {
     }
 }
 
+/// Render the remaining connect and call allowances as a single line:
+/// `connect=<remaining>ms call=<remaining>ms total=<total>ms`.
+///
+/// Each remaining value comes from [`TimeoutBudget::remaining_ms`] with its
+/// own elapsed argument, so the flooring and negative-elapsed clamping of
+/// that method apply unchanged. The `total` field is `budget.total_ms`
+/// verbatim, not a remaining-time computation.
+pub fn render_budget_text(
+    budget: &TimeoutBudget,
+    elapsed_connect_ms: i64,
+    elapsed_call_ms: i64,
+) -> String {
+    format!(
+        "connect={}ms call={}ms total={}ms",
+        budget.remaining_ms(Phase::Connect, elapsed_connect_ms),
+        budget.remaining_ms(Phase::Call, elapsed_call_ms),
+        budget.total_ms
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +272,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn render_budget_text_exact_mid_flight() {
+        assert_eq!(
+            render_budget_text(&BUDGET, 0, 0),
+            "connect=1000ms call=3000ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, 400, 1_500),
+            "connect=600ms call=1500ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, 999, 1),
+            "connect=1ms call=2999ms total=5000ms"
+        );
+    }
+
+    #[test]
+    fn render_budget_text_exhausted_is_zero() {
+        assert_eq!(
+            render_budget_text(&BUDGET, 1_000, 3_000),
+            "connect=0ms call=0ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, 1_500, 5_000),
+            "connect=0ms call=0ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, 1_000, 500),
+            "connect=0ms call=2500ms total=5000ms"
+        );
+    }
+
+    #[test]
+    fn render_budget_text_negative_elapsed_clamped_is_inherited() {
+        assert_eq!(
+            render_budget_text(&BUDGET, -500, -500),
+            "connect=1000ms call=3000ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, i64::MIN, i64::MIN),
+            "connect=1000ms call=3000ms total=5000ms"
+        );
+        assert_eq!(
+            render_budget_text(&BUDGET, -500, 400),
+            "connect=1000ms call=2600ms total=5000ms"
+        );
     }
 }

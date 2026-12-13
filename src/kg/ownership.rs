@@ -153,7 +153,11 @@ pub fn candidate_score(basis: &Basis, profile: &DerivationProfile) -> u64 {
                 .unwrap_or(0)
                 .saturating_mul(profile.review_weight),
         );
-    if halvings >= 64 { 0 } else { base >> halvings }
+    if halvings >= 64 {
+        0
+    } else {
+        base >> halvings
+    }
 }
 
 /// A person proposed, from evidence, for a subject (path or symbol cohort).
@@ -708,6 +712,31 @@ pub fn render_ranked_text(ranked: &[RankedOwner]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Render the top owner per subject as plain text, one line per subject.
+///
+/// Pure formatting over a [`ranked_candidates`] list: no scoring and no
+/// re-ordering beyond [`subjects_with_owners`], which supplies the
+/// subjects sorted ascending. Each line is `<subject>: <person_id>`,
+/// where the person is that subject's top eligible candidate from
+/// [`top_owner_for_subject`]; ranking is reused, never duplicated.
+/// Subjects whose rows all abstained are omitted. Lines are joined by
+/// `\n` with no trailing newline; when no subject has an eligible top
+/// (including empty input), the result is `no owners`.
+pub fn render_top_owners_text(ranked: &[RankedOwner]) -> String {
+    let lines: Vec<String> = subjects_with_owners(ranked)
+        .iter()
+        .filter_map(|subject| {
+            top_owner_for_subject(ranked, subject)
+                .map(|top| format!("{subject}: {}", top.person_id))
+        })
+        .collect();
+    if lines.is_empty() {
+        "no owners".to_string()
+    } else {
+        lines.join("\n")
+    }
 }
 
 /// Attestation lifecycle: an inferred candidate, an accepted proposal,
@@ -1667,5 +1696,61 @@ mod tests {
     #[test]
     fn render_ranked_text_from_empty_input_is_empty() {
         assert_eq!(render_ranked_text(&[]), "");
+    }
+
+    #[test]
+    fn render_top_owners_text_lists_sorted_subjects_with_their_top_person() {
+        // z holds the global rank-1 row, so ranked order differs from
+        // alphabetical order; the rendering must still be sorted by
+        // subject and show each subject's own best eligible candidate.
+        let z_best = candidate(
+            "src/z.rs",
+            "person-z",
+            basis(100, 10, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let z_second = candidate(
+            "src/z.rs",
+            "person-z2",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let a_only = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+
+        let ranked = ranked_candidates(&[z_second, a_only, z_best]);
+        assert_eq!(
+            render_top_owners_text(&ranked),
+            "src/a.rs: person-a\nsrc/z.rs: person-z"
+        );
+    }
+
+    #[test]
+    fn render_top_owners_text_omits_abstain_only_subjects() {
+        let a_only = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let bot_only = candidate(
+            "src/b.rs",
+            "person-bot",
+            basis(10, 50, 0, 0, Some(0), 990, IdentityStrength::Strong),
+        );
+
+        let ranked = ranked_candidates(&[bot_only.clone(), a_only]);
+        assert_eq!(render_top_owners_text(&ranked), "src/a.rs: person-a");
+
+        // When no subject has an eligible top, abstain-only included.
+        assert_eq!(
+            render_top_owners_text(&ranked_candidates(&[bot_only])),
+            "no owners"
+        );
+    }
+
+    #[test]
+    fn render_top_owners_text_from_empty_input_is_no_owners() {
+        assert_eq!(render_top_owners_text(&[]), "no owners");
     }
 }
