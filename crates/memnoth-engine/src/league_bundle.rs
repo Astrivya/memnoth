@@ -5,9 +5,11 @@
 //! no scoring pass: a season names a frozen universe by reference, an
 //! entrant is the tuple that was run, a raw-run reference points at the
 //! artefacts a run produced, and a manifest seals one entrant's set of
-//! runs for one season under a content hash. Fetching, validating, and
-//! recomputing artefacts belong to later slices that wire these types to
-//! storage and to a runner.
+//! runs for one season under a content hash. [`check_freeze`] reports
+//! entries that do not match a season's frozen shape — that check is
+//! reference-only and needs no artefacts. Fetching and recomputing
+//! artefacts belong to later slices that wire these types to storage
+//! and to a runner.
 //!
 //! Ranking here is deliberately not a scalar ordering. Entries carry
 //! only the two axes this slice compares — total cost and whether the
@@ -18,6 +20,7 @@
 //! anything else in it. Aggregating many runs per entrant into rates,
 //! and paired statistics over identical tasks, are later slices.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -333,6 +336,231 @@ impl Ranking {
     }
 }
 
+/// One entry presented for a freeze check: the entrant tuple that was
+/// run, the frozen universe it claims to belong to, and the division
+/// and budget class it was entered under. Mirrors [`Entrant`] plus the
+/// [`FrozenUniverseRef`] a season freezes, so callers that already hold
+/// those types need no adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArenaEntryLike {
+    /// The entrant tuple this entry was run as.
+    pub entrant: Entrant,
+    /// The frozen universe this entry claims.
+    pub frozen_universe_ref: FrozenUniverseRef,
+    /// Name of the division this entry was entered under.
+    pub division: String,
+    /// Name of the budget class this entry was entered under.
+    pub budget_class: String,
+}
+
+impl ArenaEntryLike {
+    /// Build an entry from its entrant, frozen universe reference,
+    /// division name, and budget class name.
+    pub fn new(
+        entrant: Entrant,
+        frozen_universe_ref: FrozenUniverseRef,
+        division: impl Into<String>,
+        budget_class: impl Into<String>,
+    ) -> ArenaEntryLike {
+        ArenaEntryLike {
+            entrant,
+            frozen_universe_ref,
+            division: division.into(),
+            budget_class: budget_class.into(),
+        }
+    }
+
+    /// Identifier of the universe this entry claims.
+    pub fn universe_id(&self) -> &str {
+        &self.frozen_universe_ref.universe_id
+    }
+
+    /// Hash of the universe manifest this entry claims.
+    pub fn manifest_hash(&self) -> &str {
+        &self.frozen_universe_ref.manifest_hash
+    }
+}
+
+/// One entry whose frozen universe reference differs from its season's:
+/// the position in the checked slice, the entrant, the reference the
+/// season froze (`expected`), and the reference the entry carried
+/// (`found`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FreezeViolation {
+    /// Index of the offending entry in the checked slice.
+    pub index: usize,
+    /// The entrant tuple of the offending entry.
+    pub entrant: Entrant,
+    /// The frozen universe reference the season declares.
+    pub expected: FrozenUniverseRef,
+    /// The frozen universe reference the entry carried.
+    pub found: FrozenUniverseRef,
+}
+
+/// One entry entered under a division its season does not declare.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnknownDivisionEntry {
+    /// Index of the offending entry in the checked slice.
+    pub index: usize,
+    /// The entrant tuple of the offending entry.
+    pub entrant: Entrant,
+    /// The undeclared division name the entry carried.
+    pub division: String,
+}
+
+/// One entry entered under a budget class its season does not declare.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnknownBudgetClassEntry {
+    /// Index of the offending entry in the checked slice.
+    pub index: usize,
+    /// The entrant tuple of the offending entry.
+    pub entrant: Entrant,
+    /// The undeclared budget class name the entry carried.
+    pub budget_class: String,
+}
+
+/// An entrant tuple presented more than once: every index at which it
+/// occurs, in input order. Only tuples occurring at least twice are
+/// reported.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DuplicateEntrant {
+    /// The entrant tuple presented more than once.
+    pub entrant: Entrant,
+    /// Index of the first occurrence in the checked slice.
+    pub first_index: usize,
+    /// Every index at which this tuple occurs, in input order.
+    pub indices: Vec<usize>,
+}
+
+impl DuplicateEntrant {
+    /// How many times this entrant tuple occurs.
+    pub fn occurrences(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// How many entries collapsing this tuple to its first occurrence
+    /// would remove.
+    pub fn collapsed_count(&self) -> usize {
+        self.indices.len().saturating_sub(1)
+    }
+}
+
+/// The result of [`check_freeze`]: everything that does not match the
+/// season's frozen shape, grouped by kind. Lists preserve input order;
+/// an entry with several problems appears once in each list it
+/// belongs to. [`FreezeReport::is_clean`] is the gate: it holds only
+/// when every list is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeReport {
+    /// Entries whose universe identifier or manifest hash differs from
+    /// the season's frozen universe reference.
+    pub violations: Vec<FreezeViolation>,
+    /// Entries entered under a division the season does not declare.
+    pub unknown_divisions: Vec<UnknownDivisionEntry>,
+    /// Entries entered under a budget class the season does not declare.
+    pub unknown_budget_classes: Vec<UnknownBudgetClassEntry>,
+    /// Entrant tuples presented more than once, in first-appearance order.
+    pub duplicate_entrants: Vec<DuplicateEntrant>,
+    /// Entries removed by collapsing each duplicated entrant tuple to
+    /// a single occurrence: the sum, over reported tuples, of
+    /// occurrences minus one.
+    pub duplicates_collapsed: usize,
+    /// How many entries were checked.
+    pub entries_checked: usize,
+}
+
+impl FreezeReport {
+    /// Whether every checked entry matches the season's frozen shape:
+    /// no universe mismatches, no undeclared divisions or budget
+    /// classes, and no duplicated entrant tuples.
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+            && self.unknown_divisions.is_empty()
+            && self.unknown_budget_classes.is_empty()
+            && self.duplicate_entrants.is_empty()
+    }
+
+    /// Whether the freeze check passes; the same gate as
+    /// [`FreezeReport::is_clean`].
+    pub fn passes(&self) -> bool {
+        self.is_clean()
+    }
+
+    /// How many distinct entrant tuples were checked: checked entries
+    /// minus the duplicates collapsing would remove.
+    pub fn distinct_entrants(&self) -> usize {
+        self.entries_checked
+            .saturating_sub(self.duplicates_collapsed)
+    }
+}
+
+/// Check entries against a season's frozen shape. Pure: reads no files
+/// and scores nothing.
+///
+/// An entry is a violation when its `universe_id` or `manifest_hash`
+/// differs from the season's [`FrozenUniverseRef`]; it is reported
+/// separately when its division or budget class is not one the season
+/// declares. Entrant tuples presented more than once are grouped in
+/// `duplicate_entrants`, with `duplicates_collapsed` counting the
+/// entries collapsing each tuple to one occurrence would remove.
+pub fn check_freeze(season: &LeagueSeason, entries: &[ArenaEntryLike]) -> FreezeReport {
+    let mut violations = Vec::new();
+    let mut unknown_divisions = Vec::new();
+    let mut unknown_budget_classes = Vec::new();
+    let mut duplicate_entrants: Vec<DuplicateEntrant> = Vec::new();
+    let mut duplicate_groups: HashMap<Entrant, usize> = HashMap::new();
+    let mut duplicates_collapsed = 0_usize;
+
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.frozen_universe_ref != season.frozen_universe_ref {
+            violations.push(FreezeViolation {
+                index,
+                entrant: entry.entrant.clone(),
+                expected: season.frozen_universe_ref.clone(),
+                found: entry.frozen_universe_ref.clone(),
+            });
+        }
+        if season.division(&entry.division).is_none() {
+            unknown_divisions.push(UnknownDivisionEntry {
+                index,
+                entrant: entry.entrant.clone(),
+                division: entry.division.clone(),
+            });
+        }
+        if season.budget_class(&entry.budget_class).is_none() {
+            unknown_budget_classes.push(UnknownBudgetClassEntry {
+                index,
+                entrant: entry.entrant.clone(),
+                budget_class: entry.budget_class.clone(),
+            });
+        }
+        match duplicate_groups.get(&entry.entrant) {
+            Some(&group) => {
+                duplicate_entrants[group].indices.push(index);
+                duplicates_collapsed += 1;
+            }
+            None => {
+                duplicate_groups.insert(entry.entrant.clone(), duplicate_entrants.len());
+                duplicate_entrants.push(DuplicateEntrant {
+                    entrant: entry.entrant.clone(),
+                    first_index: index,
+                    indices: vec![index],
+                });
+            }
+        }
+    }
+    duplicate_entrants.retain(|group| group.indices.len() > 1);
+
+    FreezeReport {
+        violations,
+        unknown_divisions,
+        unknown_budget_classes,
+        duplicate_entrants,
+        duplicates_collapsed,
+        entries_checked: entries.len(),
+    }
+}
+
 /// Why a league bundle operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeagueBundleError {
@@ -562,6 +790,15 @@ mod tests {
         BundleManifest::mint(sample_season(), entrant("harness-a"), vec![sample_run()])
     }
 
+    fn arena_entry(harness: &str, division: &str, budget_class: &str) -> ArenaEntryLike {
+        ArenaEntryLike::new(
+            entrant(harness),
+            FrozenUniverseRef::new("universe-a", "abc123"),
+            division,
+            budget_class,
+        )
+    }
+
     #[test]
     fn season_serde_round_trip_and_lookups() {
         let season = sample_season();
@@ -712,6 +949,126 @@ mod tests {
             manifest.verify(),
             Err(LeagueBundleError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn freeze_clean_season_passes() {
+        let season = sample_season();
+        let entries = vec![
+            arena_entry("harness-a", "terminal", "B1"),
+            arena_entry("harness-b", "repo-fix", "open"),
+        ];
+        let report = check_freeze(&season, &entries);
+        assert!(report.is_clean());
+        assert!(report.passes());
+        assert_eq!(report.entries_checked, 2);
+        assert_eq!(report.distinct_entrants(), 2);
+        assert_eq!(report.duplicates_collapsed, 0);
+        assert!(report.violations.is_empty());
+        assert!(report.unknown_divisions.is_empty());
+        assert!(report.unknown_budget_classes.is_empty());
+        assert!(report.duplicate_entrants.is_empty());
+
+        let empty = check_freeze(&season, &[]);
+        assert!(empty.is_clean());
+        assert_eq!(empty.entries_checked, 0);
+    }
+
+    #[test]
+    fn freeze_tampered_universe_is_flagged() {
+        let season = sample_season();
+        let mut tampered_hash = arena_entry("harness-b", "terminal", "B1");
+        tampered_hash.frozen_universe_ref.manifest_hash = "tampered".to_string();
+        let mut tampered_id = arena_entry("harness-c", "terminal", "B1");
+        tampered_id.frozen_universe_ref.universe_id = "universe-b".to_string();
+        let entries = vec![
+            arena_entry("harness-a", "terminal", "B1"),
+            tampered_hash,
+            tampered_id,
+        ];
+        let report = check_freeze(&season, &entries);
+        assert!(!report.is_clean());
+        assert!(!report.passes());
+        assert_eq!(report.entries_checked, 3);
+        assert_eq!(report.violations.len(), 2);
+
+        let first = &report.violations[0];
+        assert_eq!(first.index, 1);
+        assert_eq!(first.entrant, entrant("harness-b"));
+        assert_eq!(first.expected, season.frozen_universe_ref);
+        assert_eq!(first.found.universe_id, "universe-a");
+        assert_eq!(first.found.manifest_hash, "tampered");
+
+        let second = &report.violations[1];
+        assert_eq!(second.index, 2);
+        assert_eq!(second.entrant, entrant("harness-c"));
+        assert_eq!(second.expected, season.frozen_universe_ref);
+        assert_eq!(second.found.universe_id, "universe-b");
+        assert_eq!(second.found.manifest_hash, "abc123");
+
+        assert!(report.unknown_divisions.is_empty());
+        assert!(report.unknown_budget_classes.is_empty());
+        assert!(report.duplicate_entrants.is_empty());
+    }
+
+    #[test]
+    fn freeze_unknown_division_is_flagged() {
+        let season = sample_season();
+        let entries = vec![
+            arena_entry("harness-a", "terminal", "B1"),
+            arena_entry("harness-b", "unknown-division", "B1"),
+        ];
+        let report = check_freeze(&season, &entries);
+        assert!(!report.is_clean());
+        assert_eq!(report.unknown_divisions.len(), 1);
+        assert_eq!(report.unknown_divisions[0].index, 1);
+        assert_eq!(report.unknown_divisions[0].entrant, entrant("harness-b"));
+        assert_eq!(report.unknown_divisions[0].division, "unknown-division");
+        assert!(report.violations.is_empty());
+        assert!(report.unknown_budget_classes.is_empty());
+    }
+
+    #[test]
+    fn freeze_unknown_budget_class_is_flagged() {
+        let season = sample_season();
+        let entries = vec![arena_entry("harness-a", "terminal", "B99")];
+        let report = check_freeze(&season, &entries);
+        assert!(!report.is_clean());
+        assert_eq!(report.unknown_budget_classes.len(), 1);
+        assert_eq!(report.unknown_budget_classes[0].index, 0);
+        assert_eq!(
+            report.unknown_budget_classes[0].entrant,
+            entrant("harness-a")
+        );
+        assert_eq!(report.unknown_budget_classes[0].budget_class, "B99");
+        assert!(report.violations.is_empty());
+        assert!(report.unknown_divisions.is_empty());
+    }
+
+    #[test]
+    fn freeze_duplicate_entrants_are_collapsed() {
+        let season = sample_season();
+        let entries = vec![
+            arena_entry("harness-a", "terminal", "B1"),
+            arena_entry("harness-b", "terminal", "B1"),
+            arena_entry("harness-a", "terminal", "B1"),
+            arena_entry("harness-a", "terminal", "B1"),
+        ];
+        let report = check_freeze(&season, &entries);
+        assert!(!report.is_clean());
+        assert_eq!(report.entries_checked, 4);
+        assert_eq!(report.distinct_entrants(), 2);
+        assert_eq!(report.duplicates_collapsed, 2);
+        assert_eq!(report.duplicate_entrants.len(), 1);
+        let dup = &report.duplicate_entrants[0];
+        assert_eq!(dup.entrant, entrant("harness-a"));
+        assert_eq!(dup.first_index, 0);
+        assert_eq!(dup.indices, vec![0, 2, 3]);
+        assert_eq!(dup.occurrences(), 3);
+        assert_eq!(dup.collapsed_count(), 2);
+        assert!(report.violations.is_empty());
+        assert!(report.unknown_divisions.is_empty());
+        assert!(report.unknown_budget_classes.is_empty());
     }
 
     #[test]

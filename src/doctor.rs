@@ -10,7 +10,7 @@
 //! It reads; it never initialises. A diagnostic that creates the vault it is
 //! diagnosing answers the next question wrong.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -606,6 +606,40 @@ const CALL_RECEIPT_SCHEMA: &str = "mn-call/1";
 const CALL_RECEIPT_GENESIS_HASH: &str =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Pure status of the receipt chain at a path, apart from doctor's row shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptChainStatus {
+    Missing,
+    Verified { count: usize },
+    Broken { detail: String },
+}
+
+impl ReceiptChainStatus {
+    /// Doctor severity for this status: a missing log is a fresh-install
+    /// fact (`Warn`), a verified chain is `Ok`, and a broken chain is
+    /// `Fail`, which gates the doctor exit code.
+    pub fn doctor_severity(&self) -> CheckState {
+        match self {
+            Self::Missing => CheckState::Warn,
+            Self::Verified { .. } => CheckState::Ok,
+            Self::Broken { .. } => CheckState::Fail,
+        }
+    }
+}
+
+/// The receipt-chain status at `path`: `Missing` when no file is there,
+/// `Verified` with the receipt count when the chain verifies, otherwise
+/// `Broken` with the verifier's detail for the first bad receipt.
+pub fn receipt_chain_status(path: &Path) -> ReceiptChainStatus {
+    if !path.is_file() {
+        return ReceiptChainStatus::Missing;
+    }
+    match verify_call_receipt_log(path) {
+        Ok(count) => ReceiptChainStatus::Verified { count },
+        Err(detail) => ReceiptChainStatus::Broken { detail },
+    }
+}
+
 /// The MCP call-receipt chain, verified before its head is trusted.
 ///
 /// The root crate does not depend on the server crate, so its public
@@ -624,19 +658,22 @@ fn call_receipts_check(ctx: &AppContext) -> Check {
     }
 }
 
-fn call_receipts_check_at(path: &std::path::Path) -> Check {
-    if !path.is_file() {
-        return warn("call receipts", "no call receipts yet".to_string(), false);
-    }
-    match verify_call_receipt_log(path) {
-        Ok(count) => observed(
-            "call receipts",
-            format!("{count} receipt(s) verified · {}", path.display()),
-        ),
-        Err(detail) => failed(
-            "call receipts",
-            format!("chain broken at {}: {detail}", path.display()),
-        ),
+fn call_receipts_check_at(path: &Path) -> Check {
+    let status = receipt_chain_status(path);
+    let detail = match &status {
+        ReceiptChainStatus::Missing => "no call receipts yet".to_string(),
+        ReceiptChainStatus::Verified { count } => {
+            format!("{count} receipt(s) verified · {}", path.display())
+        }
+        ReceiptChainStatus::Broken { detail } => {
+            format!("chain broken at {}: {detail}", path.display())
+        }
+    };
+    Check {
+        name: "call receipts",
+        state: status.doctor_severity(),
+        fixable: false,
+        detail,
     }
 }
 
@@ -2259,6 +2296,46 @@ mod checks_tests {
             checked.detail
         );
         assert!(checked.detail.contains("prev_hash"), "{}", checked.detail);
+    }
+
+    #[test]
+    fn receipt_chain_status_is_missing_for_an_absent_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let status = receipt_chain_status(&receipt_path_for(&ctx));
+        assert_eq!(status, ReceiptChainStatus::Missing);
+        assert_eq!(status.doctor_severity(), CheckState::Warn);
+    }
+
+    #[test]
+    fn receipt_chain_status_is_verified_for_a_valid_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        write_receipt_chain(&ctx, &valid_receipt_chain());
+        let status = receipt_chain_status(&receipt_path_for(&ctx));
+        assert_eq!(status, ReceiptChainStatus::Verified { count: 2 });
+        assert_eq!(status.doctor_severity(), CheckState::Ok);
+    }
+
+    #[test]
+    fn receipt_chain_status_is_broken_for_a_tampered_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let tampered = valid_receipt_chain().replacen(
+            "\"tool_name\":\"mem_search\"",
+            "\"tool_name\":\"mem_search_tampered\"",
+            1,
+        );
+        write_receipt_chain(&ctx, &tampered);
+        let status = receipt_chain_status(&receipt_path_for(&ctx));
+        match &status {
+            ReceiptChainStatus::Broken { detail } => {
+                assert!(detail.contains("origin_seq 1"), "{detail}");
+                assert!(detail.contains("receipt_hash mismatch"), "{detail}");
+            }
+            other => panic!("expected Broken, got {other:?}"),
+        }
+        assert_eq!(status.doctor_severity(), CheckState::Fail);
     }
 
     #[test]
