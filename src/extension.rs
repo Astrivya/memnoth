@@ -314,6 +314,21 @@ pub fn count_after_index(names: &[String], index: usize) -> usize {
         .count()
 }
 
+/// Count exact, non-blank entries that start with `prefix`. Pure — it only
+/// reads its input, with no store access, I/O, or clock. Comparison is
+/// case-sensitive and uses the exact strings, with no trimming or
+/// normalization on either side: an entry is counted only when its exact
+/// stored form begins with `prefix`. Blank (empty or whitespace-only) entries
+/// are ignored entirely — they are never counted. An empty `prefix` therefore
+/// matches every non-blank entry; a whitespace-only `prefix` matches only
+/// non-blank entries that literally begin with that whitespace.
+pub fn count_with_prefix(names: &[String], prefix: &str) -> usize {
+    names
+        .iter()
+        .filter(|name| !name.trim().is_empty() && name.starts_with(prefix))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +766,96 @@ mod tests {
         ];
         for (label, names, index, expected) in cases {
             assert_eq!(count_after_index(&names, index), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn count_with_prefix_table_driven() {
+        let cases: Vec<(&str, Vec<String>, &str, usize)> = vec![
+            ("empty", vec![], "alpha", 0),
+            (
+                "mixed",
+                vec![
+                    "zeta".into(),
+                    "alpha".into(),
+                    "mid".into(),
+                    "alphabet".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "blank prefix matches every non-blank entry",
+                vec!["alpha".into(), "beta".into(), "".into(), "   ".into()],
+                "",
+                2,
+            ),
+            (
+                "whitespace-only prefix is not normalized",
+                vec!["   x".into(), "x".into(), "  y".into()],
+                "   ",
+                1,
+            ),
+            (
+                "duplicates each count",
+                vec![
+                    "alpha-a".into(),
+                    "alpha-a".into(),
+                    "alpha-b".into(),
+                    "beta".into(),
+                ],
+                "alpha",
+                3,
+            ),
+            (
+                "blanks ignored",
+                vec![
+                    "alpha".into(),
+                    "".into(),
+                    "   ".into(),
+                    "\t".into(),
+                    "alpha-x".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "case-sensitive",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alphabet".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "exact no trim",
+                vec![" alpha".into(), "alpha ".into(), "alpha".into()],
+                "alpha",
+                2,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café-journal".into(),
+                    "日本".into(),
+                    "日本語".into(),
+                ],
+                "café",
+                2,
+            ),
+            (
+                "unicode prefix",
+                vec!["日本".into(), "日本語".into(), "café".into()],
+                "日本",
+                2,
+            ),
+        ];
+        for (label, names, prefix, expected) in cases {
+            assert_eq!(count_with_prefix(&names, prefix), expected, "case: {label}");
         }
     }
 }

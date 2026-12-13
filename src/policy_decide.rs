@@ -834,6 +834,22 @@ pub fn outcome_for_tier(tier: &str) -> &'static str {
     }
 }
 
+/// The exact outcome label a tier projects to: a pure composition of
+/// [`outcome_for_tier`], with no rule of its own.
+///
+/// `outcome_label(tier)` *is* `outcome_for_tier(tier)` for every label: `T0`
+/// denies, `T1` and `T2` ask, and `T3` allows. A label that is unknown, blank,
+/// padded or of the wrong case takes the same fail-closed path and denies.
+/// Every emitted word comes from [`DecisionOutcome::as_str`] through
+/// [`outcome_for_tier`], so no new label is invented here and the three verdict
+/// words keep their single home. Because it is the same projection, the label
+/// for any tier agrees with the bucket [`outcome_counts`] places that tier in.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn outcome_label(tier: &str) -> &'static str {
+    outcome_for_tier(tier)
+}
+
 /// The default consent tier, `T0` — the strictest tier, which never runs.
 ///
 /// This is a pure composition of [`fail_closed_tier`] over the empty label:
@@ -2087,6 +2103,87 @@ mod tests {
                 "input={input:?} emitted={emitted:?}"
             );
         }
+    }
+
+    #[test]
+    fn outcome_label_maps_each_real_tier_to_its_exact_outcome() {
+        // Exact table: T0 denies, T1 and T2 ask, T3 allows. Every expected
+        // word comes from DecisionOutcome::as_str, and each answer is exactly
+        // outcome_for_tier's — this helper is composition only, no new rule.
+        let cases: [(&str, &str); 4] = [
+            ("T0", DecisionOutcome::Deny.as_str()),
+            ("T1", DecisionOutcome::Ask.as_str()),
+            ("T2", DecisionOutcome::Ask.as_str()),
+            ("T3", DecisionOutcome::Allow.as_str()),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(outcome_label(tier), expected, "tier={tier:?}");
+            assert_eq!(
+                outcome_label(tier),
+                outcome_for_tier(tier),
+                "composition: tier={tier:?}"
+            );
+            // No label is invented: the emitted word is one of the three the
+            // typed vocabulary defines, via its own from_label parser.
+            assert!(
+                DecisionOutcome::from_label(outcome_label(tier)).is_ok(),
+                "typed label: tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_label_fails_closed_to_deny_for_unknown_blank_and_case_variants() {
+        // The same fail-closed path as outcome_for_tier: every label outside
+        // the four exact words denies, and the composition still holds.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated",
+        ];
+        for input in inputs {
+            assert_eq!(
+                outcome_label(input),
+                DecisionOutcome::Deny.as_str(),
+                "input={input:?}"
+            );
+            assert_eq!(
+                outcome_label(input),
+                outcome_for_tier(input),
+                "composition: input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_label_agrees_with_outcome_counts_and_is_pure() {
+        // For a batch, the bucket each tier lands in under outcome_counts is
+        // exactly the word outcome_label names for that tier. The counts are
+        // read in (deny, ask, allow) order. Same input, same bytes: no I/O,
+        // clock, or state leaks into the answer.
+        let batch = [
+            "T0", "T1", "T2", "T3", "T4", "", "t0", "deny", "T0 ", "T1", "T3", "allow",
+        ];
+        let (deny, ask, allow) = outcome_counts(&batch);
+        let mut tallied = (0usize, 0usize, 0usize);
+        for &tier in &batch {
+            match DecisionOutcome::from_label(outcome_label(tier)) {
+                Ok(DecisionOutcome::Deny) => tallied.0 += 1,
+                Ok(DecisionOutcome::Ask) => tallied.1 += 1,
+                Ok(DecisionOutcome::Allow) => tallied.2 += 1,
+                Err(_) => unreachable!("outcome_label emits only typed outcome labels"),
+            }
+            assert_eq!(
+                outcome_label(tier),
+                outcome_for_tier(tier),
+                "composition: tier={tier:?}"
+            );
+            assert_eq!(
+                outcome_label(tier),
+                outcome_label(tier),
+                "pure: tier={tier:?}"
+            );
+        }
+        assert_eq!(tallied, (deny, ask, allow), "outcome_counts agrees");
     }
 
     #[test]
