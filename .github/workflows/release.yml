@@ -874,6 +874,25 @@ jobs:
           ./unpack/memnoth --version
           ./unpack/memnoth --help > /dev/null
 
+          # The docs server gets the same treatment as the server smoke in
+          # the build job: it ships in the archive, so a docs server that
+          # builds and cannot serve must fail here after the round trip.
+          # `--selftest` runs its in-process checks over a hermetic fixture
+          # and exits nonzero on any failure; it takes no database path.
+          # Same version identity check as that server smoke: the root
+          # Cargo.toml version is the release tag version, and a mismatch
+          # fails closed with the same message shape.
+          test -f ./unpack/memnoth-docs || { echo "no docs server at ./unpack/memnoth-docs" >&2; exit 1; }
+          expected_version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          [ -n "$expected_version" ] || { echo "cannot read [package] version from Cargo.toml" >&2; exit 1; }
+          reported=$(./unpack/memnoth-docs --version)
+          case "$reported" in
+            *"$expected_version"*) ;;
+            *) echo "docs server --version '$reported' does not name Cargo.toml version $expected_version" >&2; exit 1 ;;
+          esac
+          printf '%s\n' "$reported"
+          ./unpack/memnoth-docs --selftest
+
   dist:
     name: dist bundle
     needs: [build, artifact-test]
