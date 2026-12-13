@@ -28,7 +28,8 @@
 //!
 //! [`render_tournament_text`] renders a [`TournamentOutcome`] as
 //! deterministic plain text: election summary, then refusals, then
-//! lessons.
+//! lessons. [`outcome_counts`] summarises an outcome as refusal,
+//! lesson, and gated-out counts.
 
 use std::collections::BTreeMap;
 
@@ -663,6 +664,49 @@ pub fn render_tournament_text(outcome: &TournamentOutcome) -> String {
     out
 }
 
+/// Counts summarising a [`TournamentOutcome`]: how many entrants were
+/// refused over their verifier pin, how many draft lessons were
+/// retained, and how many entrants were gated out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct TournamentCounts {
+    /// Number of tamper refusals recorded for the round.
+    pub refusals: usize,
+    /// Number of retained draft lessons.
+    pub lessons: usize,
+    /// Number of gated-out entrants. Populated only from a
+    /// [`ElectionOutcome::NoWinner`] knockout list; `0` for a winner or
+    /// a tie, whose outcomes carry no knockout list.
+    pub gated_out: usize,
+}
+
+impl TournamentCounts {
+    /// Whether the round recorded no tamper refusals. Gated-out
+    /// entrants and retained lessons do not affect this; only a
+    /// verifier pin mismatch does.
+    pub fn is_clean(&self) -> bool {
+        self.refusals == 0
+    }
+}
+
+/// Summarise `outcome` as refusal, lesson, and gated-out counts.
+///
+/// `refusals` and `lessons` are the lengths of the outcome's refusal
+/// and lesson lists. `gated_out` is the knockout count of a
+/// [`ElectionOutcome::NoWinner`], and `0` for
+/// [`ElectionOutcome::Winner`] and [`ElectionOutcome::NeedsRound2`],
+/// which carry no knockout list.
+pub fn outcome_counts(outcome: &TournamentOutcome) -> TournamentCounts {
+    let gated_out = match &outcome.election {
+        ElectionOutcome::NoWinner { knockouts } => knockouts.len(),
+        ElectionOutcome::Winner(_) | ElectionOutcome::NeedsRound2(_) => 0,
+    };
+    TournamentCounts {
+        refusals: outcome.refusals.len(),
+        lessons: outcome.lessons.len(),
+        gated_out,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +1104,122 @@ mod tests {
             render_tournament_text(&outcome),
             "no winner (2 gated out)\nlesson broken-a verifier\nlesson broken-b verifier"
         );
+    }
+
+    #[test]
+    fn outcome_counts_for_winner_report_no_gated_out() {
+        let policy = ElectionPolicy::default();
+        let entrants = vec![entrant("winner"), entrant("broken")];
+        let scorecards = vec![
+            passing(&[("bench", 0.9, 1.0)]),
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert!(matches!(outcome.election, ElectionOutcome::Winner(_)));
+        // The gated-out loser retains a lesson, but a Winner carries no
+        // knockout list, so gated_out stays 0.
+        assert_eq!(
+            outcome_counts(&outcome),
+            TournamentCounts {
+                refusals: 0,
+                lessons: 1,
+                gated_out: 0,
+            }
+        );
+        assert!(outcome_counts(&outcome).is_clean());
+    }
+
+    #[test]
+    fn outcome_counts_for_no_winner_report_gated_out() {
+        let policy = ElectionPolicy::default();
+        let entrants = vec![entrant("broken-a"), entrant("broken-b")];
+        let scorecards = vec![
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert!(matches!(outcome.election, ElectionOutcome::NoWinner { .. }));
+        assert_eq!(
+            outcome_counts(&outcome),
+            TournamentCounts {
+                refusals: 0,
+                lessons: 2,
+                gated_out: 2,
+            }
+        );
+        // No refusals were recorded, so the round is clean even though
+        // nobody won.
+        assert!(outcome_counts(&outcome).is_clean());
+    }
+
+    #[test]
+    fn outcome_counts_count_refusals() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![
+            entrant_with_pin("clean", "pin-1"),
+            entrant_with_pin("sneaky", "pin-other"),
+        ];
+        let scorecards = vec![
+            passing(&[("bench", 0.2, 1.0)]),
+            passing(&[("bench", 1.0, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        let counts = outcome_counts(&outcome);
+        assert_eq!(
+            counts,
+            TournamentCounts {
+                refusals: 1,
+                lessons: 1,
+                gated_out: 0,
+            }
+        );
+        assert!(!counts.is_clean());
+    }
+
+    #[test]
+    fn outcome_counts_for_round_two_report_no_gated_out() {
+        let policy = ElectionPolicy {
+            tie_margin: 0.05,
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![entrant("w1"), entrant("w2")];
+        let scorecards = vec![
+            passing(&[("bench", 0.5, 1.0)]),
+            passing(&[("bench", 0.5, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert!(matches!(outcome.election, ElectionOutcome::NeedsRound2(_)));
+        assert_eq!(
+            outcome_counts(&outcome),
+            TournamentCounts {
+                refusals: 0,
+                lessons: 0,
+                gated_out: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn tournament_counts_is_clean_iff_no_refusals() {
+        assert!(
+            TournamentCounts {
+                refusals: 0,
+                lessons: 3,
+                gated_out: 2,
+            }
+            .is_clean()
+        );
+        assert!(
+            !TournamentCounts {
+                refusals: 1,
+                lessons: 0,
+                gated_out: 0,
+            }
+            .is_clean()
+        );
+        assert!(TournamentCounts::default().is_clean());
     }
 }
