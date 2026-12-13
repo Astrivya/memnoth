@@ -1068,6 +1068,31 @@ pub fn explicit_tier(tier: Option<&str>) -> &'static str {
     fail_closed_tier(tier.unwrap_or(""))
 }
 
+/// The canonical tier label paired with the outcome that tier projects to —
+/// a pure composition of [`explicit_tier`] and [`outcome_label`], with no rule
+/// of its own.
+///
+/// `tier_pair(tier)` *is*
+/// `(explicit_tier(tier), outcome_label(explicit_tier(tier)))` for every
+/// input: the first word is the canonical tier label and the second is the
+/// outcome that label projects to. `None` resolves through the empty label to
+/// [`Tier::T0`], so it pairs `T0` with `deny`. Each of the four exact labels
+/// pairs with itself and its outcome — `T0` with `deny`, `T1` and `T2` with
+/// `ask`, and `T3` with `allow`. A label that is unknown, blank, padded or of
+/// the wrong case fails closed to `T0` through [`explicit_tier`], so it pairs
+/// `T0` with `deny` too; an explicit guess can never become a permissive pair.
+///
+/// Both words come from existing helpers: the tier word through
+/// [`explicit_tier`] (itself [`fail_closed_tier`] over `tier.unwrap_or("")`),
+/// and the outcome word through [`outcome_label`] (itself [`outcome_for_tier`]
+/// over [`DecisionOutcome::as_str`]). No word is re-spelled here and no new
+/// label is invented.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn tier_pair(tier: Option<&str>) -> (&'static str, &'static str) {
+    (explicit_tier(tier), outcome_label(explicit_tier(tier)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2987,5 +3012,118 @@ mod tests {
         assert_eq!(explicit_tier(None), default_tier());
         assert_eq!(explicit_tier(None), strictest_tier());
         assert_eq!(explicit_tier(None), explicit_tier(Some(default_tier())));
+    }
+
+    #[test]
+    fn tier_pair_maps_none_and_each_real_tier_to_its_exact_pair() {
+        // Exact table: None resolves to T0 (which denies); each real tier pairs
+        // with its own label and exact outcome — T0 denies, T1 and T2 ask, T3
+        // allows. Every word comes from the typed vocabularies, and each answer
+        // is exactly (explicit_tier(tier), outcome_label(explicit_tier(tier))).
+        let cases: [(Option<&str>, (&str, &str)); 5] = [
+            (None, (Tier::T0.as_str(), DecisionOutcome::Deny.as_str())),
+            (
+                Some(Tier::T0.as_str()),
+                (Tier::T0.as_str(), DecisionOutcome::Deny.as_str()),
+            ),
+            (
+                Some(Tier::T1.as_str()),
+                (Tier::T1.as_str(), DecisionOutcome::Ask.as_str()),
+            ),
+            (
+                Some(Tier::T2.as_str()),
+                (Tier::T2.as_str(), DecisionOutcome::Ask.as_str()),
+            ),
+            (
+                Some(Tier::T3.as_str()),
+                (Tier::T3.as_str(), DecisionOutcome::Allow.as_str()),
+            ),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(tier_pair(tier), expected, "tier={tier:?}");
+            assert_eq!(
+                tier_pair(tier),
+                (explicit_tier(tier), outcome_label(explicit_tier(tier))),
+                "composition: tier={tier:?}"
+            );
+        }
+        // Cover every real tier through the typed vocabulary as well: the
+        // table above spells each label once, and this pins the loop to ALL.
+        for tier in Tier::ALL {
+            let expected_outcome = match tier {
+                Tier::T0 => DecisionOutcome::Deny.as_str(),
+                Tier::T1 | Tier::T2 => DecisionOutcome::Ask.as_str(),
+                Tier::T3 => DecisionOutcome::Allow.as_str(),
+            };
+            assert_eq!(
+                tier_pair(Some(tier.as_str())),
+                (tier.as_str(), expected_outcome),
+                "tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_pair_fails_closed_to_t0_deny_for_unknown_blank_and_case_variants() {
+        // Every explicit label outside the four exact words resolves to T0
+        // through explicit_tier, so the pair is always (T0, deny): an invented
+        // tier, a wire/outcome word, a blank, padding, whitespace or wrong case
+        // can never yield a permissive pair. The composition still holds.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated", "bogus",
+        ];
+        for input in inputs {
+            assert_eq!(
+                tier_pair(Some(input)),
+                (Tier::T0.as_str(), DecisionOutcome::Deny.as_str()),
+                "input={input:?}"
+            );
+            assert_eq!(
+                tier_pair(Some(input)),
+                (
+                    explicit_tier(Some(input)),
+                    outcome_label(explicit_tier(Some(input)))
+                ),
+                "composition: input={input:?}"
+            );
+        }
+        // None and an explicit empty label are the same pair.
+        assert_eq!(tier_pair(None), tier_pair(Some("")));
+    }
+
+    #[test]
+    fn tier_pair_is_exactly_the_composition_and_is_pure() {
+        // Composition only: the pair is precisely (explicit_tier,
+        // outcome_label of explicit_tier) for every input — there is no
+        // independent rule here to drift from the source. Both words stay
+        // inside the typed vocabularies, and same input gives same bytes: no
+        // I/O, clock, or state leaks into the answer.
+        let cases: [Option<&str>; 10] = [
+            None,
+            Some(Tier::T0.as_str()),
+            Some(Tier::T1.as_str()),
+            Some(Tier::T2.as_str()),
+            Some(Tier::T3.as_str()),
+            Some("T4"),
+            Some(""),
+            Some(" "),
+            Some("t0"),
+            Some("deny"),
+        ];
+        for tier in cases {
+            let canonical = explicit_tier(tier);
+            assert_eq!(tier_pair(tier).0, canonical, "tier={tier:?}");
+            assert_eq!(tier_pair(tier).1, outcome_label(canonical), "tier={tier:?}");
+            assert_eq!(tier_pair(tier), tier_pair(tier), "pure: tier={tier:?}");
+            assert!(
+                Tier::from_label(tier_pair(tier).0).is_ok(),
+                "typed tier: tier={tier:?}"
+            );
+            assert!(
+                DecisionOutcome::from_label(tier_pair(tier).1).is_ok(),
+                "typed outcome: tier={tier:?}"
+            );
+        }
     }
 }

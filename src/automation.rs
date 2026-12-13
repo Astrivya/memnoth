@@ -22,6 +22,14 @@ pub fn run(ctx: &AppContext, args: &crate::cli::AutomationArgs) -> Result<Outcom
     }
 }
 
+/// Render a single-line automation state summary.
+///
+/// Pure: the result depends only on the two counts. There is no trailing
+/// newline so callers decide how to frame the line.
+pub fn render_automation_state(jobs: usize, running: usize) -> String {
+    format!("automation jobs={jobs} running={running}")
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -570,4 +578,32 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
     }
 
     Ok(Outcome::new("ci.index", text, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_automation_state;
+
+    #[test]
+    fn render_automation_state_exact_cases() {
+        let cases = [
+            (0, 0, "automation jobs=0 running=0"),
+            (1, 0, "automation jobs=1 running=0"),
+            (3, 1, "automation jobs=3 running=1"),
+            (5, 5, "automation jobs=5 running=5"),
+            (12, 7, "automation jobs=12 running=7"),
+            (1000, 999, "automation jobs=1000 running=999"),
+        ];
+        for (jobs, running, expected) in cases {
+            assert_eq!(render_automation_state(jobs, running), expected);
+        }
+    }
+
+    #[test]
+    fn render_automation_state_is_one_line_without_trailing_newline() {
+        let rendered = render_automation_state(4, 2);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(rendered.lines().count(), 1);
+    }
 }
