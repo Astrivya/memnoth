@@ -193,6 +193,16 @@ pub fn byte_ratio_label(rows: &[(usize, usize)]) -> &'static str {
     }
 }
 
+/// One-line rendering of a finished set of streams' byte share: `byte-ratio: `
+/// followed by the coarse label from [`byte_ratio_label`]. Pure composition of
+/// [`byte_ratio_label`] — it formats only the label it is given, so the same
+/// rows always render the same line without touching the wire, the screen or
+/// the clock. An empty slice, or one whose byte and chunk sums are both zero,
+/// renders `byte-ratio: none`.
+pub fn render_byte_ratio_label(rows: &[(usize, usize)]) -> String {
+    format!("byte-ratio: {}", byte_ratio_label(rows))
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1327,6 +1337,34 @@ mod tests {
             let line = render_byte_ratio(rows);
             assert_eq!(line, *expected, "rows={rows:?}");
             assert!(!line.contains('\n'), "ratio must stay on one line");
+        }
+    }
+
+    #[test]
+    fn render_byte_ratio_label_is_exact_for_empty_mixed_zero_clamp_and_overflow() {
+        // (rows of (chunks, bytes), expected one-line label rendering) — the
+        // coarse label from `byte_ratio_label` prefixed with `byte-ratio: `.
+        // Empty and zero-share slices render `none`; bytes-only slices clamp
+        // to `full`; every value in between is `partial`. No new math: the
+        // boundaries are the ratio's own values.
+        let cases: &[(&[(usize, usize)], &str)] = &[
+            (&[], "byte-ratio: none"),               // empty: no sums, ratio 0
+            (&[(0, 0), (0, 0)], "byte-ratio: none"), // zero: both sums zero
+            (&[(5, 0), (3, 0)], "byte-ratio: none"), // chunks only: 0 / 8 = 0
+            (&[(99, 1)], "byte-ratio: partial"),     // boundary: 1 / 100 = 1
+            (&[(3, 10), (2, 20), (0, 5)], "byte-ratio: partial"), // mixed: 35 / 40 = 87
+            (&[(1, 99)], "byte-ratio: partial"),     // boundary: 99 / 100 = 99
+            (&[(1, 1000)], "byte-ratio: partial"),   // just under full: 1000 / 1001
+            (&[(0, 10)], "byte-ratio: full"),        // bytes only: clamps to 100
+            (&[(0, 10), (0, 5)], "byte-ratio: full"), // bytes only, multiple rows
+            (&[(usize::MAX, usize::MAX)], "byte-ratio: partial"), // overflow: 50 in u128
+            (&[(1, usize::MAX)], "byte-ratio: partial"), // overflow, bytes dominant: 99
+            (&[(usize::MAX, 0), (0, usize::MAX)], "byte-ratio: partial"), // overflow across rows
+        ];
+        for (rows, expected) in cases {
+            let line = render_byte_ratio_label(rows);
+            assert_eq!(line, *expected, "rows={rows:?}");
+            assert!(!line.contains('\n'), "label must stay on one line");
         }
     }
 

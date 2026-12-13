@@ -507,6 +507,19 @@ pub fn label_counts(counts: &LossPathCounts) -> LabelCounts {
     result
 }
 
+/// Render the three label headcounts as one stable status line.
+///
+/// Pure: formats only the [`LabelCounts`] fields produced by [`label_counts`],
+/// with no I/O, no clock access and no re-derived arithmetic or
+/// classification. Safe for every [`LabelCounts`], including `usize::MAX`
+/// fields, because the counts are formatted verbatim.
+pub fn render_label_counts(counts: &LabelCounts) -> String {
+    format!(
+        "labels none={} partial={} full={}",
+        counts.none, counts.partial, counts.full
+    )
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1942,6 +1955,48 @@ mod tests {
                 labels.iter().filter(|label| **label == "full").count(),
                 "case: {name}"
             );
+        }
+    }
+
+    #[test]
+    fn render_label_counts_formats_counts_exactly() {
+        let max = usize::MAX.to_string();
+        let cases: &[(&str, LabelCounts, String)] = &[
+            (
+                "empty",
+                LabelCounts::default(),
+                "labels none=0 partial=0 full=0".to_string(),
+            ),
+            (
+                "mixed",
+                LabelCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 0,
+                },
+                "labels none=1 partial=2 full=0".to_string(),
+            ),
+            (
+                "all-partial",
+                LabelCounts {
+                    none: 0,
+                    partial: 3,
+                    full: 0,
+                },
+                "labels none=0 partial=3 full=0".to_string(),
+            ),
+            (
+                "u64-max",
+                LabelCounts {
+                    none: usize::MAX,
+                    partial: usize::MAX,
+                    full: usize::MAX,
+                },
+                format!("labels none={max} partial={max} full={max}"),
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(render_label_counts(counts), *expected, "case: {name}");
         }
     }
 }
