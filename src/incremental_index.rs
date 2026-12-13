@@ -36,8 +36,6 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::teams::ratio_label;
-
 /// A workspace-relative path. Always stored with forward slashes so Windows and
 /// Unix produce the same fingerprints, hashes and cache files.
 pub type RelPath = String;
@@ -878,15 +876,22 @@ pub fn delta_ratio(added: usize, removed: usize) -> u32 {
 
 /// Coarse label for the addition share of a reconcile delta.
 ///
-/// Pure composition: no state, no I/O, no clock, no new math. This is exactly
-/// [`ratio_label`] applied to [`delta_ratio`], so the label cannot disagree with
-/// the percentage it describes: `none` when there are no additions (which
-/// includes an empty delta), `full` when every touched path is an addition, and
-/// `partial` for anything in between. Safe for every `usize` input —
-/// [`usize::MAX`] included — because [`delta_ratio`] computes in `u128` and
-/// clamps to 100 before [`ratio_label`] classifies the result.
+/// Pure composition: no state, no I/O, no clock, no new math. The label cannot
+/// disagree with the percentage it describes: `none` when there are no additions
+/// (which includes an empty delta), `full` when every touched path is an
+/// addition, and `partial` for anything in between. Safe for every `usize`
+/// input — [`usize::MAX`] included — because [`delta_ratio`] computes in `u128`
+/// and clamps to 100 before the label is chosen.
+///
+/// The three labels are spelled out here rather than imported from
+/// `crate::teams`: this module is also pulled into an integration suite by
+/// `#[path]`, where no `teams` module exists.
 pub fn delta_percent_label(added: usize, removed: usize) -> &'static str {
-    ratio_label(delta_ratio(added, removed))
+    match delta_ratio(added, removed) {
+        0 => "none",
+        100 => "full",
+        _ => "partial",
+    }
 }
 
 /// State label for a reconcile delta given raw `added` and `removed` counts.

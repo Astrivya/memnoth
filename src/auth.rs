@@ -561,6 +561,20 @@ pub fn signed_in_account() -> Option<String> {
     signed_in_identity().map(|identity| identity.email)
 }
 
+/// Render the sign-in state as one stable line.
+///
+/// Pure and free of I/O: the same inputs always produce the same line, so a
+/// script can match it and a surface can show it without touching a store. The
+/// bool is Rust's own lowercase spelling, and a blank org is the same `none` as
+/// no org — an account without an organisation is not a different state from
+/// an org that has not been read yet.
+pub fn render_auth_state(signed_in: bool, org: Option<&str>) -> String {
+    let org = org
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("none");
+    format!("auth signed_in={signed_in} org={org}")
+}
+
 /// Stored token information.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredToken {
@@ -1214,6 +1228,38 @@ mod tests {
         assert_eq!(
             classify_poll(&CloudError::NetworkError("offline".into())),
             None
+        );
+    }
+
+    #[test]
+    fn auth_state_is_one_line_with_a_lowercase_bool_and_the_org() {
+        assert_eq!(
+            render_auth_state(true, Some("acme")),
+            "auth signed_in=true org=acme"
+        );
+        assert_eq!(
+            render_auth_state(false, Some("acme")),
+            "auth signed_in=false org=acme"
+        );
+        assert_eq!(
+            render_auth_state(true, None),
+            "auth signed_in=true org=none"
+        );
+        assert_eq!(
+            render_auth_state(false, None),
+            "auth signed_in=false org=none"
+        );
+    }
+
+    #[test]
+    fn a_blank_org_renders_as_none() {
+        assert_eq!(
+            render_auth_state(true, Some("")),
+            "auth signed_in=true org=none"
+        );
+        assert_eq!(
+            render_auth_state(false, Some("   ")),
+            "auth signed_in=false org=none"
         );
     }
 
