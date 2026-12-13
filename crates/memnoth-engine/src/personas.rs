@@ -926,6 +926,25 @@ pub fn render_build_report_text(report: &PersonaBuildReport) -> String {
     out
 }
 
+/// Facet count for each evidence layer, in layer declaration order.
+///
+/// Every layer is present even when it holds no facets, so callers can
+/// rely on a fixed-length result aligned with [`FacetLayer::ALL`]. This
+/// is pure: it reads the card through its accessors and never mutates it.
+pub fn facet_counts(card: &PersonaCard) -> Vec<(FacetLayer, usize)> {
+    FacetLayer::ALL
+        .iter()
+        .map(|layer| (*layer, card.facets(*layer).len()))
+        .collect()
+}
+
+/// Total number of facets across every layer of a card.
+///
+/// Derived from [`facet_counts`] so the two cannot drift.
+pub fn total_facets(card: &PersonaCard) -> usize {
+    facet_counts(card).iter().map(|(_, count)| *count).sum()
+}
+
 /// Validate a card at `now_ms`: unexpired, scope-derived name intact,
 /// zero authority, and every facet evidence-backed with layer rules
 /// honoured (attested facets require a verifier reference; no other
@@ -1565,5 +1584,47 @@ mod tests {
              declared team-stale expired_evidence\n\
              attested deputy-b expired_evidence"
         );
+    }
+
+    #[test]
+    fn facet_counts_are_exact_and_in_layer_declaration_order() {
+        let card = build_persona_card(valid_build()).unwrap();
+        assert_eq!(
+            facet_counts(&card),
+            vec![
+                (FacetLayer::Declared, 1),
+                (FacetLayer::Derived, 1),
+                (FacetLayer::Attested, 1),
+                (FacetLayer::Operational, 1),
+            ]
+        );
+        assert_eq!(total_facets(&card), 4);
+        assert_eq!(
+            total_facets(&card),
+            facet_counts(&card)
+                .iter()
+                .map(|(_, count)| *count)
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn facet_counts_include_layers_with_zero_facets() {
+        let mut build = valid_build();
+        build.declared_facets = vec![facet("team-payments"), facet("team-billing")];
+        build.derived_facets = Vec::new();
+        build.attested_facets = Vec::new();
+        build.operational_facets = Vec::new();
+        let card = build_persona_card(build).unwrap();
+        assert_eq!(
+            facet_counts(&card),
+            vec![
+                (FacetLayer::Declared, 2),
+                (FacetLayer::Derived, 0),
+                (FacetLayer::Attested, 0),
+                (FacetLayer::Operational, 0),
+            ]
+        );
+        assert_eq!(total_facets(&card), 2);
     }
 }

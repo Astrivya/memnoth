@@ -588,6 +588,51 @@ impl DividendStatement {
     }
 }
 
+/// Render `statement` as deterministic plain text: one header, one line
+/// per entry in issuance order, then a footer count. Pure — no IO, no
+/// clock, no randomness — so a given statement always renders the same
+/// bytes.
+///
+/// The header's `allocated` is the period's gross issued points
+/// ([`DividendStatement::issued_micro`]). A line's `points` is that
+/// entry's issued points and `vested` is true only while its state is
+/// [`VestingState::Vested`]; a superseded entry reads `vested=false`
+/// whether it was clawed back before vesting or impaired after it. The
+/// footer counts those superseded entries. Lines are ledger rows in
+/// issuance order, never a ranking of anyone.
+pub fn render_dividend_statement(statement: &DividendStatement) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "dividend period={} allocated={}",
+        statement.period,
+        statement.issued_micro()
+    );
+    for entry in &statement.entries {
+        let _ = writeln!(
+            out,
+            "{} points={} vested={}",
+            entry.asset_id,
+            entry.vrp_micro,
+            entry.state == VestingState::Vested
+        );
+    }
+    let superseded = statement
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                VestingState::ClawedBack | VestingState::Impaired
+            )
+        })
+        .count();
+    let _ = write!(out, "superseded={superseded}");
+    out
+}
+
 /// One cross-principal reuse handed to [`build_statement`]. Mirrors the
 /// [`DividendEntry`] fields the builder needs, plus the inputs the
 /// points formula requires: the policy base value for the source kind,
@@ -1190,6 +1235,100 @@ mod tests {
         assert_eq!(
             build_statement("2026-12", "policy-hash-1", -1, T0, &[], &[]),
             Err(DividendError::NegativeOpening(-1))
+        );
+    }
+
+    #[test]
+    fn render_statement_header_entry_and_footer() {
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            10 * MICRO_PER_VRP,
+            T0 + 10 * DAY_MS,
+            &[reuse_event("asset-1", T0)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(statement.entries[0].state, VestingState::Pending);
+
+        assert_eq!(
+            render_dividend_statement(&statement),
+            concat!(
+                "dividend period=2026-12 allocated=10000000\n",
+                "asset-1 points=10000000 vested=false\n",
+                "superseded=0"
+            )
+        );
+    }
+
+    #[test]
+    fn render_statement_marks_vested_and_pending_entries() {
+        // Distinct assets, each a rank-one reuse of a fresh 10-point
+        // base; one issued at T0 vests by period end, the other does not.
+        let events = [
+            reuse_event("asset-1", T0),
+            reuse_event("asset-2", T0 + 10 * DAY_MS),
+        ];
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            20 * MICRO_PER_VRP,
+            T0 + VESTING_MS,
+            &events,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(statement.entries[0].state, VestingState::Vested);
+        assert_eq!(statement.entries[1].state, VestingState::Pending);
+
+        assert_eq!(
+            render_dividend_statement(&statement),
+            concat!(
+                "dividend period=2026-12 allocated=20000000\n",
+                "asset-1 points=10000000 vested=true\n",
+                "asset-2 points=10000000 vested=false\n",
+                "superseded=0"
+            )
+        );
+    }
+
+    #[test]
+    fn render_statement_counts_clawed_and_impaired_entries() {
+        // One superseded while still pending (clawed), one superseded
+        // after vesting (impaired); both read vested=false.
+        let mut clawed_event = reuse_event("asset-1", T0 + 35 * DAY_MS);
+        clawed_event.superseded = true;
+        let mut impaired_event = reuse_event("asset-2", T0);
+        impaired_event.superseded = true;
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            20 * MICRO_PER_VRP,
+            T0 + 40 * DAY_MS,
+            &[clawed_event, impaired_event],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(statement.entries[0].state, VestingState::ClawedBack);
+        assert_eq!(statement.entries[1].state, VestingState::Impaired);
+
+        assert_eq!(
+            render_dividend_statement(&statement),
+            concat!(
+                "dividend period=2026-12 allocated=20000000\n",
+                "asset-1 points=10000000 vested=false\n",
+                "asset-2 points=10000000 vested=false\n",
+                "superseded=2"
+            )
+        );
+    }
+
+    #[test]
+    fn render_statement_of_empty_build() {
+        let statement = build_statement("2026-12", "policy-hash-1", 42, T0, &[], &[]).unwrap();
+        assert_eq!(
+            render_dividend_statement(&statement),
+            "dividend period=2026-12 allocated=0\nsuperseded=0"
         );
     }
 }
