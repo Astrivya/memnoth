@@ -334,6 +334,17 @@ pub fn either_encrypted(a: bool, b: bool) -> bool {
     a || b
 }
 
+/// Logical NOR of two real encryption-state booleans.
+///
+/// Pure: it takes two `bool` values — never key bytes or a recovery phrase —
+/// and returns `true` exactly when neither is `true`, i.e. only when both are
+/// `false`. No I/O, no clock. This is composition only: the result is
+/// `!either_encrypted(a, b)`, the negation of the inclusive-or counterpart,
+/// driven by the same booleans [`encrypted_label`] reports.
+pub fn neither_encrypted(a: bool, b: bool) -> bool {
+    !either_encrypted(a, b)
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -1067,6 +1078,49 @@ mod tests {
                 "AND result must imply OR result: a={a}, b={b}"
             );
             assert_eq!(both && either, both, "AND implies OR: a={a}, b={b}");
+        }
+    }
+
+    /// Exact, table-driven semantics for `neither_encrypted`: logical NOR over
+    /// all four boolean combinations. No I/O, clock or key material involved.
+    #[test]
+    fn neither_encrypted_exact_cases() {
+        // (a, b, expected logical NOR: true only when both inputs are false).
+        let cases: &[(bool, bool, bool)] = &[
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(neither_encrypted(*a, *b), *expected, "a={a}, b={b}");
+        }
+    }
+
+    /// `neither_encrypted` agrees with `either_encrypted` and `both_encrypted`:
+    /// it is the complement of OR, true only when both inputs are false. The
+    /// expected values use independent hard-coded `!(a || b)` / `a || b` /
+    /// `a && b` oracles, not the functions under test.
+    #[test]
+    fn neither_encrypted_agrees_with_either_and_both() {
+        let cases: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+        for (a, b) in cases {
+            let neither = neither_encrypted(*a, *b);
+            let either = either_encrypted(*a, *b);
+            let both = both_encrypted(*a, *b);
+            // Independent oracles: hard-coded from the input booleans.
+            let expected_neither = !(*a || *b);
+            let expected_either = *a || *b;
+            let expected_both = *a && *b;
+            assert_eq!(neither, expected_neither, "a={a}, b={b}");
+            assert_eq!(either, expected_either, "a={a}, b={b}");
+            assert_eq!(both, expected_both, "a={a}, b={b}");
+            // Composition only: NOR is exactly the negation of OR.
+            assert_eq!(neither, !either, "a={a}, b={b}");
+            assert_ne!(neither, either, "a={a}, b={b}");
+            // NOR true means both AND and OR are false.
+            assert!(!(neither && either), "a={a}, b={b}");
+            assert!(!(neither && both), "a={a}, b={b}");
         }
     }
 }

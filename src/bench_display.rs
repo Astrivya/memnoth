@@ -524,6 +524,24 @@ pub fn spread_ratio(observations: &[Observation]) -> u32 {
     (spread * 100 / attempted).min(100) as u32
 }
 
+/// The solved-count spread ratio as a three-way coverage label.
+///
+/// Pure and deterministic: this is exactly a classification of the percentage
+/// [`spread_ratio`] reports — `none` at zero, `full` at 100 and `partial` for
+/// every value in between — so the label can never disagree with that figure.
+/// No I/O, clock, global state or new arithmetic is touched: the ratio is
+/// widened to `u128`, truncated, zeroed on a zero denominator and clamped to
+/// `0..=100` inside [`spread_ratio`]; this helper only maps that result to a
+/// fixed token. The label is a `&'static str` with no newline or trailing
+/// space: an empty slice reads as `none`, never an invented coverage class.
+pub fn spread_label(observations: &[Observation]) -> &'static str {
+    match spread_ratio(observations) {
+        0 => "none",
+        100 => "full",
+        _ => "partial",
+    }
+}
+
 /// The solved-count spread ratio rendered as a whole-number percentage label.
 ///
 /// Pure and deterministic: this is exactly
@@ -2297,5 +2315,107 @@ mod render_spread_ratio_tests {
             assert_eq!(label, expected, "rows={rows:?}");
             assert!(label.is_ascii(), "label must stay ASCII: {label:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod spread_label_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_empty_single_mixed_and_clamp() {
+        // (rows of (solved, total), expected label) — the exact three-way
+        // classification of the percent `spread_ratio` reports: `none` at 0,
+        // `partial` for 1..=99 and `full` at 100 (including the clamp).
+        let cases: [(&[(usize, usize)], &str); 9] = [
+            (&[], "none"),                                                 // empty slice: ratio 0
+            (&[(47, 500)], "none"),               // single: zero spread -> 0
+            (&[(0, 0)], "none"),                  // zero attempted total -> 0
+            (&[(7, 500), (7, 500)], "none"),      // equal solved counts -> 0
+            (&[(47, 500), (3, 10)], "partial"),   // ratio 8
+            (&[(1, 3), (0, 3)], "partial"),       // ratio 16
+            (&[(0, 500), (500, 500)], "partial"), // ratio 50
+            (&[(usize::MAX - 1, usize::MAX), (0, usize::MAX)], "partial"), // ratio 99
+            (&[(usize::MAX, 10), (0, 10)], "full"), // impossible spread clamps to 100
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let label = spread_label(&observations);
+            assert_eq!(label, expected, "rows={rows:?}");
+            assert!(
+                !label.contains('\n') && !label.contains(' '),
+                "label must be a single fixed token: {label:?}"
+            );
+            // Deterministic: the same slice gives the same label.
+            assert_eq!(spread_label(&observations), spread_label(&observations));
+        }
+    }
+
+    #[test]
+    fn is_exactly_the_three_way_classification_of_spread_ratio() {
+        // No new math: the label is exactly `none` for 0, `full` for 100 and
+        // `partial` otherwise, so it can never disagree with `spread_ratio`.
+        let cases: [&[(usize, usize)]; 10] = [
+            &[],
+            &[(47, 500)],
+            &[(0, 0)],
+            &[(47, 500), (3, 10)],
+            &[(1, 3), (0, 3)],
+            &[(0, 500), (500, 500)],
+            &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+            &[(0, 0), (0, 0)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected = match spread_ratio(&observations) {
+                0 => "none",
+                100 => "full",
+                _ => "partial",
+            };
+            assert_eq!(spread_label(&observations), expected, "rows={rows:?}");
+            assert!(spread_label(&observations).is_ascii());
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_the_solved_extremes_and_attempted_total() {
+        // The label reads only the ratio the existing helper reads, so
+        // malformed or missing metadata cannot change the coverage class.
+        let mut obs = [observation(47, 500), observation(3, 10)];
+        for row in &mut obs {
+            row.seed = None;
+            row.dataset.clear();
+            row.ci_method = "";
+            row.ci = None;
+            row.scorer.clear();
+            row.provenance.clear();
+            row.metric.clear();
+        }
+        assert_eq!(spread_label(&obs), "partial"); // ratio 8
     }
 }
