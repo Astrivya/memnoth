@@ -1,6 +1,6 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
 //! an in-memory grant store, a prompt budget, and the pure grant/budget
-//! decision checks over them (HA-38 slices 1-3).
+//! decision checks over them (HA-38 slices 1-4).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -52,7 +52,9 @@
 //! [`grant_allows`] reads it. [`GrantStore::list_active`] reports the
 //! grants live at a given time, and [`GrantStore::sweep_expired`] drops
 //! grants that expired or were revoked at least a retention period ago.
-//! Nothing here persists; durability belongs to a later slice.
+//! [`GrantStore::merge`] folds another store in first-wins per grant id,
+//! and [`GrantStore::retain_active`] drops every grant not live at a
+//! given time. Nothing here persists; durability belongs to a later slice.
 //!
 //! # Decisions
 //!
@@ -422,6 +424,47 @@ impl GrantStore {
                 Some(dead_since) => dead_since > cutoff_ms,
                 None => true,
             });
+        before - self.grants.len()
+    }
+
+    /// Fold `other` into this store, first-wins per grant id, and return
+    /// how many grants were added.
+    ///
+    /// A grant already stored here keeps its stored copy — tool, expiry
+    /// and revocation included — and a grant in `other` with the same id
+    /// is skipped. Grants whose ids are new are appended in `other`'s
+    /// insertion order, after every grant already here, with their fields
+    /// carried over unchanged, including any revocation already recorded
+    /// in `other`; merging does not re-validate them, because `other` is
+    /// a store whose grants were validated on entry. Checking against
+    /// the growing store also makes the first copy in `other` win among
+    /// duplicates there. Merging an empty store, or one whose ids are
+    /// all already present, adds nothing.
+    pub fn merge(&mut self, other: GrantStore) -> usize {
+        let mut added = 0;
+        for grant in other.grants {
+            if self.grants.iter().any(|stored| stored.id == grant.id) {
+                continue;
+            }
+            self.grants.push(grant);
+            added += 1;
+        }
+        added
+    }
+
+    /// Drop every grant that is not active at `now_ms` and return how
+    /// many were dropped.
+    ///
+    /// Retention is exactly [`RememberedGrant::is_active_at`]: expired
+    /// and revoked grants are removed — the expiry instant itself is
+    /// already expired — and so is any grant not yet created at
+    /// `now_ms`. Grants that stay keep their relative order, and
+    /// retaining again at the same instant drops nothing. Unlike
+    /// [`GrantStore::sweep_expired`], there is no retention grace period:
+    /// a grant dead by one millisecond is dropped here.
+    pub fn retain_active(&mut self, now_ms: i64) -> usize {
+        let before = self.grants.len();
+        self.grants.retain(|grant| grant.is_active_at(now_ms));
         before - self.grants.len()
     }
 }
@@ -1104,6 +1147,187 @@ mod tests {
         );
         assert_eq!(store.len(), 1);
         assert!(store.get("session-live").is_some());
+    }
+
+    #[test]
+    fn store_merge_adds_disjoint_grants_in_the_other_store_order_and_counts_them() {
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g1", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("g2", "web_fetch", GrantScope::Session, None),
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        let mut other = GrantStore::new();
+        for grant in [
+            store_grant("g3", "web_search", GrantScope::Session, None),
+            store_grant("g4", "read_file", GrantScope::Pattern, Some(9_000)),
+        ] {
+            other.add_grant(grant).expect("valid grant");
+        }
+        assert!(other.revoke("g4", 1_300));
+
+        assert_eq!(store.merge(other), 2);
+        assert_eq!(store.len(), 4);
+        let ids: Vec<&str> = store
+            .grants()
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["g1", "g2", "g3", "g4"],
+            "new grants are appended in the other store's insertion order"
+        );
+        assert_eq!(
+            store.get("g4").expect("merged grant").revoked_at_ms,
+            Some(1_300),
+            "a revocation recorded in the other store travels with its grant"
+        );
+        let active_ids: Vec<&str> = store
+            .list_active(2_000)
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(active_ids, ["g1", "g2", "g3"]);
+
+        assert_eq!(
+            store.merge(GrantStore::new()),
+            0,
+            "merging an empty store adds nothing"
+        );
+        assert_eq!(store.len(), 4);
+    }
+
+    #[test]
+    fn store_merge_is_first_wins_per_grant_id_and_skips_conflicts() {
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g1", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("g-left", "web_fetch", GrantScope::Session, None),
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        assert!(store.revoke("g1", 1_200));
+
+        let mut other = GrantStore::new();
+        for grant in [
+            store_grant("g-new-1", "read_file", GrantScope::Session, None),
+            store_grant("g1", "web_search", GrantScope::Pattern, Some(8_000)),
+            store_grant("g-left", "list_dir", GrantScope::Session, None),
+            store_grant("g-new-2", "write_file", GrantScope::Pattern, Some(9_000)),
+        ] {
+            other.add_grant(grant).expect("valid grant");
+        }
+        let other_again = other.clone();
+
+        assert_eq!(store.merge(other), 2, "only the two new ids are added");
+        assert_eq!(store.len(), 4);
+        let ids: Vec<&str> = store
+            .grants()
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(ids, ["g1", "g-left", "g-new-1", "g-new-2"]);
+        let kept = store.get("g1").expect("stored grant");
+        assert_eq!(kept.tool_pattern, "run_command");
+        assert_eq!(kept.expires_at_ms, Some(9_000));
+        assert_eq!(
+            kept.revoked_at_ms,
+            Some(1_200),
+            "the existing copy wins wholesale; the other store's live \
+             copy does not resurrect or replace it"
+        );
+        assert_eq!(
+            store.get("g-left").expect("stored grant").tool_pattern,
+            "web_fetch"
+        );
+
+        assert_eq!(
+            store.merge(other_again),
+            0,
+            "merging a store whose ids are all present adds nothing"
+        );
+        assert_eq!(store.len(), 4);
+        assert_eq!(
+            store.get("g1").expect("stored grant").tool_pattern,
+            "run_command"
+        );
+    }
+
+    #[test]
+    fn store_retain_active_drops_expired_and_revoked_and_keeps_live_ones() {
+        let mut future = store_grant("future", "open_url", GrantScope::Pattern, Some(9_999));
+        future.created_at_ms = 9_000;
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("live", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("session-live", "web_fetch", GrantScope::Session, None),
+            store_grant("expired", "web_search", GrantScope::Pattern, Some(1_500)),
+            store_grant(
+                "expires-at-now",
+                "read_file",
+                GrantScope::Pattern,
+                Some(5_000),
+            ),
+            store_grant(
+                "session-expired",
+                "write_file",
+                GrantScope::Session,
+                Some(2_000),
+            ),
+            store_grant("revoked", "list_dir", GrantScope::Pattern, Some(9_000)),
+            store_grant("revoked-session", "open_url", GrantScope::Session, None),
+            future,
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        assert!(store.revoke("revoked", 1_200));
+        assert!(store.revoke("revoked-session", 1_300));
+        assert_eq!(store.len(), 8);
+
+        // At 5_000 the expired, expiring-now, session-expired and revoked
+        // grants are dead, and the future grant is not yet active: only
+        // `is_active_at` grants are retained.
+        assert_eq!(store.retain_active(5_000), 6);
+        assert_eq!(store.len(), 2);
+        for dropped in [
+            "expired",
+            "expires-at-now",
+            "session-expired",
+            "revoked",
+            "revoked-session",
+            "future",
+        ] {
+            assert!(store.get(dropped).is_none(), "{dropped} was dropped");
+        }
+        let ids: Vec<&str> = store
+            .grants()
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["live", "session-live"],
+            "live grants stay, in their original order"
+        );
+        let active_ids: Vec<&str> = store
+            .list_active(5_000)
+            .iter()
+            .map(|grant| grant.id.as_str())
+            .collect();
+        assert_eq!(active_ids, ["live", "session-live"]);
+
+        assert_eq!(
+            store.retain_active(5_000),
+            0,
+            "retaining again at the same instant drops nothing new"
+        );
+        assert_eq!(store.len(), 2);
+
+        let mut empty = GrantStore::new();
+        assert_eq!(empty.retain_active(5_000), 0);
+        assert!(empty.is_empty());
     }
 
     fn live_store() -> GrantStore {
