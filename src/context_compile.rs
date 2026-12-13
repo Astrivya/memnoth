@@ -19,13 +19,20 @@
 //! compilation is refused with the overflow named — an exact fact is
 //! never dropped, sliced, or summarised to make a plan fit.
 //!
+//! [`retarget`] re-lowers the same IR for a different target: the new
+//! plan is compiled against the new target's full window under the
+//! supplied estimator, and the returned [`PlanDiff`] names what changed
+//! against the original plan — still kept, newly dropped, newly
+//! admitted. A piece dropped under both targets appears in none of the
+//! three lists.
+//!
 //! Scope trim, learned ranking, tool lowering, and bundle/receipt
 //! writing belong to later layers. Here, `task_refs` order is the
 //! candidate priority order supplied by the front end, the plan
 //! preserves it, and every candidate is accounted for exactly once:
 //! kept, or dropped with a reason.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Model-agnostic IR for one task's candidate context.
 ///
@@ -214,6 +221,34 @@ impl CompilePlan {
     }
 }
 
+/// What changed between an original plan and a retargeted one.
+///
+/// All three lists are in candidate (`task_refs`) order. `kept` holds
+/// pieces kept under both targets, `dropped` pieces kept originally and
+/// dropped now, and `added` pieces dropped originally and kept now.
+/// A piece dropped under both targets is listed nowhere: the diff
+/// describes movement, not the full candidate set. Exact facts are
+/// always in `kept` when a diff exists — a retarget that would move an
+/// exact fact is refused before any diff is produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanDiff {
+    /// Piece ids kept under both the original and the new target.
+    pub kept: Vec<String>,
+    /// Piece ids kept under the original target but dropped under the new one.
+    pub dropped: Vec<String>,
+    /// Piece ids dropped under the original target but kept under the new one.
+    pub added: Vec<String>,
+}
+
+/// The outcome of [`retarget`]: the recompiled plan plus its diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetargetedPlan {
+    /// The same task IR compiled for the new target.
+    pub plan: CompilePlan,
+    /// How the new plan differs from the original plan.
+    pub diff: PlanDiff,
+}
+
 /// Why compilation did not produce a plan.
 ///
 /// Every variant is a refusal, produced before any plan exists. In
@@ -259,6 +294,25 @@ pub enum CompileError {
     },
     /// Estimated costs summed past what `usize` can hold.
     EstimateOverflow,
+    /// The original plan's stamped tokenizer is not the source profile's.
+    TokenizerMismatch {
+        /// Tokenizer id stamped on the original plan.
+        plan_tokenizer_id: String,
+        /// Tokenizer id named by the source (from) profile.
+        source_tokenizer_id: String,
+    },
+    /// A map key did not match the id of the piece stored under it.
+    PieceIdMismatch {
+        /// Map key the caller supplied.
+        key: String,
+        /// Piece id carried by the value stored under that key.
+        piece_id: String,
+    },
+    /// The original plan does not account for the task's candidates
+    /// exactly once (a duplicate, an unknown id, or a missing candidate).
+    PlanDoesNotCoverTask(String),
+    /// A plan in a retarget does not preserve the task's exact facts.
+    ExactFactsNotPreserved(Vec<String>),
 }
 
 impl std::fmt::Display for CompileError {
@@ -304,6 +358,25 @@ impl std::fmt::Display for CompileError {
                 exact_fact_ids.join(", ")
             ),
             CompileError::EstimateOverflow => write!(f, "token estimate overflowed"),
+            CompileError::TokenizerMismatch {
+                plan_tokenizer_id,
+                source_tokenizer_id,
+            } => write!(
+                f,
+                "plan tokenizer {plan_tokenizer_id} does not match source profile \
+                 tokenizer {source_tokenizer_id}"
+            ),
+            CompileError::PieceIdMismatch { key, piece_id } => {
+                write!(f, "piece stored under key {key} carries id {piece_id}")
+            }
+            CompileError::PlanDoesNotCoverTask(reason) => {
+                write!(f, "plan does not cover task: {reason}")
+            }
+            CompileError::ExactFactsNotPreserved(failures) => write!(
+                f,
+                "plan does not preserve exact facts: {}",
+                failures.join(", ")
+            ),
         }
     }
 }
@@ -437,6 +510,152 @@ where
     };
     debug_assert!(plan.preserves_exact_facts(task));
     Ok(plan)
+}
+
+/// Check that `plan` accounts for every candidate of `task` exactly once:
+/// kept and dropped are disjoint, contain no duplicates or unknown ids,
+/// and together cover `task_refs`.
+fn check_plan_accounts(task: &TaskIr, plan: &CompilePlan) -> Result<(), CompileError> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for piece_id in plan
+        .piece_ids
+        .iter()
+        .chain(plan.dropped.iter().map(|dropped| &dropped.piece_id))
+    {
+        if !task.task_refs.contains(piece_id) {
+            return Err(CompileError::PlanDoesNotCoverTask(format!(
+                "unknown piece in plan: {piece_id}"
+            )));
+        }
+        if !seen.insert(piece_id.as_str()) {
+            return Err(CompileError::PlanDoesNotCoverTask(format!(
+                "piece accounted twice in plan: {piece_id}"
+            )));
+        }
+    }
+    for piece_ref in &task.task_refs {
+        if !seen.contains(piece_ref.as_str()) {
+            return Err(CompileError::PlanDoesNotCoverTask(format!(
+                "candidate missing from plan: {piece_ref}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Diff the kept sets of two plans that account for the same task, in
+/// candidate order. See [`PlanDiff`] for what each list means.
+fn plan_diff(task: &TaskIr, original: &CompilePlan, retargeted: &CompilePlan) -> PlanDiff {
+    let was_kept: HashSet<&str> = original.piece_ids.iter().map(String::as_str).collect();
+    let is_kept: HashSet<&str> = retargeted.piece_ids.iter().map(String::as_str).collect();
+    let mut diff = PlanDiff::default();
+    for piece_ref in &task.task_refs {
+        match (
+            was_kept.contains(piece_ref.as_str()),
+            is_kept.contains(piece_ref.as_str()),
+        ) {
+            (true, true) => diff.kept.push(piece_ref.clone()),
+            (true, false) => diff.dropped.push(piece_ref.clone()),
+            (false, true) => diff.added.push(piece_ref.clone()),
+            (false, false) => {}
+        }
+    }
+    diff
+}
+
+/// Recompile `task` for `to_profile`, given the `plan` it was compiled
+/// for under `from_profile`.
+///
+/// The new plan is compiled against `to_profile`'s full window — a
+/// retarget spends the new target's window, so moving to a smaller
+/// window sheds non-exact pieces and moving to a larger one admits
+/// pieces the original budget dropped — under `estimate`, which the
+/// caller pairs with `to_profile.tokenizer_id` exactly as in
+/// [`compile`]. The returned plan is stamped with that tokenizer id.
+///
+/// Everything is refused before a plan exists:
+///
+/// 1. `plan` must belong to `from_profile`: its stamped tokenizer must
+///    match the profile's, and its budget must fit the profile's window.
+/// 2. `plan` must account for `task` exactly once and preserve its
+///    exact facts; a corrupt original makes any diff against it
+///    meaningless, so retargeting it fails closed.
+/// 3. `pieces_by_id` must resolve every candidate ref to the piece
+///    stored under its own id, with no unknown pieces.
+///
+/// The recompiled plan is then checked against the exact-fact
+/// invariant explicitly, and the diff is computed against `plan`.
+pub fn retarget<E>(
+    task: &TaskIr,
+    plan: &CompilePlan,
+    from_profile: &TargetProfile,
+    to_profile: &TargetProfile,
+    pieces_by_id: &HashMap<String, CandidatePiece>,
+    estimate: E,
+) -> Result<RetargetedPlan, CompileError>
+where
+    E: Fn(&str) -> usize,
+{
+    task.validate()?;
+    from_profile.validate()?;
+    to_profile.validate()?;
+
+    if plan.tokenizer_id != from_profile.tokenizer_id {
+        return Err(CompileError::TokenizerMismatch {
+            plan_tokenizer_id: plan.tokenizer_id.clone(),
+            source_tokenizer_id: from_profile.tokenizer_id.clone(),
+        });
+    }
+    if plan.budget_tokens > from_profile.window_tokens {
+        return Err(CompileError::BudgetExceedsWindow {
+            budget_tokens: plan.budget_tokens,
+            window_tokens: from_profile.window_tokens,
+        });
+    }
+    check_plan_accounts(task, plan)?;
+    check_exact_preservation(task, plan).map_err(CompileError::ExactFactsNotPreserved)?;
+
+    // Validate the resolution map in key order so the refusal named for
+    // a multiply-broken map does not depend on map iteration order.
+    let mut entries: Vec<(&String, &CandidatePiece)> = pieces_by_id.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, piece) in entries {
+        if key.is_empty() || piece.id.is_empty() {
+            return Err(CompileError::EmptyPieceId);
+        }
+        if !task.task_refs.contains(key) {
+            return Err(CompileError::UnknownPiece(key.clone()));
+        }
+        if piece.id != *key {
+            return Err(CompileError::PieceIdMismatch {
+                key: key.clone(),
+                piece_id: piece.id.clone(),
+            });
+        }
+    }
+    // Resolve in candidate order; this is the order compile prices in.
+    let mut pieces: Vec<CandidatePiece> = Vec::with_capacity(task.task_refs.len());
+    for piece_ref in &task.task_refs {
+        let piece = pieces_by_id
+            .get(piece_ref.as_str())
+            .ok_or_else(|| CompileError::UnresolvedRef(piece_ref.clone()))?;
+        pieces.push(piece.clone());
+    }
+
+    let new_plan = compile(
+        task,
+        &pieces,
+        to_profile,
+        to_profile.window_tokens,
+        estimate,
+    )?;
+    check_exact_preservation(task, &new_plan).map_err(CompileError::ExactFactsNotPreserved)?;
+
+    let diff = plan_diff(task, plan, &new_plan);
+    Ok(RetargetedPlan {
+        plan: new_plan,
+        diff,
+    })
 }
 
 #[cfg(test)]
@@ -683,5 +902,310 @@ mod tests {
         let first = compile(&task, &pieces, &target(1_000), 12, quarter_tokens).unwrap();
         let second = compile(&task, &pieces, &target(1_000), 12, quarter_tokens).unwrap();
         assert_eq!(first, second);
+    }
+
+    fn pieces_map(pieces: &[CandidatePiece]) -> HashMap<String, CandidatePiece> {
+        pieces
+            .iter()
+            .cloned()
+            .map(|piece| (piece.id.clone(), piece))
+            .collect()
+    }
+
+    /// The diff must reconcile both kept sets exactly: every originally
+    /// kept piece is either still kept or newly dropped, every newly
+    /// kept piece is either still kept or newly added, and no piece is
+    /// named twice.
+    fn assert_diff_accounting(task: &TaskIr, original: &CompilePlan, retargeted: &RetargetedPlan) {
+        let diff = &retargeted.diff;
+        assert_eq!(
+            diff.kept.len() + diff.dropped.len(),
+            original.piece_ids.len()
+        );
+        assert_eq!(
+            diff.kept.len() + diff.added.len(),
+            retargeted.plan.piece_ids.len()
+        );
+        let mut named: Vec<&str> = diff
+            .kept
+            .iter()
+            .chain(&diff.dropped)
+            .chain(&diff.added)
+            .map(String::as_str)
+            .collect();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(
+            named.len(),
+            diff.kept.len() + diff.dropped.len() + diff.added.len()
+        );
+        // All three lists follow candidate order.
+        for list in [&diff.kept, &diff.dropped, &diff.added] {
+            let positions: Vec<usize> = list
+                .iter()
+                .map(|id| task.task_refs.iter().position(|r| r == id).unwrap())
+                .collect();
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        // Exact facts never move: they are always in kept.
+        for fact_id in &task.exact_fact_ids {
+            assert!(diff.kept.contains(fact_id));
+            assert!(!diff.dropped.contains(fact_id));
+            assert!(!diff.added.contains(fact_id));
+        }
+    }
+
+    #[test]
+    fn retarget_to_a_smaller_window_drops_filler_not_exact() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 1_000, quarter_tokens).unwrap();
+        assert_eq!(original.piece_ids.len(), 3);
+
+        let to = TargetProfile::new("model/test-target", 12, "ratio-test-4.0");
+        let retargeted = retarget(
+            &task,
+            &original,
+            &from,
+            &to,
+            &pieces_map(&pieces),
+            quarter_tokens,
+        )
+        .unwrap();
+
+        // The new plan spends the new window (12): exact fact (10) plus
+        // the first narrative (2); the trailing filler drops.
+        assert_eq!(retargeted.plan.piece_ids, ["narrative-a", "decision-1"]);
+        assert_eq!(retargeted.plan.estimated_tokens, 12);
+        assert_eq!(retargeted.plan.budget_tokens, 12);
+        assert_eq!(retargeted.plan.tokenizer_id, "ratio-test-4.0");
+        assert!(retargeted.plan.preserves_exact_facts(&task));
+
+        assert_eq!(retargeted.diff.kept, ["narrative-a", "decision-1"]);
+        assert_eq!(retargeted.diff.dropped, ["narrative-b"]);
+        assert!(retargeted.diff.added.is_empty());
+        assert_diff_accounting(&task, &original, &retargeted);
+    }
+
+    #[test]
+    fn retarget_stamps_the_new_tokenizer_and_reprices() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 1_000, quarter_tokens).unwrap();
+
+        // Denser estimator: the exact fact costs 40 here, so a 48-token
+        // window admits it plus one narrative, stamped with the new id.
+        let to = TargetProfile::new("model/small-target", 48, "tokenizer-test@1");
+        let retargeted = retarget(
+            &task,
+            &original,
+            &from,
+            &to,
+            &pieces_map(&pieces),
+            char_tokens,
+        )
+        .unwrap();
+
+        assert_eq!(retargeted.plan.tokenizer_id, "tokenizer-test@1");
+        assert_eq!(retargeted.plan.estimated_tokens, 48);
+        assert_eq!(retargeted.plan.budget_tokens, 48);
+        assert_eq!(retargeted.plan.piece_ids, ["narrative-a", "decision-1"]);
+        assert_eq!(retargeted.diff.dropped, ["narrative-b"]);
+        assert!(retargeted.plan.preserves_exact_facts(&task));
+        assert_diff_accounting(&task, &original, &retargeted);
+    }
+
+    #[test]
+    fn retarget_to_a_larger_window_adds_back_dropped_pieces() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        // Original plan was compiled tight: budget 12 dropped narrative-b.
+        let original = compile(&task, &pieces, &from, 12, quarter_tokens).unwrap();
+        assert_eq!(original.dropped.len(), 1);
+
+        let to = target(1_000);
+        let retargeted = retarget(
+            &task,
+            &original,
+            &from,
+            &to,
+            &pieces_map(&pieces),
+            quarter_tokens,
+        )
+        .unwrap();
+        assert_eq!(
+            retargeted.plan.piece_ids,
+            ["narrative-a", "decision-1", "narrative-b"]
+        );
+        assert_eq!(retargeted.plan.estimated_tokens, 14);
+        assert_eq!(retargeted.diff.added, ["narrative-b"]);
+        assert!(retargeted.diff.dropped.is_empty());
+        assert_eq!(retargeted.diff.kept, ["narrative-a", "decision-1"]);
+        assert_diff_accounting(&task, &original, &retargeted);
+    }
+
+    #[test]
+    fn diff_leaves_pieces_dropped_under_both_targets_unlisted() {
+        let task = TaskIr::new(
+            vec![
+                "narrative-a".to_string(),
+                "decision-1".to_string(),
+                "narrative-b".to_string(),
+                "narrative-c".to_string(),
+            ],
+            vec!["decision-1".to_string()],
+        );
+        let pieces = vec![
+            piece("narrative-a", 8),
+            piece("decision-1", 40),
+            piece("narrative-b", 8),
+            piece("narrative-c", 8),
+        ];
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 12, quarter_tokens).unwrap();
+        assert_eq!(original.dropped.len(), 2);
+
+        let to = TargetProfile::new("model/test-target", 12, "ratio-test-4.0");
+        let retargeted = retarget(
+            &task,
+            &original,
+            &from,
+            &to,
+            &pieces_map(&pieces),
+            quarter_tokens,
+        )
+        .unwrap();
+        // Same outcome under both: nothing moved, and the still-dropped
+        // pieces are named nowhere in the diff.
+        assert_eq!(retargeted.plan, original);
+        assert_eq!(retargeted.diff.kept, ["narrative-a", "decision-1"]);
+        assert!(retargeted.diff.dropped.is_empty());
+        assert!(retargeted.diff.added.is_empty());
+        assert_diff_accounting(&task, &original, &retargeted);
+    }
+
+    #[test]
+    fn retarget_below_the_exact_floor_is_refused() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 1_000, quarter_tokens).unwrap();
+        // Window 9 cannot hold the 10-token exact fact under this estimator.
+        let to = TargetProfile::new("model/tiny-target", 9, "ratio-test-4.0");
+        assert_eq!(
+            retarget(
+                &task,
+                &original,
+                &from,
+                &to,
+                &pieces_map(&pieces),
+                quarter_tokens
+            ),
+            Err(CompileError::ExactFloorOverflow {
+                exact_tokens: 10,
+                budget_tokens: 9,
+                exact_fact_ids: vec!["decision-1".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn retarget_refuses_a_plan_from_another_profile() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 1_000, quarter_tokens).unwrap();
+        let to = target(1_000);
+
+        let wrong_tokenizer = TargetProfile::new("model/test-target", 1_000, "tokenizer-test@1");
+        assert_eq!(
+            retarget(
+                &task,
+                &original,
+                &wrong_tokenizer,
+                &to,
+                &pieces_map(&pieces),
+                quarter_tokens
+            ),
+            Err(CompileError::TokenizerMismatch {
+                plan_tokenizer_id: "ratio-test-4.0".to_string(),
+                source_tokenizer_id: "tokenizer-test@1".to_string(),
+            })
+        );
+
+        let wrong_window = TargetProfile::new("model/test-target", 999, "ratio-test-4.0");
+        assert_eq!(
+            retarget(
+                &task,
+                &original,
+                &wrong_window,
+                &to,
+                &pieces_map(&pieces),
+                quarter_tokens
+            ),
+            Err(CompileError::BudgetExceedsWindow {
+                budget_tokens: 1_000,
+                window_tokens: 999,
+            })
+        );
+    }
+
+    #[test]
+    fn retarget_refuses_a_corrupt_original_plan() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 12, quarter_tokens).unwrap();
+        let to = target(1_000);
+        let map = pieces_map(&pieces);
+
+        // Accounting gap: narrative-b is neither kept nor dropped.
+        let mut gap = original.clone();
+        gap.dropped.clear();
+        assert_eq!(
+            retarget(&task, &gap, &from, &to, &map, quarter_tokens),
+            Err(CompileError::PlanDoesNotCoverTask(
+                "candidate missing from plan: narrative-b".to_string()
+            ))
+        );
+
+        // Accounting intact but the exact fact was dropped originally.
+        let mut exact_dropped = original.clone();
+        exact_dropped.piece_ids.retain(|id| id != "decision-1");
+        exact_dropped.dropped.push(DroppedPiece {
+            piece_id: "decision-1".to_string(),
+            reason: DropReason::OverBudget,
+        });
+        assert_eq!(
+            retarget(&task, &exact_dropped, &from, &to, &map, quarter_tokens),
+            Err(CompileError::ExactFactsNotPreserved(vec![
+                "decision-1 (dropped)".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn retarget_refuses_unresolved_and_mismatched_pieces() {
+        let (task, pieces) = task_and_pieces();
+        let from = target(1_000);
+        let original = compile(&task, &pieces, &from, 12, quarter_tokens).unwrap();
+        let to = target(1_000);
+
+        let mut short = pieces_map(&pieces);
+        short.remove("narrative-b");
+        assert_eq!(
+            retarget(&task, &original, &from, &to, &short, quarter_tokens),
+            Err(CompileError::UnresolvedRef("narrative-b".to_string()))
+        );
+
+        let mut mismatched = pieces_map(&pieces);
+        mismatched.insert(
+            "narrative-b".to_string(),
+            CandidatePiece::new("decision-1", "x".repeat(8)),
+        );
+        assert_eq!(
+            retarget(&task, &original, &from, &to, &mismatched, quarter_tokens),
+            Err(CompileError::PieceIdMismatch {
+                key: "narrative-b".to_string(),
+                piece_id: "decision-1".to_string(),
+            })
+        );
     }
 }
