@@ -5110,12 +5110,14 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\nenv_http_headers = { \"x-upstream-key\" = \"MN_PROBE_TEST_KEY\" }\n",
+            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\nenv_http_headers = { \"x-upstream-key\" = \"MN_CODEX_PROBE_TEST_KEY\" }\n",
         )
         .unwrap();
-        unsafe { std::env::set_var("MN_PROBE_TEST_KEY", "probe-value") };
+        // A distinct name keeps this test independent of other env-var tests
+        // that run in parallel in the same process.
+        unsafe { std::env::set_var("MN_CODEX_PROBE_TEST_KEY", "probe-value") };
         let values = codex_env_http_header_values(&path);
-        unsafe { std::env::remove_var("MN_PROBE_TEST_KEY") };
+        unsafe { std::env::remove_var("MN_CODEX_PROBE_TEST_KEY") };
         assert_eq!(values["x-upstream-key"], "probe-value");
     }
 

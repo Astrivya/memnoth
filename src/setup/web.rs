@@ -784,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn state_exposes_all_six_hosts_and_no_other_routes() {
+    fn state_exposes_every_host_kind_and_no_other_routes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let _guard = EnvGuard::set(dir.path());
         fake_hosts(dir.path());
@@ -798,16 +798,19 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         let value: Value = serde_json::from_slice(&response.body).expect("json");
-        assert_eq!(value["count"], 6);
-        assert_eq!(value["rows"].as_array().expect("rows").len(), 6);
+        assert_eq!(value["count"], 7);
+        assert_eq!(value["rows"].as_array().expect("rows").len(), 7);
         let names: Vec<&str> = value["rows"]
             .as_array()
             .expect("rows")
             .iter()
             .map(|row| row["name"].as_str().expect("name"))
             .collect();
-        assert!(names.contains(&"claude"));
-        assert!(names.contains(&"codex"));
+        for host in [
+            "claude", "cursor", "codex", "zed", "opencode", "vscode", "gemini",
+        ] {
+            assert!(names.contains(&host), "missing host: {host}");
+        }
 
         for (method, path) in [
             ("GET", "/api/apply"),
