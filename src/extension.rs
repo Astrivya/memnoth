@@ -180,3 +180,29 @@ fn extension_doctor(args: &crate::cli::ExtensionDoctorArgs) -> Result<Outcome, E
         json!({"problems": problems.len()}),
     ))
 }
+
+/// Render installed extension names as text: one `<name>` line per entry, in
+/// input order. Pure — it only formats its input, with no store access and no
+/// I/O. An empty slice renders as exactly `no extensions` (no trailing newline).
+pub fn render_extension_list(names: &[String]) -> String {
+    if names.is_empty() {
+        return "no extensions".to_string();
+    }
+    names.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_extension_list_is_exact_for_mixed_names_in_input_order() {
+        let names = vec!["zeta".to_string(), "alpha".to_string(), "mid".to_string()];
+        assert_eq!(render_extension_list(&names), "zeta\nalpha\nmid");
+    }
+
+    #[test]
+    fn render_extension_list_is_exact_for_empty_names() {
+        assert_eq!(render_extension_list(&[]), "no extensions");
+    }
+}

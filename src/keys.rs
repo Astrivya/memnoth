@@ -310,6 +310,19 @@ fn key_json(key: &ApiKeyInfo) -> Value {
     })
 }
 
+/// A compact, secret-free inventory: a `keys=<n>` count line, then one line per
+/// name in input order. Only names are rendered — no id, prefix, scope or token
+/// can reach this view — so the result is safe to log or paste. Every line,
+/// including the count, ends with a newline; an empty input yields just `keys=0`.
+pub fn render_key_inventory(names: &[String]) -> String {
+    let mut out = format!("keys={}\n", names.len());
+    for name in names {
+        out.push_str(name);
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +422,24 @@ mod tests {
         let text = render_revoked_all(3);
         assert!(text.contains("Revoked 3 live key(s)"), "{text}");
         assert!(text.contains("mn auth login"), "{text}");
+    }
+
+    #[test]
+    fn key_inventory_counts_then_lists_names_in_input_order() {
+        let names = vec![
+            "laptop".to_string(),
+            "ci-deploy".to_string(),
+            String::new(),
+            "backup".to_string(),
+        ];
+        assert_eq!(
+            render_key_inventory(&names),
+            "keys=4\nlaptop\nci-deploy\n\nbackup\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_key_inventory_renders_only_the_zero_count() {
+        assert_eq!(render_key_inventory(&[]), "keys=0\n");
     }
 }
