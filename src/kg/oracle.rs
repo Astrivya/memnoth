@@ -30,6 +30,8 @@
 //! if any row is broken, else unknown if anything could not be verdicted,
 //! else clear. [`render_gate_line`] renders that policy-free gate line on
 //! its own, in the same form as the final line of the full text render.
+//! [`verdict_counts`] counts the verdict rows by class straight from the
+//! rows a report carries, independently of its precomputed counts.
 //!
 //! Two honesty rules are structural, not presentational:
 //!
@@ -1058,6 +1060,42 @@ pub fn worst_verdict(report: &OracleReport) -> GateOutcome {
     GateOutcome::Clear
 }
 
+/// Verdict-row counts read directly from a report's rows.
+///
+/// Unlike the `broken`, `warning` and `unknown` fields of [`OracleCounts`],
+/// which are precomputed when [`oracle_report`] builds a report, these are
+/// derived purely from the verdict rows a report actually carries, so a
+/// hand-built report is counted by its rows, not by its stored counts.
+/// Every row lands in exactly one bucket: broken, warning, or unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerdictCounts {
+    /// Verdict rows that are broken.
+    pub broken: usize,
+    /// Verdict rows that are warnings.
+    pub warning: usize,
+    /// Verdict rows that are unknown.
+    pub unknown: usize,
+}
+
+/// Count verdict rows by class, read directly from `report.verdicts`.
+///
+/// Pure: no I/O, no clock, and independent of the precomputed
+/// [`OracleCounts`] carried by the report. Every row is counted in exactly
+/// one bucket — broken, warning or unknown — so
+/// `broken + warning + unknown == report.verdicts.len()`. Unknown rows are
+/// counted in their own bucket, not silently skipped.
+pub fn verdict_counts(report: &OracleReport) -> VerdictCounts {
+    let mut counts = VerdictCounts::default();
+    for row in &report.verdicts {
+        match &row.verdict {
+            ConsumerVerdict::Broken { .. } => counts.broken += 1,
+            ConsumerVerdict::Warning { .. } => counts.warning += 1,
+            ConsumerVerdict::Unknown { .. } => counts.unknown += 1,
+        }
+    }
+    counts
+}
+
 /// The process exit code for a gate outcome: pass 0, fail 2, unknown 5.
 ///
 /// Exit 5 is reserved for "could not verdict" so automation can tell a
@@ -2068,5 +2106,83 @@ mod tests {
         assert_eq!(line, "gate: unknown (exit 5)");
         let text = render_report_text(&report, worst_verdict(&report));
         assert_eq!(text.lines().last(), Some(line.as_str()));
+    }
+
+    #[test]
+    fn verdict_counts_counts_all_three_classes_from_rows() {
+        let consumers = vec![
+            ConsumerSnapshot::indexed(
+                "app",
+                vec![
+                    usage(
+                        "app::main",
+                        "lib::old",
+                        EdgeKind::Calls,
+                        Confidence::Exact,
+                        "src/main.rs:88",
+                    ),
+                    usage(
+                        "app::view",
+                        "lib::render",
+                        EdgeKind::References,
+                        Confidence::Exact,
+                        "src/view.rs:7",
+                    ),
+                    usage(
+                        "app::legacy",
+                        "lib::old",
+                        EdgeKind::Calls,
+                        Confidence::Likely,
+                        "src/legacy.rs:41",
+                    ),
+                ],
+            ),
+            ConsumerSnapshot::missing_index("cohort-c"),
+        ];
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        let counts = verdict_counts(&report);
+
+        assert_eq!(counts.broken, 1);
+        assert_eq!(counts.warning, 2);
+        assert_eq!(counts.unknown, 2);
+        assert_eq!(
+            counts.broken + counts.warning + counts.unknown,
+            report.verdicts.len()
+        );
+        // Read from rows, so it agrees with the precomputed counts on a
+        // report built by oracle_report, and is stable across calls.
+        assert_eq!(counts.broken, report.counts.broken);
+        assert_eq!(counts.warning, report.counts.warning);
+        assert_eq!(counts.unknown, report.counts.unknown);
+        assert_eq!(verdict_counts(&report), counts);
+    }
+
+    #[test]
+    fn verdict_counts_clean_report_counts_warning_only() {
+        let report = warning_only_report();
+
+        let counts = verdict_counts(&report);
+
+        assert_eq!(counts.broken, 0);
+        assert_eq!(counts.warning, 1);
+        assert_eq!(counts.unknown, 0);
+        assert_eq!(
+            counts.broken + counts.warning + counts.unknown,
+            report.verdicts.len()
+        );
+    }
+
+    #[test]
+    fn verdict_counts_empty_report_is_all_zero() {
+        let report = oracle_report(&base(), &base(), &[]);
+        assert!(report.verdicts.is_empty());
+
+        let counts = verdict_counts(&report);
+
+        assert_eq!(counts, VerdictCounts::default());
+        assert_eq!(counts.broken, 0);
+        assert_eq!(counts.warning, 0);
+        assert_eq!(counts.unknown, 0);
     }
 }

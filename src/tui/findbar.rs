@@ -156,6 +156,28 @@ impl FindBar {
             .and_then(|index| self.matches.get(index).copied())
     }
 
+    /// Number of matching lines currently held in [`FindBar::matches`].
+    ///
+    /// A pure read of the search state: no search is run and nothing is
+    /// changed. This is `matches.len()` — `0` before any search, after
+    /// an empty query and after [`FindBar::clear`], and otherwise the
+    /// count from the last [`FindBar::set_query`].
+    pub fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// Whether a match is currently selected.
+    ///
+    /// A pure read of the search state: `true` exactly when
+    /// [`FindBar::selected`] is `Some`. Through the constructor and
+    /// search methods a selection exists only when there is a match,
+    /// so this is `false` before any search, when a search matched
+    /// nothing, and after [`FindBar::clear`]. Closing the bar preserves
+    /// the selection, so a closed bar may still report `true`.
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
     /// Highlight spans for `line_idx` in `lines`, or empty when that
     /// line is not one of [`FindBar::matches`].
     ///
@@ -1150,5 +1172,84 @@ mod tests {
         assert_eq!(bar.selected_line(), Some(2));
         assert_eq!(returned, Some(2));
         assert_eq!(bar.status_text(), "2 of 2");
+    }
+
+    #[test]
+    fn match_count_and_has_selection_track_set_query() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut bar = FindBar::open_with("foo");
+        // Opened but not searched yet: no matches and no selection.
+        assert_eq!(bar.match_count(), 0);
+        assert!(!bar.has_selection());
+
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.match_count(), 3);
+        assert!(bar.has_selection());
+
+        // A search that matches nothing clears both reads.
+        bar.set_query("zzz", &lines);
+        assert_eq!(bar.match_count(), 0);
+        assert!(!bar.has_selection());
+    }
+
+    #[test]
+    fn match_count_and_has_selection_survive_next_match() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.match_count(), 3);
+        assert!(bar.has_selection());
+
+        // Stepping between matches changes neither the count nor the
+        // presence of a selection, including across the wrap.
+        assert_eq!(bar.next_match(), Some(2));
+        assert_eq!(bar.match_count(), 3);
+        assert!(bar.has_selection());
+        assert_eq!(bar.next_match(), Some(4));
+        assert_eq!(bar.next_match(), Some(0));
+        assert_eq!(bar.match_count(), 3);
+        assert!(bar.has_selection());
+    }
+
+    #[test]
+    fn clear_resets_match_count_and_has_selection() {
+        let lines = ["foo a", "bar", "foo b"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        bar.next_match();
+        assert_eq!(bar.match_count(), 2);
+        assert!(bar.has_selection());
+
+        bar.clear();
+        assert_eq!(bar.match_count(), 0);
+        assert!(!bar.has_selection());
+    }
+
+    #[test]
+    fn empty_bar_has_no_matches_and_no_selection() {
+        let bar = FindBar::default();
+        assert_eq!(bar.match_count(), 0);
+        assert!(!bar.has_selection());
+
+        // An empty query never matches, even against non-empty lines.
+        let mut bar = FindBar::open_with("");
+        bar.set_query("", &["foo", "bar"]);
+        assert_eq!(bar.match_count(), 0);
+        assert!(!bar.has_selection());
+    }
+
+    #[test]
+    fn match_count_and_has_selection_are_independent_reads() {
+        // The two accessors read different fields, so a manually
+        // assembled bar can make either true while the other is false.
+        let mut bar = FindBar::default();
+        bar.selected = Some(0);
+        assert_eq!(bar.match_count(), 0);
+        assert!(bar.has_selection());
+
+        bar.selected = None;
+        bar.matches = vec![0, 1];
+        assert_eq!(bar.match_count(), 2);
+        assert!(!bar.has_selection());
     }
 }
