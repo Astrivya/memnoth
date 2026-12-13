@@ -293,6 +293,26 @@ pub fn visible_tool_last_index(tools: &[String], name: &str) -> Option<usize> {
     tools.iter().rposition(|tool| tool.as_str() == name)
 }
 
+/// The real names in the half-open window `[start, end)`, in input order.
+///
+/// Both bounds are clamped to `tools.len()`, so a bound past the end cannot
+/// read out of range; a window that is empty or reversed after clamping
+/// (`start >= end`) yields no names at all. Every returned `&str` borrows an
+/// actual element byte-for-byte — no trimming, case folding, Unicode
+/// normalization or invented placeholders — and repeats are kept once per
+/// occurrence, so a name inside the window appears as many times as it occurs
+/// there. Pure composition over `tools`, `start` and `end`: no I/O, no clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_slice(tools: &[String], start: usize, end: usize) -> Vec<&str> {
+    let len = tools.len();
+    let start = start.min(len);
+    let end = end.min(len);
+    if start >= end {
+        return Vec::new();
+    }
+    tools[start..end].iter().map(String::as_str).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,6 +845,124 @@ mod tests {
                 tools.iter().rposition(|tool| tool.as_str() == *name),
                 "{label}: rposition invariant"
             );
+        }
+    }
+
+    #[test]
+    fn visible_tool_slice_is_a_clamped_half_open_slice() {
+        // (label, input, start, end, expected) — a half-open [start,end) window
+        // with both bounds clamped to len; an empty or reversed window yields no
+        // names. No trimming, case folding, dedup or normalization: each returned
+        // &str borrows a real element byte-for-byte, once per occurrence.
+        let cases: &[(&str, Vec<String>, usize, usize, Vec<&str>)] = &[
+            ("empty literal", vec![], 0, 0, vec![]),
+            ("empty owned", Vec::new(), 0, 3, vec![]),
+            ("single full", vec!["only".into()], 0, 1, vec!["only"]),
+            (
+                "single clamped past end",
+                vec!["only".into()],
+                0,
+                99,
+                vec!["only"],
+            ),
+            (
+                "valid middle window",
+                vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                1,
+                3,
+                vec!["b", "c"],
+            ),
+            (
+                "valid full window",
+                vec!["a".into(), "b".into(), "c".into()],
+                0,
+                3,
+                vec!["a", "b", "c"],
+            ),
+            (
+                "clamped end",
+                vec!["a".into(), "b".into(), "c".into()],
+                1,
+                99,
+                vec!["b", "c"],
+            ),
+            (
+                "clamped start past end",
+                vec!["a".into(), "b".into()],
+                99,
+                99,
+                vec![],
+            ),
+            (
+                "clamped start equals len",
+                vec!["a".into(), "b".into()],
+                2,
+                2,
+                vec![],
+            ),
+            (
+                "reversed bounds",
+                vec!["a".into(), "b".into(), "c".into()],
+                2,
+                0,
+                vec![],
+            ),
+            (
+                "reversed after clamp",
+                vec!["a".into(), "b".into()],
+                99,
+                1,
+                vec![],
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into()],
+                0,
+                3,
+                vec!["x", "x", "x"],
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into()],
+                1,
+                3,
+                vec!["b", "a"],
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "".into()],
+                0,
+                3,
+                vec!["", "a", ""],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                0,
+                2,
+                vec!["café", "工具"],
+            ),
+            (
+                "unicode full window",
+                vec!["café".into(), "工具".into()],
+                0,
+                2,
+                vec!["café", "工具"],
+            ),
+        ];
+        for (label, tools, start, end, expected) in cases {
+            let got = visible_tool_slice(tools, *start, *end);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: width is end - start after clamping, and
+            // every returned name borrows the element at its window position —
+            // nothing is invented, trimmed, reordered or deduplicated.
+            let len = tools.len();
+            let s = (*start).min(len);
+            let e = (*end).min(len);
+            assert_eq!(got.len(), if s < e { e - s } else { 0 }, "{label}: width");
+            for (offset, name) in got.iter().enumerate() {
+                assert_eq!(*name, tools[s + offset].as_str(), "{label}: borrowed");
+            }
         }
     }
 }

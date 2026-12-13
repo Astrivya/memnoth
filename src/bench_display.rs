@@ -477,6 +477,22 @@ pub fn solved_spread(observations: &[Observation]) -> (usize, usize) {
     (min_solved, max_solved)
 }
 
+/// The `(total solved, maximum solved count)` pair across every observation.
+///
+/// Pure and deterministic: this is exactly
+/// `(total_solved(observations), solved_spread(observations).1)` — a composition
+/// of those two helpers, not a second summation or a second extremes scan. No
+/// I/O, clock, global state or floating-point arithmetic is touched and nothing
+/// is invented: the first element is the very count [`total_solved`] reports and
+/// the second is the very upper extreme [`solved_spread`] reports, so neither
+/// can drift. The total saturates at [`usize::MAX`] exactly as in
+/// [`total_solved`], and the upper bound is a real recorded `solved` value. An
+/// empty slice has no counts and yields `(0, 0)`: [`total_solved`] sums to zero
+/// and [`solved_spread`] reports `(0, 0)`, whose upper extreme is zero.
+pub fn solved_total_range(observations: &[Observation]) -> (usize, usize) {
+    (total_solved(observations), solved_spread(observations).1)
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -1480,5 +1496,99 @@ mod solved_spread_tests {
         let mut malformed = observation(usize::MAX);
         malformed.total = 10; // solved > total is malformed but still recorded
         assert_eq!(solved_spread(&[malformed]), (usize::MAX, usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod solved_total_range_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_ranges_for_empty_single_mixed_and_max() {
+        // (rows of (solved, total), expected (total solved, max solved)) — the
+        // first element is the saturating sum of `solved`, the second is the
+        // upper extreme of those same recorded `solved` values.
+        let cases: [(&[(usize, usize)], (usize, usize)); 6] = [
+            (&[], (0, 0)),                                           // empty slice
+            (&[(47, 500)], (47, 47)),                                // single observation
+            (&[(47, 500), (3, 10), (500, 500), (0, 7)], (550, 500)), // mixed: sum 550, max 500
+            (&[(7, 7), (7, 7)], (14, 7)),                            // repeated equal solved counts
+            (
+                &[(usize::MAX, usize::MAX), (0, 1)],
+                (usize::MAX, usize::MAX),
+            ), // max total and max upper extreme
+            (
+                &[(usize::MAX, 1), (usize::MAX, 1)],
+                (usize::MAX, usize::MAX),
+            ), // saturated sum and max
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(solved_total_range(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same pair.
+            assert_eq!(
+                solved_total_range(&observations),
+                solved_total_range(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn is_exactly_the_composition_of_total_solved_and_solved_spread() {
+        // No new logic: the pair is exactly `(total_solved, solved_spread.1)`,
+        // never a second summation or a second extremes scan.
+        let cases: [&[(usize, usize)]; 7] = [
+            &[],
+            &[(47, 500)],
+            &[(47, 500), (3, 10), (500, 500), (0, 7)],
+            &[(7, 7), (7, 7)],
+            &[(usize::MAX, usize::MAX)],
+            &[(usize::MAX, 1), (5, 5)],
+            &[(usize::MAX, usize::MAX), (usize::MAX, usize::MAX)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected = (total_solved(&observations), solved_spread(&observations).1);
+            assert_eq!(solved_total_range(&observations), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn uses_only_the_recorded_solved_field_not_other_fields() {
+        // A row contributes its recorded `solved` verbatim to both elements;
+        // no other field, including a malformed solved > total, changes them.
+        let mut obs = observation(47, 500);
+        obs.total = 0;
+        obs.seed = None;
+        obs.dataset.clear();
+        obs.ci_method = "";
+        assert_eq!(solved_total_range(&[obs]), (47, 47));
+
+        let mut malformed = observation(usize::MAX, 10);
+        malformed.seed = None;
+        assert_eq!(solved_total_range(&[malformed]), (usize::MAX, usize::MAX));
     }
 }
