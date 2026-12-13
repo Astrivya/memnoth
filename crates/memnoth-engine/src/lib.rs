@@ -64,6 +64,7 @@ pub mod hooks;
 pub mod model;
 pub mod namespace;
 pub mod reflect;
+pub mod share_packet;
 pub mod store;
 pub mod vault_history;
 pub mod workflow;
@@ -96,6 +97,11 @@ pub use namespace::{
 };
 pub use reflect::{
     REFLECTION_KIND, ReflectPolicy, Reflection, reflect_all, reflect_entity, reflections_for,
+};
+pub use share_packet::{
+    SHARE_PACKET_FORMAT, ShareAccounting, SharePacket, SharePacketError, SharePacketKind,
+    build_share_packet, canonical_json, compute_content_hash, contains_secret_shaped,
+    secret_class_in_text, secret_class_in_value,
 };
 pub use store::belief_events::{
     BeliefChainVerification, BeliefEvent, BeliefEventColumn, BeliefEventInput, ChainHead,
