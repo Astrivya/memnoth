@@ -1,0 +1,150 @@
+name: registry-publish
+
+# Publishes `crates/memnoth-mcp/server.json` to the MCP Registry.
+#
+# The descriptor is the single source: `name` is `ai.astrivya/memnoth` and
+# `version` tracks the npm package `@astrivya/memnoth-mcp`. The steps below
+# never rewrite it. Registry versions are immutable, so every publish ships
+# a new descriptor version; re-publishing an existing version fails at the
+# registry and must not be retried with different bytes.
+#
+# Triggers:
+#
+#   * `release: [published]` — runs the validate job only. A release is a
+#     human-published draft (see release.yml), so the registry check follows
+#     the same human gate instead of racing the draft.
+#   * `workflow_dispatch` — `dry_run` defaults to `true` (validate only, no
+#     login, no publish). Set it to `false` to run the real publish job.
+#
+# Authentication is blocked (see the publish job): the registry name is a
+# domain namespace (`ai.astrivya/*`), so the GitHub Actions OIDC login does
+# not apply; that shortcut only proves `io.github.*` namespaces. Domain
+# login needs the namespace DNS signing key, which this repository does not
+# yet provision. The real publish job therefore sits behind `dry_run ==
+# false` and a protected environment, and its login step carries the wiring
+# TODO. Do not enable real publish until the key is provisioned there.
+#
+# The publisher binary is pinned by release version (never a moving branch),
+# installed the same way release.yml installs its pinned tarballs. Before
+# real publish is enabled, confirm the asset name and add checksum plus
+# Sigstore bundle verification (TODOs on the install step).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: validate server.json only (no login, no publish)."
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: registry-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: validate server.json (dry run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Same pinned runtime as the release.yml publishing jobs; package
+      # caching stays off so no auth material can persist between runs.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+
+      - name: install pinned mcp-publisher
+        env:
+          # Pinned publisher release (registry audit, fetched 2026-12-12):
+          # re-verify this is current before enabling real publish.
+          MCP_PUBLISHER_VERSION: v1.8.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official publisher project: modelcontextprotocol/mcp-publisher.
+          # TODO: confirm the release asset name for the pinned version, then
+          # add SHA-256 checksum verification and Sigstore bundle (cosign)
+          # verification here before any real publish runs this binary.
+          asset="mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL --connect-timeout 15 --max-time 300 \
+            "https://github.com/modelcontextprotocol/mcp-publisher/releases/download/${MCP_PUBLISHER_VERSION}/${asset}" \
+            -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 755 "$RUNNER_TEMP/mcp-publisher" /usr/local/bin/mcp-publisher
+          mcp-publisher --version
+
+      - name: validate registry descriptor
+        shell: bash
+        run: mcp-publisher validate ./crates/memnoth-mcp/server.json
+
+  publish:
+    name: publish server.json to the registry
+    needs: validate
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Protected environment: the namespace DNS signing key belongs here, and
+    # required-reviewer rules on the environment are the human gate for a
+    # real publish. Dry runs never enter this job.
+    environment: registry-publish
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+
+      - name: install pinned mcp-publisher
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          # TODO: same asset-name, checksum, and Sigstore verification
+          # follow-up as the validate job.
+          asset="mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL --connect-timeout 15 --max-time 300 \
+            "https://github.com/modelcontextprotocol/mcp-publisher/releases/download/${MCP_PUBLISHER_VERSION}/${asset}" \
+            -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 755 "$RUNNER_TEMP/mcp-publisher" /usr/local/bin/mcp-publisher
+          mcp-publisher --version
+
+      - name: log in to the registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          # TODO (blocker): domain-namespace login needs the namespace DNS
+          # signing key from the protected environment above. Provision that
+          # key as an environment secret, write it to a 0600 temp file (the
+          # release.yml minisign key-file pattern), confirm the login flags
+          # for the pinned publisher release, and only then enable this
+          # step. Until then `dry_run: false` must not be used.
+          mcp-publisher login --domain astrivya.ai
+
+      - name: publish registry descriptor
+        shell: bash
+        run: mcp-publisher publish ./crates/memnoth-mcp/server.json
+
+      - name: smoke-check the published listing
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="$(python3 -c 'import json; print(json.load(open("crates/memnoth-mcp/server.json"))["name"])')"
+          version="$(python3 -c 'import json; print(json.load(open("crates/memnoth-mcp/server.json"))["version"])')"
+          body="$(curl -fsSL --connect-timeout 15 --max-time 60 "https://registry.modelcontextprotocol.io/v0.1/servers/${name}")"
+          printf '%s\n' "$body" | grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"${version}\"" || {
+            echo "published listing does not report version ${version} for ${name}" >&2
+            exit 1
+          }
+          echo "registry listing ${name}@${version} is live"
