@@ -716,9 +716,22 @@ pub fn index_delta_signed(added: usize, removed: usize) -> i64 {
     added - removed
 }
 
+/// Classify a signed reconcile delta by direction.
+///
+/// Pure formatting: no state, no I/O, no clock. A positive net change is
+/// `added`, a negative one is `removed`, and zero is `unchanged`. This is the
+/// label counterpart of [`index_delta_signed`].
+pub fn index_delta_label(delta: i64) -> &'static str {
+    match delta.cmp(&0) {
+        std::cmp::Ordering::Greater => "added",
+        std::cmp::Ordering::Less => "removed",
+        std::cmp::Ordering::Equal => "unchanged",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{index_delta_signed, index_delta_total, render_index_delta};
+    use super::{index_delta_label, index_delta_signed, index_delta_total, render_index_delta};
 
     #[test]
     fn render_index_delta_all_zero() {
@@ -797,6 +810,28 @@ mod tests {
                 index_delta_signed(added, removed),
                 expected,
                 "index_delta_signed({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn index_delta_label_table_driven() {
+        let cases: &[(i64, &'static str)] = &[
+            (i64::MIN, "removed"),
+            (-1_000, "removed"),
+            (-5, "removed"),
+            (-1, "removed"),
+            (0, "unchanged"),
+            (1, "added"),
+            (5, "added"),
+            (1_000, "added"),
+            (i64::MAX, "added"),
+        ];
+        for &(delta, expected) in cases {
+            assert_eq!(
+                index_delta_label(delta),
+                expected,
+                "index_delta_label({delta})"
             );
         }
     }

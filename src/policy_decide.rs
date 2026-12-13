@@ -905,6 +905,26 @@ pub fn allowed_outcome_label() -> &'static str {
     outcome_label(default_tier())
 }
 
+/// The default outcome label, `deny` — a pure composition of
+/// [`allowed_outcome_label`] over [`default_tier`], with no rule of its own.
+///
+/// `default_outcome()` *is* `allowed_outcome_label()`. The default tier is
+/// [`Tier::T0`], the strictest tier that never runs, and
+/// [`allowed_outcome_label`] projects it to the deny outcome — so the result
+/// is the `deny` word through [`DecisionOutcome::as_str`], reached only through
+/// existing helpers. No outcome word is re-spelled here, no label is invented,
+/// and no input is consulted: a caller that has no tier yet gets the outcome
+/// that permits nothing until a real floor raises it.
+///
+/// Because it composes [`allowed_outcome_label`], its answer agrees with
+/// `outcome_for_tier(strictest_tier())` and with `outcome_for_tier("")`: the
+/// strictest tier and the empty label both resolve to `T0` and deny.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn default_outcome() -> &'static str {
+    allowed_outcome_label()
+}
+
 /// Render several tiers as one `<tier>: <outcome>` line per tier, in input
 /// order, joined by `\n`.
 ///
@@ -2380,6 +2400,66 @@ mod tests {
         }
         // Purity: no I/O, clock, or state leaks into the answer.
         assert_eq!(allowed_outcome_label(), allowed_outcome_label());
+    }
+
+    #[test]
+    fn default_outcome_pins_the_exact_deny_label() {
+        // Table-driven with one row: the default outcome is a single value,
+        // but the literal is spelled out so neither the word nor its
+        // resolution can drift. The expected word comes from the typed
+        // vocabulary; the literal pins the exact bytes.
+        let cases: [(&str, &str); 1] = [(default_outcome(), DecisionOutcome::Deny.as_str())];
+        for (label, expected) in cases {
+            assert_eq!(label, expected, "default outcome label");
+            assert_eq!(label, "deny", "the default outcome is deny");
+            assert_eq!(
+                DecisionOutcome::from_label(label),
+                Ok(DecisionOutcome::Deny),
+                "label names deny"
+            );
+        }
+    }
+
+    #[test]
+    fn default_outcome_agrees_with_strictest_tier_and_outcome_for_tier() {
+        // Table of (default, allowed composition, strictest projection,
+        // default projection, empty projection). `default_outcome` is
+        // `allowed_outcome_label()` with no rule of its own, and the strictest
+        // tier is the default tier, so every projection denies — agreeing with
+        // `outcome_for_tier("")`. Every expected word comes from a helper.
+        let cases: [(&str, &str, &str, &str, &str); 1] = [(
+            default_outcome(),
+            allowed_outcome_label(),
+            outcome_for_tier(strictest_tier()),
+            outcome_for_tier(default_tier()),
+            outcome_for_tier(""),
+        )];
+        for (default, allowed, strict, via_default, via_empty) in cases {
+            assert_eq!(default, allowed, "is allowed_outcome_label()");
+            assert_eq!(
+                strictest_tier(),
+                default_tier(),
+                "strictest tier is the default tier"
+            );
+            assert_eq!(
+                default, strict,
+                "agrees with outcome_for_tier(strictest_tier())"
+            );
+            assert_eq!(
+                default, via_default,
+                "agrees with outcome_for_tier(default_tier())"
+            );
+            assert_eq!(default, via_empty, "agrees with outcome_for_tier(\"\")");
+            assert_eq!(
+                default,
+                DecisionOutcome::Deny.as_str(),
+                "the default denies"
+            );
+        }
+        // Purity: no I/O, clock, or state leaks into the answer; the result is
+        // the same bytes on every call and identical to allowed_outcome_label().
+        assert_eq!(default_outcome(), default_outcome());
+        assert_eq!(default_outcome(), allowed_outcome_label());
     }
 
     #[test]

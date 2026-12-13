@@ -927,6 +927,29 @@ pub fn all_gate_labels() -> Vec<&'static str> {
     gate_names()
 }
 
+/// Distinct in-range gate indices, ordered by first occurrence in the input.
+///
+/// Pure: reads only the input slice and the real [`GATE_NAMES`] constant (via
+/// [`gate_label`]) to decide which indices are in range — no I/O, no clock, no
+/// invented indices. Each in-range index appears in the result exactly once, at
+/// the position of its first occurrence in the input: input first-occurrence
+/// order, *not* declaration order. Out-of-range indices are skipped entirely and
+/// contribute no entry. An empty input yields an empty vector; all-out-of-range
+/// indices yield an empty vector. Every returned index is one for which
+/// [`gate_label`] returns a real label.
+pub fn gate_index_set(indices: &[usize]) -> Vec<usize> {
+    let mut seen: Vec<usize> = Vec::new();
+    for index in indices {
+        if gate_label(*index).is_none() {
+            continue;
+        }
+        if !seen.contains(index) {
+            seen.push(*index);
+        }
+    }
+    seen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +1886,54 @@ mod tests {
         }
         // One past the last label has no gate_label.
         assert_eq!(gate_label(labels.len()), None);
+    }
+
+    #[test]
+    fn gate_index_set_matches_exact_table() {
+        // Table-driven exact expectations: each input maps to its distinct
+        // in-range indices, ordered by first occurrence in the input (not
+        // declaration order). Out-of-range indices are skipped; duplicates fold
+        // into one entry at the position of their first occurrence.
+        let cases: Vec<(Vec<usize>, Vec<usize>)> = vec![
+            // empty: no indices, no set
+            (vec![], vec![]),
+            // valid: every real index, in declaration order (= input order here)
+            (vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
+            // valid but reversed: output follows input first-occurrence order,
+            // not declaration order
+            (vec![4, 3, 2, 1, 0], vec![4, 3, 2, 1, 0]),
+            // mixed valid/invalid: out-of-range skipped, survivors in order
+            (vec![0, 5, 2, 99, 4], vec![0, 2, 4]),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each index appears once, at its first occurrence
+            (vec![0, 0, 2, 2, 4, 4], vec![0, 2, 4]),
+            // interleaved duplicates: position is set by first occurrence, and
+            // later repeats do not move it
+            (vec![2, 0, 2, 1, 0], vec![2, 0, 1]),
+        ];
+
+        for (indices, expected) in cases {
+            let set = gate_index_set(&indices);
+            assert_eq!(set, expected, "indices: {indices:?}");
+
+            // No invented index: every returned index is in range.
+            for index in &set {
+                assert!(gate_label(*index).is_some(), "invented index: {index}");
+            }
+            // Distinct: no index appears twice in the result.
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                set.iter().all(|index| seen.insert(*index)),
+                "duplicate index in result: {set:?}"
+            );
+            // Composition invariant: the set is exactly the distinct keys of
+            // gate_pair_counts, in the same first-occurrence order.
+            let keys: Vec<usize> = gate_pair_counts(&indices)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(set, keys, "indices: {indices:?}");
+        }
     }
 }
