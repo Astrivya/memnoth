@@ -588,6 +588,17 @@ pub fn render_chaos_summary(scenarios: usize, failures: usize) -> String {
     format!("chaos scenarios={scenarios} failures={failures}")
 }
 
+/// Compose a chaos run's scenario count from a scenario count and a failure
+/// count.
+///
+/// Pure composition only: the result is `scenarios.saturating_add(failures)`.
+/// The add saturates at `usize::MAX` rather than wrapping, so even the largest
+/// inputs stay ordered. There is no I/O, clock, validation, or interpretation
+/// of what the two counts mean; the caller owns those decisions.
+pub fn chaos_scenario_count(scenarios: usize, failures: usize) -> usize {
+    scenarios.saturating_add(failures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +808,27 @@ mod tests {
         assert!(!rendered.contains('\n'));
         assert!(!rendered.contains('\r'));
         assert_eq!(rendered.lines().count(), 1);
+    }
+
+    #[test]
+    fn chaos_scenario_count_table_driven() {
+        // (scenarios, failures, expected) — empty, mixed, and usize::MAX cases.
+        let cases: &[(usize, usize, usize)] = &[
+            (0, 0, 0),
+            (0, 7, 7),
+            (12, 3, 15),
+            (1_000_000, 42, 1_000_042),
+            (usize::MAX, 0, usize::MAX),
+            (0, usize::MAX, usize::MAX),
+            (usize::MAX, 1, usize::MAX),
+            (usize::MAX, usize::MAX, usize::MAX),
+        ];
+        for &(scenarios, failures, expected) in cases {
+            assert_eq!(
+                chaos_scenario_count(scenarios, failures),
+                expected,
+                "scenarios={scenarios} failures={failures}"
+            );
+        }
     }
 }

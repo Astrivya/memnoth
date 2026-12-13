@@ -196,6 +196,13 @@ pub fn plan_anchor_labels() -> Vec<&'static str> {
     vec!["Free", "Pro", "team", "Starter"]
 }
 
+/// How many plan-name identifiers this module names. Pure composition of
+/// [`plan_anchor_labels`]: it reads no client, context, clock or network and
+/// carries no price figures — it is only the length of the label list.
+pub fn plan_anchor_count() -> usize {
+    plan_anchor_labels().len()
+}
+
 /// `mn limits` — the quotas the control plane reports, and nothing more.
 fn limits(ctx: &AppContext) -> Result<Outcome> {
     let client = get_cloud_client(ctx)?;
@@ -380,5 +387,25 @@ mod tests {
                 .iter()
                 .all(|label| label.chars().all(char::is_alphabetic))
         );
+    }
+
+    #[test]
+    fn plan_anchor_count_is_pinned_by_table_to_the_labels() {
+        // Exact current truth, one row per identifier in order. Every pinned
+        // label is alphabetic only — no invented price figures — and the count
+        // comes from this table, so adding or dropping an identifier fails here.
+        let rows: &[(usize, &str)] = &[(0, "Free"), (1, "Pro"), (2, "team"), (3, "Starter")];
+
+        let labels = plan_anchor_labels();
+        assert_eq!(labels.len(), rows.len(), "label set changed: {labels:?}");
+        for &(index, label) in rows {
+            assert_eq!(labels[index], label);
+            assert!(label.chars().all(char::is_alphabetic), "{label}");
+        }
+        // Pure composition: the count is only the length of the label list,
+        // pinned here to the exact current count of 4.
+        assert_eq!(plan_anchor_count(), 4);
+        assert_eq!(plan_anchor_count(), rows.len());
+        assert_eq!(plan_anchor_count(), labels.len());
     }
 }
