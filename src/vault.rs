@@ -1585,6 +1585,23 @@ impl ForgetRecord {
                 .map(str::to_owned),
         })
     }
+
+    /// Write the record back in the `vault.forget` outcome shape
+    /// [`Self::from_outcome_data`] reads, so a record can be persisted and
+    /// later handed to verification unchanged. Optional fields the record
+    /// does not carry are emitted as JSON `null`, which reads back as
+    /// `None`.
+    pub fn to_outcome_data(&self) -> Value {
+        json!({
+            "entity": self.entity_name,
+            "entity_id": self.entity_id,
+            "reason": self.reason,
+            "at": self.at,
+            "content_hash": self.content_hash,
+            "ledger_seq": self.ledger_seq,
+            "ledger_hash": self.ledger_hash,
+        })
+    }
 }
 
 /// The outcome of verifying one forget record against one vault.
@@ -1876,6 +1893,57 @@ pub fn verify_forget(
             .with_fix("run `memnoth vault status` to check vault state")
             .with_docs_url(crate::context::docs_url("vault/forget"))
     })
+}
+
+/// Emit a forget receipt for a completed verification: the object a
+/// caller persists as evidence of the forget. It carries the record's
+/// identifying fields and hash bindings, the verdict, and the per-lane
+/// counts — never entity or observation content text.
+///
+/// `verified_at` is the caller-supplied verification instant in epoch
+/// milliseconds. Use [`forget_receipt_json`] when the current instant is
+/// the one wanted.
+///
+/// The record fields appear twice, both in the `vault.forget` outcome
+/// shape: at the top level, so the persisted receipt itself can be fed
+/// back to [`verify_forget`] or [`ForgetRecord::from_outcome_data`]
+/// unchanged, and nested under `record` for a reader that wants the
+/// record apart from the verdict. `observation_rows_live_window` is
+/// stated at the top level, separately from the serving-lane counts
+/// (it is also mirrored inside `counts`, matching
+/// [`ForgetVerification::to_value`]): it counts stored observation rows
+/// whose own window is still open, retained for as-of history. A
+/// `verified` verdict over the serving lanes therefore never reads as
+/// "no stored rows remain".
+pub fn forget_receipt_json_at(
+    record: &ForgetRecord,
+    verification: &ForgetVerification,
+    verified_at: i64,
+) -> Value {
+    let mut receipt = verification.to_value();
+    let record_data = record.to_outcome_data();
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert("schema".to_string(), json!("mn-forget-receipt/1"));
+        if let Some(record_obj) = record_data.as_object() {
+            for (key, value) in record_obj {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        obj.insert("record".to_string(), record_data);
+        obj.insert(
+            "observation_rows_live_window".to_string(),
+            json!(verification.counts.observation_rows_live_window),
+        );
+        obj.insert("verified_at".to_string(), json!(verified_at));
+    }
+    receipt
+}
+
+/// Emit a forget receipt stamped with the current instant. See
+/// [`forget_receipt_json_at`] for the shape and the caller-supplied
+/// instant variant.
+pub fn forget_receipt_json(record: &ForgetRecord, verification: &ForgetVerification) -> Value {
+    forget_receipt_json_at(record, verification, now_ms())
 }
 
 /// `memnoth vault correct` — supersede a belief with new content.
@@ -4662,6 +4730,135 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_receipt_round_trips_outcome_to_verified_receipt() {
+        let dir = temp("forgetreceipt");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        remember(
+            &ctx,
+            "receipttarget",
+            "fact",
+            None,
+            "concept",
+            &["receiptcanarytoken".into()],
+            None,
+        )
+        .unwrap();
+
+        // Outcome JSON -> record -> verify -> receipt.
+        let outcome = forget(&ctx, "receipttarget", "receipt cleanup", true).unwrap();
+        let record = ForgetRecord::from_outcome_data(&outcome.data).unwrap();
+        let verification = verify_forget(&ctx, &outcome.data).unwrap();
+        assert_eq!(verification.verdict, ForgetVerdict::Verified);
+
+        let verified_at = 1_899_999_999_999_i64;
+        let receipt = forget_receipt_json_at(&record, &verification, verified_at);
+        assert_eq!(receipt["schema"], "mn-forget-receipt/1");
+        assert_eq!(receipt["verdict"], "verified");
+        assert_eq!(receipt["lane"], Value::Null);
+        assert_eq!(receipt["verified_at"], verified_at);
+        assert_eq!(receipt["counts"]["tombstone_records"], 1);
+        assert_eq!(receipt["counts"]["by_name"], 0);
+        assert_eq!(receipt["counts"]["entity_at"], 0);
+        assert_eq!(receipt["counts"]["current"], 0);
+        assert_eq!(receipt["counts"]["entity_fts"], 0);
+        assert_eq!(receipt["counts"]["hybrid"], 0);
+        assert_eq!(receipt["counts"]["observations"], 0);
+        // Storage stated separately from the serving lanes, and mirrored
+        // in counts: a verified forget still retains the history row.
+        assert_eq!(receipt["observation_rows_live_window"], 1);
+        assert_eq!(receipt["counts"]["observation_rows_live_window"], 1);
+        // The record fields the caller persists.
+        assert_eq!(receipt["entity_id"], outcome.data["entity_id"]);
+        assert_eq!(receipt["entity"], "receipttarget");
+        assert_eq!(receipt["reason"], "receipt cleanup");
+        assert_eq!(receipt["at"], outcome.data["at"]);
+        assert_eq!(receipt["record"], record.to_outcome_data());
+
+        // The persisted receipt is exactly what verify consumes: it
+        // reads back to the same record at the top level and nested,
+        // and verifies against the vault unchanged.
+        assert_eq!(ForgetRecord::from_outcome_data(&receipt).unwrap(), record);
+        assert_eq!(
+            ForgetRecord::from_outcome_data(&receipt["record"]).unwrap(),
+            record
+        );
+        assert_eq!(
+            verify_forget(&ctx, &receipt).unwrap().verdict,
+            ForgetVerdict::Verified
+        );
+
+        // No entity or observation content body rides along: the
+        // remembered text and any content field stay out of the receipt.
+        let serialized = receipt.to_string();
+        assert!(!serialized.contains("receiptcanarytoken"), "{serialized}");
+        assert!(receipt.get("content").is_none(), "{receipt}");
+        assert!(receipt["record"].get("content").is_none(), "{receipt}");
+
+        // The two-argument form stamps the current instant.
+        let before = now_ms();
+        let stamped = forget_receipt_json(&record, &verification);
+        let after = now_ms();
+        let stamp = stamped["verified_at"].as_i64().unwrap();
+        assert!((before..=after).contains(&stamp), "{stamped}");
+        assert_eq!(stamped["schema"], "mn-forget-receipt/1");
+        assert_eq!(stamped["verdict"], "verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_receipt_json_renders_residue_verdict_and_record() {
+        // A record carrying every optional binding round-trips through
+        // the outcome shape unchanged.
+        let record = ForgetRecord {
+            entity_id: 42,
+            entity_name: Some("residuetarget".into()),
+            reason: Some("cleanup".into()),
+            at: Some(1_700_000_000_000),
+            content_hash: Some("a".repeat(64)),
+            ledger_seq: Some(7),
+            ledger_hash: Some("b".repeat(64)),
+        };
+        assert_eq!(
+            ForgetRecord::from_outcome_data(&record.to_outcome_data()).unwrap(),
+            record
+        );
+
+        let verification = ForgetVerification {
+            verdict: ForgetVerdict::ResidueFound {
+                lane: ForgetLane::Hybrid,
+            },
+            entity_id: record.entity_id,
+            counts: ForgetLaneCounts {
+                tombstone_records: 1,
+                hybrid: 2,
+                observation_rows_live_window: 3,
+                ..ForgetLaneCounts::default()
+            },
+        };
+        let receipt = forget_receipt_json_at(&record, &verification, 1_700_000_123_456);
+        assert_eq!(receipt["schema"], "mn-forget-receipt/1");
+        assert_eq!(receipt["verdict"], "residue_found");
+        assert_eq!(receipt["lane"], "hybrid");
+        assert_eq!(receipt["counts"]["tombstone_records"], 1);
+        assert_eq!(receipt["counts"]["hybrid"], 2);
+        assert_eq!(receipt["observation_rows_live_window"], 3);
+        assert_eq!(receipt["counts"]["observation_rows_live_window"], 3);
+        assert_eq!(receipt["verified_at"], 1_700_000_123_456i64);
+        assert_eq!(receipt["entity_id"], 42);
+        assert_eq!(receipt["entity"], "residuetarget");
+        assert_eq!(receipt["content_hash"], "a".repeat(64));
+        assert_eq!(receipt["ledger_seq"], 7);
+        assert_eq!(receipt["ledger_hash"], "b".repeat(64));
+        // The nested record is the outcome-shape emission.
+        assert_eq!(
+            ForgetRecord::from_outcome_data(&receipt["record"]).unwrap(),
+            record
+        );
+        assert!(receipt["record"].get("content").is_none());
     }
 }
 

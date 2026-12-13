@@ -32,6 +32,24 @@
 //!
 //! The preset thresholds and factor ranges are starting constants to be
 //! tuned against outcomes, not measured values.
+//!
+//! # Runner
+//!
+//! [`run_jury`] is the pure single-panel entry point: it takes ballots
+//! that are already cast (no model calls, no clock reads) plus one
+//! already-selected policy, sorts the ballots into a deterministic
+//! order, and wraps [`compute_quorum`] into the three-way gate-facing
+//! [`JuryOutcome`]. The plurality verdict's weighted total, threshold,
+//! admitted-juror minimum, and dissent floor decide `Merge` vs
+//! `Block` vs `NoQuorum`; an investigate plurality collapses to
+//! `NoQuorum`, because needing a closer look is neither a merge nor a
+//! block. Every ballot is accounted for exactly once:
+//! `offered == admitted.len() + withheld.len()`. Losing admitted
+//! votes come back as dissent records in every outcome, stamped
+//! `valid_from = 0` (the runner reads no clock; a caller that needs a
+//! real timestamp uses [`compute_quorum`] with its own `now_ms`).
+//! Ballots spanning more than one cluster are not a panel and fail
+//! closed to `NoQuorum` with nothing admitted.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -630,6 +648,241 @@ fn plurality_verdict(totals: &[(VoteVerdict, f64); 3]) -> Option<(VoteVerdict, f
     if tied { None } else { best }
 }
 
+/// Runner-level decision for one panel of ballots, collapsed from
+/// [`QuorumOutcome`] to the three gate-facing results. An investigate
+/// quorum is not a merge or a block, so it lands in `NoQuorum`: the
+/// cluster needs a closer look before it can be decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JuryOutcomeKind {
+    /// Weighted merge quorum reached, with no floor-level dissent.
+    Merge,
+    /// Weighted block quorum reached.
+    Block,
+    /// No decision: tie, investigate plurality, too few admitted
+    /// jurors, a missed threshold, a tripped dissent floor, an empty
+    /// panel, or ballots that do not form a single cluster.
+    NoQuorum,
+}
+
+impl JuryOutcomeKind {
+    /// Short label: `"merge"`, `"block"`, or `"no-quorum"`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            JuryOutcomeKind::Merge => "merge",
+            JuryOutcomeKind::Block => "block",
+            JuryOutcomeKind::NoQuorum => "no-quorum",
+        }
+    }
+
+    /// Gate-style exit code: `0` merge, `2` block, `1` look closer.
+    pub const fn gate_exit_code(self) -> i32 {
+        match self {
+            JuryOutcomeKind::Merge => 0,
+            JuryOutcomeKind::Block => 2,
+            JuryOutcomeKind::NoQuorum => 1,
+        }
+    }
+}
+
+impl From<QuorumOutcome> for JuryOutcomeKind {
+    fn from(outcome: QuorumOutcome) -> Self {
+        match outcome {
+            QuorumOutcome::Merge => JuryOutcomeKind::Merge,
+            QuorumOutcome::Block => JuryOutcomeKind::Block,
+            QuorumOutcome::Investigate | QuorumOutcome::NoQuorum => JuryOutcomeKind::NoQuorum,
+        }
+    }
+}
+
+/// The result of [`run_jury`] over one panel of ballots: the collapsed
+/// [`JuryOutcomeKind`], the admitted weighted votes, the ballots that
+/// were withheld, and the dissent records assembled from the losing
+/// admitted votes.
+///
+/// Receipt invariant: `offered == admitted.len() + withheld.len()`.
+/// Every ballot cast on the panel is accounted for exactly once, in
+/// deterministic order, whatever the decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JuryOutcome {
+    /// Collapsed gate-facing decision.
+    pub outcome: JuryOutcomeKind,
+    /// Cluster the panel voted on. Empty when the panel was empty or
+    /// spanned more than one cluster (which fails closed).
+    pub cluster_id: String,
+    /// Identifier of the policy that was applied.
+    pub policy_id: String,
+    /// Threshold applied (the policy value when finite and
+    /// non-negative, else `0.0` — an invalid threshold fails closed).
+    pub threshold: f64,
+    /// Sum of admitted merge weights.
+    pub weighted_merge: f64,
+    /// Sum of admitted block weights.
+    pub weighted_block: f64,
+    /// Sum of admitted investigate weights.
+    pub weighted_investigate: f64,
+    /// Total ballots offered on this panel:
+    /// `admitted.len() + withheld.len()`.
+    pub offered: usize,
+    /// Admitted votes with weights, in deterministic order.
+    pub admitted: Vec<WeightedVote>,
+    /// Withheld ballots (zero weight: no evidence or a zero factor),
+    /// preserved verbatim in deterministic order. On the
+    /// mixed-cluster fail-closed path every ballot is withheld,
+    /// because no ballot was admitted to a decision.
+    pub withheld: Vec<JurorVote>,
+    /// Dissent records assembled from the losing admitted votes (all
+    /// admitted votes when the panel tied), preserved in every
+    /// outcome alongside the decision they dissented from.
+    pub dissent: Vec<DissentRecord>,
+}
+
+impl JuryOutcome {
+    /// True when the receipt counts reconcile:
+    /// `offered == admitted.len() + withheld.len()`.
+    pub fn receipt_reconciles(&self) -> bool {
+        self.offered == self.admitted.len() + self.withheld.len()
+    }
+
+    /// Number of admitted votes (`admitted.len()`).
+    pub fn admitted_count(&self) -> usize {
+        self.admitted.len()
+    }
+
+    /// Number of withheld ballots (`withheld.len()`).
+    pub fn withheld_count(&self) -> usize {
+        self.withheld.len()
+    }
+
+    /// Gate-style exit code for this outcome (see
+    /// [`JuryOutcomeKind::gate_exit_code`]).
+    pub fn gate_exit_code(&self) -> i32 {
+        self.outcome.gate_exit_code()
+    }
+}
+
+const fn evidence_kind_rank(kind: EvidenceKind) -> u8 {
+    match kind {
+        EvidenceKind::FileLine => 0,
+        EvidenceKind::GraphHop => 1,
+        EvidenceKind::VaultFact => 2,
+        EvidenceKind::TestReceipt => 3,
+        EvidenceKind::Linter => 4,
+    }
+}
+
+fn compare_evidence_refs(a: &[EvidenceRef], b: &[EvidenceRef]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        match x.pointer.cmp(&y.pointer) {
+            Ordering::Equal => {}
+            non_equal => return non_equal,
+        }
+        match evidence_kind_rank(x.kind).cmp(&evidence_kind_rank(y.kind)) {
+            Ordering::Equal => {}
+            non_equal => return non_equal,
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Full deterministic ballot order: the [`compare_votes`] key first
+/// (juror, verdict, severity), then weight and the individual weight
+/// factors, then the evidence pointers. Sorting the panel by this key
+/// before [`compute_quorum`] runs makes its stable sorts reproduce
+/// the same admitted, withheld, and dissent order from any input
+/// permutation of the same ballot multiset.
+fn compare_ballots(a: &JurorVote, b: &JurorVote) -> Ordering {
+    a.cluster_id
+        .cmp(&b.cluster_id)
+        .then_with(|| compare_votes(a, b))
+        .then_with(|| a.weight().total_cmp(&b.weight()))
+        .then_with(|| a.evidence.total_cmp(&b.evidence))
+        .then_with(|| a.calibration.total_cmp(&b.calibration))
+        .then_with(|| a.independence.total_cmp(&b.independence))
+        .then_with(|| compare_evidence_refs(&a.evidence_refs, &b.evidence_refs))
+}
+
+/// Run one sealed panel of ballots to a gate-facing decision.
+///
+/// Pure: the ballots are inputs, there are no model calls and no
+/// clock reads. The given `policy` is applied directly — its path
+/// globs are ignored, because selecting the policy for a path is the
+/// caller's job ([`policy_for_path`] does that selection) — and the
+/// weighted plurality, threshold, admitted-juror minimum, and dissent
+/// floor are decided by [`compute_quorum`]. An investigate plurality
+/// collapses to [`JuryOutcomeKind::NoQuorum`].
+///
+/// The ballots must form a single cluster's panel. A panel spanning
+/// more than one `cluster_id` is not one decision, so it fails closed:
+/// `NoQuorum`, nothing admitted, every ballot withheld verbatim in
+/// deterministic order, and no dissent (dissent records are assembled
+/// only from admitted losing votes). An empty panel is likewise
+/// `NoQuorum` with zero counts. Dissent records produced here carry
+/// `valid_from = 0`; use [`compute_quorum`] directly when a real
+/// timestamp is needed.
+pub fn run_jury(ballots: &[JurorVote], policy: &QuorumPolicy) -> JuryOutcome {
+    let mut sorted: Vec<JurorVote> = ballots.to_vec();
+    sorted.sort_by(compare_ballots);
+
+    let mixed_clusters = sorted
+        .windows(2)
+        .any(|pair| pair[0].cluster_id != pair[1].cluster_id);
+    if mixed_clusters {
+        return JuryOutcome {
+            outcome: JuryOutcomeKind::NoQuorum,
+            cluster_id: String::new(),
+            policy_id: policy.id.clone(),
+            threshold: if policy.threshold.is_finite() && policy.threshold >= 0.0 {
+                policy.threshold
+            } else {
+                0.0
+            },
+            weighted_merge: 0.0,
+            weighted_block: 0.0,
+            weighted_investigate: 0.0,
+            offered: sorted.len(),
+            admitted: Vec::new(),
+            withheld: sorted,
+            dissent: Vec::new(),
+        };
+    }
+
+    let cluster_id = sorted.first().map_or("", |v| v.cluster_id.as_str());
+    let mut applied = policy.clone();
+    applied.path_globs.clear();
+    let quorum = compute_quorum(&sorted, cluster_id, "", &[applied], 0);
+    let QuorumResult {
+        cluster_id,
+        outcome,
+        policy_id,
+        threshold,
+        weighted_merge,
+        weighted_block,
+        weighted_investigate,
+        admitted,
+        withheld,
+        dissent,
+        ..
+    } = quorum;
+
+    JuryOutcome {
+        outcome: JuryOutcomeKind::from(outcome),
+        cluster_id,
+        // The applied policy always matches (its globs were cleared
+        // above), so `None` is unreachable; fall back to empty rather
+        // than panic if that ever changes.
+        policy_id: policy_id.unwrap_or_default(),
+        threshold,
+        weighted_merge,
+        weighted_block,
+        weighted_investigate,
+        offered: ballots.len(),
+        admitted,
+        withheld,
+        dissent,
+    }
+}
+
 fn path_matches(pattern: &str, path: &str) -> bool {
     let pat = pattern.replace('\\', "/");
     let pth = path.replace('\\', "/");
@@ -677,4 +930,200 @@ fn segment_matches(pattern: &str, segment: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A weight-1.0 admitted vote on `cluster-1`: test-receipt
+    /// evidence (strength 1.0) at calibration and independence 1.0.
+    fn vote(juror: &str, verdict: VoteVerdict, severity: Severity) -> JurorVote {
+        JurorVote::new(
+            juror,
+            "cluster-1",
+            verdict,
+            severity,
+            vec![EvidenceRef {
+                kind: EvidenceKind::TestReceipt,
+                pointer: format!("tests/{juror}.rs:1"),
+            }],
+            1.0,
+            1.0,
+        )
+    }
+
+    /// A ballot with no evidence refs: inadmissible, weighs zero.
+    fn unevidenced(juror: &str, verdict: VoteVerdict) -> JurorVote {
+        JurorVote::new(
+            juror,
+            "cluster-1",
+            verdict,
+            Severity::P2,
+            Vec::new(),
+            1.0,
+            1.0,
+        )
+    }
+
+    fn assert_receipt(outcome: &JuryOutcome, offered: usize) {
+        assert_eq!(outcome.offered, offered);
+        assert_eq!(
+            outcome.offered,
+            outcome.admitted.len() + outcome.withheld.len()
+        );
+        assert!(outcome.receipt_reconciles());
+    }
+
+    #[test]
+    fn unanimous_merge() {
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::Merge);
+        assert_eq!(outcome.outcome.as_str(), "merge");
+        assert_eq!(outcome.gate_exit_code(), 0);
+        assert_eq!(outcome.cluster_id, "cluster-1");
+        assert_eq!(outcome.policy_id, "auto");
+        assert_eq!(outcome.weighted_merge, 3.0);
+        assert_eq!(outcome.admitted_count(), 3);
+        assert_eq!(outcome.withheld_count(), 0);
+        assert!(outcome.dissent.is_empty());
+        assert_receipt(&outcome, 3);
+    }
+
+    #[test]
+    fn split_block() {
+        let ballots = vec![
+            vote("ana", VoteVerdict::Block, Severity::P1),
+            vote("ben", VoteVerdict::Block, Severity::P1),
+            vote("cy", VoteVerdict::Block, Severity::P1),
+            vote("dee", VoteVerdict::Merge, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::Block);
+        assert_eq!(outcome.gate_exit_code(), 2);
+        assert_eq!(outcome.weighted_block, 3.0);
+        assert_eq!(outcome.weighted_merge, 1.0);
+        assert_eq!(outcome.dissent.len(), 1);
+        assert_eq!(outcome.dissent[0].juror, "dee");
+        assert_eq!(outcome.dissent[0].severity, Severity::P2);
+        assert!(outcome.dissent[0].is_open());
+        assert_receipt(&outcome, 4);
+    }
+
+    #[test]
+    fn tie_no_quorum() {
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Block, Severity::P2),
+            vote("dee", VoteVerdict::Block, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::NoQuorum);
+        assert_eq!(outcome.gate_exit_code(), 1);
+        assert_eq!(outcome.weighted_merge, outcome.weighted_block);
+        // No plurality: every admitted vote is preserved as dissent.
+        assert_eq!(outcome.dissent.len(), 4);
+        assert_receipt(&outcome, 4);
+    }
+
+    #[test]
+    fn dissent_preserved_on_merge() {
+        // The block vote sits below the auto preset's P1 dissent
+        // floor, so the merge stands — but the dissent is kept.
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+            vote("dee", VoteVerdict::Block, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::Merge);
+        assert_eq!(outcome.dissent.len(), 1);
+        let dissent = &outcome.dissent[0];
+        assert_eq!(dissent.juror, "dee");
+        assert_eq!(dissent.cluster_id, "cluster-1");
+        assert_eq!(dissent.severity, Severity::P2);
+        assert!(dissent.is_open());
+        // The pure runner reads no clock and stamps valid_from 0.
+        assert_eq!(dissent.valid_from, 0);
+        assert_receipt(&outcome, 4);
+    }
+
+    #[test]
+    fn withheld_ballots_still_receipt() {
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+            unevidenced("dee", VoteVerdict::Merge),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::Merge);
+        assert_eq!(outcome.admitted_count(), 3);
+        assert_eq!(outcome.withheld_count(), 1);
+        assert_eq!(outcome.withheld[0].juror, "dee");
+        assert_receipt(&outcome, 4);
+    }
+
+    #[test]
+    fn input_order_does_not_change_outcome() {
+        let ballots = vec![
+            vote("dee", VoteVerdict::Block, Severity::P2),
+            unevidenced("eli", VoteVerdict::Merge),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+        ];
+        let mut reversed = ballots.clone();
+        reversed.reverse();
+
+        let forward = run_jury(&ballots, &QuorumPolicy::auto());
+        let backward = run_jury(&reversed, &QuorumPolicy::auto());
+
+        assert_eq!(forward, backward);
+        assert_eq!(forward.outcome, JuryOutcomeKind::Merge);
+        assert_receipt(&forward, 5);
+    }
+
+    #[test]
+    fn empty_panel_no_quorum() {
+        let outcome = run_jury(&[], &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::NoQuorum);
+        assert_eq!(outcome.gate_exit_code(), 1);
+        assert!(outcome.admitted.is_empty());
+        assert!(outcome.withheld.is_empty());
+        assert!(outcome.dissent.is_empty());
+        assert_receipt(&outcome, 0);
+    }
+
+    #[test]
+    fn mixed_clusters_fail_closed() {
+        let mut stray = vote("cy", VoteVerdict::Merge, Severity::P2);
+        stray.cluster_id = "cluster-2".to_string();
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            stray,
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(outcome.outcome, JuryOutcomeKind::NoQuorum);
+        assert_eq!(outcome.cluster_id, "");
+        assert!(outcome.admitted.is_empty());
+        assert_eq!(outcome.withheld.len(), 3);
+        assert!(outcome.dissent.is_empty());
+        assert_receipt(&outcome, 3);
+    }
 }
