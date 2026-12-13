@@ -193,6 +193,15 @@ pub fn byte_ratio_label(rows: &[(usize, usize)]) -> &'static str {
     }
 }
 
+/// A state name for a finished set of streams' byte share: exactly the label
+/// from [`byte_ratio_label`] — `none` at zero, `partial` for every value in
+/// between, and `full` at 100 (clamped). Pure composition of
+/// [`byte_ratio_label`] — no I/O, clock, new labels or new math, so the same
+/// rows always yield the same state.
+pub fn byte_ratio_state(rows: &[(usize, usize)]) -> &'static str {
+    byte_ratio_label(rows)
+}
+
 /// One-line rendering of a finished set of streams' byte share: `byte-ratio: `
 /// followed by the coarse label from [`byte_ratio_label`]. Pure composition of
 /// [`byte_ratio_label`] — it formats only the label it is given, so the same
@@ -1309,6 +1318,36 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(byte_ratio_label(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn byte_ratio_state_is_exact_for_empty_mixed_zero_clamp_and_overflow() {
+        // (rows of (chunks, bytes), expected state) — a pure composition of
+        // `byte_ratio_label`, so the boundaries are the label's own: "none" at
+        // ratio 0, "partial" for 1..=99, "full" at 100 (clamped). No new math.
+        let cases: &[(&[(usize, usize)], &str)] = &[
+            (&[], "none"),                                    // empty: no sums, ratio 0
+            (&[(0, 0), (0, 0)], "none"),                      // zero: both sums zero
+            (&[(5, 0), (3, 0)], "none"),                      // zero bytes with chunks: 0 / 8 = 0
+            (&[(99, 1)], "partial"),                          // boundary: 1 / 100 = 1
+            (&[(3, 10), (2, 20), (0, 5)], "partial"),         // mixed: 35 / 40 = 87
+            (&[(1, 99)], "partial"),                          // boundary: 99 / 100 = 99
+            (&[(1, 1000)], "partial"),                        // just under full: 1000 / 1001
+            (&[(0, 10)], "full"),                             // bytes only: clamps to 100
+            (&[(0, 10), (0, 5)], "full"),                     // bytes only, multiple rows
+            (&[(usize::MAX, usize::MAX)], "partial"),         // overflow: 50 in u128
+            (&[(1, usize::MAX)], "partial"),                  // overflow, bytes dominant: 99
+            (&[(usize::MAX, 0), (0, usize::MAX)], "partial"), // overflow split across rows: 50
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(byte_ratio_state(rows), *expected, "rows={rows:?}");
+            // composition guarantee: the state is exactly the label, nothing else
+            assert_eq!(
+                byte_ratio_state(rows),
+                byte_ratio_label(rows),
+                "rows={rows:?}"
+            );
         }
     }
 

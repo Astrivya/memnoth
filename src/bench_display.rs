@@ -691,6 +691,24 @@ pub fn mode_labels(observations: &[Observation]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The distinct per-row mode labels from [`mode_labels`], in first-occurrence order.
+///
+/// Pure and deterministic: this is exactly [`mode_labels`] with repeated tokens
+/// removed — no I/O, clock, global state or new arithmetic is touched, and
+/// nothing is invented. The first occurrence of each label keeps its position
+/// and every later repeat is dropped, so the result is a set of the very tokens
+/// [`mode_labels`] reports and can never contain a token it did not report. An
+/// empty slice yields an empty vector, never a sentinel label.
+pub fn mode_label_set(observations: &[Observation]) -> Vec<&'static str> {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for label in mode_labels(observations) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -2864,5 +2882,128 @@ mod mode_labels_tests {
             row.metric.clear();
         }
         assert_eq!(mode_labels(&rows), vec!["none", "none"]);
+    }
+}
+
+#[cfg(test)]
+mod mode_label_set_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_sets_for_empty_single_mixed_duplicates_and_clamp() {
+        // (rows of (solved, total), expected distinct tokens) — each row's token
+        // comes from `mode_labels`, and repeats collapse to one. A single row
+        // always reads `none` (zero solved-count spread), so every non-empty
+        // slice collapses to that one token whatever its rows' counts say.
+        let cases: [(&[(usize, usize)], &[&str]); 7] = [
+            (&[], &[]),                                       // empty slice: no labels at all
+            (&[(47, 500)], &["none"]),                        // single observation
+            (&[(47, 500), (3, 10), (0, 0)], &["none"]),       // mixed rows collapse to one token
+            (&[(47, 500), (47, 500), (47, 500)], &["none"]),  // duplicates collapse to one token
+            (&[(usize::MAX, 10), (0, 10)], &["none"]),        // clamp row: solved > total saturates
+            (&[(usize::MAX, usize::MAX), (0, 1)], &["none"]), // overflow row
+            (&[(usize::MAX - 1, usize::MAX), (0, usize::MAX)], &["none"]), // near-full row
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(
+                mode_label_set(&observations),
+                expected.to_vec(),
+                "rows={rows:?}"
+            );
+            for label in mode_label_set(&observations) {
+                assert!(
+                    matches!(label, "none" | "partial" | "full"),
+                    "only the three-way spread tokens are valid: {label:?}"
+                );
+                assert!(
+                    !label.contains('\n') && !label.contains(' '),
+                    "token must be a single fixed word: {label:?}"
+                );
+            }
+            // Deterministic: the same slice gives the same set.
+            assert_eq!(mode_label_set(&observations), mode_label_set(&observations));
+        }
+    }
+
+    #[test]
+    fn is_exactly_deduplicated_mode_labels_in_first_occurrence_order() {
+        // No new classification: the set is the very tokens `mode_labels`
+        // reports, with later repeats dropped and first occurrences kept in
+        // place — so order and membership come straight from that helper.
+        let cases: [&[(usize, usize)]; 6] = [
+            &[],
+            &[(47, 500)],
+            &[(47, 500), (3, 10), (0, 0)],
+            &[(7, 7), (7, 7), (7, 7)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let mut expected: Vec<&'static str> = Vec::new();
+            for label in mode_labels(&observations) {
+                if !expected.contains(&label) {
+                    expected.push(label);
+                }
+            }
+            assert_eq!(mode_label_set(&observations), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn never_invents_a_token_mode_labels_did_not_report() {
+        // Composition guarantee: every token in the set is one that
+        // `mode_labels` actually produced, and each appears at most once.
+        let cases: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(47, 500)],
+            &[(47, 500), (3, 10), (0, 0)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let labels = mode_labels(&observations);
+            let set = mode_label_set(&observations);
+            for label in &set {
+                assert!(labels.contains(label), "token not reported: {label:?}");
+            }
+            for label in &set {
+                assert_eq!(
+                    set.iter().filter(|candidate| *candidate == label).count(),
+                    1,
+                    "duplicate token in set: {label:?}"
+                );
+            }
+            assert!(set.len() <= labels.len(), "rows={rows:?}");
+        }
     }
 }

@@ -889,10 +889,23 @@ pub fn delta_percent_label(added: usize, removed: usize) -> &'static str {
     ratio_label(delta_ratio(added, removed))
 }
 
+/// State label for a reconcile delta given raw `added` and `removed` counts.
+///
+/// Pure composition: no state, no I/O, no clock, no new arithmetic. This is
+/// exactly [`index_delta_label`] applied to [`index_delta_signed`], returning
+/// `"added"`, `"removed"` or `"unchanged"`. It carries the direction of the net
+/// path-count change with no size and no prefix, and is safe for every `usize`
+/// input — [`usize::MAX`] included — because [`index_delta_signed`] caps its
+/// operands before subtracting so an oversized count cannot wrap into the wrong
+/// direction.
+pub fn delta_state(added: usize, removed: usize) -> &'static str {
+    index_delta_label(index_delta_signed(added, removed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_percent_label, delta_ratio, delta_sign, delta_summary,
+        delta_magnitude, delta_percent_label, delta_ratio, delta_sign, delta_state, delta_summary,
         dominant_delta, equal_delta_count, index_delta_label, index_delta_signed,
         index_delta_total, render_delta_label, render_delta_magnitude, render_index_delta,
         signed_label, unequal_delta_count,
@@ -1270,6 +1283,35 @@ mod tests {
                 delta_percent_label(added, removed),
                 expected,
                 "delta_percent_label({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_state_table_driven() {
+        // `delta_state` is `index_delta_label(index_delta_signed(added, removed))`:
+        // `added` when more paths were added than removed, `removed` when fewer,
+        // and `unchanged` when equal (which includes an empty delta). The cap
+        // inside `index_delta_signed` keeps the usize::MAX cases in the right
+        // direction instead of wrapping a huge count into the opposite label.
+        let cases: &[(usize, usize, &'static str)] = &[
+            (0, 0, "unchanged"),                   // empty
+            (5, 0, "added"),                       // growth
+            (0, 5, "removed"),                     // shrink
+            (3, 8, "removed"),                     // shrink, unequal sides
+            (8, 3, "added"),                       // growth, unequal sides
+            (4, 4, "unchanged"),                   // equal
+            (usize::MAX, 0, "added"),              // usize::MAX growth
+            (0, usize::MAX, "removed"),            // usize::MAX shrink
+            (usize::MAX, usize::MAX, "unchanged"), // usize::MAX equal
+            (usize::MAX, 1, "added"),              // usize::MAX minus one
+            (1, usize::MAX, "removed"),            // one minus usize::MAX
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                delta_state(added, removed),
+                expected,
+                "delta_state({added}, {removed})"
             );
         }
     }
