@@ -156,6 +156,18 @@ pub fn render_completion_summary(shells: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Render a plain list of shell names, one per line in input order.
+///
+/// Pure: it only formats its input, with no I/O and no clock access. An
+/// empty list renders as the single line `no shells`.
+pub fn render_shell_list(shells: &[String]) -> String {
+    if shells.is_empty() {
+        "no shells".to_string()
+    } else {
+        shells.join("\n")
+    }
+}
+
 /// Print completions to stdout.
 pub fn print_completions(shell: Shell) -> Result<()> {
     use std::io::Write;
@@ -289,5 +301,24 @@ mod tests {
             render_completion_summary(&shells),
             "completions=3\nzsh\nbash\nfish"
         );
+    }
+
+    #[test]
+    fn render_shell_list_table_driven() {
+        // (input shells, exact expected output)
+        let cases: Vec<(Vec<&str>, &str)> = vec![
+            (vec![], "no shells"),
+            (vec!["bash"], "bash"),
+            (vec!["zsh", "bash", "fish"], "zsh\nbash\nfish"),
+            (vec!["bash", "bash"], "bash\nbash"),
+            (
+                vec!["シェル", "bash", "zsh", "シェル"],
+                "シェル\nbash\nzsh\nシェル",
+            ),
+        ];
+        for (input, expected) in cases {
+            let shells: Vec<String> = input.into_iter().map(String::from).collect();
+            assert_eq!(render_shell_list(&shells), expected, "input: {:?}", shells);
+        }
     }
 }

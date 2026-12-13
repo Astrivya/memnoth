@@ -38,6 +38,19 @@ pub fn render_commit_msg_preview(subject: &str, body: Option<&str>) -> String {
     }
 }
 
+/// Split a commit-message body into trimmed, non-empty lines.
+///
+/// Both LF and CRLF endings are accepted: `str::lines` drops the terminator and
+/// normalises the two forms, then each line is trimmed before the empties are
+/// dropped. Order is preserved and a blank body yields no lines. This is a pure
+/// helper: it borrows from `body`, does no I/O, and never adds attribution text.
+pub fn render_commit_body_lines(body: &str) -> Vec<&str> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// Run `mn commit-msg`.
 pub fn run(_ctx: &AppContext, args: &CommitMsgArgs) -> Result<Outcome, ErrorOutcome> {
     let raw = std::fs::read_to_string(&args.file).map_err(|error| {
@@ -167,7 +180,7 @@ fn replace(temporary: &Path, path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_commit_msg_preview;
+    use super::{render_commit_body_lines, render_commit_msg_preview};
 
     #[test]
     fn preview_subject_only() {
@@ -195,5 +208,34 @@ mod tests {
             render_commit_msg_preview("   ", Some("body")),
             "no subject\n\nbody"
         );
+    }
+
+    #[test]
+    fn body_lines_table_driven() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("LF", "first\nsecond\nthird", &["first", "second", "third"]),
+            (
+                "CRLF",
+                "first\r\nsecond\r\nthird",
+                &["first", "second", "third"],
+            ),
+            (
+                "leading and trailing blank lines",
+                "\n\nfirst\n\nsecond\n\n",
+                &["first", "second"],
+            ),
+            ("whitespace only", "  \n\t\n  \r\n", &[]),
+            ("blank body", "", &[]),
+            (
+                "unicode",
+                "café ☕\n日本語 — naïve\n",
+                &["café ☕", "日本語 — naïve"],
+            ),
+        ];
+
+        for (name, input, expected) in cases {
+            let got = render_commit_body_lines(input);
+            assert_eq!(got.as_slice(), *expected, "case: {name}");
+        }
     }
 }
