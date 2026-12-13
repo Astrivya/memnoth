@@ -788,6 +788,18 @@ pub fn experiment_count(experiments: &[Experiment]) -> usize {
     experiments.len()
 }
 
+/// The module's real precision labels, in declaration order.
+///
+/// This module has no dedicated `Precision` type: recall/precision values are
+/// always labelled by the arm (retrieval configuration) that produced them, so
+/// the only honest source is [`Arm::ALL`] / [`Arm::as_str`]. Falling back to the
+/// arms keeps every label sourced from this module's own declaration — no
+/// invented label, no I/O, no clock and no model. Each call builds a fresh
+/// vector, so a caller cannot mutate a shared copy.
+pub fn precision_labels() -> Vec<&'static str> {
+    Arm::ALL.iter().map(|&arm| arm.as_str()).collect()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1541,5 +1553,48 @@ mod tests {
                 "{name}: must equal the slice length"
             );
         }
+    }
+
+    #[test]
+    fn precision_labels_are_exact_and_sourced_from_real_arms() {
+        // This module has no Precision type; precision is labelled by the arm
+        // that produced it, so Arm::ALL / Arm::as_str is the only real source.
+        let declared: Vec<&'static str> = Arm::ALL.iter().map(|&arm| arm.as_str()).collect();
+        let cases: Vec<(&str, Vec<&'static str>)> = vec![
+            (
+                "exact-list",
+                vec!["bm25", "rrf", "weighted-calibrated-fusion", "graph"],
+            ),
+            ("declaration-order", declared.clone()),
+        ];
+        for (name, expected) in cases {
+            let labels = precision_labels();
+            assert_eq!(labels, expected, "{name}");
+            // Every label must be a real arm label, never invented or repeated.
+            let distinct: BTreeSet<&str> = labels.iter().copied().collect();
+            assert_eq!(distinct.len(), labels.len(), "{name}: duplicate label");
+            for label in labels {
+                assert!(
+                    Arm::ALL.iter().any(|arm| arm.as_str() == label),
+                    "{name}: invented label {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn precision_labels_return_a_fresh_vector_each_call() {
+        let mut first = precision_labels();
+        first[0] = "mutated";
+        first.push("invented");
+        let second = precision_labels();
+        assert_eq!(
+            second,
+            vec!["bm25", "rrf", "weighted-calibrated-fusion", "graph"]
+        );
+        // Distinct heap allocations prove each call owns its own vector, so a
+        // caller mutating one result cannot corrupt a later one.
+        let third = precision_labels();
+        assert_ne!(first.as_ptr(), third.as_ptr(), "must be a fresh vector");
     }
 }

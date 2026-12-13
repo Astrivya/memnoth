@@ -793,6 +793,26 @@ pub fn allowed_tier_count(minimum: &str) -> usize {
     allowed_tiers(minimum).len()
 }
 
+/// The canonical label of a known tier, or `T0` for any label outside the
+/// typed vocabulary.
+///
+/// A label is resolved only through [`Tier::from_label`] and rendered only
+/// through [`Tier::as_str`], so no tier word is re-spelled here. A label that
+/// is unknown, blank, padded, or of the wrong case names no tier: the helper
+/// fails closed to `T0`, the strictest tier, so a caller can never turn a
+/// guess or a typo into a permissive tier. The fallback is named through
+/// [`Tier::T0`] and [`Tier::as_str`] rather than written as a literal, keeping
+/// the four words in one home. Because `T0` is the strictest tier, this is
+/// safe to use wherever an untrusted label must become a tier before the
+/// result is checked — an unusable label becomes a call that never runs.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn fail_closed_tier(tier: &str) -> &'static str {
+    Tier::from_label(tier)
+        .map(Tier::as_str)
+        .unwrap_or(Tier::T0.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1786,6 +1806,82 @@ mod tests {
                 allowed_tier_count(minimum),
                 allowed_tier_count(minimum),
                 "minimum={minimum:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_and_autonomy_as_str_name_the_stored_words() {
+        // The words the screen and config use, pinned per variant so neither
+        // vocabulary can drift from its ALL array.
+        let modes: [(ModeInput, &str); 5] = [
+            (ModeInput::Ask, "ask"),
+            (ModeInput::Plan, "plan"),
+            (ModeInput::Build, "build"),
+            (ModeInput::Debug, "debug"),
+            (ModeInput::Review, "review"),
+        ];
+        for (mode, expected) in modes {
+            assert_eq!(mode.as_str(), expected, "mode={mode:?}");
+        }
+        assert_eq!(ModeInput::ALL.len(), modes.len());
+
+        let autonomies: [(AutonomyInput, &str); 3] = [
+            (AutonomyInput::Ask, "ask"),
+            (AutonomyInput::AcceptEdits, "accept-edits"),
+            (AutonomyInput::Auto, "auto"),
+        ];
+        for (autonomy, expected) in autonomies {
+            assert_eq!(autonomy.as_str(), expected, "autonomy={autonomy:?}");
+        }
+        assert_eq!(AutonomyInput::ALL.len(), autonomies.len());
+    }
+
+    #[test]
+    fn fail_closed_tier_returns_the_canonical_label_for_each_real_tier() {
+        // Exact table: the four known labels map to themselves, unchanged.
+        let cases: [(&str, &str); 4] = [("T0", "T0"), ("T1", "T1"), ("T2", "T2"), ("T3", "T3")];
+        for (input, expected) in cases {
+            assert_eq!(fail_closed_tier(input), expected, "input={input:?}");
+        }
+        for tier in Tier::ALL {
+            assert_eq!(
+                fail_closed_tier(tier.as_str()),
+                tier.as_str(),
+                "tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_tier_falls_back_to_t0_for_unknown_blank_and_case_variants() {
+        // Anything outside the four exact words fails closed to the strictest
+        // tier: an invented tier, an outcome/wire word, a blank, padding, or a
+        // wrong case never yields a permissive label.
+        for input in [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated",
+        ] {
+            assert_eq!(fail_closed_tier(input), "T0", "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn fail_closed_tier_agrees_with_from_label_and_is_pure() {
+        // For every input the answer is the canonical label when from_label
+        // succeeds and T0 when it fails: there is no third path. Same input,
+        // same bytes: no I/O, clock, or state leaks into the result.
+        for input in [
+            "T0", "T1", "T2", "T3", "T4", "t0", "", " ", "deny", "T0 ", "allow",
+        ] {
+            let expected = Tier::from_label(input)
+                .map(Tier::as_str)
+                .unwrap_or(Tier::T0.as_str());
+            assert_eq!(fail_closed_tier(input), expected, "input={input:?}");
+            assert_eq!(
+                fail_closed_tier(input),
+                fail_closed_tier(input),
+                "pure: input={input:?}"
             );
         }
     }
