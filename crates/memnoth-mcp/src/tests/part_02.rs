@@ -947,7 +947,9 @@ fn mem_merge_moves_facts_rewires_edges_journals_and_asks_first() {
     )
     .unwrap();
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
-    let denial = denied["result"]["content"][0]["text"].as_str().unwrap_or("");
+    let denial = denied["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
     assert!(
         denial.contains("nothing was written") && denial.contains("elicitation"),
         "non-eliciting merge must be denied with a reason: {denied}"

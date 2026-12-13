@@ -101,6 +101,19 @@ pub fn audit_status_label(records: usize, failures: usize) -> &'static str {
     }
 }
 
+/// One-line summary pairing an audit pass's counts with its status label.
+///
+/// Pure: no I/O and no clock and no new arithmetic. Composes the raw counts
+/// with `audit_status_label` into the `records=<r> failures=<f> status=<label>`
+/// shape, so all classification stays in that one helper and the two can never
+/// disagree.
+pub fn audit_status_summary(records: usize, failures: usize) -> String {
+    format!(
+        "records={records} failures={failures} status={}",
+        audit_status_label(records, failures)
+    )
+}
+
 /// Render a one-line, human-readable audit status from the pass counts.
 ///
 /// Pure: no I/O and no clock and no new arithmetic. Composes
@@ -496,6 +509,53 @@ mod tests {
                 rendered,
                 format!("audit: {}", audit_status_label(records, failures)),
                 "renderer must compose audit_status_label"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_status_summary_matches_exact_boundary_table() {
+        // (records, failures, expected summary). Cases straddle every
+        // clean/degraded/failed boundary, including empty trails, the
+        // single-record all-fail case, stray failures and overflow-sized counts.
+        let max = usize::MAX.to_string();
+        let cases: &[(usize, usize, String)] = &[
+            (0, 0, "records=0 failures=0 status=clean".into()), // empty trail
+            (0, 9, "records=0 failures=9 status=clean".into()), // empty trail ignores stray failures
+            (1, 0, "records=1 failures=0 status=clean".into()), // single success
+            (
+                usize::MAX,
+                0,
+                format!("records={max} failures=0 status=clean"),
+            ), // huge record count, no failures
+            (12, 3, "records=12 failures=3 status=degraded".into()), // failures below records
+            (3, 1, "records=3 failures=1 status=degraded".into()), // mixed
+            (11, 10, "records=11 failures=10 status=degraded".into()), // one short of all-fail
+            (
+                usize::MAX,
+                1,
+                format!("records={max} failures=1 status=degraded"),
+            ), // huge count, one failure
+            (1, 1, "records=1 failures=1 status=failed".into()), // all fail, single record
+            (7, 7, "records=7 failures=7 status=failed".into()), // all fail
+            (4, 9, "records=4 failures=9 status=failed".into()), // failures beyond records
+            (
+                usize::MAX,
+                usize::MAX,
+                format!("records={max} failures={max} status=failed"),
+            ), // both overflow-sized
+        ];
+        for &(records, failures, ref expected) in cases {
+            let rendered = audit_status_summary(records, failures);
+            assert_eq!(rendered, *expected, "records={records} failures={failures}");
+            assert_eq!(rendered.lines().count(), 1, "summary must be one line");
+            assert_eq!(
+                rendered,
+                format!(
+                    "records={records} failures={failures} status={}",
+                    audit_status_label(records, failures)
+                ),
+                "summary must compose audit_status_label"
             );
         }
     }

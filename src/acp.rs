@@ -218,6 +218,11 @@ fn next_handle() -> String {
     format!("acp-{n}")
 }
 
+/// Render a one-line summary of ACP state. Pure: no I/O, no globals.
+pub fn render_acp_state(enabled: bool, sessions: usize) -> String {
+    format!("acp enabled={enabled} sessions={sessions}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +241,22 @@ mod tests {
         let b = next_handle();
         assert_ne!(a, b);
         assert!(a.starts_with("acp-"));
+    }
+
+    #[test]
+    fn render_acp_state_exact_cases() {
+        assert_eq!(render_acp_state(true, 0), "acp enabled=true sessions=0");
+        assert_eq!(render_acp_state(false, 0), "acp enabled=false sessions=0");
+        assert_eq!(render_acp_state(true, 3), "acp enabled=true sessions=3");
+        assert_eq!(render_acp_state(false, 42), "acp enabled=false sessions=42");
+    }
+
+    #[test]
+    fn render_acp_state_is_single_lowercase_line() {
+        let rendered = render_acp_state(true, 1);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert!(rendered.contains("enabled=true"));
+        assert!(!rendered.contains("True"));
     }
 }
