@@ -22,11 +22,20 @@
 //! rendering is `render.rs`. `commands.rs` calls the four public verbs; the TUI
 //! and `doctor` call `status`.
 
+pub mod causal;
+pub mod drift;
 mod extract;
+pub mod oracle;
+pub mod ownership;
+pub mod parcel;
 pub mod query_ir;
 mod render;
+pub mod resurrection;
 pub mod semdiff;
+pub mod shards;
 mod store;
+pub mod test_impact;
+pub mod time_machine;
 mod viz;
 
 pub use query_ir::{QueryIrError, QueryOp, SymbolKind, SymbolQuery, SymbolSubject};
@@ -41,7 +50,7 @@ pub use render::{
     render_callees, render_callers, render_callpath, render_cycles, render_dead_code, render_def,
     render_deps, render_diff_impact, render_explore, render_hotspots, render_impact, render_index,
     render_outline, render_owners, render_query, render_refs, render_review, render_search,
-    render_status, render_tests_for, render_tree, render_unused_exports,
+    render_semdiff, render_status, render_tests_for, render_tree, render_unused_exports,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -644,12 +653,27 @@ pub fn index(
     no_embed: bool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<IndexReport> {
+    index_at(&ctx.root, &ctx.graph_path, full, no_embed, progress)
+}
+
+/// Index `root` into the graph at `graph_path`.
+///
+/// The workspace verb and the semdiff snapshots share this body: a snapshot
+/// is the same walk, extraction and store writes over a different root, so
+/// there is no second indexer for a revision's tree to drift from.
+fn index_at(
+    root: &Path,
+    graph_path: &Path,
+    full: bool,
+    no_embed: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<IndexReport> {
     let started = Instant::now();
-    let root_label = root_label(&ctx.root);
+    let root_label = root_label(root);
     let now = memnoth_engine::now_ms();
 
-    progress(&format!("walking {}", ctx.root.display()));
-    let files = walk(&ctx.root);
+    progress(&format!("walking {}", root.display()));
+    let files = walk(root);
     progress(&format!(
         "walked {} file(s) in {:.2}s",
         files.len(),
@@ -661,11 +685,11 @@ pub fn index(
     // initialises the schema, which would otherwise erase the evidence that the
     // file was written by a different shape.
     let rebuild = full
-        || preflight(&ctx.graph_path).is_none_or(|(version, root)| {
+        || preflight(graph_path).is_none_or(|(version, root)| {
             version != store::SCHEMA_VERSION || root.as_deref() != Some(root_label.as_str())
         });
 
-    let mut graph = Graph::open(&ctx.graph_path)?;
+    let mut graph = Graph::open(graph_path)?;
     if rebuild {
         graph.clear()?;
     }
@@ -876,6 +900,190 @@ pub fn index(
         embedded: false,
         built_at_ms: now,
     })
+}
+
+/// `memnoth kg semdiff <base> <head>` — structural diff of two git revisions.
+///
+/// Each revision is snapped the way `kg index` snaps the working tree:
+/// checked out into a temporary detached worktree, indexed fresh into a
+/// scratch graph, then removed. The two scratch graphs are read through
+/// [`semdiff::semantic_diff_graphs`], so the receipt is the slice-1 core's
+/// answer over two real indexes — never over the workspace graph, which
+/// describes the working tree at whatever revision is checked out. A
+/// revision that does not resolve is an error naming it, not an empty side.
+pub fn semantic_diff_refs(ctx: &AppContext, base: &str, head: &str) -> Result<SemanticDiffReceipt> {
+    let repo_root = git_toplevel(&ctx.root)?;
+    let base_oid = resolve_revision(&repo_root, base)?;
+    let head_oid = resolve_revision(&repo_root, head)?;
+
+    let base_scratch = ScratchDir::new("base")?;
+    let base_graph_path =
+        snapshot_graph_at_revision(&repo_root, base, &base_oid, &base_scratch.path)?;
+    let head_scratch = ScratchDir::new("head")?;
+    let head_graph_path =
+        snapshot_graph_at_revision(&repo_root, head, &head_oid, &head_scratch.path)?;
+
+    let base_graph = Graph::open_readonly(&base_graph_path)?;
+    let head_graph = Graph::open_readonly(&head_graph_path)?;
+    semdiff::semantic_diff_graphs(&base_graph, &head_graph, base.trim(), head.trim())
+}
+
+/// The repository root containing `root`, or an error naming the fix.
+///
+/// Semdiff snapshots revisions, so the tree it indexes is the whole
+/// repository at that revision: paths in the receipt are
+/// repository-relative even when the verb runs from a subdirectory.
+fn git_toplevel(root: &Path) -> Result<PathBuf> {
+    let output = git_output(root, &["rev-parse", "--show-toplevel"])?;
+    let top = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || top.is_empty() {
+        bail!(
+            "not a git repository: {} — `kg semdiff` snapshots two git revisions",
+            root.display()
+        );
+    }
+    Ok(PathBuf::from(top))
+}
+
+/// Resolve a revision spelling to the commit it names.
+///
+/// Accepted spellings are whatever git resolves to one commit (a branch, a
+/// tag, a sha, `main~2`, …). A spelling that resolves to nothing — or that
+/// cannot be one revision — is refused by name.
+fn resolve_revision(repo_root: &Path, revision: &str) -> Result<String> {
+    let rev = revision.trim();
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!(
+            "invalid revision {revision:?}: pass one git revision, such as a branch, a tag, or a sha"
+        );
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let output = git_output(repo_root, &["rev-parse", "--verify", "--quiet", &spec])?;
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || oid.is_empty() {
+        bail!(
+            "unknown revision {rev:?} in {}: semdiff needs revisions that resolve to commits (a branch, a tag, or a sha)",
+            repo_root.display()
+        );
+    }
+    Ok(oid)
+}
+
+/// Index one commit into a scratch graph: detached worktree, fresh index, removal.
+///
+/// The worktree detaches at the resolved oid rather than the name as typed,
+/// so a branch already checked out somewhere still snapshots; the typed
+/// name survives only as the receipt's label.
+fn snapshot_graph_at_revision(
+    repo_root: &Path,
+    revision: &str,
+    oid: &str,
+    scratch: &Path,
+) -> Result<PathBuf> {
+    let tree = scratch.join("tree");
+    let graph_path = scratch.join("graph.db");
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .arg("worktree")
+        .arg("add")
+        .arg("--detach")
+        .arg(&tree)
+        .arg(oid)
+        .output()
+        .context("running git worktree add")?;
+    if !output.status.success() {
+        bail!(
+            "cannot snapshot revision {revision:?} ({oid}): {}",
+            git_stderr_first_line(&output)
+        );
+    }
+    // The guard's drop removes the temporary checkout, on the error path too.
+    let worktree = RefWorktree {
+        repo_root: repo_root.to_path_buf(),
+        tree: tree.clone(),
+    };
+    let mut silent = |_line: &str| {};
+    let indexed = index_at(&worktree.tree, &graph_path, true, true, &mut silent);
+    drop(worktree);
+    indexed?;
+    Ok(graph_path)
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git in {}", root.display()))
+}
+
+/// The first meaningful line of a failed git command's stderr.
+fn git_stderr_first_line(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("git failed")
+        .to_string()
+}
+
+/// A temporary worktree checkout, removed from the repository on drop.
+struct RefWorktree {
+    repo_root: PathBuf,
+    tree: PathBuf,
+}
+
+impl Drop for RefWorktree {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.repo_root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.tree)
+            .output();
+        let _ = std::fs::remove_dir_all(&self.tree);
+    }
+}
+
+/// A scratch directory under the OS temp dir, removed on drop.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(tag: &str) -> Result<Self> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..32 {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "memnoth-semdiff-{tag}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot create {}", path.display()));
+                }
+            }
+        }
+        bail!("cannot create a scratch directory for the semdiff snapshots");
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// `memnoth kg status`.

@@ -1,11 +1,12 @@
 //! SQLite persistence for the v1 code graph.
 //!
-//! Four tables, no foreign keys, no triggers: `files` (what was walked),
-//! `symbols` (what was declared), `refs` (who mentions a name), and `meta`
-//! (when it was built and from which root). The graph is a derived artifact —
-//! deleting the file is always safe — so the schema favours cheap rebuilds over
-//! migrations: `SCHEMA_VERSION` is written to `meta`, and a mismatch is a full
-//! rebuild rather than an in-place upgrade.
+//! Five tables, no foreign keys, no triggers: `files` (what was walked),
+//! `symbols` (what was declared), `refs` (who mentions a name), `meta`
+//! (when it was built and from which root), and `shard_generations` (which
+//! shard was published at which generation, and when). The graph is a derived
+//! artifact — deleting the file is always safe — so the schema favours cheap
+//! rebuilds over migrations: `SCHEMA_VERSION` is written to `meta`, and a
+//! mismatch is a full rebuild rather than an in-place upgrade.
 //!
 //! Paths are workspace-relative with forward slashes (`normalize_display_path`'s
 //! rule), which is what makes output comparable across platforms and what lets a
@@ -17,6 +18,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 
+use super::shards::{CoverageEnvelope, PrecisionTier, ShardGeneration, ShardId};
+
 /// Bumped when the table shape changes; a different value forces a full rebuild.
 ///
 /// 2: reference rows are written only for files this build can read declarations
@@ -24,6 +27,10 @@ use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 /// from Markdown, CSS and lockfiles, so it is rebuilt rather than trusted.
 /// 3: `symbols.exported`, which is what makes `dead-code` and `unused-exports`
 /// mean anything outside Rust.
+///
+/// `shard_generations` does not bump this: it is a new table, which
+/// `CREATE TABLE IF NOT EXISTS` can add to a v3 file in place, so an existing
+/// graph keeps its rows and gains the table on its next writable open.
 pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 /// The columns the incremental diff needs from a file row.
@@ -156,6 +163,7 @@ impl Graph {
                 "DROP TABLE IF EXISTS refs;
                  DROP TABLE IF EXISTS symbols;
                  DROP TABLE IF EXISTS files;
+                 DROP TABLE IF EXISTS shard_generations;
                  DROP TABLE IF EXISTS meta;",
             )?;
         }
@@ -191,7 +199,14 @@ impl Graph {
                  container TEXT
              );
              CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
-             CREATE INDEX IF NOT EXISTS refs_path ON refs(path);",
+             CREATE INDEX IF NOT EXISTS refs_path ON refs(path);
+             CREATE TABLE IF NOT EXISTS shard_generations (
+                 shard_id   TEXT NOT NULL,
+                 generation INTEGER NOT NULL,
+                 root       TEXT NOT NULL,
+                 created_ms INTEGER NOT NULL,
+                 PRIMARY KEY (shard_id, generation)
+             );",
         )?;
         self.set_meta("schema", &SCHEMA_VERSION.to_string())
     }
@@ -254,6 +269,7 @@ impl Graph {
             "DELETE FROM refs;
              DELETE FROM symbols;
              DELETE FROM files;
+             DELETE FROM shard_generations;
              DELETE FROM meta WHERE key <> 'schema';",
         )?;
         Ok(())
@@ -419,6 +435,119 @@ impl Graph {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Whether the `shard_generations` table exists in this file.
+    ///
+    /// A graph written before the table was added gains it on its next
+    /// writable open, but a read-only open of such a file has no table to
+    /// read: the shard lookups below then answer as an empty shard set
+    /// instead of failing on a missing table.
+    fn shard_generations_present(&self) -> bool {
+        let present: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'shard_generations'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        present.unwrap_or(0) > 0
+    }
+
+    /// Record that `generation`'s shard was published at `created_ms`.
+    ///
+    /// `created_ms` is the publish time, set by the caller at publish rather
+    /// than captured when a walk starts. Rows are kept per (shard,
+    /// generation), so publishing a newer generation does not erase the
+    /// older row; re-recording the same shard and generation replaces its
+    /// root and publish time.
+    pub fn record_shard_generation(
+        &self,
+        generation: &ShardGeneration,
+        created_ms: i64,
+    ) -> Result<()> {
+        let root = generation.root.to_string_lossy().into_owned();
+        let generation_number = i64::try_from(generation.generation).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO shard_generations (shard_id, generation, root, created_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(shard_id, generation) DO UPDATE SET
+                 root       = excluded.root,
+                 created_ms = excluded.created_ms",
+            params![
+                generation.shard.as_str(),
+                generation_number,
+                root,
+                created_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The current generation of every recorded shard, sorted by shard id.
+    ///
+    /// "Current" is the highest generation recorded for a shard, so a reader
+    /// pinning a generation never sees a shard move backwards when an older
+    /// publish is recorded late.
+    pub fn current_shard_generations(&self) -> Result<Vec<ShardGeneration>> {
+        if !self.shard_generations_present() {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT s.shard_id, s.generation, s.root
+             FROM shard_generations s
+             JOIN (
+                 SELECT shard_id, MAX(generation) AS generation
+                 FROM shard_generations GROUP BY shard_id
+             ) latest
+               ON latest.shard_id = s.shard_id
+              AND latest.generation = s.generation
+             ORDER BY s.shard_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut generations = Vec::new();
+        for row in rows {
+            let (shard_id, generation, root) = row?;
+            // A shard id is non-blank by construction, so a blank stored id
+            // is a row this build cannot name; skip it rather than guess.
+            if let Some(shard) = ShardId::new(shard_id) {
+                generations.push(ShardGeneration::new(shard, generation.max(0) as u64, root));
+            }
+        }
+        Ok(generations)
+    }
+
+    /// The coverage envelope over this store's current shard generations,
+    /// against the caller's `expected_shards`.
+    ///
+    /// Present shards are the current generation of each recorded shard;
+    /// expected shards with no current generation are listed as missing, so
+    /// the envelope's own completeness — and
+    /// `completeness_for(expected_shards)` on it — is `Partial` whenever an
+    /// expected shard is absent. Precision is stamped `lexical`: the rows in
+    /// this store are name mentions, so no stronger tier may be claimed for
+    /// them however complete the shard set is.
+    pub fn coverage_envelope(&self, expected_shards: &[ShardId]) -> Result<CoverageEnvelope> {
+        let present = self.current_shard_generations()?;
+        let present_ids: std::collections::BTreeSet<&ShardId> =
+            present.iter().map(|generation| &generation.shard).collect();
+        let missing: Vec<ShardId> = expected_shards
+            .iter()
+            .filter(|id| !present_ids.contains(id))
+            .cloned()
+            .collect();
+        Ok(CoverageEnvelope::new(
+            present,
+            missing,
+            PrecisionTier::Lexical,
+        ))
     }
 
     /// Definitions for any of `names`.
@@ -918,5 +1047,157 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn shard(id: &str) -> super::super::shards::ShardId {
+        super::super::shards::ShardId::new(id).expect("non-blank fixture id")
+    }
+
+    fn shard_generation(
+        id: &str,
+        generation: u64,
+        root: &str,
+    ) -> super::super::shards::ShardGeneration {
+        super::super::shards::ShardGeneration::new(shard(id), generation, root)
+    }
+
+    #[test]
+    fn shard_generations_round_trip_through_a_temp_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        {
+            let graph = Graph::open(&path).unwrap();
+            assert!(graph.current_shard_generations().unwrap().is_empty());
+
+            graph
+                .record_shard_generation(
+                    &shard_generation("api", 42, "crates/api"),
+                    1_790_000_000_000,
+                )
+                .unwrap();
+            graph
+                .record_shard_generation(
+                    &shard_generation("auth", 42, "crates/auth"),
+                    1_790_000_000_000,
+                )
+                .unwrap();
+            // A newer publish of the same shard supersedes the older one.
+            graph
+                .record_shard_generation(
+                    &shard_generation("api", 43, "crates/api-v2"),
+                    1_790_000_001_000,
+                )
+                .unwrap();
+            // Re-recording one shard and generation replaces its root.
+            graph
+                .record_shard_generation(
+                    &shard_generation("auth", 42, "crates/auth-renamed"),
+                    1_790_000_002_000,
+                )
+                .unwrap();
+
+            assert_eq!(
+                graph.current_shard_generations().unwrap(),
+                vec![
+                    shard_generation("api", 43, "crates/api-v2"),
+                    shard_generation("auth", 42, "crates/auth-renamed"),
+                ]
+            );
+            // The publish time is stored alongside the generation.
+            let created_ms: i64 = graph
+                .conn
+                .query_row(
+                    "SELECT created_ms FROM shard_generations
+                     WHERE shard_id = 'api' AND generation = 43",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(created_ms, 1_790_000_001_000);
+        }
+
+        // The rows survive a reopen, read-only included.
+        let readonly = Graph::open_readonly(&path).unwrap();
+        assert_eq!(
+            readonly.current_shard_generations().unwrap(),
+            vec![
+                shard_generation("api", 43, "crates/api-v2"),
+                shard_generation("auth", 42, "crates/auth-renamed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_existing_graph_gains_the_shard_table_without_losing_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        // A graph as a build before `shard_generations` wrote it: current
+        // schema, no shard table.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE files (path TEXT PRIMARY KEY, language TEXT NOT NULL,
+                                     bytes INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
+                                     symbols INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE symbols (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL,
+                                       name TEXT NOT NULL, kind TEXT NOT NULL, line INTEGER NOT NULL,
+                                       end_line INTEGER NOT NULL, container TEXT,
+                                       exported INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE refs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                                    path TEXT NOT NULL, line INTEGER NOT NULL, container TEXT);
+                 INSERT INTO meta VALUES ('schema', '3');
+                 INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
+                 VALUES ('a.rs', 'hero', 'fn', 1, 1, NULL, 1);",
+            )
+            .unwrap();
+        }
+
+        let graph = Graph::open(&path).unwrap();
+        // The additive table arrives in place; the graph rows stay.
+        assert_eq!(graph.counts().unwrap().symbols, 1);
+        graph
+            .record_shard_generation(&shard_generation("api", 1, "crates/api"), 7)
+            .unwrap();
+        assert_eq!(
+            graph.current_shard_generations().unwrap(),
+            vec![shard_generation("api", 1, "crates/api")]
+        );
+    }
+
+    #[test]
+    fn coverage_envelope_is_partial_when_an_expected_shard_is_missing() {
+        use super::super::shards::{Completeness, PrecisionTier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let graph = Graph::open(&dir.path().join("graph.db")).unwrap();
+        graph
+            .record_shard_generation(&shard_generation("api", 42, "crates/api"), 1)
+            .unwrap();
+        graph
+            .record_shard_generation(&shard_generation("auth", 42, "crates/auth"), 1)
+            .unwrap();
+
+        let expected = vec![shard("api"), shard("auth"), shard("billing")];
+        let envelope = graph.coverage_envelope(&expected).unwrap();
+        assert_eq!(
+            envelope.shards,
+            vec![
+                shard_generation("api", 42, "crates/api"),
+                shard_generation("auth", 42, "crates/auth"),
+            ]
+        );
+        assert_eq!(envelope.missing_shards, vec![shard("billing")]);
+        assert_eq!(envelope.precision, PrecisionTier::Lexical);
+        assert_eq!(envelope.completeness(), Completeness::Partial);
+        assert_eq!(envelope.completeness_for(&expected), Completeness::Partial);
+        assert!(!envelope.is_complete());
+
+        // The same store against an expectation it fully covers is complete:
+        // only the missing shard above stands between the two answers.
+        let covered = vec![shard("api"), shard("auth")];
+        let envelope = graph.coverage_envelope(&covered).unwrap();
+        assert!(envelope.missing_shards.is_empty());
+        assert_eq!(envelope.completeness_for(&covered), Completeness::Complete);
     }
 }

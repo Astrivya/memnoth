@@ -9,10 +9,11 @@
 //! written out where the exact value is the point.
 
 use super::{
-    CalleesReport, CallersReport, CallpathReport, CyclesReport, DeadCodeReport, DefReport,
-    DepsReport, DiffImpactReport, ExploreReport, HotspotsReport, ImpactReport, IndexReport,
-    IndexStatus, MAX_REFS, OutlineReport, OutlineSymbol, OwnersReport, QueryReport, RefsReport,
-    ReviewReport, SymbolHit, TestsForReport, TreeReport, UnusedExportsReport,
+    CalleesReport, CallersReport, CallpathReport, ChangedField, CyclesReport, DeadCodeReport,
+    DefReport, DepsReport, DiffImpactReport, ExploreReport, HotspotsReport, ImpactReport,
+    IndexReport, IndexStatus, MAX_REFS, OutlineReport, OutlineSymbol, OwnersReport, QueryReport,
+    RefsReport, ReviewReport, SemanticDiffReceipt, SkipReason, SymbolHit, TestsForReport,
+    TreeReport, UnusedExportsReport,
 };
 use crate::output::{ellipsize, human_age, human_count, rfc3339};
 
@@ -835,4 +836,113 @@ pub fn render_diff_impact(report: &DiffImpactReport) -> String {
     }
 
     out
+}
+
+/// The receipt `kg semdiff` prints: counts first, then the capped lists.
+///
+/// The `--json` form is the receipt itself; this rendering only has to make
+/// the same numbers scannable without claiming more than they are.
+pub fn render_semdiff(receipt: &SemanticDiffReceipt) -> String {
+    let counts = receipt.counts;
+    let mut out = format!(
+        "semdiff · {} -> {}\n",
+        receipt.base_label, receipt.head_label
+    );
+    out.push_str(&format!(
+        "  precision {} (base {}, head {})\n",
+        receipt.precision.label(),
+        receipt.base_precision.label(),
+        receipt.head_precision.label()
+    ));
+    out.push_str(&format!(
+        "  {} added · {} removed · {} changed · {} unchanged · {} skipped (total {})\n",
+        counts.added,
+        counts.removed,
+        counts.changed,
+        counts.unchanged,
+        counts.skipped,
+        counts.total
+    ));
+    out.push_str(&format!(
+        "  base {} symbol(s), {} mention(s) · head {} symbol(s), {} mention(s)\n",
+        counts.base_symbols, counts.base_references, counts.head_symbols, counts.head_references
+    ));
+
+    if !receipt.added.is_empty() {
+        out.push_str(&format!("\nadded ({})\n", counts.added));
+        for symbol in receipt.added.iter().take(20) {
+            out.push_str(&format!(
+                "  + {}  {}:{} [{}]\n",
+                symbol.identity().qualified_name(),
+                symbol.path,
+                symbol.line,
+                symbol.kind
+            ));
+        }
+        out.push_str(&more(counts.added, counts.added.min(20)));
+    }
+    if !receipt.removed.is_empty() {
+        out.push_str(&format!("\nremoved ({})\n", counts.removed));
+        for symbol in receipt.removed.iter().take(20) {
+            out.push_str(&format!(
+                "  - {}  {}:{} [{}]\n",
+                symbol.identity().qualified_name(),
+                symbol.path,
+                symbol.line,
+                symbol.kind
+            ));
+        }
+        out.push_str(&more(counts.removed, counts.removed.min(20)));
+    }
+    if !receipt.changed.is_empty() {
+        out.push_str(&format!("\nchanged ({})\n", counts.changed));
+        for change in receipt.changed.iter().take(20) {
+            let fields: Vec<&str> = change
+                .changed_fields
+                .iter()
+                .map(|field| changed_field_label(*field))
+                .collect();
+            out.push_str(&format!(
+                "  ~ {}  {}:{} ({}{})\n",
+                change.identity.qualified_name(),
+                change.after.path,
+                change.after.line,
+                fields.join(", "),
+                if change.position_only {
+                    "; position only"
+                } else {
+                    ""
+                }
+            ));
+        }
+        out.push_str(&more(counts.changed, counts.changed.min(20)));
+    }
+    if !receipt.skipped.is_empty() {
+        out.push_str(&format!("\nskipped ({})\n", counts.skipped));
+        for skipped in receipt.skipped.iter().take(10) {
+            let reason = match skipped.reason {
+                SkipReason::AmbiguousIdentity => "ambiguous identity",
+            };
+            out.push_str(&format!(
+                "  ? {}  {} — {}\n",
+                skipped.identity.qualified_name(),
+                skipped.identity.path,
+                reason
+            ));
+        }
+        out.push_str(&more(counts.skipped, counts.skipped.min(10)));
+    }
+
+    out.push_str("\nchanged means the stored declaration shape differs (kind, exported, or position); mentions join by name. Each revision was indexed fresh from a temporary git worktree, so uncommitted changes are in neither snapshot.\n");
+    out
+}
+
+/// The word a `changed` row prints for one differing stored attribute.
+fn changed_field_label(field: ChangedField) -> &'static str {
+    match field {
+        ChangedField::Kind => "kind",
+        ChangedField::Exported => "exported",
+        ChangedField::Line => "line",
+        ChangedField::EndLine => "end_line",
+    }
 }
