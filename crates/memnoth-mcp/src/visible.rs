@@ -362,6 +362,23 @@ pub fn visible_tool_middle(tools: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Every `(index, name)` pair in `tools`, in original order.
+///
+/// There is exactly one pair per element: the index is the element's zero-based
+/// position and the name borrows that element byte-for-byte. Nothing is filtered,
+/// trimmed, case folded, Unicode-normalized, de-duplicated or reordered — a blank
+/// is a real name at its position, a whitespace-only string is a name in its own
+/// right, and a repeat appears once per occurrence. Pure composition over `tools`:
+/// no I/O, no clock, no invented placeholders.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_pairs(tools: &[String]) -> Vec<(usize, &str)> {
+    tools
+        .iter()
+        .enumerate()
+        .map(|(index, tool)| (index, tool.as_str()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,6 +1293,76 @@ mod tests {
             for (offset, name) in got.iter().enumerate() {
                 assert_eq!(*name, tools[offset + 1].as_str(), "{label}: borrowed");
             }
+        }
+    }
+
+    #[test]
+    fn visible_tool_pairs_is_every_index_and_name_in_order() {
+        // (label, input, expected) — one (index, name) pair per element, in
+        // original order: the index is the zero-based position and the name
+        // borrows that element byte-for-byte. Nothing is filtered, trimmed,
+        // case folded, Unicode-normalized, de-duplicated or reordered — blanks,
+        // whitespace and repeats are real names at their positions.
+        let cases: &[(&str, Vec<String>, Vec<(usize, &str)>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec![(0, "only")]),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                vec![(0, "kg_search"), (1, "now"), (2, "vault_search")],
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                vec![(0, "x"), (1, "x"), (2, "x")],
+            ),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                vec![(0, "a"), (1, "b"), (2, "a"), (3, "c"), (4, "b")],
+            ),
+            (
+                "blanks are real names at their positions",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                vec![(0, ""), (1, "a"), (2, ""), (3, "b")],
+            ),
+            (
+                "all blanks",
+                vec!["".into(), "".into()],
+                vec![(0, ""), (1, "")],
+            ),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                vec![(0, " "), (1, "a"), (2, "\t")],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                vec![(0, "café"), (1, "工具"), (2, "κόσμος")],
+            ),
+            (
+                "unicode duplicates keep their positions",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                vec![(0, "工具"), (1, "a"), (2, "工具")],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_tool_pairs(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: one pair per element, the index is that
+            // element's position, and the name borrows the exact element —
+            // nothing is invented, trimmed, reordered or deduplicated.
+            assert_eq!(got.len(), tools.len(), "{label}: width");
+            for (index, name) in &got {
+                assert_eq!(*name, tools[*index].as_str(), "{label}: borrowed");
+            }
+            assert_eq!(
+                got.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+                (0..tools.len()).collect::<Vec<_>>(),
+                "{label}: indices are in original order"
+            );
         }
     }
 }

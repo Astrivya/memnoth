@@ -327,6 +327,18 @@ pub fn loss_counts(records: &[CompactionLossRecord]) -> LossPathCounts {
     counts
 }
 
+/// Render cross-record counts as one stable status line.
+///
+/// Pure: formats only the [`LossPathCounts`] fields, with no I/O and no
+/// clock access. Records outside the two paths contribute only to `total`,
+/// so `selection + manual` may be less than the rendered `total`.
+pub fn render_loss_counts(counts: &LossPathCounts) -> String {
+    format!(
+        "loss selection={} manual={} total={}",
+        counts.selection, counts.manual, counts.total
+    )
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1075,5 +1087,55 @@ mod tests {
         assert_eq!(counts.selection, 0);
         assert_eq!(counts.manual, 0);
         assert_eq!(counts.total, 1);
+    }
+
+    #[test]
+    fn render_loss_counts_formats_counts_exactly() {
+        let cases: &[(&str, LossPathCounts, &str)] = &[
+            (
+                "empty",
+                LossPathCounts::default(),
+                "loss selection=0 manual=0 total=0",
+            ),
+            (
+                "selection-only",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                "loss selection=3 manual=0 total=3",
+            ),
+            (
+                "manual-only",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                "loss selection=0 manual=2 total=2",
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                "loss selection=4 manual=1 total=5",
+            ),
+            (
+                "total-includes-other-triggers",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                "loss selection=2 manual=1 total=4",
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(render_loss_counts(counts), *expected, "case: {name}");
+        }
     }
 }
