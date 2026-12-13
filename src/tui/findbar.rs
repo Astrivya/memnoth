@@ -25,6 +25,11 @@
 //! blank query is refused without touching any state), and recalling
 //! walks it older or newer from the newest entry, with walking past
 //! the newest returning to the not-recalling state.
+//! [`FindBar::submit`] records the current query in a `FindHistory`
+//! (via [`FindHistory::push_recent`], capped by the caller-supplied
+//! cap) and closes the bar; [`FindBar::apply_recalled`] installs a
+//! recalled query, recomputing matches with the cursor at the end,
+//! while a `None` recalled value leaves the bar untouched.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -174,6 +179,54 @@ impl FindBar {
     /// was selected.
     pub fn close(&mut self) -> Option<usize> {
         self.open = false;
+        self.selected_line()
+    }
+
+    /// Record the current query in `history`, close the bar, and
+    /// return the last selected line.
+    ///
+    /// The recording is [`FindHistory::push_recent`] with the
+    /// caller-supplied `cap`: the query is stored exactly as typed,
+    /// a blank query is refused (leaving `history` untouched), a
+    /// consecutive duplicate collapses, entries beyond `cap` are
+    /// dropped oldest-first, and an accepted push resets the
+    /// history's recall cursor. The bar is then closed via
+    /// [`FindBar::close`], which changes only `open` — query,
+    /// cursor, matches and selection are preserved — so the return
+    /// value is the selected line from before the close, or `None`
+    /// when no match was selected. A refused blank query still
+    /// closes the bar.
+    pub fn submit(&mut self, history: &mut FindHistory, cap: usize) -> Option<usize> {
+        history.push_recent(&self.query, cap);
+        self.close()
+    }
+
+    /// Install a recalled query and return the new selected line.
+    ///
+    /// With `Some(recalled)` the query is replaced through
+    /// [`FindBar::set_query`]: matches are recomputed against
+    /// `lines` and the selection resets to the first match (or
+    /// `None` when nothing matches). Unlike `set_query`, which
+    /// only clamps the cursor, the cursor is then moved to just
+    /// past the last char of the recalled query. `open` is not
+    /// touched. Recalling an empty string therefore clears the
+    /// matches and leaves the cursor at `0`.
+    ///
+    /// With `None` — nothing to recall, or recall walked past the
+    /// newest entry — this is a strict no-op: query, cursor,
+    /// matches, selection and `open` are all left exactly as they
+    /// were, `lines` is ignored, and the current
+    /// [`FindBar::selected_line`] is returned.
+    pub fn apply_recalled(
+        &mut self,
+        recalled: Option<&str>,
+        lines: &[impl AsRef<str>],
+    ) -> Option<usize> {
+        let Some(recalled) = recalled else {
+            return self.selected_line();
+        };
+        self.set_query(recalled, lines);
+        self.cursor_in_query = self.query.chars().count();
         self.selected_line()
     }
 }
@@ -590,5 +643,77 @@ mod tests {
         assert!(history.entries.is_empty());
         assert_eq!(history.cursor, None);
         assert_eq!(history.recall_older(), None);
+    }
+
+    #[test]
+    fn submit_records_query_closes_bar_and_returns_selected_line() {
+        let lines = ["foo a", "bar", "foo b"];
+        let mut history = FindHistory::default();
+        history.push("alpha");
+        history.push("beta");
+
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        // Move off the first match so the return value is plainly
+        // the current selection, not just the first match.
+        assert_eq!(bar.next_match(), Some(2));
+
+        let returned = bar.submit(&mut history, 2);
+        assert_eq!(returned, Some(2));
+        assert!(!bar.open);
+        // The query went through the capped push: with a cap of 2
+        // the oldest entry was evicted to make room for it.
+        assert_eq!(history.entries, vec!["beta", "foo"]);
+        assert_eq!(history.cursor, None);
+        // Closing preserves the rest of the bar state.
+        assert_eq!(bar.query, "foo");
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected_line(), Some(2));
+    }
+
+    #[test]
+    fn apply_recalled_older_query_recomputes_matches_and_selection() {
+        let lines = ["alpha one", "beta one", "Alpha two", "beta two", "gamma"];
+        let mut history = FindHistory::default();
+        history.push("alpha");
+        history.push("beta");
+
+        let mut bar = FindBar::open_with("beta");
+        bar.set_query("beta", &lines);
+        assert_eq!(bar.next_match(), Some(3));
+        // Simulate a mid-edit cursor; applying a recalled query
+        // must move it to the end, not merely clamp it.
+        bar.cursor_in_query = 1;
+
+        // Walk to the older of the two recorded queries.
+        assert_eq!(history.recall_older(), Some("beta"));
+        let recalled = history.recall_older();
+        let returned = bar.apply_recalled(recalled, &lines);
+
+        assert_eq!(returned, Some(0));
+        assert_eq!(bar.query, "alpha");
+        // Matches were recomputed for the recalled query
+        // (case-insensitively) and selection reset to its first.
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected, Some(0));
+        assert_eq!(bar.cursor_in_query, "alpha".chars().count());
+        // Applying a recall neither opens nor closes the bar.
+        assert!(bar.open);
+    }
+
+    #[test]
+    fn apply_recalled_none_is_a_noop_returning_current_line() {
+        let lines = ["beta one", "alpha", "beta two"];
+        let mut bar = FindBar::open_with("beta");
+        bar.set_query("beta", &lines);
+        assert_eq!(bar.next_match(), Some(2));
+        bar.cursor_in_query = 2;
+        let before = bar.clone();
+
+        // A different slice is handed in on purpose: a no-op must
+        // not recompute anything against it.
+        let returned = bar.apply_recalled(None, &["beta only line"]);
+        assert_eq!(returned, Some(2));
+        assert_eq!(bar, before);
     }
 }
