@@ -682,3 +682,55 @@ pub fn source_with_deps(body: &str, deps: &[&str]) -> String {
     text.push('\n');
     text
 }
+
+/// Render a one-line summary of a reconcile delta.
+///
+/// Pure formatting: no state, no I/O. The arguments are the `added`,
+/// `changed` and `removed` lengths of a [`ReconcileReport`].
+pub fn render_index_delta(added: usize, changed: usize, removed: usize) -> String {
+    format!("index added={added} changed={changed} removed={removed}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_index_delta;
+
+    #[test]
+    fn render_index_delta_all_zero() {
+        assert_eq!(
+            render_index_delta(0, 0, 0),
+            "index added=0 changed=0 removed=0"
+        );
+    }
+
+    #[test]
+    fn render_index_delta_one_each() {
+        assert_eq!(
+            render_index_delta(1, 1, 1),
+            "index added=1 changed=1 removed=1"
+        );
+    }
+
+    #[test]
+    fn render_index_delta_mixed_counts() {
+        assert_eq!(
+            render_index_delta(3, 7, 2),
+            "index added=3 changed=7 removed=2"
+        );
+    }
+
+    #[test]
+    fn render_index_delta_large_and_zero_counts() {
+        assert_eq!(
+            render_index_delta(1_000, 0, 42),
+            "index added=1000 changed=0 removed=42"
+        );
+    }
+
+    #[test]
+    fn render_index_delta_is_a_single_line() {
+        let rendered = render_index_delta(4, 5, 6);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+    }
+}

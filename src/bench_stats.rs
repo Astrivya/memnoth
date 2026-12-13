@@ -404,6 +404,51 @@ pub fn render_report_summary(report: &Report) -> String {
     )
 }
 
+/// Win/no-win tallies over a slice of comparison reports.
+///
+/// The two fields mirror the labels of [`Verdict`]: `win` for [`Verdict::Win`]
+/// and `no_win` for [`Verdict::NoWin`]. Every increment saturates, so a tally
+/// can never wrap even for an absurdly large input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct VerdictCounts {
+    pub win: usize,
+    pub no_win: usize,
+}
+
+/// Count how many reports carry each [`Verdict`].
+///
+/// Pure and deterministic: the tallies are derived only from the reports'
+/// `verdict` fields, with no clock, randomness or I/O. Counts use saturating
+/// addition so they can never overflow.
+pub fn verdict_counts(reports: &[&Report]) -> VerdictCounts {
+    let mut counts = VerdictCounts { win: 0, no_win: 0 };
+    for report in reports {
+        match report.verdict {
+            Verdict::Win => counts.win = counts.win.saturating_add(1),
+            Verdict::NoWin => counts.no_win = counts.no_win.saturating_add(1),
+        }
+    }
+    counts
+}
+
+/// Integer win percentage over a [`VerdictCounts`] tally.
+///
+/// Returns `win * 100 / (win + no_win)` as a whole percent, computed through a
+/// `u128` intermediate so neither the sum nor the scaled numerator can overflow
+/// even when both counts are [`usize::MAX`]. With no verdicts at all the rate is
+/// defined as `0`; the result is clamped to `100`. Pure and deterministic: no
+/// floats, clock, randomness or I/O.
+pub fn win_rate(counts: &VerdictCounts) -> u32 {
+    let win = counts.win as u128;
+    let no_win = counts.no_win as u128;
+    let total = win + no_win;
+    if total == 0 {
+        return 0;
+    }
+    let percent = win * 100 / total;
+    percent.min(100) as u32
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -580,5 +625,90 @@ mod tests {
         assert!(!out.contains("NaN"), "{out}");
         assert!(!out.contains("inf"), "{out}");
         assert!(out.contains("n/a"), "{out}");
+    }
+
+    #[test]
+    fn verdict_counts_table_driven() {
+        let make = |verdict: Verdict| Report {
+            verdict,
+            ..sample_report()
+        };
+
+        let empty: Vec<&Report> = Vec::new();
+        let all_win_reports: Vec<Report> = (0..3).map(|_| make(Verdict::Win)).collect();
+        let all_no_win_reports: Vec<Report> = (0..4).map(|_| make(Verdict::NoWin)).collect();
+        let mixed_reports: Vec<Report> = (0..5)
+            .map(|i| {
+                make(if i % 2 == 0 {
+                    Verdict::Win
+                } else {
+                    Verdict::NoWin
+                })
+            })
+            .collect();
+        let all_win: Vec<&Report> = all_win_reports.iter().collect();
+        let all_no_win: Vec<&Report> = all_no_win_reports.iter().collect();
+        let mixed: Vec<&Report> = mixed_reports.iter().collect();
+
+        // Large counts: reuse two owned reports so the input is cheap to build,
+        // yet the tallies must stay exact at 50_000 per side.
+        let one_win = make(Verdict::Win);
+        let one_no_win = make(Verdict::NoWin);
+        let large: Vec<&Report> = (0..100_000)
+            .map(|i| if i % 2 == 0 { &one_win } else { &one_no_win })
+            .collect();
+
+        let cases: &[(&str, &[&Report], VerdictCounts)] = &[
+            ("empty", &empty, VerdictCounts { win: 0, no_win: 0 }),
+            ("all win", &all_win, VerdictCounts { win: 3, no_win: 0 }),
+            (
+                "all no-win",
+                &all_no_win,
+                VerdictCounts { win: 0, no_win: 4 },
+            ),
+            ("mixed", &mixed, VerdictCounts { win: 3, no_win: 2 }),
+            (
+                "large counts",
+                &large,
+                VerdictCounts {
+                    win: 50_000,
+                    no_win: 50_000,
+                },
+            ),
+        ];
+
+        for (name, reports, expected) in cases {
+            assert_eq!(
+                verdict_counts(reports),
+                *expected,
+                "case '{name}' counted differently"
+            );
+        }
+    }
+
+    #[test]
+    fn win_rate_table_driven() {
+        let cases: &[(&str, VerdictCounts, u32)] = &[
+            ("zero verdicts", VerdictCounts { win: 0, no_win: 0 }, 0),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, 100),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, 0),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, 60),
+            (
+                "usize::MAX on both sides cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                50,
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            assert_eq!(
+                win_rate(counts),
+                *expected,
+                "case '{name}' produced a different rate"
+            );
+        }
     }
 }
