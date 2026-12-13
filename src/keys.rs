@@ -343,6 +343,22 @@ pub fn key_prefixes(names: &[String], separator: char) -> Vec<String> {
         .collect()
 }
 
+/// A caller-supplied name with all but its first `visible_chars` characters
+/// replaced by `*`, one star per hidden character. Only the name is read — no
+/// token, prefix, id or other secret can reach this view — so the result is safe
+/// to log. Both the cut and the stars count characters, not bytes, so a
+/// multibyte name keeps its shape; a blank name stays blank.
+pub fn mask_key_name(name: &str, visible_chars: usize) -> String {
+    let count = name.chars().count();
+    let visible = visible_chars.min(count);
+    let mut out = String::with_capacity(name.len());
+    out.extend(name.chars().take(visible));
+    for _ in visible..count {
+        out.push('*');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +521,23 @@ mod tests {
             let got = key_prefixes(&owned, *separator);
             let want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
             assert_eq!(got, want, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn mask_key_name_keeps_leading_chars_and_stars_the_rest() {
+        // (label, name, visible_chars, expected)
+        let cases: &[(&str, &str, usize, &str)] = &[
+            ("blank", "", 3, ""),
+            ("short", "ab", 1, "a*"),
+            ("long", "laptop-backup-ci", 6, "laptop**********"),
+            ("unicode", "服务abc", 1, "服****"),
+            ("zero-visible", "secret", 0, "******"),
+            ("visible-exceeds-length", "ci", 10, "ci"),
+        ];
+
+        for (label, name, visible, expected) in cases {
+            assert_eq!(mask_key_name(name, *visible), *expected, "case: {label}");
         }
     }
 }

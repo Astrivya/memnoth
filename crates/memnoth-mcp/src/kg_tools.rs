@@ -1558,4 +1558,131 @@ mod tests {
         assert!(answer["note"].as_str().is_some(), "{answer}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// One-line, deterministic summary of a set of tool definitions.
+    ///
+    /// Built only from each definition's `name` and its `readOnlyHint` /
+    /// `destructiveHint` annotations — pure: no I/O, no clock, no global state.
+    /// Names are sorted, so the same set in any order renders the same line; a
+    /// definition with no name is skipped, and a hint that is omitted (or not a
+    /// boolean) contributes to neither count, which is the protocol default.
+    /// Kept test-only so a helper no production path calls is never dead code.
+    fn summarize_tool_set(definitions: &[Value]) -> String {
+        let mut names: Vec<&str> = Vec::with_capacity(definitions.len());
+        let mut read_only = 0usize;
+        let mut destructive = 0usize;
+        for definition in definitions {
+            let Some(name) = definition.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            names.push(name);
+            let hints = definition.get("annotations");
+            if hints
+                .and_then(|h| h.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                read_only += 1;
+            }
+            if hints
+                .and_then(|h| h.get("destructiveHint"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                destructive += 1;
+            }
+        }
+        names.sort_unstable();
+        format!(
+            "{} tools [{}]: {read_only} read-only, {destructive} destructive",
+            names.len(),
+            names.join(",")
+        )
+    }
+
+    /// Exact lines for the full catalogue, an empty set, a filtered set, and
+    /// single read-only/destructive tools. Every name is sourced from the real
+    /// catalogue — none is invented — so the expected lines also catch any
+    /// change to the tool set or its annotation vocabulary.
+    #[test]
+    fn tool_set_summary_is_exact_for_full_empty_and_filtered_sets() {
+        let all = crate::catalog::tool_definitions();
+        let named = |name: &str| -> Vec<Value> {
+            all.iter()
+                .filter(|def| def["name"].as_str() == Some(name))
+                .cloned()
+                .collect()
+        };
+        let kg: Vec<Value> = all
+            .iter()
+            .filter(|def| {
+                def["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("kg_"))
+            })
+            .cloned()
+            .collect();
+        let kg_expected = "20 tools [kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why]: 19 read-only, 0 destructive";
+
+        let cases = [
+            (
+                "empty set",
+                Vec::<Value>::new(),
+                "0 tools []: 0 read-only, 0 destructive".to_string(),
+            ),
+            (
+                "one read-only tool",
+                named("kg_impact"),
+                "1 tools [kg_impact]: 1 read-only, 0 destructive".to_string(),
+            ),
+            (
+                "one destructive tool",
+                named("mem_forget"),
+                "1 tools [mem_forget]: 0 read-only, 1 destructive".to_string(),
+            ),
+            (
+                "kg tools only",
+                kg.clone(),
+                kg_expected.to_string(),
+            ),
+            (
+                "full catalogue",
+                all.clone(),
+                "43 tools [coord_claim,coord_heartbeat,coord_inbox,coord_join,coord_leave,coord_release,coord_send,coord_status,coord_task_claim,coord_task_create,coord_task_list,kg_callees,kg_changes,kg_communities,kg_complexity,kg_coverage,kg_dead,kg_def,kg_doctor,kg_explore,kg_impact,kg_index,kg_refs,kg_risk,kg_search,kg_semdiff,kg_services,kg_status,kg_trace,kg_unresolved,kg_why,mem_add_fact,mem_duplicates,mem_find_facts,mem_forget,mem_ingest,mem_merge,mem_related,mem_search,mem_stats,mem_supersede,web_fetch,web_search]: 27 read-only, 6 destructive".to_string(),
+            ),
+        ];
+        for (label, definitions, expected) in cases {
+            assert_eq!(summarize_tool_set(&definitions), expected, "{label}");
+        }
+
+        // Determinism: arrival order cannot change the sorted line.
+        let mut reversed = kg;
+        reversed.reverse();
+        assert_eq!(
+            summarize_tool_set(&reversed),
+            kg_expected,
+            "sorted output must be order-independent"
+        );
+    }
+
+    /// Omitted or non-boolean hints count as neither, and unnamed definitions
+    /// are skipped — so a malformed definition cannot inflate the tool count.
+    #[test]
+    fn tool_set_summary_counts_only_explicit_true_hints() {
+        let all = crate::catalog::tool_definitions();
+        let mut hintless = all
+            .into_iter()
+            .find(|def| def["name"].as_str() == Some("kg_impact"))
+            .expect("kg_impact is a real catalogue tool");
+        let hints = hintless["annotations"].as_object_mut().unwrap();
+        hints.remove("readOnlyHint");
+        hints.insert("destructiveHint".to_string(), Value::Null);
+
+        let defs = vec![json!({}), hintless];
+        assert_eq!(
+            summarize_tool_set(&defs),
+            "1 tools [kg_impact]: 0 read-only, 0 destructive",
+            "only an explicit boolean true is counted"
+        );
+    }
 }

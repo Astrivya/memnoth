@@ -695,6 +695,26 @@ pub fn full_day_label(day: i64) -> String {
     )
 }
 
+/// A single-line summary for the compact stats view: `stats sessions=<s>
+/// turns=<t>`. Pure — no clock, no files, no formatting state — so the same two
+/// counts always render the same string.
+pub fn render_stats_summary(sessions: usize, turns: usize) -> String {
+    format!("stats sessions={sessions} turns={turns}")
+}
+
+/// Sum `(sessions, turns)` rows column by column. Pure — no clock, no files,
+/// no formatting state — with saturating addition so one oversized count
+/// cannot wrap the total. An empty slice is `(0, 0)`.
+pub fn stats_totals(rows: &[(u64, u64)]) -> (u64, u64) {
+    let mut sessions = 0u64;
+    let mut turns = 0u64;
+    for &(row_sessions, row_turns) in rows {
+        sessions = sessions.saturating_add(row_sessions);
+        turns = turns.saturating_add(row_turns);
+    }
+    (sessions, turns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +984,29 @@ mod tests {
         assert_eq!(day_label(0), "Jan 1");
         assert_eq!(full_day_label(0), "Jan 1, 1970");
         assert_eq!(weekday_index(date_for_day(0)), 3);
+    }
+
+    #[test]
+    fn render_stats_summary_formats_exact_single_lines() {
+        assert_eq!(render_stats_summary(0, 0), "stats sessions=0 turns=0");
+        assert_eq!(render_stats_summary(1, 2), "stats sessions=1 turns=2");
+        assert_eq!(render_stats_summary(12, 340), "stats sessions=12 turns=340");
+        let line = render_stats_summary(7, 9);
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn stats_totals_sums_each_column_with_saturating_addition() {
+        let cases: &[(&[(u64, u64)], (u64, u64))] = &[
+            (&[], (0, 0)),
+            (&[(3, 5)], (3, 5)),
+            (&[(1, 2), (10, 20), (100, 200)], (111, 222)),
+            (&[(u64::MAX, u64::MAX), (1, 1)], (u64::MAX, u64::MAX)),
+            (&[(u64::MAX - 1, 0), (1, u64::MAX)], (u64::MAX, u64::MAX)),
+        ];
+        for &(rows, expected) in cases {
+            assert_eq!(stats_totals(rows), expected, "rows: {rows:?}");
+        }
     }
 }
