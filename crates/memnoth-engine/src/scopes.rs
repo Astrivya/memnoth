@@ -16,10 +16,16 @@
 //! against a topic. An empty prefix list, or a blank prefix entry, matches
 //! nothing: matching fails closed rather than widening to every topic.
 //!
+//! [`dispatch`] fans events out to subscriptions by topic alone: it walks
+//! events in slice order, then subscriptions in slice order, and emits one
+//! [`Delivery`] for each [`subscription_matches`] hit. A repeated
+//! (subscription, fact) pair is emitted once, at its first match.
+//!
 //! Everything here is pure: no I/O, no clocks, no storage. Callers supply
-//! ids, actors, and reasons, and this module only decides whether a
-//! transition or a topic match is lawful.
+//! ids, actors, and reasons, and this module only decides transitions, topic
+//! matches, and dispatch deliveries.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// The kind of a [`FactScope`], without its id.
@@ -638,6 +644,76 @@ pub fn subscription_matches(subscription: &Subscription, topic: &str) -> bool {
     subscription.matches(topic)
 }
 
+/// One fact change offered to [`dispatch`].
+///
+/// `topic` is the literal topic tested against each subscription's prefixes
+/// (see [`Subscription::matches`]); `scope` is the fact's home scope at the
+/// time of the event. Matching is by topic only — a subscription carries no
+/// scope predicate — so `scope` never widens, narrows, or vetoes a delivery
+/// here; it is carried for callers that route or audit by home scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScopeEvent {
+    /// Identifier of the fact that changed.
+    pub fact_id: String,
+    /// Home scope of the fact at the time of the event.
+    pub scope: FactScope,
+    /// Literal topic tested against subscription topic prefixes.
+    pub topic: String,
+}
+
+impl ScopeEvent {
+    /// Build an event without validating ids, scope, or topic.
+    pub fn new(fact_id: impl Into<String>, scope: FactScope, topic: impl Into<String>) -> Self {
+        Self {
+            fact_id: fact_id.into(),
+            scope,
+            topic: topic.into(),
+        }
+    }
+}
+
+/// One matched pairing of a subscription with a fact, produced by [`dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Delivery {
+    /// Id of the subscription that matched.
+    pub subscription_id: String,
+    /// Id of the fact delivered to that subscription.
+    pub fact_id: String,
+}
+
+/// Fan `events` out to `subscriptions` by topic.
+///
+/// Ordering is deterministic: events in slice order, and within each event
+/// subscriptions in slice order. A matching pair is identified by
+/// (`subscription_id`, `fact_id`): the first match for a pair emits a
+/// [`Delivery`] and later matches for the same pair — a repeated event for
+/// the same fact, or a repeated subscription under the same id — emit
+/// nothing. Matching is exactly [`subscription_matches`]; an event's scope
+/// does not affect the result. Empty `subscriptions` (or empty `events`)
+/// therefore yields no deliveries.
+pub fn dispatch(events: &[ScopeEvent], subscriptions: &[Subscription]) -> Vec<Delivery> {
+    if events.is_empty() || subscriptions.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut deliveries = Vec::new();
+    for event in events {
+        for subscription in subscriptions {
+            if !subscription_matches(subscription, &event.topic) {
+                continue;
+            }
+            if !seen.insert((subscription.id.as_str(), event.fact_id.as_str())) {
+                continue;
+            }
+            deliveries.push(Delivery {
+                subscription_id: subscription.id.clone(),
+                fact_id: event.fact_id.clone(),
+            });
+        }
+    }
+    deliveries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1010,82 @@ mod tests {
             .validate(),
             Err(SubscriptionError::EmptyTopicPrefix)
         );
+    }
+
+    #[test]
+    fn dispatch_matches_topics_in_event_then_subscription_order() {
+        let wide = Subscription {
+            id: "sub-2".to_string(),
+            owner: "bo@example.test".to_string(),
+            topic_prefixes: vec!["vault.".to_string()],
+        };
+        let events = vec![
+            ScopeEvent::new(
+                "fact-1",
+                FactScope::project("payments"),
+                "vault.fact.superseded",
+            ),
+            ScopeEvent::new(
+                "fact-2",
+                FactScope::team("platform"),
+                "vault.manifest.published",
+            ),
+            ScopeEvent::new("fact-3", FactScope::org("acme"), "other.published"),
+        ];
+        assert_eq!(
+            dispatch(&events, &[sub(), wide]),
+            vec![
+                Delivery {
+                    subscription_id: "sub-1".to_string(),
+                    fact_id: "fact-1".to_string(),
+                },
+                Delivery {
+                    subscription_id: "sub-2".to_string(),
+                    fact_id: "fact-1".to_string(),
+                },
+                Delivery {
+                    subscription_id: "sub-2".to_string(),
+                    fact_id: "fact-2".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_dedupes_same_subscription_and_fact() {
+        let events = vec![
+            ScopeEvent::new(
+                "fact-1",
+                FactScope::project("payments"),
+                "vault.fact.superseded",
+            ),
+            ScopeEvent::new("fact-1", FactScope::team("platform"), "vault.fact.revoked"),
+            ScopeEvent::new("fact-1", FactScope::org("acme"), "graph.snapshot.published"),
+            ScopeEvent::new("fact-2", FactScope::personal("ana"), "vault.fact.published"),
+        ];
+        assert_eq!(
+            dispatch(&events, &[sub(), sub()]),
+            vec![
+                Delivery {
+                    subscription_id: "sub-1".to_string(),
+                    fact_id: "fact-1".to_string(),
+                },
+                Delivery {
+                    subscription_id: "sub-1".to_string(),
+                    fact_id: "fact-2".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_with_no_subscriptions_delivers_nothing() {
+        let events = vec![ScopeEvent::new(
+            "fact-1",
+            FactScope::project("payments"),
+            "vault.fact.superseded",
+        )];
+        assert_eq!(dispatch(&events, &[]), Vec::<Delivery>::new());
+        assert_eq!(dispatch(&[], &[sub()]), Vec::<Delivery>::new());
     }
 }
