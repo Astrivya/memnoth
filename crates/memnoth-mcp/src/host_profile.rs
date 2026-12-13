@@ -105,3 +105,64 @@ pub fn profile_for(name: &str) -> Option<HostProfile> {
         env_override: None,
     })
 }
+
+/// Render `profile` as a single line of text.
+///
+/// The line is `host <name> kind=<kind> config=<template>
+/// transport=<transport>`, with ` env=<var>` appended only when
+/// [`HostProfile::env_override`] is `Some`.
+pub fn render_profile_text(profile: &HostProfile) -> String {
+    let transport = match profile.transport {
+        Transport::Stdio => "stdio",
+        Transport::Http => "http",
+    };
+    let mut text = format!(
+        "host {} kind={} config={} transport={}",
+        profile.name,
+        profile.kind.name(),
+        profile.config_paths_template,
+        transport
+    );
+    if let Some(env) = &profile.env_override {
+        text.push_str(&format!(" env={env}"));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_json_servers_profile_text_exactly() {
+        let profile = profile_for("json-servers").expect("json-servers profile");
+        assert_eq!(
+            render_profile_text(&profile),
+            "host json-servers kind=json-servers config={config_dir}/mcp.json transport=stdio"
+        );
+    }
+
+    #[test]
+    fn renders_toml_profile_text_exactly() {
+        let profile = profile_for("toml").expect("toml profile");
+        assert_eq!(
+            render_profile_text(&profile),
+            "host toml kind=toml config={config_dir}/config.toml transport=stdio"
+        );
+    }
+
+    #[test]
+    fn renders_env_suffix_for_hand_built_profile() {
+        let profile = HostProfile {
+            name: "alpha-host".to_string(),
+            kind: HostProfileKind::Toml,
+            config_paths_template: "{config_dir}/config.toml".to_string(),
+            transport: Transport::Http,
+            env_override: Some("EXAMPLE_CONFIG_DIR".to_string()),
+        };
+        assert_eq!(
+            render_profile_text(&profile),
+            "host alpha-host kind=toml config={config_dir}/config.toml transport=http env=EXAMPLE_CONFIG_DIR"
+        );
+    }
+}

@@ -99,4 +99,51 @@ impl PromptHistory {
     pub fn entries(&self) -> &[String] {
         &self.entries
     }
+
+    /// Render the history as numbered lines, oldest first.
+    ///
+    /// Each line is `1. <entry>`, `2. <entry>`, and so on, joined by
+    /// newlines with no trailing newline. An empty history renders as
+    /// `no history`.
+    pub fn render_history_text(&self) -> String {
+        if self.entries.is_empty() {
+            return "no history".to_owned();
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| format!("{}. {}", index + 1, entry))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_history_text_empty() {
+        let history = PromptHistory::new();
+        assert_eq!(history.render_history_text(), "no history");
+    }
+
+    #[test]
+    fn render_history_text_single() {
+        let mut history = PromptHistory::new();
+        history.submit("only prompt");
+        assert_eq!(history.render_history_text(), "1. only prompt");
+    }
+
+    #[test]
+    fn render_history_text_populated() {
+        let mut history = PromptHistory::new();
+        history.submit("first");
+        history.submit("second");
+        history.submit("third");
+        assert_eq!(
+            history.render_history_text(),
+            "1. first\n2. second\n3. third"
+        );
+    }
 }
