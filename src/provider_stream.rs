@@ -58,6 +58,23 @@ pub fn render_stream_stats(chunks: usize, bytes: usize) -> String {
     stream_summary(chunks, bytes) + " avg=" + &bytes_per_chunk(chunks, bytes).to_string()
 }
 
+/// Total real byte count across stream rows, where each row is `(chunks, bytes)`.
+/// Pure: it reads only each row's byte half and never touches the wire or the
+/// clock. Addition saturates at [`usize::MAX`], so a long stream cannot wrap its
+/// accounting back down to zero.
+pub fn stream_total_bytes(rows: &[(usize, usize)]) -> usize {
+    rows.iter().fold(0usize, |total, &(_chunks, bytes)| {
+        total.saturating_add(bytes)
+    })
+}
+
+/// Number of stream rows, where each row is `(chunks, bytes)`. Pure: it reads
+/// only the row count and ignores every chunk and byte value, so the same
+/// slice always yields the same count without touching the wire or the clock.
+pub fn stream_row_count(rows: &[(usize, usize)]) -> usize {
+    rows.len()
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -951,6 +968,37 @@ mod tests {
         ];
         for (chunks, bytes, expected) in cases {
             assert_eq!(render_stream_stats(chunks, bytes), expected);
+        }
+    }
+
+    #[test]
+    fn stream_total_bytes_is_exact_and_saturating() {
+        // (rows of (chunks, bytes), expected total of the real byte counts)
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                          // empty: no rows, no bytes
+            (&[(3, 10), (2, 20), (0, 5)], 35),                 // mixed: chunk counts are ignored
+            (&[(0, 0), (4, 7), (1, 0)], 7),                    // zero-byte and zero-chunk rows
+            (&[(0, usize::MAX)], usize::MAX),                  // single largest byte count
+            (&[(0, usize::MAX), (0, 1)], usize::MAX),          // saturates instead of wrapping to 0
+            (&[(9, usize::MAX), (8, usize::MAX)], usize::MAX), // repeated max still saturates
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(stream_total_bytes(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn stream_row_count_is_exact() {
+        // (rows of (chunks, bytes), expected count) — only the row count
+        // matters; every chunk and byte value is ignored.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                         // empty: no rows
+            (&[(3, 10)], 1),                  // single row
+            (&[(3, 10), (2, 20), (0, 5)], 3), // mixed: every row counts, values ignored
+            (&[(0, 0), (0, 0)], 2),           // zero-valued rows still count
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(stream_row_count(rows), *expected, "rows={rows:?}");
         }
     }
 

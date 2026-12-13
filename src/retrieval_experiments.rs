@@ -884,6 +884,30 @@ pub fn arm_unique_count(indices: &[usize]) -> usize {
     count
 }
 
+/// Precision labels whose declaration index is absent from a sequence of
+/// declaration indices.
+///
+/// Pure and deterministic: an arm is emitted only when its declaration index
+/// is not present among the **in-range** entries of `indices`. Out-of-range
+/// indices (including [`usize::MAX`]) are skipped, so they can never make an
+/// arm look present; a repeated in-range index marks that arm present once and
+/// never emits a duplicate row. Rows follow [`precision_labels`] declaration
+/// order, and every label comes only from that declared source — no I/O, no
+/// clock, no model and no invented label. Each call builds a fresh vector, so
+/// a caller cannot mutate a shared copy.
+pub fn missing_arms(indices: &[usize]) -> Vec<&'static str> {
+    let present: BTreeSet<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&index| arm_label(index).is_some())
+        .collect();
+    precision_labels()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, label)| (!present.contains(&index)).then_some(label))
+        .collect()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1966,5 +1990,71 @@ mod tests {
         with_invalid.push(usize::MAX);
         assert_eq!(arm_unique_count(&with_invalid), labels.len());
         assert!(arm_unique_count(&with_invalid) <= labels.len());
+    }
+
+    #[test]
+    fn missing_arms_is_exact_for_empty_all_present_partial_duplicates_and_invalid_only() {
+        // Table-driven: an arm is missing exactly when its declaration index is
+        // absent from the in-range indices. Out-of-range indices are skipped,
+        // repeats mark an arm present once, and rows follow precision_labels()
+        // declaration order with no invented or duplicate label.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let all_labels = vec!["bm25", "rrf", "weighted-calibrated-fusion", "graph"];
+        let cases: Vec<(&str, Vec<usize>, Vec<&'static str>)> = vec![
+            ("empty", Vec::new(), all_labels.clone()),
+            ("all-present", all.clone(), Vec::new()),
+            ("partial", vec![0, 2], vec!["rrf", "graph"]),
+            (
+                "duplicates",
+                vec![1, 1, 3, 3, 1],
+                vec!["bm25", "weighted-calibrated-fusion"],
+            ),
+            (
+                "invalid-only",
+                vec![4, 5, 99, usize::MAX],
+                all_labels.clone(),
+            ),
+        ];
+        for (name, indices, expected) in cases {
+            let missing = missing_arms(&indices);
+            assert_eq!(missing, expected, "{name}");
+            // Independent cross-check against arm_pairs(): the present indices
+            // are exactly the distinct in-range ones it emits, so the result
+            // must be the declared labels at every other declared position.
+            let present: BTreeSet<usize> = arm_pairs(&indices)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            let from_source: Vec<&'static str> = precision_labels()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, label)| (!present.contains(&index)).then_some(label))
+                .collect();
+            assert_eq!(missing, from_source, "{name}: declared source");
+            // No invented or duplicated label, and the two views partition all
+            // declared arms: present + missing == every declared label once.
+            let distinct: BTreeSet<&str> = missing.iter().copied().collect();
+            assert_eq!(distinct.len(), missing.len(), "{name}: duplicate label");
+            for label in &missing {
+                assert!(has_arm(label), "{name}: invented label {label}");
+            }
+            assert_eq!(
+                missing.len() + arm_unique_count(&indices),
+                precision_labels().len(),
+                "{name}: present + missing == declared"
+            );
+        }
+
+        // Fresh vector per call: mutating one result cannot corrupt another.
+        let mut first = missing_arms(&[0]);
+        first[0] = "mutated";
+        first.push("invented");
+        assert_eq!(
+            missing_arms(&[0]),
+            vec!["rrf", "weighted-calibrated-fusion", "graph"],
+            "must be a fresh vector"
+        );
+        let second = missing_arms(&[0]);
+        assert_ne!(first.as_ptr(), second.as_ptr(), "must be a fresh vector");
     }
 }
