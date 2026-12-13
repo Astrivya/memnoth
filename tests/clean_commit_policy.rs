@@ -6,6 +6,11 @@
 //! and let real `git commit` run them, because a sanitizer that is only called
 //! in a unit test proves nothing about the boundary that matters.
 
+// Every test here runs a real POSIX shell hook, so the whole target is
+// Unix-only; on Windows there is nothing to compile rather than a set of
+// helpers with no callers.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

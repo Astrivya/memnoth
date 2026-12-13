@@ -271,22 +271,35 @@ pub struct WatchProposal {
     pub sightings: u64,
 }
 
+/// The inputs to [`WatchProposal::new`], bundled so adding a field does not
+/// turn the constructor into an unwieldy positional argument list.
+#[derive(Debug, Clone)]
+pub struct ProposalSpec {
+    pub id: String,
+    pub watchdog_id: String,
+    pub kind: ProposalKind,
+    pub subject_refs: Vec<String>,
+    pub evidence: Vec<EvidenceRef>,
+    pub confidence: ConfidenceRank,
+    pub suggested_action: Option<String>,
+    pub seen_at_ms: i64,
+}
+
 impl WatchProposal {
     /// Build a proposed packet, computing its dedupe key. Subject references
     /// are canonicalised (sorted, deduplicated) so ordering cannot split
     /// identity.
-    pub fn new(
-        id: impl Into<String>,
-        watchdog_id: impl Into<String>,
-        kind: ProposalKind,
-        subject_refs: Vec<String>,
-        evidence: Vec<EvidenceRef>,
-        confidence: ConfidenceRank,
-        suggested_action: Option<String>,
-        seen_at_ms: i64,
-    ) -> Result<Self, ProposalError> {
-        let id = id.into();
-        let watchdog_id = watchdog_id.into();
+    pub fn new(spec: ProposalSpec) -> Result<Self, ProposalError> {
+        let ProposalSpec {
+            id,
+            watchdog_id,
+            kind,
+            subject_refs,
+            evidence,
+            confidence,
+            suggested_action,
+            seen_at_ms,
+        } = spec;
         if id.trim().is_empty() {
             return Err(ProposalError::EmptyId);
         }
@@ -798,16 +811,16 @@ pub fn tick(signals: &[Signal], open: &mut Vec<WatchProposal>, policy: &TickPoli
             })
             .collect();
         let confidence = policy.confidence_for(&evidence);
-        let mut candidate = match WatchProposal::new(
-            "tick:candidate",
-            &policy.watchdog_id,
-            signal.kind,
-            vec![signal.subject.clone()],
+        let mut candidate = match WatchProposal::new(ProposalSpec {
+            id: "tick:candidate".to_string(),
+            watchdog_id: policy.watchdog_id.clone(),
+            kind: signal.kind,
+            subject_refs: vec![signal.subject.clone()],
             evidence,
             confidence,
-            None,
-            signal.observed_at_ms,
-        ) {
+            suggested_action: None,
+            seen_at_ms: signal.observed_at_ms,
+        }) {
             Ok(packet) => packet,
             Err(_) => {
                 report.invalid_signals += 1;
@@ -916,11 +929,7 @@ pub fn render_tick_report_text(report: &TickReport) -> String {
 /// dismissal. Decided packets (`Accepted` or `Dismissed`) and packets
 /// already `Expired` are never reported and never touched, however old,
 /// so a repeat sweep reports nothing new.
-pub fn expire_stale(
-    proposals: &mut Vec<WatchProposal>,
-    now_ms: i64,
-    max_age_ms: i64,
-) -> Vec<String> {
+pub fn expire_stale(proposals: &mut [WatchProposal], now_ms: i64, max_age_ms: i64) -> Vec<String> {
     let cutoff_ms = now_ms.saturating_sub(max_age_ms);
     let mut stale = Vec::new();
     for proposal in proposals.iter_mut() {
@@ -1067,21 +1076,21 @@ mod tests {
         evidence_hash: &str,
         observed_at_ms: i64,
     ) -> WatchProposal {
-        WatchProposal::new(
-            id,
-            "wd-test",
+        WatchProposal::new(ProposalSpec {
+            id: id.to_string(),
+            watchdog_id: "wd-test".to_string(),
             kind,
-            subjects.iter().map(|s| s.to_string()).collect(),
-            vec![EvidenceRef::new(
+            subject_refs: subjects.iter().map(|s| s.to_string()).collect(),
+            evidence: vec![EvidenceRef::new(
                 "vault",
                 "decision:412",
                 evidence_hash,
                 observed_at_ms,
             )],
-            ConfidenceRank::High,
-            None,
-            observed_at_ms,
-        )
+            confidence: ConfidenceRank::High,
+            suggested_action: None,
+            seen_at_ms: observed_at_ms,
+        })
         .expect("fixture proposal builds")
     }
 
@@ -1115,28 +1124,28 @@ mod tests {
 
     #[test]
     fn constructor_rejects_half_evidence_packets() {
-        let no_subjects = WatchProposal::new(
-            "p1",
-            "wd",
-            ProposalKind::GraphDrift,
-            vec![],
-            vec![EvidenceRef::new("graph", "n:1", "h", 1)],
-            ConfidenceRank::Low,
-            None,
-            1,
-        );
+        let no_subjects = WatchProposal::new(ProposalSpec {
+            id: "p1".to_string(),
+            watchdog_id: "wd".to_string(),
+            kind: ProposalKind::GraphDrift,
+            subject_refs: vec![],
+            evidence: vec![EvidenceRef::new("graph", "n:1", "h", 1)],
+            confidence: ConfidenceRank::Low,
+            suggested_action: None,
+            seen_at_ms: 1,
+        });
         assert_eq!(no_subjects, Err(ProposalError::NoSubjects));
 
-        let no_evidence = WatchProposal::new(
-            "p1",
-            "wd",
-            ProposalKind::GraphDrift,
-            vec!["n:1".to_string()],
-            vec![],
-            ConfidenceRank::Low,
-            None,
-            1,
-        );
+        let no_evidence = WatchProposal::new(ProposalSpec {
+            id: "p1".to_string(),
+            watchdog_id: "wd".to_string(),
+            kind: ProposalKind::GraphDrift,
+            subject_refs: vec!["n:1".to_string()],
+            evidence: vec![],
+            confidence: ConfidenceRank::Low,
+            suggested_action: None,
+            seen_at_ms: 1,
+        });
         assert_eq!(no_evidence, Err(ProposalError::NoEvidence));
     }
 
