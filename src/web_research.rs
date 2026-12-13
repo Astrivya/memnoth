@@ -190,6 +190,22 @@ pub fn render_source_summary(sources: &[Hit]) -> String {
     format!("sources={} domains={}", sources.len(), domains.len())
 }
 
+/// Sorted, lowercased, distinct hosts behind the hits' `url` fields.
+///
+/// Pure: no network, no environment, no mutation. Built on [`normalized_host`],
+/// so the same case/`www.`/trailing-dot rules apply: hosts are lowercased with
+/// a leading `www.` and any trailing dot removed, URLs with no parseable host
+/// are skipped, and duplicates collapse. `BTreeSet` gives ascending order.
+pub fn distinct_domains(hits: &[Hit]) -> Vec<String> {
+    let mut domains = std::collections::BTreeSet::new();
+    for hit in hits {
+        if let Some(host) = normalized_host(&hit.url) {
+            domains.insert(host);
+        }
+    }
+    domains.into_iter().collect()
+}
+
 /// Bound one string to `limit` characters, saying so when it was cut.
 fn clip(text: &str, limit: usize) -> String {
     let clean = text.trim();
@@ -525,6 +541,52 @@ mod web_research_tests {
         ];
         assert_eq!(source_count(&hits), 3);
         assert_eq!(render_source_summary(&hits), "sources=3 domains=2");
+    }
+
+    #[test]
+    fn distinct_domains_is_sorted_lowercased_and_deduplicated() {
+        // (case name, hits, expected domains)
+        let cases: Vec<(&str, Vec<Hit>, Vec<&str>)> = vec![
+            ("empty", vec![], vec![]),
+            (
+                "mixed-case",
+                vec![hit("a", "https://Example.COM/a")],
+                vec!["example.com"],
+            ),
+            (
+                "www",
+                vec![hit("a", "https://www.example.com/a")],
+                vec!["example.com"],
+            ),
+            (
+                "trailing dot",
+                vec![hit("a", "https://example.com./a")],
+                vec!["example.com"],
+            ),
+            (
+                "duplicates",
+                vec![
+                    hit("a", "https://www.Example.com/a"),
+                    hit("b", "https://example.com/b"),
+                    hit("c", "https://EXAMPLE.COM./c"),
+                ],
+                vec!["example.com"],
+            ),
+            (
+                "sorted ascending",
+                vec![
+                    hit("a", "https://z.example.com/a"),
+                    hit("b", "https://a.example.org/b"),
+                    hit("c", "https://m.example.net/c"),
+                ],
+                vec!["a.example.org", "m.example.net", "z.example.com"],
+            ),
+        ];
+        for (name, hits, expected) in cases {
+            let got = distinct_domains(&hits);
+            let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(got, expected, "case {name}");
+        }
     }
 
     #[test]

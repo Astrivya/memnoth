@@ -385,6 +385,54 @@ pub fn render_handoff_diff_summary(added: usize, removed: usize) -> String {
     format!("handoff added={added} removed={removed}")
 }
 
+/// The set difference between planned and actual handoff items.
+///
+/// `missing` holds items planned but not actually done; `extra` holds items
+/// actually done but not planned. Both are ordered as in their source slice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandoffDelta {
+    pub missing: Vec<String>,
+    pub extra: Vec<String>,
+}
+
+/// Diff two item lists as exact string sets.
+///
+/// Pure: comparison is byte-exact and case-sensitive (no trimming, no folding).
+/// Each side is deduped keeping only its first occurrence; `missing` preserves
+/// the order of `planned`, and `extra` preserves the order of `actual`.
+pub fn handoff_delta(planned: &[String], actual: &[String]) -> HandoffDelta {
+    use std::collections::HashSet;
+
+    let mut planned_seen = HashSet::new();
+    let mut planned_unique: Vec<&str> = Vec::new();
+    for item in planned {
+        if planned_seen.insert(item.as_str()) {
+            planned_unique.push(item.as_str());
+        }
+    }
+
+    let mut actual_seen = HashSet::new();
+    let mut actual_unique: Vec<&str> = Vec::new();
+    for item in actual {
+        if actual_seen.insert(item.as_str()) {
+            actual_unique.push(item.as_str());
+        }
+    }
+
+    HandoffDelta {
+        missing: planned_unique
+            .into_iter()
+            .filter(|item| !actual_seen.contains(item))
+            .map(str::to_string)
+            .collect(),
+        extra: actual_unique
+            .into_iter()
+            .filter(|item| !planned_seen.contains(item))
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
 /// Restore carried approval rows into a session on the receiving machine.
 /// Only declared bundles carry these; legacy bundles keep their old behaviour.
 pub fn restore_approvals(session: &mut Session, manifest: &HandoffManifest) {
@@ -445,5 +493,78 @@ mod tests {
         let line = render_handoff_diff_summary(1, 1);
         assert!(!line.contains('\n'), "summary must stay on one line");
         assert_eq!(line.lines().count(), 1);
+    }
+
+    #[test]
+    fn handoff_delta_table_driven() {
+        let strs =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
+
+        // (planned, actual, expected missing, expected extra)
+        let cases: Vec<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = vec![
+            // empty on both sides
+            (strs(&[]), strs(&[]), strs(&[]), strs(&[])),
+            // identical sets, both orders preserved with no difference
+            (
+                strs(&["a", "b", "c"]),
+                strs(&["a", "b", "c"]),
+                strs(&[]),
+                strs(&[]),
+            ),
+            // missing only
+            (
+                strs(&["a", "b", "c"]),
+                strs(&["a"]),
+                strs(&["b", "c"]),
+                strs(&[]),
+            ),
+            // extra only
+            (
+                strs(&["a"]),
+                strs(&["a", "b", "c"]),
+                strs(&[]),
+                strs(&["b", "c"]),
+            ),
+            // mixed, each result keeps its source order
+            (
+                strs(&["a", "b", "c", "d"]),
+                strs(&["a", "c", "e", "f"]),
+                strs(&["b", "d"]),
+                strs(&["e", "f"]),
+            ),
+            // unicode strings compared as exact bytes
+            (
+                strs(&["café", "日本語", "🔥"]),
+                strs(&["café", "naïve", "🔥"]),
+                strs(&["日本語"]),
+                strs(&["naïve"]),
+            ),
+            // duplicates counted once, first occurrence kept
+            (
+                strs(&["a", "b", "a", "c", "b"]),
+                strs(&["b", "c", "d", "d"]),
+                strs(&["a"]),
+                strs(&["d"]),
+            ),
+            // exact sets: case and whitespace are significant
+            (
+                strs(&["Task", "a "]),
+                strs(&["task", "a"]),
+                strs(&["Task", "a "]),
+                strs(&["task", "a"]),
+            ),
+        ];
+
+        for (planned, actual, want_missing, want_extra) in cases {
+            let delta = handoff_delta(&planned, &actual);
+            assert_eq!(
+                delta.missing, want_missing,
+                "missing for planned={planned:?} actual={actual:?}"
+            );
+            assert_eq!(
+                delta.extra, want_extra,
+                "extra for planned={planned:?} actual={actual:?}"
+            );
+        }
     }
 }

@@ -261,6 +261,34 @@ pub fn render_purge_plan_text(paths: &[String]) -> String {
     out
 }
 
+/// The disposition of the candidate paths in a purge plan: those to remove and
+/// those to keep, each in input order. Pure — no cache access and no I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgePlan {
+    pub remove: Vec<String>,
+    pub keep: Vec<String>,
+}
+
+/// Split `paths` into those to remove and those to keep by exact string
+/// membership in `keep`. Pure — no cache access, no filesystem, no path
+/// normalization. A path equal to any `keep` entry goes to [`PurgePlan::keep`];
+/// every other path goes to [`PurgePlan::remove`]. Input order and duplicates
+/// are preserved in both buckets, and an empty `keep` removes everything.
+pub fn classify_purge_paths(paths: &[String], keep: &[String]) -> PurgePlan {
+    let mut plan = PurgePlan {
+        remove: Vec::new(),
+        keep: Vec::new(),
+    };
+    for path in paths {
+        if keep.iter().any(|entry| entry == path) {
+            plan.keep.push(path.clone());
+        } else {
+            plan.remove.push(path.clone());
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +329,76 @@ mod tests {
     #[test]
     fn render_purge_plan_text_is_exact_for_empty_paths() {
         assert_eq!(render_purge_plan_text(&[]), "purge paths=0");
+    }
+
+    #[test]
+    fn classify_purge_paths_table_driven() {
+        struct Case {
+            name: &'static str,
+            paths: Vec<&'static str>,
+            keep: Vec<&'static str>,
+            remove: Vec<&'static str>,
+            retained: Vec<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "empty",
+                paths: vec![],
+                keep: vec![],
+                remove: vec![],
+                retained: vec![],
+            },
+            Case {
+                name: "keep-only",
+                paths: vec!["cache/a", "cache/b"],
+                keep: vec!["cache/a", "cache/b"],
+                remove: vec![],
+                retained: vec!["cache/a", "cache/b"],
+            },
+            Case {
+                name: "remove-only",
+                paths: vec!["cache/a", "cache/b"],
+                keep: vec![],
+                remove: vec!["cache/a", "cache/b"],
+                retained: vec![],
+            },
+            Case {
+                name: "mixed",
+                paths: vec!["a", "b", "c", "d"],
+                keep: vec!["b", "d"],
+                remove: vec!["a", "c"],
+                retained: vec!["b", "d"],
+            },
+            Case {
+                name: "unicode",
+                paths: vec!["キャッシュ/一", "café/é", "缓存/缓存"],
+                keep: vec!["café/é"],
+                remove: vec!["キャッシュ/一", "缓存/缓存"],
+                retained: vec!["café/é"],
+            },
+            Case {
+                name: "duplicate-paths",
+                paths: vec!["a", "a", "b", "a", "b"],
+                keep: vec!["b"],
+                remove: vec!["a", "a", "a"],
+                retained: vec!["b", "b"],
+            },
+            Case {
+                name: "exact-match-no-normalization",
+                paths: vec!["./cache/a", "cache/a", "CACHE/A", "cache/a "],
+                keep: vec!["cache/a"],
+                remove: vec!["./cache/a", "CACHE/A", "cache/a "],
+                retained: vec!["cache/a"],
+            },
+        ];
+        for case in &cases {
+            let paths: Vec<String> = case.paths.iter().map(|s| s.to_string()).collect();
+            let keep: Vec<String> = case.keep.iter().map(|s| s.to_string()).collect();
+            let expected_remove: Vec<String> = case.remove.iter().map(|s| s.to_string()).collect();
+            let expected_keep: Vec<String> = case.retained.iter().map(|s| s.to_string()).collect();
+            let plan = classify_purge_paths(&paths, &keep);
+            assert_eq!(plan.remove, expected_remove, "remove, case {}", case.name);
+            assert_eq!(plan.keep, expected_keep, "keep, case {}", case.name);
+        }
     }
 }
