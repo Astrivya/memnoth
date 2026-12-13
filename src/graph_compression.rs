@@ -158,6 +158,19 @@ pub fn total_saved(summaries: &[CompressionSummary]) -> u64 {
         .fold(0u64, |total, summary| total.saturating_add(summary.saved))
 }
 
+/// Average the `saved` bytes of several [`CompressionSummary`] values.
+///
+/// Pure: it composes [`total_saved`] with integer division by the slice length,
+/// performs no I/O and no clock read, and uses no floating point. An empty
+/// slice has an average of zero, so division by zero is never attempted.
+pub fn average_saved(summaries: &[CompressionSummary]) -> u64 {
+    if summaries.is_empty() {
+        0
+    } else {
+        total_saved(summaries) / summaries.len() as u64
+    }
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -877,6 +890,29 @@ mod tests {
         ];
         for (summaries, expected) in cases {
             assert_eq!(total_saved(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn average_saved_averages_all_cases() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let overflow = [saved_max, saved_150];
+
+        let cases: [(&[CompressionSummary], u64); 4] = [
+            (&empty, 0),
+            (&single, 150),
+            (&mixed, 76),              // 230 / 3, truncated to a whole byte
+            (&overflow, u64::MAX / 2), // saturating total, then halved
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(average_saved(summaries), expected);
         }
     }
 

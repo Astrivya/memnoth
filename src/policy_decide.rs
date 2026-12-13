@@ -765,6 +765,34 @@ pub fn tier_order() -> Vec<&'static str> {
     Tier::ALL.into_iter().map(Tier::as_str).collect()
 }
 
+/// The declaration index of a tier label in [`tier_order`], or `None` when
+/// the label is not one of the four exact words.
+///
+/// The rank is the position in [`tier_order`] (`T0` is `0` through `T3` as
+/// `3`), the same ordinal [`tier_allows`] compares. The match is exact: a
+/// label qualifies only when it equals a word [`tier_order`] emits, with no
+/// trimming and no case folding. No new label is invented here — every
+/// comparison is against a label from [`tier_order`].
+///
+/// Pure: no I/O, no clock, no state.
+pub fn tier_rank(tier: &str) -> Option<usize> {
+    tier_order().iter().position(|label| *label == tier)
+}
+
+/// The number of tier labels at or above a minimum tier.
+///
+/// This is exactly the length of [`allowed_tiers`]: the same tiers, in the
+/// same declaration order, counted. Nothing is decided or re-spelled here —
+/// every tier counted is one [`allowed_tiers`] already admits through
+/// [`tier_allows`]. For the four real minima the count is `4`, `3`, `2`, `1`
+/// (`T0` admits every tier, `T3` admits only itself); an unknown, blank, or
+/// wrong-case minimum admits none, so the count is `0`.
+///
+/// Pure and total: no I/O, no clock, no state.
+pub fn allowed_tier_count(minimum: &str) -> usize {
+    allowed_tiers(minimum).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,5 +1640,153 @@ mod tests {
             assert_eq!(admitted, from_order, "minimum={minimum} via tier_order");
         }
         assert_eq!(allowed_tiers("T0"), order, "lowest minimum admits all");
+    }
+
+    #[test]
+    fn tier_rank_returns_the_declaration_index_for_each_real_tier() {
+        // Exact table: the rank is the position in label order, T0..T3.
+        let cases: [(&str, Option<usize>); 4] = [
+            ("T0", Some(0)),
+            ("T1", Some(1)),
+            ("T2", Some(2)),
+            ("T3", Some(3)),
+        ];
+        for (label, expected) in cases {
+            assert_eq!(tier_rank(label), expected, "label={label}");
+        }
+        // The same positions come from the typed vocabulary and from the
+        // declaration-order vector the rank is defined against.
+        for (index, tier) in Tier::ALL.iter().enumerate() {
+            assert_eq!(tier_rank(tier.as_str()), Some(index), "tier={tier:?}");
+        }
+        for (index, label) in tier_order().iter().enumerate() {
+            assert_eq!(tier_rank(label), Some(index), "label={label}");
+        }
+    }
+
+    #[test]
+    fn tier_rank_is_none_for_unknown_blank_and_case_variants() {
+        // Anything outside the four exact words fails closed: an invented
+        // tier, an outcome/wire word, a blank, a wrong case, or padded input
+        // all yield None rather than a manufactured index.
+        for label in [
+            "T4", "T9", "T", "", " ", "  ", "t0", "t1", "t2", "t3", "T0 ", " T0", "T0\n", "deny",
+            "allow", "ask", "gated",
+        ] {
+            assert_eq!(tier_rank(label), None, "label={label:?}");
+        }
+    }
+
+    #[test]
+    fn tier_rank_agrees_with_tier_allows() {
+        // For two known labels, tier_allows is true exactly when the first
+        // label's rank is >= the second's, over all sixteen ordered pairs.
+        for tier in Tier::ALL {
+            for minimum in Tier::ALL {
+                let rank = tier_rank(tier.as_str()).expect("known tier");
+                let min_rank = tier_rank(minimum.as_str()).expect("known minimum");
+                assert_eq!(
+                    tier_allows(tier.as_str(), minimum.as_str()),
+                    Ok(rank >= min_rank),
+                    "tier={} minimum={}",
+                    tier.as_str(),
+                    minimum.as_str()
+                );
+            }
+        }
+        // An unknown label ranks None and tier_allows fails closed on either
+        // side with its stable message, so the two never disagree.
+        for unknown in ["T4", "", "t0", "deny"] {
+            assert_eq!(tier_rank(unknown), None, "label={unknown:?}");
+            assert_eq!(tier_allows(unknown, "T0"), Err("tier_allows: unknown tier"));
+            assert_eq!(
+                tier_allows("T0", unknown),
+                Err("tier_allows: unknown minimum")
+            );
+        }
+    }
+
+    #[test]
+    fn tier_rank_is_pure() {
+        // Same input, same answer, no state or clock leaked into the result.
+        let cases = ["T0", "T1", "T2", "T3", "T4", "", "t0"];
+        for label in cases {
+            assert_eq!(tier_rank(label), tier_rank(label), "label={label:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_tier_count_counts_each_real_minimum_exactly() {
+        // allowed_tiers admits a suffix of T0..T3; its length is 4 minus the
+        // minimum's declaration index: T0 -> 4, T1 -> 3, T2 -> 2, T3 -> 1.
+        let cases: [(&str, usize); 4] = [("T0", 4), ("T1", 3), ("T2", 2), ("T3", 1)];
+        for (minimum, expected) in cases {
+            assert_eq!(allowed_tier_count(minimum), expected, "minimum={minimum}");
+        }
+    }
+
+    #[test]
+    fn allowed_tier_count_is_zero_for_unknown_blank_and_case_variants() {
+        // Unknown minima, blanks, wrong cases and padded labels all admit no
+        // tier through allowed_tiers, so the count fails closed to zero.
+        for minimum in [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "gated", "allow", "ask",
+        ] {
+            assert_eq!(allowed_tier_count(minimum), 0, "minimum={minimum:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_tier_count_is_exactly_the_length_of_allowed_tiers() {
+        // Composition only: for every input the count is allowed_tiers' length
+        // — there is no independent rule of its own to drift from the source.
+        for minimum in [
+            "T0", "T1", "T2", "T3", "T4", "T9", "T", "", " ", "\t", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "deny", "gated", "allow", "ask",
+        ] {
+            assert_eq!(
+                allowed_tier_count(minimum),
+                allowed_tiers(minimum).len(),
+                "minimum={minimum:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_tier_count_agrees_with_tier_rank() {
+        // A known minimum at declaration index r admits exactly the tiers at
+        // ranks r..=3, so the count is Tier::ALL.len() - r.
+        for tier in Tier::ALL {
+            let rank = tier_rank(tier.as_str()).expect("known tier");
+            assert_eq!(
+                allowed_tier_count(tier.as_str()),
+                Tier::ALL.len() - rank,
+                "tier={}",
+                tier.as_str()
+            );
+        }
+        // A label that ranks None admits nothing, agreeing with the
+        // fail-closed empty allowed_tiers result and a count of zero.
+        for unknown in [
+            "T4", "T9", "T", "", " ", "\t", "t0", "t1", "t2", "t3", "T0 ", "deny", "gated",
+            "allow", "ask",
+        ] {
+            assert_eq!(tier_rank(unknown), None, "label={unknown:?}");
+            assert!(allowed_tiers(unknown).is_empty(), "label={unknown:?}");
+            assert_eq!(allowed_tier_count(unknown), 0, "label={unknown:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_tier_count_is_pure() {
+        // Same input, same answer; no I/O, clock, or state leaks into the count.
+        for minimum in ["T0", "T1", "T2", "T3", "T4", "", " ", "t0", "T0 "] {
+            assert_eq!(
+                allowed_tier_count(minimum),
+                allowed_tier_count(minimum),
+                "minimum={minimum:?}"
+            );
+        }
     }
 }
