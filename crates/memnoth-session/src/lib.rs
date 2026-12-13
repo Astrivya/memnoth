@@ -352,13 +352,42 @@ pub struct Session {
     pub project_id: Option<String>,
 }
 
+/// A session id: the creation millisecond, then 128 bits of operating-system
+/// randomness as lowercase hex.
+///
+/// The timestamp prefix keeps ids sortable by creation and filename-safe,
+/// which is what the session picker needs. The suffix replaces the pid that
+/// used to follow the timestamp: a pid is knowable and repeats at the same
+/// millisecond in one process, so ids built from it were predictable and
+/// could collide. Sixteen random bytes make a same-millisecond id distinct
+/// and not guessable from the creation time.
+///
+/// Randomness comes from `getrandom`, already a workspace dependency for
+/// nonce and key material, so no new crate enters the lockfile. If the
+/// operating-system source is unavailable this panics rather than falling
+/// back to a predictable id; that matches the failure mode of the other id
+/// generators in the workspace and is preferable to minting a guessable one.
+fn new_session_id(created_ms: i64) -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .expect("operating system random source unavailable for a session id");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut suffix = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        suffix.push(HEX[(byte >> 4) as usize] as char);
+        suffix.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    format!("{created_ms}-{suffix}")
+}
+
 impl Session {
-    /// A new session id. Millisecond timestamp plus pid: unique enough on one machine, and
-    /// sortable by name, which is what the session picker needs.
+    /// A new session. Its id keeps the creation millisecond as a sortable,
+    /// filename-safe prefix and adds 128 bits of operating-system randomness,
+    /// so ids created in the same millisecond are distinct and unguessable.
     pub fn new(model: impl Into<String>) -> Self {
         let created_ms = now_ms();
         Self {
-            id: format!("{created_ms}-{}", std::process::id()),
+            id: new_session_id(created_ms),
             model: model.into(),
             created_ms,
             messages: Vec::new(),
@@ -981,6 +1010,62 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         let b = Session::new("m");
         assert!(b.id > a.id, "{} should sort after {}", b.id, a.id);
+    }
+
+    #[test]
+    fn generated_session_ids_are_unique_across_rapid_generations() {
+        use std::collections::HashSet;
+        // No sleeping between creations: rapid ids often share a millisecond
+        // and always share a pid, the two inputs the old format relied on.
+        let ids: HashSet<String> = (0..1_000).map(|_| Session::new("m").id).collect();
+        assert_eq!(ids.len(), 1_000);
+    }
+
+    #[test]
+    fn generated_session_ids_at_the_same_millisecond_are_unique() {
+        use std::collections::HashSet;
+        let ids: HashSet<String> = (0..1_000)
+            .map(|_| new_session_id(1_700_000_000_000))
+            .collect();
+        assert_eq!(ids.len(), 1_000);
+        assert!(
+            ids.iter().all(|id| id.starts_with("1700000000000-")),
+            "the timestamp prefix is kept even when the suffix carries the uniqueness"
+        );
+    }
+
+    #[test]
+    fn generated_session_id_keeps_the_sortable_prefix_and_filename_safe_shape() {
+        let session = Session::new("m");
+        let (prefix, suffix) = session
+            .id
+            .split_once('-')
+            .unwrap_or_else(|| panic!("id has no timestamp separator: {}", session.id));
+        assert_eq!(
+            prefix.parse::<i64>(),
+            Ok(session.created_ms),
+            "the prefix is the creation millisecond, so ids still sort by creation"
+        );
+        assert_eq!(suffix.len(), 32, "128 bits rendered as hex");
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "the suffix is lowercase hex, not a pid: {suffix}"
+        );
+        assert!(
+            session.id.len() <= 64,
+            "an id must stay inside the session-name length limit: {}",
+            session.id.len()
+        );
+        assert!(
+            session
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'),
+            "an id becomes a filename and must be filename-safe: {}",
+            session.id
+        );
     }
 
     #[test]
