@@ -1,11 +1,13 @@
-//! Architecture drift alarms: the pure lifecycle core.
+//! Architecture drift alarms: the pure lifecycle core and detectors.
 //!
-//! This module is types and transitions only. Nothing here opens the
-//! graph, reads a steering file, watches commits, or adds a CLI or MCP
-//! spelling; detection and delivery are later slices. What this slice
-//! fixes now is the shape every surface will share: one alarm per
-//! divergence, carrying the evidence that raised it, moving through an
-//! explicit lifecycle that a caller can advance but never forge around.
+//! Nothing here opens the graph, reads a steering file, watches
+//! commits, or adds a CLI or MCP spelling. Detectors are pure
+//! functions over in-memory snapshot rows a caller assembles; all
+//! nine detectors are implemented here in that shape. What the
+//! lifecycle fixes is the shape every surface will
+//! share: one alarm per divergence, carrying the evidence that
+//! raised it, moving through an explicit lifecycle that a caller can
+//! advance but never forge around.
 //!
 //! The rules this core enforces, so later slices cannot quietly lose
 //! them:
@@ -31,6 +33,7 @@
 //! retains actor, reason and timestamp on the alarm itself; it does not
 //! claim tamper evidence it has not built.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
@@ -563,6 +566,859 @@ pub fn dedupe(alarms: Vec<Alarm>) -> Vec<Alarm> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Detectors: pure snapshot diffs returning open alarm drafts.
+//
+// Each detector takes caller-assembled snapshot rows and returns one
+// freshly opened [`Alarm`] per divergence, sorted by subject so the
+// output is a deterministic function of the inputs. Rows whose
+// identity fields are empty after trimming, or that carry no valid
+// evidence reference, are skipped: a divergence that cannot cite
+// where it was seen is never rendered half-evidenced, matching the
+// construction rule on [`Alarm::new`]. Evidence from several rows
+// describing the same divergence is merged and canonicalised by
+// [`Alarm::new`]. Slicing a snapshot to the delta a caller cares
+// about (one generation, one commit range) is the caller's choice;
+// the detectors only diff the two sides they are handed.
+// ---------------------------------------------------------------------------
+
+/// The identity of an edge: its endpoints and its kind. All three are
+/// part of the identity, so the same endpoints joined by a different
+/// kind are a different edge.
+type EdgeKey = (String, String, String);
+
+fn edge_key(from: &str, to: &str, kind: &str) -> Option<EdgeKey> {
+    let from = from.trim();
+    let to = to.trim();
+    let kind = kind.trim();
+    if from.is_empty() || to.is_empty() || kind.is_empty() {
+        return None;
+    }
+    Some((from.to_string(), to.to_string(), kind.to_string()))
+}
+
+/// The alarm subject for an edge: `from->to:kind`.
+fn edge_subject(key: &EdgeKey) -> String {
+    format!("{}->{}:{}", key.0, key.1, key.2)
+}
+
+/// The references in `refs` that are valid evidence, canonicalised.
+/// Invalid rows (empty path, zero line) are dropped here so a bad
+/// reference cannot sink the valid ones beside it.
+fn valid_evidence(refs: &[EvidenceRef]) -> Vec<EvidenceRef> {
+    refs.iter()
+        .filter_map(|reference| EvidenceRef::new(reference.path.clone(), reference.line).ok())
+        .collect()
+}
+
+/// Open a draft alarm, or `None` when the packet is not constructible
+/// (empty subject or no valid evidence) and must be skipped instead.
+fn draft(
+    kind: AlarmKind,
+    subject: String,
+    evidence: Vec<EvidenceRef>,
+    at_ms: i64,
+) -> Option<Alarm> {
+    Alarm::new(kind, subject, evidence, at_ms).ok()
+}
+
+fn sort_by_subject(alarms: &mut [Alarm]) {
+    alarms.sort_by(|a, b| a.subject().cmp(b.subject()));
+}
+
+/// One declared edge: the declared side a detector diffs against.
+///
+/// `evidence` is the declaration site. Detectors that cite the
+/// declared side (forbidden-edge rules, missing-declared packets)
+/// merge it into the alarm; undeclared-edge detection compares
+/// triples only, because its declared side is an absence with no
+/// site to cite.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeclaredEdge {
+    /// Subsystem or node the edge leaves from.
+    pub from: String,
+    /// Subsystem or node the edge enters.
+    pub to: String,
+    /// Edge kind (`calls`, `mentions`, … or any caller label).
+    pub kind: String,
+    /// Where the declaration was seen.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+impl DeclaredEdge {
+    fn key(&self) -> Option<EdgeKey> {
+        edge_key(&self.from, &self.to, &self.kind)
+    }
+}
+
+/// One observed edge: the observed side a detector diffs against.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObservedEdge {
+    /// Subsystem or node the edge leaves from.
+    pub from: String,
+    /// Subsystem or node the edge enters.
+    pub to: String,
+    /// Edge kind (`calls`, `mentions`, … or any caller label).
+    pub kind: String,
+    /// Where the edge was observed. An observed edge citing no valid
+    /// reference can raise no alarm.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+impl ObservedEdge {
+    fn key(&self) -> Option<EdgeKey> {
+        edge_key(&self.from, &self.to, &self.kind)
+    }
+}
+
+/// Observed edges grouped by identity, evidence merged across rows
+/// that describe the same edge.
+fn observed_by_key(observed: &[ObservedEdge]) -> BTreeMap<EdgeKey, Vec<EvidenceRef>> {
+    let mut grouped: BTreeMap<EdgeKey, Vec<EvidenceRef>> = BTreeMap::new();
+    for edge in observed {
+        if let Some(key) = edge.key() {
+            grouped
+                .entry(key)
+                .or_default()
+                .extend(edge.evidence.iter().cloned());
+        }
+    }
+    grouped
+}
+
+/// D1: an observed edge that no declaration admits.
+///
+/// Fires once per observed `(from, to, kind)` triple that no declared
+/// edge carries exactly. The evidence packet carries the observed
+/// edge's references; the declared side of this divergence is the
+/// absence itself, so there is no second site to cite. A declared
+/// edge of a different kind between the same endpoints does not
+/// admit the observed one.
+pub fn detect_undeclared_edge(
+    declared: &[DeclaredEdge],
+    observed: &[ObservedEdge],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let declared_keys: BTreeSet<EdgeKey> = declared.iter().filter_map(DeclaredEdge::key).collect();
+    let mut alarms = Vec::new();
+    for (key, refs) in observed_by_key(observed) {
+        if declared_keys.contains(&key) {
+            continue;
+        }
+        let evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(
+            AlarmKind::UndeclaredEdge,
+            edge_subject(&key),
+            evidence,
+            at_ms,
+        ) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One declared forbidden-edge rule: an edge that must not exist, by
+/// endpoints and optionally by kind.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ForbiddenEdgeRule {
+    /// Subsystem or node the forbidden edge leaves from.
+    pub from: String,
+    /// Subsystem or node the forbidden edge enters.
+    pub to: String,
+    /// The edge kind the rule forbids; `None` (or an empty label)
+    /// forbids any kind between the endpoints.
+    pub kind: Option<String>,
+    /// Where the rule was declared. Merged into the alarm packet when
+    /// present; the observed edge must still cite its own evidence.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+impl ForbiddenEdgeRule {
+    fn matches(&self, key: &EdgeKey) -> bool {
+        let from = self.from.trim();
+        let to = self.to.trim();
+        if from.is_empty() || to.is_empty() || from != key.0 || to != key.1 {
+            return false;
+        }
+        match self.kind.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(kind) => kind == key.2,
+        }
+    }
+}
+
+/// D9: an observed edge matching a declared forbidden-edge rule.
+///
+/// Fires once per observed edge matching at least one rule. The
+/// packet cites both sides: the observed edge's references plus the
+/// matching rules' declaration sites. An observed edge with no valid
+/// evidence raises nothing, however clearly it matches.
+pub fn detect_forbidden_edge(
+    rules: &[ForbiddenEdgeRule],
+    observed: &[ObservedEdge],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let mut alarms = Vec::new();
+    for (key, refs) in observed_by_key(observed) {
+        let mut evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        let mut matched = false;
+        for rule in rules.iter().filter(|rule| rule.matches(&key)) {
+            matched = true;
+            evidence.extend(valid_evidence(&rule.evidence));
+        }
+        if !matched {
+            continue;
+        }
+        if let Some(alarm) = draft(
+            AlarmKind::ForbiddenEdge,
+            edge_subject(&key),
+            evidence,
+            at_ms,
+        ) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One governed symbol: a subject a decision covers, at the path the
+/// governing declaration expects it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GovernedSymbol {
+    /// Qualified symbol name, matched exactly against observed rows.
+    pub symbol: String,
+    /// Workspace-relative path the governing declaration expects.
+    pub expected_path: String,
+    /// Where the governing link was seen (the declared side).
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// One observed symbol declaration: where a symbol currently sits.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObservedSymbol {
+    /// Qualified symbol name.
+    pub symbol: String,
+    /// Workspace-relative defining path.
+    pub path: String,
+    /// 1-based defining line. A line-only move within the expected
+    /// file is editing, not a relocation, and raises nothing.
+    pub line: usize,
+}
+
+/// D5: a governed symbol that moved or disappeared.
+///
+/// Identity is the exact qualified name, so a rename reads as a
+/// disappearance rather than a guessed match. Fires when no observed
+/// row for the symbol sits at an expected path: the packet then
+/// cites the governing link plus, for a move, the new location, or
+/// for a disappearance only the governing link that now has nowhere
+/// to resolve. Any observed row at an expected path clears the
+/// symbol, whatever its line.
+pub fn detect_moved_governed_symbol(
+    governed: &[GovernedSymbol],
+    observed: &[ObservedSymbol],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let mut paths_by_symbol: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut refs_by_symbol: BTreeMap<String, Vec<EvidenceRef>> = BTreeMap::new();
+    for row in observed {
+        let symbol = row.symbol.trim();
+        let path = row.path.trim();
+        if symbol.is_empty() || path.is_empty() {
+            continue;
+        }
+        paths_by_symbol
+            .entry(symbol.to_string())
+            .or_default()
+            .insert(path.to_string());
+        refs_by_symbol
+            .entry(symbol.to_string())
+            .or_default()
+            .push(EvidenceRef {
+                path: path.to_string(),
+                line: row.line,
+            });
+    }
+
+    // Group governed rows by symbol so duplicate declarations of the
+    // same subject fold into one packet before the diff.
+    let mut expected_by_symbol: BTreeMap<String, (BTreeSet<String>, Vec<EvidenceRef>)> =
+        BTreeMap::new();
+    for row in governed {
+        let symbol = row.symbol.trim();
+        let expected = row.expected_path.trim();
+        if symbol.is_empty() || expected.is_empty() {
+            continue;
+        }
+        let entry = expected_by_symbol.entry(symbol.to_string()).or_default();
+        entry.0.insert(expected.to_string());
+        entry.1.extend(row.evidence.iter().cloned());
+    }
+
+    let mut alarms = Vec::new();
+    for (symbol, (expected_paths, governed_refs)) in expected_by_symbol {
+        if let Some(seen) = paths_by_symbol.get(&symbol) {
+            if seen.intersection(&expected_paths).next().is_some() {
+                continue;
+            }
+        }
+        let mut evidence = valid_evidence(&governed_refs);
+        if let Some(seen_refs) = refs_by_symbol.get(&symbol) {
+            evidence.extend(valid_evidence(seen_refs));
+        }
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(AlarmKind::GovernedSubjectMoved, symbol, evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One decision as it stood in a snapshot: its identity and whether
+/// anything had superseded or contradicted it by then.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecisionState {
+    /// Stable decision identity (the alarm subject for D6).
+    pub id: String,
+    /// Identity of the superseding decision, when superseded at this
+    /// snapshot. `None` or blank means not superseded.
+    pub superseded_by: Option<String>,
+    /// Identities of decisions contradicting this one at this
+    /// snapshot; empty means no recorded contradiction.
+    pub contradicted_by: Vec<String>,
+    /// Where this state was seen.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+impl DecisionState {
+    fn superseded_or_contradicted(&self) -> bool {
+        let superseded = self
+            .superseded_by
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        superseded || self.contradicted_by.iter().any(|id| !id.trim().is_empty())
+    }
+}
+
+/// Decisions folded by identity: whether any row for the id is
+/// superseded or contradicted, with all rows' evidence merged.
+fn decisions_by_id(rows: &[DecisionState]) -> BTreeMap<String, (bool, Vec<EvidenceRef>)> {
+    let mut folded: BTreeMap<String, (bool, Vec<EvidenceRef>)> = BTreeMap::new();
+    for row in rows {
+        let id = row.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = folded.entry(id.to_string()).or_default();
+        entry.0 = entry.0 || row.superseded_or_contradicted();
+        entry.1.extend(row.evidence.iter().cloned());
+    }
+    folded
+}
+
+/// D6: a governing decision superseded or contradicted since the
+/// generation an alarm rests on.
+///
+/// Fires for a decision that was clean (neither superseded nor
+/// contradicted) in `at_generation` and is flagged in `current`.
+/// A decision already flagged at generation time raises nothing —
+/// that supersession is not new — and a decision with no
+/// generation-time row raises nothing either, because there is no
+/// baseline to claim a change from. The packet merges both
+/// snapshots' evidence for the decision.
+pub fn detect_superseded_decision(
+    at_generation: &[DecisionState],
+    current: &[DecisionState],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let generation = decisions_by_id(at_generation);
+    let now = decisions_by_id(current);
+    let mut alarms = Vec::new();
+    for (id, (flagged_now, current_refs)) in now {
+        if !flagged_now {
+            continue;
+        }
+        let Some((flagged_then, generation_refs)) = generation.get(&id) else {
+            continue;
+        };
+        if *flagged_then {
+            continue;
+        }
+        let mut evidence = valid_evidence(&current_refs);
+        evidence.extend(valid_evidence(generation_refs));
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(
+            AlarmKind::DecisionSupersededOrContradicted,
+            id,
+            evidence,
+            at_ms,
+        ) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// D2: a declared edge gone from the observed graph.
+///
+/// Fires once per declared `(from, to, kind)` triple that no observed
+/// edge carries exactly. The packet cites the declaration site; the
+/// observed side of this divergence is the absence itself, so there
+/// is no second site to cite — the mirror image of D1. A declared
+/// edge with no valid evidence raises nothing: a disappearance that
+/// cannot cite where the declaration stood is never rendered
+/// half-evidenced. Scope is edges, mirroring D1 and D9: a declared
+/// subsystem whose declared edges all remain raises nothing here,
+/// even if the subsystem's own listing changed.
+pub fn detect_missing_declared_edge(
+    declared: &[DeclaredEdge],
+    observed: &[ObservedEdge],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let observed_keys: BTreeSet<EdgeKey> = observed.iter().filter_map(ObservedEdge::key).collect();
+    let mut declared_by_key: BTreeMap<EdgeKey, Vec<EvidenceRef>> = BTreeMap::new();
+    for edge in declared {
+        if let Some(key) = edge.key() {
+            declared_by_key
+                .entry(key)
+                .or_default()
+                .extend(edge.evidence.iter().cloned());
+        }
+    }
+    let mut alarms = Vec::new();
+    for (key, refs) in declared_by_key {
+        if observed_keys.contains(&key) {
+            continue;
+        }
+        let evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(
+            AlarmKind::MissingDeclared,
+            edge_subject(&key),
+            evidence,
+            at_ms,
+        ) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// Directed adjacency over trimmed node identities. Both directions
+/// are kept so the two passes of strongly connected component
+/// detection share one build.
+struct DirectedGraph {
+    nodes: BTreeSet<String>,
+    forward: BTreeMap<String, BTreeSet<String>>,
+    reverse: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn directed_graph(edges: &[ObservedEdge]) -> DirectedGraph {
+    let mut graph = DirectedGraph {
+        nodes: BTreeSet::new(),
+        forward: BTreeMap::new(),
+        reverse: BTreeMap::new(),
+    };
+    for edge in edges {
+        let Some((from, to, _kind)) = edge.key() else {
+            continue;
+        };
+        graph.nodes.insert(from.clone());
+        graph.nodes.insert(to.clone());
+        graph
+            .forward
+            .entry(from.clone())
+            .or_default()
+            .insert(to.clone());
+        graph.reverse.entry(to).or_default().insert(from);
+    }
+    graph
+}
+
+/// Nodes in DFS finish order over the forward graph, visited in
+/// sorted order so the result is a deterministic function of the
+/// node and edge sets alone.
+fn finish_order(graph: &DirectedGraph) -> Vec<String> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for start in &graph.nodes {
+        if visited.contains(start) {
+            continue;
+        }
+        let mut stack: Vec<(String, bool)> = vec![(start.clone(), false)];
+        while let Some((node, exiting)) = stack.pop() {
+            if exiting {
+                order.push(node);
+                continue;
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            stack.push((node.clone(), true));
+            if let Some(neighbours) = graph.forward.get(&node) {
+                for neighbour in neighbours.iter().rev() {
+                    if !visited.contains(neighbour) {
+                        stack.push((neighbour.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Strongly connected components by Kosaraju's algorithm: finish
+/// order on the forward graph, then flood the reverse graph in
+/// reverse finish order.
+fn strongly_connected_components(graph: &DirectedGraph) -> Vec<BTreeSet<String>> {
+    let mut assigned: BTreeSet<String> = BTreeSet::new();
+    let mut components = Vec::new();
+    for start in finish_order(graph).iter().rev() {
+        if assigned.contains(start) {
+            continue;
+        }
+        let mut component: BTreeSet<String> = BTreeSet::new();
+        let mut stack = vec![start.clone()];
+        assigned.insert(start.clone());
+        while let Some(node) = stack.pop() {
+            component.insert(node.clone());
+            if let Some(neighbours) = graph.reverse.get(&node) {
+                for neighbour in neighbours {
+                    if assigned.insert(neighbour.clone()) {
+                        stack.push(neighbour.clone());
+                    }
+                }
+            }
+        }
+        components.push(component);
+    }
+    components
+}
+
+/// The components that are cycles: more than one node, or a single
+/// node with an edge to itself.
+fn nontrivial_components(graph: &DirectedGraph) -> Vec<BTreeSet<String>> {
+    strongly_connected_components(graph)
+        .into_iter()
+        .filter(|component| {
+            component.len() > 1
+                || component.iter().any(|node| {
+                    graph
+                        .forward
+                        .get(node)
+                        .is_some_and(|neighbours| neighbours.contains(node))
+                })
+        })
+        .collect()
+}
+
+/// D3: a cycle newly present in the observed graph.
+///
+/// Identity is the cycle's node set: a strongly connected component
+/// (over all edge kinds, direction taken from the endpoints) that
+/// was not a component in `prior`. A merge-growth of an existing
+/// cycle is a new node set and fires; the same node set in both
+/// snapshots is silent however its internal edges changed. The
+/// subject is the sorted node set joined by commas, and the packet
+/// cites every current edge internal to the component. A cycle
+/// whose internal edges cite no valid evidence raises nothing.
+pub fn detect_introduced_cycle(
+    prior: &[ObservedEdge],
+    current: &[ObservedEdge],
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let prior_cycles: BTreeSet<BTreeSet<String>> = nontrivial_components(&directed_graph(prior))
+        .into_iter()
+        .collect();
+    let current_graph = directed_graph(current);
+    let mut alarms = Vec::new();
+    for component in nontrivial_components(&current_graph) {
+        if prior_cycles.contains(&component) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        for edge in current {
+            if let Some((from, to, _kind)) = edge.key() {
+                if component.contains(&from) && component.contains(&to) {
+                    refs.extend(edge.evidence.iter().cloned());
+                }
+            }
+        }
+        let evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        let subject = component
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Some(alarm) = draft(AlarmKind::CycleIntroduced, subject, evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One grouping of members in a snapshot: a community with the
+/// stable identity one generation assigned it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommunityGroup {
+    /// Stable identity of the grouping within its generation.
+    pub id: String,
+    /// Member identities (nodes or paths, as the caller encodes
+    /// them). Whitespace is trimmed and duplicates fold away.
+    pub members: Vec<String>,
+    /// Where this grouping was seen.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// Groupings folded by identity: unioned members and merged
+/// evidence across rows that name the same id. Rows with an empty
+/// id or no non-empty member are skipped.
+fn communities_by_id(
+    rows: &[CommunityGroup],
+) -> BTreeMap<String, (BTreeSet<String>, Vec<EvidenceRef>)> {
+    let mut folded: BTreeMap<String, (BTreeSet<String>, Vec<EvidenceRef>)> = BTreeMap::new();
+    for row in rows {
+        let id = row.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let mut members: BTreeSet<String> = row
+            .members
+            .iter()
+            .map(|member| member.trim().to_string())
+            .filter(|member| !member.is_empty())
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let entry = folded.entry(id.to_string()).or_default();
+        entry.0.append(&mut members);
+        entry.1.extend(row.evidence.iter().cloned());
+    }
+    folded
+}
+
+/// Jaccard similarity of two member sets: shared members over all
+/// distinct members, `0.0` when both sets are empty.
+fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    let shared = a.intersection(b).count();
+    let total = a.len() + b.len() - shared;
+    if total == 0 {
+        return 0.0;
+    }
+    shared as f64 / total as f64
+}
+
+/// Ids in `candidates` whose member set matches `members` at or
+/// above `threshold`. A disjoint candidate never matches, even at
+/// a threshold of zero or below, and a NaN threshold matches
+/// nothing, so both configurations stay silent rather than
+/// pairing unrelated groupings.
+fn matching_ids(
+    members: &BTreeSet<String>,
+    candidates: &BTreeMap<String, (BTreeSet<String>, Vec<EvidenceRef>)>,
+    threshold: f64,
+) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|(_, (other, _))| {
+            members.intersection(other).next().is_some() && jaccard(members, other) >= threshold
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// D4: a grouping split apart or merged together since the prior
+/// generation.
+///
+/// Matching is by Jaccard similarity of member sets at or above
+/// the caller-supplied `jaccard_threshold`. Fires on the prior
+/// side when one prior grouping matches at least two current
+/// groupings (a split), and on the current side when one current
+/// grouping matches at least two prior groupings (a merge). Each
+/// packet merges the evidence of the grouping it names with its
+/// counterparts. A 1-to-1 continuation is silent, as is a grouping
+/// with no above-threshold counterpart at all: a birth or a death
+/// is not a split or a merge, and settles no identity claim here.
+pub fn detect_split_or_merge(
+    prior: &[CommunityGroup],
+    current: &[CommunityGroup],
+    jaccard_threshold: f64,
+    at_ms: i64,
+) -> Vec<Alarm> {
+    let prior_by_id = communities_by_id(prior);
+    let current_by_id = communities_by_id(current);
+    let mut alarms = Vec::new();
+    for (prior_id, (prior_members, prior_refs)) in &prior_by_id {
+        let matched = matching_ids(prior_members, &current_by_id, jaccard_threshold);
+        if matched.len() < 2 {
+            continue;
+        }
+        let mut evidence = valid_evidence(prior_refs);
+        for id in &matched {
+            if let Some((_, refs)) = current_by_id.get(id) {
+                evidence.extend(valid_evidence(refs));
+            }
+        }
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(AlarmKind::SplitOrMerge, prior_id.clone(), evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    for (current_id, (current_members, current_refs)) in &current_by_id {
+        let matched = matching_ids(current_members, &prior_by_id, jaccard_threshold);
+        if matched.len() < 2 {
+            continue;
+        }
+        let mut evidence = valid_evidence(current_refs);
+        for id in &matched {
+            if let Some((_, refs)) = prior_by_id.get(id) {
+                evidence.extend(valid_evidence(refs));
+            }
+        }
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(AlarmKind::SplitOrMerge, current_id.clone(), evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One decision and the date its review falls due, as the caller
+/// evaluated them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecisionReview {
+    /// Stable decision identity (the alarm subject for D7).
+    pub id: String,
+    /// When the decision is next due for review (ms since epoch).
+    /// `None` means no review was scheduled, which is not the same
+    /// as a review already passed.
+    pub review_due_at_ms: Option<i64>,
+    /// Where this review state was seen.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// D7: a governing decision whose review date has passed.
+///
+/// Fires for a decision whose `review_due_at_ms` is strictly
+/// before the evaluation instant `at_ms` — the instant itself is
+/// due, not passed. Duplicate rows for one decision fold to the
+/// earliest due date with evidence merged, so the most pressing
+/// date governs. A decision with no scheduled date, a date in the
+/// future, or a packet with no valid evidence raises nothing. The
+/// clock is caller-supplied, as on every detector here; a skewed
+/// caller clock skews this verdict, and stays the caller's
+/// measured caveat to record beside the alarm.
+pub fn detect_review_due_passed(decisions: &[DecisionReview], at_ms: i64) -> Vec<Alarm> {
+    let mut by_id: BTreeMap<String, (Option<i64>, Vec<EvidenceRef>)> = BTreeMap::new();
+    for row in decisions {
+        let id = row.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = by_id.entry(id.to_string()).or_default();
+        entry.0 = match (entry.0, row.review_due_at_ms) {
+            (Some(existing), Some(incoming)) => Some(existing.min(incoming)),
+            (existing, incoming) => existing.or(incoming),
+        };
+        entry.1.extend(row.evidence.iter().cloned());
+    }
+    let mut alarms = Vec::new();
+    for (id, (due, refs)) in by_id {
+        if !due.is_some_and(|due| due < at_ms) {
+            continue;
+        }
+        let evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(AlarmKind::ReviewDuePassed, id, evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
+/// One index or map staleness reading: the counts a status surface
+/// carries against the generation the index was built from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexSnapshot {
+    /// Stable identity of the index or map (the alarm subject
+    /// for D8).
+    pub id: String,
+    /// Files changed since the generation was built.
+    pub stale_files: usize,
+    /// Files present now that the generation never indexed.
+    pub added_files: usize,
+    /// Where this reading was seen.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+/// D8: the index or map the alarm rests on is stale against HEAD.
+///
+/// Fires for a snapshot whose `stale_files` or `added_files` count
+/// is above zero at read time. Duplicate rows for one identity
+/// fold together — any stale row makes the identity stale — with
+/// evidence merged. Zero counts raise nothing however well cited,
+/// and a stale reading citing no valid evidence raises nothing
+/// either: a staleness claim that cannot cite where it was read
+/// stays a status number, not an alarm.
+pub fn detect_stale_index(snapshots: &[IndexSnapshot], at_ms: i64) -> Vec<Alarm> {
+    let mut by_id: BTreeMap<String, (bool, Vec<EvidenceRef>)> = BTreeMap::new();
+    for row in snapshots {
+        let id = row.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let entry = by_id.entry(id.to_string()).or_default();
+        entry.0 = entry.0 || row.stale_files > 0 || row.added_files > 0;
+        entry.1.extend(row.evidence.iter().cloned());
+    }
+    let mut alarms = Vec::new();
+    for (id, (stale, refs)) in by_id {
+        if !stale {
+            continue;
+        }
+        let evidence = valid_evidence(&refs);
+        if evidence.is_empty() {
+            continue;
+        }
+        if let Some(alarm) = draft(AlarmKind::StaleIndex, id, evidence, at_ms) {
+            alarms.push(alarm);
+        }
+    }
+    sort_by_subject(&mut alarms);
+    alarms
+}
+
 /// Why an alarm could not be built or transitioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlarmError {
@@ -636,6 +1492,55 @@ mod tests {
     fn alarm(kind: AlarmKind, subject: &str, at_ms: i64) -> Alarm {
         Alarm::new(kind, subject, vec![reference("src/lib.rs", 10)], at_ms)
             .expect("valid fixture alarm")
+    }
+
+    fn declared_edge(from: &str, to: &str, kind: &str) -> DeclaredEdge {
+        DeclaredEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: kind.to_string(),
+            evidence: vec![reference("steering.json", 3)],
+        }
+    }
+
+    fn observed_edge(from: &str, to: &str, kind: &str, path: &str, line: usize) -> ObservedEdge {
+        ObservedEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: kind.to_string(),
+            evidence: vec![reference(path, line)],
+        }
+    }
+
+    fn community(id: &str, members: &[&str], path: &str, line: usize) -> CommunityGroup {
+        CommunityGroup {
+            id: id.to_string(),
+            members: members.iter().map(|member| member.to_string()).collect(),
+            evidence: vec![reference(path, line)],
+        }
+    }
+
+    fn review_decision(id: &str, due: Option<i64>, path: &str, line: usize) -> DecisionReview {
+        DecisionReview {
+            id: id.to_string(),
+            review_due_at_ms: due,
+            evidence: vec![reference(path, line)],
+        }
+    }
+
+    fn index_snapshot(
+        id: &str,
+        stale: usize,
+        added: usize,
+        path: &str,
+        line: usize,
+    ) -> IndexSnapshot {
+        IndexSnapshot {
+            id: id.to_string(),
+            stale_files: stale,
+            added_files: added,
+            evidence: vec![reference(path, line)],
+        }
     }
 
     #[test]
@@ -947,5 +1852,543 @@ mod tests {
         assert_eq!(AlarmState::Acked.label(), "acked");
         assert_eq!(AlarmState::Suppressed.label(), "suppressed");
         assert_eq!(AlarmState::Resolved.label(), "resolved");
+    }
+
+    #[test]
+    fn undeclared_edge_fires_only_for_triples_no_declaration_admits() {
+        let declared = vec![declared_edge("auth", "billing", "calls")];
+        let observed = vec![
+            observed_edge("auth", "billing", "calls", "src/auth/session.rs", 10),
+            observed_edge("auth", "payments", "calls", "src/auth/session.rs", 88),
+            // A second sighting of the same undeclared edge merges in.
+            observed_edge("auth", "payments", "calls", "src/auth/session.rs", 91),
+            // Same endpoints, different kind: a different edge.
+            observed_edge("auth", "billing", "mentions", "src/auth/session.rs", 12),
+            // No evidence: skipped, never rendered half-evidenced.
+            ObservedEdge {
+                from: "billing".to_string(),
+                to: "audit".to_string(),
+                kind: "calls".to_string(),
+                evidence: Vec::new(),
+            },
+        ];
+
+        let alarms = detect_undeclared_edge(&declared, &observed, 5_000);
+        assert_eq!(alarms.len(), 2);
+        assert_eq!(alarms[0].kind(), AlarmKind::UndeclaredEdge);
+        assert_eq!(alarms[0].subject(), "auth->billing:mentions");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 5_000);
+        assert_eq!(
+            alarms[0].evidence(),
+            [reference("src/auth/session.rs", 12)].as_slice()
+        );
+        assert_eq!(alarms[1].subject(), "auth->payments:calls");
+        assert_eq!(
+            alarms[1].evidence(),
+            [
+                reference("src/auth/session.rs", 88),
+                reference("src/auth/session.rs", 91),
+            ]
+            .as_slice()
+        );
+
+        // Every observed triple declared: no alarms.
+        let admitted = vec![
+            declared_edge("auth", "billing", "calls"),
+            declared_edge("auth", "payments", "calls"),
+            declared_edge("auth", "billing", "mentions"),
+        ];
+        assert!(detect_undeclared_edge(&admitted, &observed[..4], 5_000).is_empty());
+        assert!(detect_undeclared_edge(&[], &[], 5_000).is_empty());
+    }
+
+    #[test]
+    fn forbidden_edge_fires_on_rule_match_and_ignores_other_edges() {
+        let rules = vec![
+            ForbiddenEdgeRule {
+                from: "auth".to_string(),
+                to: "billing".to_string(),
+                kind: Some("calls".to_string()),
+                evidence: vec![reference("steering.json", 7)],
+            },
+            // No kind on the rule: any kind between the endpoints.
+            ForbiddenEdgeRule {
+                from: "auth".to_string(),
+                to: "audit".to_string(),
+                kind: None,
+                evidence: vec![reference("steering.json", 9)],
+            },
+        ];
+        let observed = vec![
+            observed_edge("auth", "billing", "calls", "src/auth/session.rs", 88),
+            observed_edge("auth", "audit", "mentions", "src/auth/other.rs", 5),
+            observed_edge("auth", "payments", "calls", "src/auth/session.rs", 20),
+        ];
+
+        let alarms = detect_forbidden_edge(&rules, &observed, 6_000);
+        assert_eq!(alarms.len(), 2);
+        assert_eq!(alarms[0].kind(), AlarmKind::ForbiddenEdge);
+        assert_eq!(alarms[0].subject(), "auth->audit:mentions");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        // Both sides cited: the observed site and the rule site.
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("src/auth/other.rs", 5),
+                reference("steering.json", 9),
+            ]
+            .as_slice()
+        );
+        assert_eq!(alarms[1].subject(), "auth->billing:calls");
+        assert_eq!(
+            alarms[1].evidence(),
+            [
+                reference("src/auth/session.rs", 88),
+                reference("steering.json", 7),
+            ]
+            .as_slice()
+        );
+
+        // Kind mismatch against the only matching rule: no alarm.
+        let mentions_only = vec![observed_edge(
+            "auth",
+            "billing",
+            "mentions",
+            "src/auth/session.rs",
+            88,
+        )];
+        assert!(detect_forbidden_edge(&rules, &mentions_only, 6_000).is_empty());
+        assert!(detect_forbidden_edge(&[], &observed, 6_000).is_empty());
+    }
+
+    #[test]
+    fn governed_symbol_fires_when_moved_or_gone_not_on_line_drift() {
+        let governed = vec![GovernedSymbol {
+            symbol: "widget::run".to_string(),
+            expected_path: "src/widget.rs".to_string(),
+            evidence: vec![reference("docs/decisions/412.md", 4)],
+        }];
+
+        // Same file, different line: editing, not a move.
+        let still_home = vec![ObservedSymbol {
+            symbol: "widget::run".to_string(),
+            path: "src/widget.rs".to_string(),
+            line: 99,
+        }];
+        assert!(detect_moved_governed_symbol(&governed, &still_home, 7_000).is_empty());
+
+        // Moved: the packet cites the governing link and the new home.
+        let moved = vec![ObservedSymbol {
+            symbol: "widget::run".to_string(),
+            path: "src/widget/run.rs".to_string(),
+            line: 99,
+        }];
+        let alarms = detect_moved_governed_symbol(&governed, &moved, 7_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].kind(), AlarmKind::GovernedSubjectMoved);
+        assert_eq!(alarms[0].subject(), "widget::run");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 7_000);
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("docs/decisions/412.md", 4),
+                reference("src/widget/run.rs", 99),
+            ]
+            .as_slice()
+        );
+
+        // Gone (a rename reads the same way): only the governing
+        // link remains to cite.
+        let alarms = detect_moved_governed_symbol(&governed, &[], 7_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].subject(), "widget::run");
+        assert_eq!(
+            alarms[0].evidence(),
+            [reference("docs/decisions/412.md", 4)].as_slice()
+        );
+    }
+
+    #[test]
+    fn superseded_decision_fires_only_when_the_change_is_new() {
+        let clean = |id: &str, line: usize| DecisionState {
+            id: id.to_string(),
+            superseded_by: None,
+            contradicted_by: Vec::new(),
+            evidence: vec![reference("docs/decisions/record.md", line)],
+        };
+        let at_generation = vec![
+            clean("412", 1),
+            DecisionState {
+                id: "388".to_string(),
+                superseded_by: Some("412".to_string()),
+                contradicted_by: Vec::new(),
+                evidence: vec![reference("docs/decisions/record.md", 2)],
+            },
+        ];
+        let current = vec![
+            DecisionState {
+                id: "412".to_string(),
+                superseded_by: Some("420".to_string()),
+                contradicted_by: Vec::new(),
+                evidence: vec![reference("docs/decisions/record.md", 3)],
+            },
+            // Already superseded at generation time: not new.
+            DecisionState {
+                id: "388".to_string(),
+                superseded_by: Some("412".to_string()),
+                contradicted_by: Vec::new(),
+                evidence: vec![reference("docs/decisions/record.md", 4)],
+            },
+            // No generation-time row: no baseline, no alarm.
+            DecisionState {
+                id: "500".to_string(),
+                superseded_by: Some("501".to_string()),
+                contradicted_by: Vec::new(),
+                evidence: vec![reference("docs/decisions/record.md", 5)],
+            },
+        ];
+
+        let alarms = detect_superseded_decision(&at_generation, &current, 8_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(
+            alarms[0].kind(),
+            AlarmKind::DecisionSupersededOrContradicted
+        );
+        assert_eq!(alarms[0].subject(), "412");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 8_000);
+        // Both snapshots contribute their evidence for the decision.
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("docs/decisions/record.md", 1),
+                reference("docs/decisions/record.md", 3),
+            ]
+            .as_slice()
+        );
+
+        // A contradiction newly recorded fires the same way.
+        let contradicted = vec![DecisionState {
+            id: "412".to_string(),
+            superseded_by: None,
+            contradicted_by: vec!["499".to_string()],
+            evidence: vec![reference("docs/decisions/record.md", 6)],
+        }];
+        let alarms = detect_superseded_decision(&at_generation, &contradicted, 8_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].subject(), "412");
+
+        // Nothing changed since generation: no alarms.
+        assert!(detect_superseded_decision(&at_generation, &at_generation, 8_000).is_empty());
+    }
+
+    #[test]
+    fn missing_declared_edge_fires_for_the_edge_that_is_gone() {
+        let declared = vec![
+            declared_edge("auth", "billing", "calls"),
+            DeclaredEdge {
+                from: "auth".to_string(),
+                to: "payments".to_string(),
+                kind: "calls".to_string(),
+                // A second declaration site for the same edge merges in.
+                evidence: vec![reference("steering.json", 4)],
+            },
+            // Gone, but citing no declaration site: skipped.
+            DeclaredEdge {
+                from: "billing".to_string(),
+                to: "audit".to_string(),
+                kind: "calls".to_string(),
+                evidence: Vec::new(),
+            },
+        ];
+        let observed = vec![observed_edge(
+            "auth",
+            "billing",
+            "calls",
+            "src/auth/session.rs",
+            10,
+        )];
+
+        let alarms = detect_missing_declared_edge(&declared, &observed, 5_500);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].kind(), AlarmKind::MissingDeclared);
+        assert_eq!(alarms[0].subject(), "auth->payments:calls");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 5_500);
+        // The observed side is an absence; the declaration site cites.
+        assert_eq!(
+            alarms[0].evidence(),
+            [reference("steering.json", 4)].as_slice()
+        );
+
+        // Every declared edge still observed, at its exact kind: silent.
+        let all_seen = vec![
+            observed_edge("auth", "billing", "calls", "src/auth/session.rs", 10),
+            observed_edge("auth", "payments", "calls", "src/auth/session.rs", 11),
+            observed_edge("billing", "audit", "calls", "src/billing/mod.rs", 12),
+        ];
+        assert!(detect_missing_declared_edge(&declared, &all_seen, 5_500).is_empty());
+        // Same endpoints under a different kind do not cover the
+        // declaration, so a kind-only sighting still fires.
+        let wrong_kind = vec![
+            observed_edge("auth", "billing", "calls", "src/auth/session.rs", 10),
+            observed_edge("auth", "payments", "mentions", "src/auth/session.rs", 11),
+        ];
+        let alarms = detect_missing_declared_edge(&declared, &wrong_kind, 5_500);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].subject(), "auth->payments:calls");
+        assert!(detect_missing_declared_edge(&[], &[], 5_500).is_empty());
+    }
+
+    #[test]
+    fn introduced_cycle_fires_for_new_components_not_existing_ones() {
+        let prior = vec![
+            observed_edge("a", "b", "calls", "src/a.rs", 1),
+            observed_edge("b", "a", "calls", "src/b.rs", 2),
+        ];
+        let current = vec![
+            observed_edge("a", "b", "calls", "src/a.rs", 1),
+            observed_edge("b", "a", "calls", "src/b.rs", 2),
+            observed_edge("b", "c", "mentions", "src/b.rs", 3),
+            observed_edge("c", "b", "calls", "src/c.rs", 4),
+            observed_edge("d", "d", "calls", "src/d.rs", 5),
+        ];
+
+        let alarms = detect_introduced_cycle(&prior, &current, 6_500);
+        assert_eq!(alarms.len(), 2);
+        assert_eq!(alarms[0].kind(), AlarmKind::CycleIntroduced);
+        // {a,b} grew to {a,b,c}: a new node set, so a new cycle.
+        assert_eq!(alarms[0].subject(), "a,b,c");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 6_500);
+        // Every current edge internal to the component cites.
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("src/a.rs", 1),
+                reference("src/b.rs", 2),
+                reference("src/b.rs", 3),
+                reference("src/c.rs", 4),
+            ]
+            .as_slice()
+        );
+        // A self-loop is a one-node cycle.
+        assert_eq!(alarms[1].subject(), "d");
+        assert_eq!(alarms[1].evidence(), [reference("src/d.rs", 5)].as_slice());
+
+        // The prior cycle, unchanged: no alarm.
+        assert!(detect_introduced_cycle(&prior, &prior, 6_500).is_empty());
+        // Acyclic now: no alarm.
+        let acyclic = vec![
+            observed_edge("a", "b", "calls", "src/a.rs", 1),
+            observed_edge("b", "c", "calls", "src/b.rs", 2),
+        ];
+        assert!(detect_introduced_cycle(&[], &acyclic, 6_500).is_empty());
+        // A new cycle citing no evidence raises nothing.
+        let uncited = vec![
+            ObservedEdge {
+                from: "a".to_string(),
+                to: "b".to_string(),
+                kind: "calls".to_string(),
+                evidence: Vec::new(),
+            },
+            ObservedEdge {
+                from: "b".to_string(),
+                to: "a".to_string(),
+                kind: "calls".to_string(),
+                evidence: Vec::new(),
+            },
+        ];
+        assert!(detect_introduced_cycle(&[], &uncited, 6_500).is_empty());
+        assert!(detect_introduced_cycle(&[], &[], 6_500).is_empty());
+    }
+
+    #[test]
+    fn split_or_merge_fires_on_many_to_one_and_one_to_many_matches() {
+        let prior = vec![
+            community("core", &["a", "b", "c", "d"], "map/prior.json", 1),
+            community("search", &["x", "y"], "map/prior.json", 2),
+            community("payments", &["m", "n"], "map/prior.json", 3),
+        ];
+        let current = vec![
+            community("core-a", &["a", "b"], "map/current.json", 1),
+            community("core-b", &["c", "d"], "map/current.json", 2),
+            community("combined", &["x", "y", "m", "n"], "map/current.json", 3),
+        ];
+
+        // Each half shares 2 of 4 members with `core` (Jaccard 1/2);
+        // `combined` shares 2 of 4 with each single-purpose prior.
+        let alarms = detect_split_or_merge(&prior, &current, 0.5, 7_500);
+        assert_eq!(alarms.len(), 2);
+        assert_eq!(alarms[0].kind(), AlarmKind::SplitOrMerge);
+        assert_eq!(alarms[0].subject(), "combined");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 7_500);
+        // Both sides cited: the merged group and each prior it absorbed.
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("map/current.json", 3),
+                reference("map/prior.json", 2),
+                reference("map/prior.json", 3),
+            ]
+            .as_slice()
+        );
+        assert_eq!(alarms[1].subject(), "core");
+        assert_eq!(
+            alarms[1].evidence(),
+            [
+                reference("map/current.json", 1),
+                reference("map/current.json", 2),
+                reference("map/prior.json", 1),
+            ]
+            .as_slice()
+        );
+
+        // Identical generations match 1-to-1: silent.
+        assert!(detect_split_or_merge(&prior, &prior, 0.5, 7_500).is_empty());
+        // A threshold above the halves' Jaccard matches nothing, and
+        // a birth with no counterpart is not a split or a merge.
+        assert!(detect_split_or_merge(&prior, &current, 0.6, 7_500).is_empty());
+        let born = vec![community("new", &["a", "b"], "map/current.json", 9)];
+        assert!(detect_split_or_merge(&[], &born, 0.5, 7_500).is_empty());
+        // Disjoint halves never match, even at a zero threshold; and
+        // a split whose counterparts cite no evidence raises nothing.
+        let disjoint = vec![
+            community("left", &["a"], "map/current.json", 1),
+            community("right", &["b"], "map/current.json", 2),
+        ];
+        let whole = vec![community("whole", &["c", "d"], "map/prior.json", 1)];
+        assert!(detect_split_or_merge(&whole, &disjoint, 0.0, 7_500).is_empty());
+        let uncited_prior = vec![CommunityGroup {
+            id: "core".to_string(),
+            members: vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string(),
+            ],
+            evidence: Vec::new(),
+        }];
+        let uncited_current = vec![
+            CommunityGroup {
+                id: "core-a".to_string(),
+                members: vec!["a".to_string(), "b".to_string()],
+                evidence: Vec::new(),
+            },
+            CommunityGroup {
+                id: "core-b".to_string(),
+                members: vec!["c".to_string(), "d".to_string()],
+                evidence: Vec::new(),
+            },
+        ];
+        assert!(detect_split_or_merge(&uncited_prior, &uncited_current, 0.5, 7_500).is_empty());
+    }
+
+    #[test]
+    fn review_due_passed_fires_only_strictly_after_the_due_date() {
+        let decisions = vec![
+            review_decision("412", Some(1_000), "docs/decisions/record.md", 1),
+            review_decision("388", Some(9_000), "docs/decisions/record.md", 2),
+            review_decision("500", None, "docs/decisions/record.md", 3),
+            // Due exactly at the evaluation instant: due, not passed.
+            review_decision("501", Some(2_000), "docs/decisions/record.md", 4),
+        ];
+
+        let alarms = detect_review_due_passed(&decisions, 2_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(alarms[0].kind(), AlarmKind::ReviewDuePassed);
+        assert_eq!(alarms[0].subject(), "412");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 2_000);
+        assert_eq!(
+            alarms[0].evidence(),
+            [reference("docs/decisions/record.md", 1)].as_slice()
+        );
+
+        // Evaluated exactly at the earliest due date: nothing passed.
+        assert!(detect_review_due_passed(&decisions, 1_000).is_empty());
+        // Duplicate rows fold to the earliest date, evidence merged.
+        let duplicated = vec![
+            review_decision("412", Some(9_000), "docs/decisions/record.md", 5),
+            review_decision("412", Some(1_000), "docs/decisions/record.md", 6),
+        ];
+        let alarms = detect_review_due_passed(&duplicated, 2_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("docs/decisions/record.md", 5),
+                reference("docs/decisions/record.md", 6),
+            ]
+            .as_slice()
+        );
+        // Past due but citing no evidence: skipped.
+        let uncited = vec![DecisionReview {
+            id: "412".to_string(),
+            review_due_at_ms: Some(1_000),
+            evidence: Vec::new(),
+        }];
+        assert!(detect_review_due_passed(&uncited, 2_000).is_empty());
+        assert!(detect_review_due_passed(&[], 2_000).is_empty());
+    }
+
+    #[test]
+    fn stale_index_fires_on_either_count_being_above_zero() {
+        let snapshots = vec![
+            index_snapshot("core", 2, 0, "status/core.md", 1),
+            index_snapshot("search", 0, 0, "status/search.md", 2),
+            index_snapshot("billing", 0, 3, "status/billing.md", 3),
+            // Stale, but citing no reading site: skipped.
+            IndexSnapshot {
+                id: "audit".to_string(),
+                stale_files: 1,
+                added_files: 0,
+                evidence: Vec::new(),
+            },
+        ];
+
+        let alarms = detect_stale_index(&snapshots, 9_000);
+        assert_eq!(alarms.len(), 2);
+        assert_eq!(alarms[0].kind(), AlarmKind::StaleIndex);
+        assert_eq!(alarms[0].subject(), "billing");
+        assert_eq!(alarms[0].state(), AlarmState::Open);
+        assert_eq!(alarms[0].opened_at_ms(), 9_000);
+        assert_eq!(
+            alarms[0].evidence(),
+            [reference("status/billing.md", 3)].as_slice()
+        );
+        assert_eq!(alarms[1].subject(), "core");
+        assert_eq!(
+            alarms[1].evidence(),
+            [reference("status/core.md", 1)].as_slice()
+        );
+
+        // Duplicate rows fold: one stale row makes the identity
+        // stale, with both readings cited.
+        let duplicated = vec![
+            index_snapshot("core", 0, 0, "status/core.md", 7),
+            index_snapshot("core", 1, 0, "status/core.md", 8),
+        ];
+        let alarms = detect_stale_index(&duplicated, 9_000);
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(
+            alarms[0].evidence(),
+            [
+                reference("status/core.md", 7),
+                reference("status/core.md", 8),
+            ]
+            .as_slice()
+        );
+
+        // Zero counts everywhere: silent, however well cited.
+        let fresh = vec![
+            index_snapshot("core", 0, 0, "status/core.md", 1),
+            index_snapshot("billing", 0, 0, "status/billing.md", 2),
+        ];
+        assert!(detect_stale_index(&fresh, 9_000).is_empty());
+        assert!(detect_stale_index(&[], 9_000).is_empty());
     }
 }
