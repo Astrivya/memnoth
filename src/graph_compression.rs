@@ -183,6 +183,33 @@ pub fn max_saved(summaries: &[CompressionSummary]) -> u64 {
         .fold(0u64, |maximum, summary| maximum.max(summary.saved))
 }
 
+/// Find the smallest `saved` value among several [`CompressionSummary`] values.
+///
+/// Pure: it reads only each summary's `saved` field, performs no I/O and no
+/// clock read, and uses an integer `min` so the smallest value is returned
+/// unchanged — no floating point is involved. An empty slice has a minimum of
+/// zero, matching [`max_saved`]. The fold cannot simply be seeded with zero,
+/// because zero would mask every strictly positive saving, so the empty case is
+/// handled explicitly instead.
+pub fn min_saved(summaries: &[CompressionSummary]) -> u64 {
+    summaries
+        .iter()
+        .map(|summary| summary.saved)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Report the `saved` range of several [`CompressionSummary`] values as
+/// `(minimum, maximum)`.
+///
+/// Pure: it composes [`min_saved`] and [`max_saved`] with no fold or comparison
+/// of its own, performs no I/O and no clock read, and reads no field other than
+/// what those helpers read. An empty slice yields `(0, 0)` because both helpers
+/// return zero for an empty slice.
+pub fn saved_range(summaries: &[CompressionSummary]) -> (u64, u64) {
+    (min_saved(summaries), max_saved(summaries))
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -948,6 +975,79 @@ mod tests {
         ];
         for (summaries, expected) in cases {
             assert_eq!(max_saved(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn min_saved_finds_smallest_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let positive_only = [saved_150, saved_80];
+        let with_max = [saved_max, saved_150];
+
+        let cases: [(&[CompressionSummary], u64); 5] = [
+            (&empty, 0),
+            (&single, 150),
+            (&mixed, 0),          // the grown entry contributes saved = 0
+            (&positive_only, 80), // smallest strictly positive saving
+            (&with_max, 150),     // u64::MAX present, but not the minimum
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(min_saved(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn saved_range_returns_min_and_max_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let positive_only = [saved_150, saved_80];
+        let with_max = [saved_80, grew, saved_max];
+
+        let cases: [(&[CompressionSummary], (u64, u64)); 5] = [
+            (&empty, (0, 0)),
+            (&single, (150, 150)),
+            (&mixed, (0, 150)),          // the grown entry contributes saved = 0
+            (&positive_only, (80, 150)), // both strictly positive
+            (&with_max, (0, u64::MAX)),  // u64::MAX present, grown entry is min
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(saved_range(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn saved_range_agrees_with_min_and_max_helpers() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let positive_only = [saved_150, saved_80];
+        let with_max = [saved_max, saved_150];
+
+        let cases: [&[CompressionSummary]; 5] =
+            [&empty, &single, &mixed, &positive_only, &with_max];
+        for summaries in cases {
+            assert_eq!(
+                saved_range(summaries),
+                (min_saved(summaries), max_saved(summaries))
+            );
         }
     }
 

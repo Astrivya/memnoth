@@ -834,6 +834,24 @@ pub fn outcome_for_tier(tier: &str) -> &'static str {
     }
 }
 
+/// The default consent tier, `T0` — the strictest tier, which never runs.
+///
+/// This is a pure composition of [`fail_closed_tier`] over the empty label:
+/// `default_tier()` *is* `fail_closed_tier("")`. An empty label names no tier,
+/// so [`fail_closed_tier`] fails closed to [`Tier::T0`] and the result is
+/// [`Tier::T0`]'s own label through [`Tier::as_str`]. No tier word is
+/// re-spelled here, no label is invented, and no other input is consulted — a
+/// caller that has no tier yet gets the one that permits nothing until a real
+/// floor raises it.
+///
+/// Because it delegates to [`fail_closed_tier`], its projected outcome through
+/// [`outcome_for_tier`] is the same as `outcome_for_tier("")`: `T0` denies.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn default_tier() -> &'static str {
+    fail_closed_tier("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,5 +1992,57 @@ mod tests {
                 "input={input:?} emitted={emitted:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_tier_pins_the_exact_t0_label() {
+        // Table-driven with one row: the default is a single value, but the
+        // literal is spelled out so neither the label nor its resolution can
+        // drift. Every expected word comes from the typed vocabulary except
+        // the literal that pins the exact bytes.
+        let cases: [(&str, &str); 1] = [(default_tier(), Tier::T0.as_str())];
+        for (label, expected) in cases {
+            assert_eq!(label, expected, "default tier label");
+            assert_eq!(label, "T0", "the default is the strictest label");
+            assert_eq!(Tier::from_label(label), Ok(Tier::T0), "label names T0");
+        }
+    }
+
+    #[test]
+    fn default_tier_agrees_with_fail_closed_tier_and_outcome_for_tier() {
+        // Table of (default label, fail_closed_tier(""), outcome_for_tier(""),
+        // outcome_for_tier(default)). The default is a composition of
+        // fail_closed_tier over "", so the first two must be identical, and
+        // projecting the default to an outcome must equal projecting "" — both
+        // resolve to T0 and deny.
+        let cases: [(&str, &str, &str, &str); 1] = [(
+            default_tier(),
+            fail_closed_tier(""),
+            outcome_for_tier(""),
+            outcome_for_tier(default_tier()),
+        )];
+        for (label, fail_closed, empty_outcome, default_outcome) in cases {
+            assert_eq!(
+                label, fail_closed,
+                "default_tier() is fail_closed_tier(\"\")"
+            );
+            assert_eq!(
+                default_outcome, empty_outcome,
+                "outcome_for_tier(default) agrees with outcome_for_tier(\"\")"
+            );
+            assert_eq!(
+                default_outcome,
+                DecisionOutcome::Deny.as_str(),
+                "the default tier denies"
+            );
+            assert_eq!(
+                outcome_for_tier(label),
+                empty_outcome,
+                "projection through the label agrees too"
+            );
+        }
+        // Purity: no I/O, clock, or state leaks into the answer.
+        assert_eq!(default_tier(), default_tier());
+        assert_eq!(default_tier(), fail_closed_tier(""));
     }
 }
