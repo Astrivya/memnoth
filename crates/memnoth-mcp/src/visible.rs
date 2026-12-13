@@ -502,6 +502,20 @@ pub fn visible_pair_middle(tools: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// The number of middle names [`visible_pair_middle`] derives from `tools`.
+///
+/// Pure composition over `tools`: this is [`visible_pair_middle`]`(...).len()`,
+/// so it counts the names strictly between the first and the last element —
+/// empty, single-element and two-element slices all yield `0`, and a longer
+/// slice yields `len - 2` names. No I/O, no clock, no filtering,
+/// de-duplication, normalization or reordering: a blank is counted, whitespace
+/// is a name in its own right, and a repeat is counted once per occurrence. It
+/// agrees with [`visible_tool_middle`], the same window over the raw slice.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_middle_count(tools: &[String]) -> usize {
+    visible_pair_middle(tools).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2075,6 +2089,67 @@ mod tests {
             for (offset, name) in got.iter().enumerate() {
                 assert_eq!(*name, tools[offset + 1].as_str(), "{label}: borrowed");
             }
+        }
+    }
+
+    #[test]
+    fn visible_middle_count_is_the_number_of_middle_pairs() {
+        // (label, input, expected) — the length of the middle-pair projection:
+        // the names strictly between the first and the last, counted once per
+        // occurrence. Empty, single and two-element slices yield 0; longer
+        // slices yield len - 2. Blanks, whitespace and repeats are real names
+        // and each contributes a count; no filtering, dedup or normalization.
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty literal", vec![], 0),
+            ("empty owned", Vec::new(), 0),
+            ("single", vec!["only".into()], 0),
+            ("two", vec!["a".into(), "b".into()], 0),
+            ("three", vec!["a".into(), "b".into(), "c".into()], 1),
+            (
+                "many",
+                vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+                3,
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into(), "x".into()],
+                2,
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "a".into()],
+                3,
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "b".into(), "".into()],
+                2,
+            ),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into(), " ".into()],
+                2,
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into(), "a".into()],
+                2,
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_middle_count(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: the count is exactly the length of the
+            // middle-pair projection, which is len.saturating_sub(2), and it
+            // agrees with visible_pair_middle and visible_tool_middle —
+            // nothing is invented, trimmed, reordered or deduplicated.
+            assert_eq!(got, visible_pair_middle(tools).len(), "{label}: pair count");
+            assert_eq!(
+                got,
+                visible_tool_middle(tools).len(),
+                "{label}: middle parity"
+            );
+            assert_eq!(got, tools.len().saturating_sub(2), "{label}: width");
         }
     }
 }

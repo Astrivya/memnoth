@@ -860,10 +860,24 @@ pub fn dominant_delta(pairs: &[(usize, usize)]) -> &'static str {
     }
 }
 
+/// Whole-percent share of a reconcile delta that is additions.
+///
+/// Pure arithmetic: no state, no I/O, no clock, no floats. The result is the
+/// integer truncation of `added / (added + removed) * 100`. The sum is computed
+/// in [`u128`] so two [`usize`] operands cannot overflow, an empty delta (both
+/// counts zero) is `0`, and the result is clamped to `100`.
+pub fn delta_ratio(added: usize, removed: usize) -> u32 {
+    let denominator = (added as u128) + (removed as u128);
+    if denominator == 0 {
+        return 0;
+    }
+    (((added as u128) * 100) / denominator).min(100) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_sign, delta_summary, dominant_delta, equal_delta_count,
+        delta_magnitude, delta_ratio, delta_sign, delta_summary, dominant_delta, equal_delta_count,
         index_delta_label, index_delta_signed, index_delta_total, render_delta_label,
         render_delta_magnitude, render_index_delta, signed_label, unequal_delta_count,
     };
@@ -1181,6 +1195,34 @@ mod tests {
         ];
         for &(pairs, expected) in cases {
             assert_eq!(dominant_delta(pairs), expected, "dominant_delta({pairs:?})");
+        }
+    }
+
+    #[test]
+    fn delta_ratio_table_driven() {
+        let cases: &[(usize, usize, u32)] = &[
+            (0, 0, 0),                    // empty
+            (5, 0, 100),                  // added-only
+            (0, 5, 0),                    // removed-only
+            (1, 1, 50),                   // mixed, even
+            (1, 3, 25),                   // mixed
+            (3, 1, 75),                   // mixed
+            (1, 9, 10),                   // mixed
+            (9, 1, 90),                   // mixed
+            (2, 3, 40),                   // mixed
+            (1, 2, 33),                   // mixed, truncating
+            (usize::MAX, 0, 100),         // added-only at the top
+            (0, usize::MAX, 0),           // removed-only at the top
+            (usize::MAX, usize::MAX, 50), // equal at the top
+            (usize::MAX, 1, 99),          // added-heavy at the top
+            (1, usize::MAX, 0),           // removed-heavy at the top
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                delta_ratio(added, removed),
+                expected,
+                "delta_ratio({added}, {removed})"
+            );
         }
     }
 }
