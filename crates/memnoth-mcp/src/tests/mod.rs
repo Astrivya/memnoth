@@ -84,19 +84,50 @@ fn join_session(_e: &MemoryEngine, c: &Coord, id: i64, name: &str) -> String {
     parsed["session_id"].as_str().unwrap().to_string()
 }
 
+/// Call a tool the way an auto-approving host does.
+///
+/// Confirmed writes (`mem_forget`, `mem_supersede`, `mem_ingest`, `mem_merge`)
+/// are gated by MRTR: a host that does not declare elicitation is refused
+/// outright, so this helper declares it (in `_meta`) and then accepts the
+/// confirm form and retries with the echoed single-use state — the same path
+/// `client::Client::call_tool` takes with `auto_approve` on. Reads and small
+/// writes answer `complete` on the first pass and never enter the retry.
 fn call_tool(e: &MemoryEngine, c: &Coord, id: i64, name: &str, arguments: Value) -> Value {
-    let resp = handle_message(
-        e,
-        c,
-        rpc(
-            id,
-            "tools/call",
-            json!({"name": name, "arguments": arguments}),
-        ),
-    )
-    .unwrap();
-    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    serde_json::from_str(text).unwrap()
+    let meta = json!({crate::META_CLIENT_CAPABILITIES: {"elicitation": {}}});
+    let mut params = json!({"name": name, "arguments": arguments.clone(), "_meta": meta.clone()});
+
+    // Bounded like the real client: a server that never leaves `input_required`
+    // is a bug, not something to poll forever.
+    let resp = loop {
+        let resp = handle_message(e, c, rpc(id, "tools/call", params.clone())).unwrap();
+        if resp["result"]["resultType"].as_str() == Some(crate::mrtr::INPUT_REQUIRED) {
+            let state = resp["result"]["requestState"]
+                .as_str()
+                .expect("input_required without requestState");
+            params = json!({
+                "name": name,
+                "arguments": arguments,
+                "_meta": meta.clone(),
+                "requestState": state,
+                "inputResponses": {
+                    crate::mrtr::CONFIRM_KEY: {"action": "accept", "content": {"confirm": true}}
+                },
+            });
+            continue;
+        }
+        break resp;
+    };
+
+    let result = &resp["result"];
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "tools/call {name} (id={id}) failed: {result}"
+    );
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    serde_json::from_str::<Value>(text).unwrap_or_else(|err| {
+        panic!("tools/call {name} (id={id}) returned non-JSON text {text:?}: {err}")
+    })
 }
 
 /// The one trusted workspace root for the whole test process.

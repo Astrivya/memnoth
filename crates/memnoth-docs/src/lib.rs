@@ -359,12 +359,18 @@ pub fn docs_dir_from(arg: Option<&str>, env_value: Option<&str>) -> PathBuf {
 
 /// Lexically confine `relative` to `root` (see [`DocsServer::resolve`]).
 pub fn resolve_inside(root: &Path, relative: &str) -> Result<PathBuf> {
-    if Path::new(relative).is_absolute() {
+    // `Path::components` only treats `\` as a separator on Windows; on other
+    // platforms `..\secret.md` is one literal name and slips past the `..`
+    // check below. Normalise both separators up front so a Windows-style
+    // escape is refused everywhere, then keep the original spelling in the
+    // error so callers see exactly what they supplied.
+    let normalized = relative.replace('\\', "/");
+    if Path::new(&normalized).is_absolute() {
         return Err(DocsError::Escape(relative.to_string()));
     }
     let mut resolved = root.to_path_buf();
     let mut depth = 0usize;
-    for component in Path::new(relative).components() {
+    for component in Path::new(&normalized).components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
