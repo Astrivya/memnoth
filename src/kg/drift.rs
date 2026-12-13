@@ -610,6 +610,65 @@ pub fn dedupe_alarms(alarms: Vec<Alarm>) -> Vec<Alarm> {
         .collect()
 }
 
+/// Counts-only view of a batch of alarms: how many there are in all,
+/// how they break down by detector, and how many are still open.
+///
+/// `by_kind` carries an entry only for a detector at least one alarm
+/// came from; query an absent detector through
+/// [`AlarmSummary::count_for`], which reads as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlarmSummary {
+    /// Total alarms summarised.
+    pub total: usize,
+    /// Alarm count per detector, for detectors present in the batch.
+    pub by_kind: BTreeMap<AlarmKind, usize>,
+    /// Alarms in [`AlarmState::Open`]. Acked, suppressed and resolved
+    /// alarms are not open.
+    pub open_count: usize,
+}
+
+impl AlarmSummary {
+    /// The count for one detector; zero when no alarm came from it.
+    pub fn count_for(&self, kind: AlarmKind) -> usize {
+        self.by_kind.get(&kind).copied().unwrap_or(0)
+    }
+}
+
+/// Summarise a batch of alarms into total, per-detector and open
+/// counts. Pure: the counts read only each alarm's detector
+/// ([`Alarm::kind`]) and lifecycle state ([`Alarm::state`]).
+pub fn summarize_alarms(alarms: &[Alarm]) -> AlarmSummary {
+    let mut by_kind: BTreeMap<AlarmKind, usize> = BTreeMap::new();
+    let mut open_count = 0;
+    for alarm in alarms {
+        *by_kind.entry(alarm.kind()).or_insert(0) += 1;
+        if alarm.state() == AlarmState::Open {
+            open_count += 1;
+        }
+    }
+    AlarmSummary {
+        total: alarms.len(),
+        by_kind,
+        open_count,
+    }
+}
+
+/// Render a summary as deterministic text: a `total` line and an
+/// `open` line first, then one `kind: count` line per detector
+/// present, in detector declaration order ([`AlarmKind::ALL`]). Each
+/// line is newline-terminated, and detectors with a zero count are
+/// omitted, so an empty summary renders as its two header lines only.
+pub fn render_summary_text(summary: &AlarmSummary) -> String {
+    let mut out = format!("total: {}\nopen: {}\n", summary.total, summary.open_count);
+    for kind in AlarmKind::ALL {
+        let count = summary.count_for(kind);
+        if count > 0 {
+            out.push_str(&format!("{}: {}\n", kind.label(), count));
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Detectors: pure snapshot diffs returning open alarm drafts.
 //
@@ -2071,6 +2130,93 @@ mod tests {
         reversed.reverse();
         assert_eq!(dedupe_alarms(reversed), forward);
         assert!(dedupe_alarms(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn summarize_alarms_counts_empty_batch_as_zero() {
+        let summary = summarize_alarms(&[]);
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.open_count, 0);
+        assert!(summary.by_kind.is_empty());
+        for kind in AlarmKind::ALL {
+            assert_eq!(summary.count_for(kind), 0, "{}", kind.label());
+        }
+        assert_eq!(render_summary_text(&summary), "total: 0\nopen: 0\n");
+    }
+
+    #[test]
+    fn summarize_alarms_counts_mixed_kinds_and_open_state_only() {
+        let acked = alarm(AlarmKind::UndeclaredEdge, "auth", 100)
+            .ack(Ack::new("kim", "seen", 110).expect("valid ack"))
+            .expect("acks");
+        let resolved = alarm(AlarmKind::StaleIndex, "core", 100)
+            .resolve(Resolve::new("kim", "fixed", 110).expect("valid resolve"))
+            .expect("resolves");
+        // Input order is the reverse of detector order on purpose:
+        // counting must not depend on it.
+        let alarms = vec![
+            alarm(AlarmKind::ForbiddenEdge, "auth->billing:calls", 100),
+            resolved,
+            acked,
+            alarm(AlarmKind::UndeclaredEdge, "billing", 100),
+        ];
+
+        let summary = summarize_alarms(&alarms);
+        assert_eq!(summary.total, 4);
+        assert_eq!(
+            summary.open_count, 2,
+            "only the two still-open alarms count; acked and resolved do not"
+        );
+        assert_eq!(summary.count_for(AlarmKind::UndeclaredEdge), 2);
+        assert_eq!(summary.count_for(AlarmKind::StaleIndex), 1);
+        assert_eq!(summary.count_for(AlarmKind::ForbiddenEdge), 1);
+        assert_eq!(summary.count_for(AlarmKind::MissingDeclared), 0);
+        assert_eq!(
+            summary.by_kind.len(),
+            3,
+            "only present detectors are carried"
+        );
+        assert_eq!(summary.by_kind.get(&AlarmKind::UndeclaredEdge), Some(&2));
+    }
+
+    #[test]
+    fn render_summary_text_lists_present_kinds_in_detector_order_and_omits_zeroes() {
+        let alarms = vec![
+            alarm(AlarmKind::ForbiddenEdge, "auth->billing:calls", 100),
+            alarm(AlarmKind::StaleIndex, "core", 100),
+            alarm(AlarmKind::UndeclaredEdge, "auth", 100),
+            alarm(AlarmKind::UndeclaredEdge, "billing", 100),
+        ];
+        let text = render_summary_text(&summarize_alarms(&alarms));
+
+        assert_eq!(
+            text,
+            concat!(
+                "total: 4\n",
+                "open: 4\n",
+                "undeclared_edge: 2\n",
+                "stale_index: 1\n",
+                "forbidden_edge: 1\n",
+            ),
+            "total line first, then present kinds in detector declaration order"
+        );
+        assert!(text.contains("undeclared_edge: 2"));
+        assert!(text.contains("forbidden_edge: 1"));
+        for kind in AlarmKind::ALL {
+            if ![
+                AlarmKind::UndeclaredEdge,
+                AlarmKind::StaleIndex,
+                AlarmKind::ForbiddenEdge,
+            ]
+            .contains(&kind)
+            {
+                assert!(
+                    !text.contains(kind.label()),
+                    "zero kind {} omitted",
+                    kind.label()
+                );
+            }
+        }
     }
 
     #[test]
