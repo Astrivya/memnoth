@@ -343,6 +343,26 @@ fn render_worktree_list(worktrees: &[WorktreeInfo]) -> String {
     lines.join("\n")
 }
 
+/// Render a [`WorktreeInfo`] as one deterministic line.
+///
+/// Shape: `root=<path> clean=<bool> branch=<name|none>`. Every value comes
+/// from the state passed in — no git call, no filesystem read, no clock. A
+/// detached worktree (empty `branch`) reads `branch=none`. The boolean slot
+/// is the state's only boolean accessor, `is_main`.
+pub fn render_worktree_state_text(state: &WorktreeInfo) -> String {
+    let branch = if state.branch.is_empty() {
+        "none"
+    } else {
+        state.branch.as_str()
+    };
+    format!(
+        "root={} clean={} branch={}",
+        state.path.display(),
+        state.is_main,
+        branch
+    )
+}
+
 fn render_batch_text(results: &[BatchResult]) -> String {
     let mut lines = Vec::new();
     for r in results {
@@ -450,5 +470,42 @@ mod tests {
         assert!(!wt.path.exists());
 
         Ok(())
+    }
+
+    fn info(path: &str, branch: &str, is_main: bool) -> WorktreeInfo {
+        WorktreeInfo {
+            path: PathBuf::from(path),
+            branch: branch.to_string(),
+            commit: "abc1234".to_string(),
+            is_main,
+        }
+    }
+
+    #[test]
+    fn worktree_state_text_main_worktree_is_exact() {
+        assert_eq!(
+            render_worktree_state_text(&info("/repo", "main", true)),
+            "root=/repo clean=true branch=main"
+        );
+    }
+
+    #[test]
+    fn worktree_state_text_created_worktree_is_exact() {
+        assert_eq!(
+            render_worktree_state_text(&info(
+                "/repo/.memnoth/worktrees/feature-1",
+                "feature/test",
+                false
+            )),
+            "root=/repo/.memnoth/worktrees/feature-1 clean=false branch=feature/test"
+        );
+    }
+
+    #[test]
+    fn worktree_state_text_detached_worktree_renders_none_branch() {
+        assert_eq!(
+            render_worktree_state_text(&info("/repo", "", false)),
+            "root=/repo clean=false branch=none"
+        );
     }
 }

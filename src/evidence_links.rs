@@ -427,3 +427,38 @@ pub fn review_queue(
     }
     Ok(queue)
 }
+
+/// Render evidence-link references as plain text.
+///
+/// Each reference becomes one `link <ref>` line in input order, with no
+/// de-duplication and no re-sorting. An empty input renders as a single
+/// `no evidence links` line. This is pure: no engine, no IO, no model work.
+pub fn render_evidence_links(links: &[String]) -> String {
+    if links.is_empty() {
+        return "no evidence links".to_string();
+    }
+    links
+        .iter()
+        .map(|reference| format!("link {reference}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_evidence_links_mixed_in_input_order() {
+        let links = vec!["alpha".to_string(), "beta".to_string(), "alpha".to_string()];
+        assert_eq!(
+            render_evidence_links(&links),
+            "link alpha\nlink beta\nlink alpha"
+        );
+    }
+
+    #[test]
+    fn render_evidence_links_empty() {
+        assert_eq!(render_evidence_links(&[]), "no evidence links");
+    }
+}
