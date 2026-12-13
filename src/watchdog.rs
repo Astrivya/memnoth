@@ -14,8 +14,11 @@
 //!   hash. A repeat sighting is a duplicate only when the key matches *and*
 //!   its evidence is fresher than the existing proposal's evidence; stale
 //!   replays refresh nothing.
-//! * **Lifecycle.** `Proposed -> Accepted | Dismissed`, one decision only.
-//!   A decided proposal accrues no further sightings.
+//! * **Lifecycle.** `Proposed -> Accepted | Dismissed`, one decision only,
+//!   or `Proposed -> Expired` when the expiry sweep finds it stale.
+//!   `Expired` is terminal, like a decided state, but records no human
+//!   decision: it accrues no sightings and is excluded from the futility
+//!   arithmetic below. A decided proposal likewise accrues no sightings.
 //! * **Futility.** A run of consecutive dismissals, or a decided-precision
 //!   below the policy floor once enough decisions exist, yields a
 //!   *suggestion* to suspend. The suggestion is a value; suspending anything
@@ -27,11 +30,10 @@
 //!   The sweep also snapshots the per-kind futility suggestion. It decides
 //!   no proposal and suspends nothing; both outcomes stay with the caller
 //!   and the human who owns the contract.
-//! * **Expiry sweep.** [`expire_stale`] reports open packets whose last
-//!   sighting is older than a caller-supplied maximum age. The slice-1
-//!   state vocabulary has no expired state, so the sweep changes no
-//!   state: it returns the stale ids, in input order, for the caller
-//!   to act on.
+//! * **Expiry sweep.** [`expire_stale`] transitions open packets whose
+//!   last sighting is older than a caller-supplied maximum age from
+//!   `Proposed` to `Expired` and returns their ids, in input order.
+//!   Decided and already-expired packets are never reported or touched.
 //!
 //! This slice is `std`-only and is not wired into the crate yet, so it can be
 //! exercised standalone (`rustc --test watchdog.rs`). The dedupe and evidence
@@ -138,12 +140,17 @@ impl fmt::Display for ConfidenceRank {
 
 /// The lifecycle state of a proposal. `Dismissed` is a human declining the
 /// packet (with whatever reason the caller's decision record holds); it is
-/// the input the futility arithmetic counts.
+/// the input the futility arithmetic counts. `Expired` is different in
+/// kind: a system transition by [`expire_stale`] for a packet nobody
+/// decided in time. It is terminal (not open, no sightings, no decision),
+/// but it records no human decision, so the futility arithmetic excludes
+/// it entirely rather than counting it as a dismissal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProposalState {
     Proposed,
     Accepted,
     Dismissed,
+    Expired,
 }
 
 impl ProposalState {
@@ -152,7 +159,14 @@ impl ProposalState {
             ProposalState::Proposed => "proposed",
             ProposalState::Accepted => "accepted",
             ProposalState::Dismissed => "dismissed",
+            ProposalState::Expired => "expired",
         }
+    }
+
+    /// Whether a human decided this packet. `Expired` is terminal but is
+    /// not a decision, so it returns `false` here.
+    pub fn is_decided(self) -> bool {
+        matches!(self, ProposalState::Accepted | ProposalState::Dismissed)
     }
 }
 
@@ -291,9 +305,16 @@ impl WatchProposal {
         Ok(proposal)
     }
 
-    /// Whether this packet is still awaiting a decision.
+    /// Whether this packet is still awaiting a decision. Only `Proposed`
+    /// is open; `Accepted`, `Dismissed` and `Expired` are all terminal.
     pub fn is_open(&self) -> bool {
         self.state == ProposalState::Proposed
+    }
+
+    /// Whether a human decided this packet. An expired packet is terminal
+    /// but undecided, so it returns `false` here.
+    pub fn is_decided(&self) -> bool {
+        self.state.is_decided()
     }
 
     /// Accept the packet. Only a proposed packet can be decided; a second
@@ -496,17 +517,23 @@ pub enum FutilitySuggestion {
 /// The trailing run of dismissals in a chronological decision history. The
 /// run stops at the first non-dismissal from the end; undecided (`Proposed`)
 /// entries belong in no decision history, and if present they stop the run.
+/// `Expired` entries are the one exception: expiry records no human
+/// decision, so expired entries are skipped entirely — they neither extend
+/// the run (they are not dismissals) nor break it.
 pub fn consecutive_dismissals(history: &[ProposalState]) -> u32 {
     history
         .iter()
         .rev()
+        .filter(|state| **state != ProposalState::Expired)
         .take_while(|state| **state == ProposalState::Dismissed)
         .count() as u32
 }
 
 /// Acceptance precision as a whole percent: `accepted * 100 / decided`,
-/// where decided counts accepted plus dismissed. `None` when nothing has
-/// been decided, so a denominator is never invented.
+/// where decided counts accepted plus dismissed only. Expired packets are
+/// neither accepted nor dismissed and never enter the denominator: expiry
+/// is not a human decision. `None` when nothing has been decided, so a
+/// denominator is never invented.
 pub fn precision_percent(accepted: u32, dismissed: u32) -> Option<u32> {
     let decided = u64::from(accepted) + u64::from(dismissed);
     if decided == 0 {
@@ -518,8 +545,11 @@ pub fn precision_percent(accepted: u32, dismissed: u32) -> Option<u32> {
 /// Whether the history suggests suspending the source of these proposals.
 ///
 /// Checks the consecutive-dismissal streak first, then precision. Precision
-/// uses decided proposals only. Returns `None` while the evidence cannot
-/// support a suggestion under `policy`.
+/// uses decided proposals only. `Expired` entries record no human decision
+/// and are excluded from both legs: they do not count as dismissals, do
+/// not enter the decided denominator, and do not break a dismissal streak.
+/// Returns `None` while the evidence cannot support a suggestion under
+/// `policy`.
 pub fn futility_suggestion(
     history: &[ProposalState],
     policy: &FutilityPolicy,
@@ -802,22 +832,18 @@ pub fn tick(signals: &[Signal], open: &mut Vec<WatchProposal>, policy: &TickPoli
     report
 }
 
-/// Report the open proposals whose last sighting is older than
+/// Expire the open proposals whose last sighting is older than
 /// `max_age_ms` relative to `now_ms`, returning their ids in input order.
 ///
 /// Staleness is judged on `last_seen_at_ms` alone, strictly: a packet is
 /// stale only when `last_seen_at_ms < now_ms - max_age_ms`, so a packet
-/// exactly `max_age_ms` old is kept. Decided packets (`Accepted` or
-/// `Dismissed`) are never reported and never touched, however old.
-///
-/// No state is changed. The slice-1 [`ProposalState`] vocabulary is
-/// `Proposed | Accepted | Dismissed` — there is no expired/closed state
-/// to transition to, and inventing one here (or reusing `Dismissed`,
-/// which the futility arithmetic counts as a human decision) would
-/// silently corrupt those semantics. This sweep therefore only returns
-/// the stale ids; what the caller does with them — including whether a
-/// future vocabulary gains a real expiry transition — stays outside
-/// this module.
+/// exactly `max_age_ms` old is kept. Each reported packet transitions
+/// `Proposed -> Expired` in place. `Expired` is terminal, like a decided
+/// state for sighting and tick purposes, but it is not a human decision:
+/// the futility arithmetic excludes it rather than counting it as a
+/// dismissal. Decided packets (`Accepted` or `Dismissed`) and packets
+/// already `Expired` are never reported and never touched, however old,
+/// so a repeat sweep reports nothing new.
 pub fn expire_stale(
     proposals: &mut Vec<WatchProposal>,
     now_ms: i64,
@@ -825,8 +851,9 @@ pub fn expire_stale(
 ) -> Vec<String> {
     let cutoff_ms = now_ms.saturating_sub(max_age_ms);
     let mut stale = Vec::new();
-    for proposal in proposals.iter() {
+    for proposal in proposals.iter_mut() {
         if proposal.is_open() && proposal.last_seen_at_ms < cutoff_ms {
+            proposal.state = ProposalState::Expired;
             stale.push(proposal.id.clone());
         }
     }
@@ -835,7 +862,11 @@ pub fn expire_stale(
 
 /// The per-kind futility suggestion for each kind whose decided history
 /// supports one, in taxonomy order. Only decided entries enter a kind's
-/// history, in list order; open entries neither count nor break a run.
+/// history, in list order; open entries neither count nor break a run,
+/// and neither do expired entries — expiry is not a human decision, so
+/// an expired packet must not count as a dismissal or mask one. (This is
+/// deliberately `is_decided`, not merely `!is_open`: the latter would
+/// admit `Expired` into the history.)
 fn futility_snapshot(
     open: &[WatchProposal],
     policy: &FutilityPolicy,
@@ -844,7 +875,7 @@ fn futility_snapshot(
     for kind in ProposalKind::ALL {
         let history: Vec<ProposalState> = open
             .iter()
-            .filter(|packet| packet.kind == kind && !packet.is_open())
+            .filter(|packet| packet.kind == kind && packet.is_decided())
             .map(|packet| packet.state)
             .collect();
         if let Some(suggestion) = futility_suggestion(&history, policy) {
@@ -1287,11 +1318,13 @@ mod tests {
         ];
         let ids = expire_stale(&mut proposals, 10_000, 1_000);
         assert_eq!(ids, vec!["p-stale".to_string()]);
-        // No expired state exists in the vocabulary, so nothing transitions:
-        // both packets stay proposed for the caller to act on.
-        assert_eq!(proposals[0].state, ProposalState::Proposed);
-        assert!(proposals[0].is_open());
+        // The stale packet transitions Proposed -> Expired; the fresh one
+        // stays proposed.
+        assert_eq!(proposals[0].state, ProposalState::Expired);
+        assert!(!proposals[0].is_open());
+        assert!(!proposals[0].is_decided());
         assert_eq!(proposals[1].state, ProposalState::Proposed);
+        assert!(proposals[1].is_open());
     }
 
     #[test]
@@ -1317,9 +1350,11 @@ mod tests {
         let mut proposals = vec![accepted, dismissed, stale];
         let ids = expire_stale(&mut proposals, 10_000, 1_000);
         assert_eq!(ids, vec!["p-open".to_string()]);
+        // Decided packets are untouched; the stale open packet expires.
         assert_eq!(proposals[0].state, ProposalState::Accepted);
         assert_eq!(proposals[1].state, ProposalState::Dismissed);
-        assert_eq!(proposals[2].state, ProposalState::Proposed);
+        assert_eq!(proposals[2].state, ProposalState::Expired);
+        assert!(!proposals[2].is_open());
     }
 
     #[test]
@@ -1352,5 +1387,168 @@ mod tests {
         let ids = expire_stale(&mut proposals, 10_000, 1_000);
         // Input order, not age or alphabetical order.
         assert_eq!(ids, vec!["p-stale-b".to_string(), "p-stale-a".to_string()]);
+        // Only the reported packets transitioned; fresh, boundary and
+        // decided packets keep their states.
+        assert_eq!(proposals[0].state, ProposalState::Proposed);
+        assert_eq!(proposals[1].state, ProposalState::Expired);
+        assert_eq!(proposals[2].state, ProposalState::Dismissed);
+        assert_eq!(proposals[3].state, ProposalState::Proposed);
+        assert_eq!(proposals[4].state, ProposalState::Expired);
+    }
+
+    #[test]
+    fn expired_packet_is_terminal_and_takes_no_decision() {
+        let mut proposals = vec![proposal(
+            "p1",
+            ProposalKind::VaultRotate,
+            &["decision:1"],
+            "aaa",
+            100,
+        )];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        assert_eq!(ids, vec!["p1".to_string()]);
+        let packet = &mut proposals[0];
+        assert_eq!(packet.state, ProposalState::Expired);
+        assert_eq!(packet.state.as_str(), "expired");
+        assert!(!packet.is_open());
+        // Terminal like a decided packet, but no human decided it.
+        assert!(!packet.is_decided());
+        assert!(!ProposalState::Expired.is_decided());
+        assert!(ProposalState::Accepted.is_decided());
+        assert!(ProposalState::Dismissed.is_decided());
+        assert!(!ProposalState::Proposed.is_decided());
+        // No second decision, no sightings: expiry cannot be undone here.
+        assert!(!packet.accept());
+        assert!(!packet.dismiss());
+        let candidate = proposal("p2", ProposalKind::VaultRotate, &["decision:1"], "aaa", 200);
+        assert!(!packet.record_sighting(&candidate));
+        assert_eq!(packet.state, ProposalState::Expired);
+        assert_eq!(packet.sightings, 1);
+    }
+
+    #[test]
+    fn expire_stale_leaves_decided_and_already_expired_untouched() {
+        let mut accepted = proposal("p-acc", ProposalKind::CostAnomaly, &["acct:a"], "aaa", 100);
+        assert!(accepted.accept());
+        let mut dismissed = proposal("p-dis", ProposalKind::CostAnomaly, &["acct:b"], "aaa", 100);
+        assert!(dismissed.dismiss());
+        let mut already_expired =
+            proposal("p-exp", ProposalKind::CostAnomaly, &["acct:c"], "aaa", 100);
+        already_expired.state = ProposalState::Expired;
+        let stale = proposal("p-open", ProposalKind::CostAnomaly, &["acct:d"], "aaa", 100);
+        let mut proposals = vec![accepted, dismissed, already_expired, stale];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        // Only the still-open stale packet is reported and transitioned.
+        assert_eq!(ids, vec!["p-open".to_string()]);
+        assert_eq!(proposals[0].state, ProposalState::Accepted);
+        assert_eq!(proposals[1].state, ProposalState::Dismissed);
+        assert_eq!(proposals[2].state, ProposalState::Expired);
+        assert_eq!(proposals[3].state, ProposalState::Expired);
+        // A repeat sweep re-reports nothing: expired is terminal.
+        assert!(expire_stale(&mut proposals, 10_000, 1_000).is_empty());
+    }
+
+    #[test]
+    fn tick_ignores_matching_expired_packet() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open = vec![proposal(
+            "p1",
+            ProposalKind::SessionStuck,
+            &["lease:9"],
+            "aaa",
+            100,
+        )];
+        assert_eq!(
+            expire_stale(&mut open, 10_000, 1_000),
+            vec!["p1".to_string()]
+        );
+        assert_eq!(open[0].state, ProposalState::Expired);
+        // A fresher repeat sighting of the expired packet's identity.
+        let incoming = signal(ProposalKind::SessionStuck, "lease:9", &["aaa"], 200);
+        let report = tick(&[incoming], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 1);
+        // Expired is terminal, so the match lands in decided_ignored:
+        // no refresh, no new packet, no revival.
+        assert_eq!(report.decided_ignored, 1);
+        assert_eq!(report.created.len(), 0);
+        assert_eq!(report.updated.len(), 0);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].state, ProposalState::Expired);
+        assert_eq!(open[0].sightings, 1);
+        assert_eq!(open[0].last_seen_at_ms, 100);
+    }
+
+    #[test]
+    fn futility_counts_are_unaffected_by_expired() {
+        use ProposalState::{Accepted, Dismissed, Expired};
+        // Streak leg: expired entries neither count as dismissals nor
+        // break the trailing run, wherever they sit in the history.
+        let base = [Accepted, Dismissed, Dismissed, Dismissed];
+        let with_expired = [
+            Expired, Accepted, Dismissed, Expired, Dismissed, Dismissed, Expired,
+        ];
+        assert_eq!(consecutive_dismissals(&base), 3);
+        assert_eq!(consecutive_dismissals(&with_expired), 3);
+        assert_eq!(
+            futility_suggestion(&with_expired, &FutilityPolicy::default()),
+            futility_suggestion(&base, &FutilityPolicy::default())
+        );
+        assert_eq!(
+            futility_suggestion(&with_expired, &FutilityPolicy::default()),
+            Some(FutilitySuggestion::ConsecutiveDismissals {
+                count: 3,
+                threshold: 3,
+            })
+        );
+        // Precision leg: 8 dismissals + 2 accepts is 20% of 10 decided.
+        // Expired entries must not enter the denominator (counting them
+        // as decided would change both the percent and the decided count).
+        let mut precision_with_expired = vec![Expired];
+        precision_with_expired.extend([Dismissed; 8]);
+        precision_with_expired.extend([Expired, Accepted, Expired, Accepted, Expired]);
+        assert_eq!(consecutive_dismissals(&precision_with_expired), 0);
+        assert_eq!(
+            futility_suggestion(&precision_with_expired, &FutilityPolicy::default()),
+            Some(FutilitySuggestion::PrecisionBelowFloor {
+                percent: 20,
+                floor_percent: 30,
+                decided: 10,
+                min_decisions: 10,
+            })
+        );
+        // Expired-only history has no decided denominator at all.
+        assert_eq!(
+            futility_suggestion(&[Expired, Expired, Expired], &FutilityPolicy::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn tick_futility_snapshot_ignores_expired_packets() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open = vec![
+            proposal("c1", ProposalKind::CostAnomaly, &["acct:a"], "aaa", 100),
+            proposal("c2", ProposalKind::CostAnomaly, &["acct:b"], "aaa", 200),
+            proposal("c3", ProposalKind::CostAnomaly, &["acct:c"], "aaa", 300),
+            proposal("c4", ProposalKind::CostAnomaly, &["acct:d"], "aaa", 400),
+        ];
+        for packet in open.iter_mut().take(3) {
+            assert!(packet.dismiss());
+        }
+        // The trailing packet expires instead of being decided: it must
+        // not enter the snapshot history or mask the dismissal streak.
+        open[3].state = ProposalState::Expired;
+        let report = tick(&[], &mut open, &policy);
+        assert_eq!(
+            report.futility_suggestions,
+            vec![KindFutilitySuggestion {
+                kind: ProposalKind::CostAnomaly,
+                suggestion: FutilitySuggestion::ConsecutiveDismissals {
+                    count: 3,
+                    threshold: 3,
+                },
+            }]
+        );
+        assert_eq!(open[3].state, ProposalState::Expired);
     }
 }
