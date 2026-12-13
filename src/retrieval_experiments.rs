@@ -908,6 +908,26 @@ pub fn missing_arms(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Integer percentage of declared arms present in a sequence of declaration
+/// indices.
+///
+/// Pure and deterministic: this composes [`precision_labels`] (the total number
+/// of declared arms) with [`missing_arms`] (the declared arms still absent once
+/// out-of-range indices are skipped and in-range repeats collapse). The present
+/// count is `total - missing`, and the percentage is `present * 100 / total`
+/// computed in `u128` so the multiplication cannot overflow. It is `0` when
+/// there are no declared arms, clamped to `100`, and never uses I/O, a clock,
+/// floats or an invented metric.
+pub fn arm_coverage(indices: &[usize]) -> u32 {
+    let total = precision_labels().len();
+    if total == 0 {
+        return 0;
+    }
+    let present = total.saturating_sub(missing_arms(indices).len());
+    let percent = (present as u128) * 100 / (total as u128);
+    percent.min(100) as u32
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2056,5 +2076,59 @@ mod tests {
         );
         let second = missing_arms(&[0]);
         assert_ne!(first.as_ptr(), second.as_ptr(), "must be a fresh vector");
+    }
+
+    #[test]
+    fn arm_coverage_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: coverage is present/declared as an integer percent,
+        // composed only from precision_labels() and missing_arms(). Out-of-range
+        // indices are skipped, in-range repeats count once, and every case is
+        // cross-checked against the two source helpers so the table cannot drift.
+        // No I/O, clock, floats or invented metric.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let cases: Vec<(&str, Vec<usize>, u32)> = vec![
+            ("empty", Vec::new(), 0),
+            ("all-present", all.clone(), 100),
+            ("partial", vec![0, 2], 50),
+            ("single", vec![1], 25),
+            ("three", vec![0, 1, 3], 75),
+            ("duplicates", vec![1, 1, 3, 3, 1], 50),
+            ("invalid-only", vec![4, 5, 99, usize::MAX], 0),
+        ];
+        for (name, indices, expected) in cases {
+            let coverage = arm_coverage(&indices);
+            assert_eq!(coverage, expected, "{name}");
+            assert!(coverage <= 100, "{name}: clamped to 100");
+            // Independent cross-check: present arms are the complement of
+            // missing_arms() over the total declared by precision_labels().
+            let total = precision_labels().len();
+            let present = total - missing_arms(&indices).len();
+            let from_source = ((present as u128) * 100 / total as u128).min(100) as u32;
+            assert_eq!(coverage, from_source, "{name}: composition");
+            // Present arms equal the distinct in-range indices, so the same
+            // percentage must come from that independent reduction.
+            assert_eq!(
+                coverage,
+                (arm_unique_count(&indices) as u128 * 100 / total as u128).min(100) as u32,
+                "{name}: via unique count"
+            );
+        }
+
+        // More distinct present arms never lowers coverage, and appending
+        // invalid indices cannot change it.
+        let mut ordered = Vec::new();
+        for count in 0..=all.len() {
+            let coverage = arm_coverage(&all[..count]);
+            assert!(coverage <= 100);
+            assert!(
+                coverage >= ordered.last().copied().unwrap_or(0),
+                "monotonic"
+            );
+            ordered.push(coverage);
+            let mut with_invalid = all[..count].to_vec();
+            with_invalid.push(usize::MAX);
+            assert_eq!(arm_coverage(&with_invalid), coverage, "invalid is inert");
+        }
+        assert_eq!(ordered, vec![0, 25, 50, 75, 100]);
     }
 }

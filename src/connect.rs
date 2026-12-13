@@ -1190,6 +1190,15 @@ pub fn connect_state_summary(connected: bool, target: &str) -> String {
     render_connect_status(connected, connect_target_label(target))
 }
 
+/// Whether a connect target names a real endpoint rather than the blank
+/// sentinel. Pure composition of [`connect_target_label`]: the target counts
+/// as present exactly when its blank-safe label is not `none`, so a target
+/// spelled literally `none` (or padded around it) also counts as absent.
+/// Reads no context, performs no I/O and consults no clock.
+pub fn connect_has_target(target: &str) -> bool {
+    connect_target_label(target) != "none"
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -1914,6 +1923,42 @@ mod tests {
             );
             assert_eq!(actual.lines().count(), 1, "{actual}");
             assert!(!actual.ends_with('\n'), "{actual}");
+        }
+    }
+
+    #[test]
+    fn connect_has_target_exact_cases() {
+        // (input, expected) — expected values are literal booleans, not derived
+        // from the helper, so a drift in the blank sentinel cannot hide here.
+        let cases: &[(&str, bool)] = &[
+            ("provider-a", true),               // real
+            ("gateway.example", true),          // real, another shape
+            ("  provider-a  ", true),           // padded: trimmed both sides
+            ("\tprovider-a\t", true),           // padded: tabs
+            ("", false),                        // blank: empty
+            (" ", false),                       // blank: one space
+            ("   ", false),                     // blank: many spaces
+            ("\t\n", false),                    // blank: mixed ASCII whitespace
+            ("\u{3000}provider\u{3000}", true), // unicode whitespace padding -> real
+            ("\u{3000}", false),                // unicode whitespace only -> blank
+            ("café", true),                     // non-ASCII real target
+            ("网关", true),                     // CJK real target
+            ("none", false),                    // literal sentinel -> absent
+            ("  none  ", false),                // padded sentinel -> absent
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                connect_has_target(input),
+                expected,
+                "connect_has_target({input:?})"
+            );
+            // Exact composition of the label helper: present exactly when the
+            // blank-safe label is not the sentinel.
+            assert_eq!(
+                connect_has_target(input),
+                connect_target_label(input) != "none",
+                "connect_has_target({input:?}) must compose connect_target_label"
+            );
         }
     }
 
