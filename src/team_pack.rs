@@ -24,18 +24,27 @@
 //! id and reason; a caller that renders a preview to an unauthorized viewer
 //! must still show counts and reasons only, never the skipped ids.
 //!
-//! Nothing here does I/O and nothing is wired to a verb, the TUI or the MCP
-//! surface yet. [`build_pack`] validates and canonically orders a manifest,
+//! The pure core (building, trimming, projecting an export) does no I/O
+//! and nothing here is wired to a verb, the TUI or the MCP surface yet.
+//! [`build_pack`] validates and canonically orders a manifest,
 //! [`ContextPack::validate`] re-checks any manifest (built or received),
-//! [`trim_pack`] is the trim-before-disclosure step a later apply/preview
-//! slice runs against the viewer's live grants, and [`export_pack`] projects
-//! a trimmed pack into portable files (canonical manifest JSON, an
-//! `AGENTS.md` rendering and a plain-text index) carrying references and
-//! hashes only — never section bodies, and never a withheld section's id.
+//! [`trim_pack`] is the trim-before-disclosure step a later
+//! apply/preview slice runs against the viewer's live grants, and
+//! [`export_pack`] projects a trimmed pack into portable files (canonical
+//! manifest JSON, an `AGENTS.md` rendering and a plain-text index) carrying
+//! references and hashes only — never section bodies, and never a withheld
+//! section's id. [`load_pack`] is the one read path: it loads an exported
+//! manifest back from disk and verifies the manifest itself, but it does
+//! not fetch section bodies — each loaded ref still carries the hash its
+//! body must match when a later slice resolves it. [`write_export`] is
+//! the publishing step — an exported file set is written into a directory
+//! only as a whole, never overwriting differing content — and
+//! [`verify_export_dir`] re-checks a written directory end to end.
 
 use std::collections::{BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -655,6 +664,420 @@ pub fn export_pack(pack: &ContextPack, trimmed: &TrimmedPack) -> Vec<ExportFile>
     ]
 }
 
+/// Load a pack manifest from an export directory written by [`export_pack`].
+///
+/// Reads `<dir>/`[`EXPORT_MANIFEST_PATH`] and verifies the manifest itself:
+///
+/// * the file must be readable and parse as a [`ContextPack`];
+/// * [`ContextPack::validate`] must pass — schema, scope, sections and
+///   every section's content-hash form are checked, so an unknown schema
+///   or a malformed section hash is refused, never half-understood;
+/// * the file bytes must be the canonical export serialization (compact
+///   JSON, sections sorted by (kind, id), trailing newline optional): the
+///   SHA-256 of the file content (sans trailing line ending) must equal
+///   [`ContextPack::manifest_hash`], i.e. the hash of the canonical
+///   re-serialization of the parsed pack. Non-canonical bytes — a
+///   reordered section list, pretty-printing, hand-edited formatting —
+///   are a manifest hash mismatch, not an equivalent pack;
+/// * when `<dir>/`[`EXPORT_INDEX_PATH`] is also present, its recorded
+///   `manifest_sha256:` must equal the same manifest hash, so a manifest
+///   edited after export (or an edited index) is a hash mismatch. A
+///   directory carrying only the manifest still loads.
+///
+/// Errors name the failing stage so a caller can tell a missing file, a
+/// malformed JSON document, an invalid/unknown-schema manifest and a hash
+/// mismatch apart without matching on the underlying cause.
+///
+/// Section *bodies* are not fetched or checked here: exports carry
+/// references and hashes only, so a loaded section ref records the hash
+/// its body must match when a later slice resolves it from the store that
+/// owns it. An export whose trim disclosed nothing (empty section list)
+/// does not pass validation and is refused here, as [`export_pack`]
+/// documents.
+pub fn load_pack(dir: &Path) -> Result<ContextPack> {
+    let manifest_path = dir.join(EXPORT_MANIFEST_PATH);
+    let raw = std::fs::read_to_string(&manifest_path)
+        .with_context(|| format!("cannot read pack manifest {}", manifest_path.display()))?;
+    let pack: ContextPack = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "malformed pack manifest JSON in {}",
+            manifest_path.display()
+        )
+    })?;
+    pack.validate()
+        .with_context(|| format!("invalid pack manifest in {}", manifest_path.display()))?;
+
+    let file_json = raw.trim_end_matches(['\r', '\n']);
+    let file_hash = sha256_hex(file_json.as_bytes());
+    let manifest_hash = pack.manifest_hash();
+    ensure!(
+        file_hash == manifest_hash,
+        "pack manifest hash mismatch in {}: file content hashes to {file_hash} \
+         but the canonical manifest hash is {manifest_hash}",
+        manifest_path.display()
+    );
+
+    verify_index_manifest_hash(dir, &manifest_hash)?;
+    Ok(pack)
+}
+
+/// Cross-check the exported index's recorded manifest hash, when an index
+/// is present beside the manifest. Absence of the index is not an error:
+/// the manifest's own canonical-hash check already ran. A present index
+/// that records no well-formed `manifest_sha256:` — or a different one —
+/// is a hash mismatch, never silently skipped.
+fn verify_index_manifest_hash(dir: &Path, manifest_hash: &str) -> Result<()> {
+    let index_path = dir.join(EXPORT_INDEX_PATH);
+    if !index_path.is_file() {
+        return Ok(());
+    }
+    let index = std::fs::read_to_string(&index_path)
+        .with_context(|| format!("cannot read pack index {}", index_path.display()))?;
+    let recorded = index
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("manifest_sha256:"))
+        .map(str::trim);
+    let recorded = recorded.ok_or_else(|| {
+        anyhow::anyhow!(
+            "pack manifest hash mismatch: {} records no manifest_sha256",
+            index_path.display()
+        )
+    })?;
+    ensure!(
+        is_sha256_hex(recorded),
+        "pack manifest hash mismatch: {} records a malformed manifest_sha256 {recorded:?}",
+        index_path.display()
+    );
+    ensure!(
+        recorded == manifest_hash,
+        "pack manifest hash mismatch: {} records manifest_sha256 {recorded} \
+         but {} hashes to {manifest_hash}",
+        index_path.display(),
+        dir.join(EXPORT_MANIFEST_PATH).display()
+    );
+    Ok(())
+}
+
+/// Load an exported pack and trim it for one viewer in a single step:
+/// [`load_pack`] followed by [`trim_pack`].
+///
+/// All of [`load_pack`]'s verification and all of [`trim_pack`]'s
+/// semantics apply unchanged — deny wins over allow, expiry is evaluated
+/// only when `now_ms` is given, and grants must cover both pack and
+/// section scope. The trimmed result is a disclosure result, not a
+/// loadable manifest, so it is not re-validated: disclosing nothing is an
+/// `Ok` trim with every section in `skipped`, not an error.
+pub fn load_pack_trimmed(
+    dir: &Path,
+    grants: &ViewerGrants,
+    denied_section_ids: &BTreeSet<String>,
+    now_ms: Option<i64>,
+) -> Result<TrimmedPack> {
+    let pack = load_pack(dir)?;
+    Ok(trim_pack(&pack, grants, denied_section_ids, now_ms))
+}
+
+/// The outcome of [`write_export`], in planned-file order within each list.
+/// `written + unchanged + conflicts` accounts for every planned file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteReport {
+    /// Files created or written by this call.
+    pub written: Vec<String>,
+    /// Files already present with byte-identical content; left untouched.
+    pub unchanged: Vec<String>,
+    /// Files whose existing content differs from the planned content (or
+    /// that cannot be a plain file at the planned path). Non-empty means
+    /// the write was refused as a whole: see [`write_export`].
+    pub conflicts: Vec<String>,
+}
+
+impl WriteReport {
+    /// Whether the write was refused: at least one planned file conflicted
+    /// with what is already on disk, so nothing was written.
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+}
+
+/// One planned write: an export file and the confined target path it maps
+/// to under the export directory.
+struct PlannedWrite<'a> {
+    file: &'a ExportFile,
+    target: PathBuf,
+}
+
+/// Normalize an export-relative path, refusing anything that is not a
+/// plain relative file path confined under the export directory:
+/// absolute paths (POSIX or Windows drive/UNC forms), `..` components,
+/// empty components and paths naming no file are all errors. Both `/`
+/// and `\` separate components, on every platform, because export paths
+/// are written with `/` but must still be confined when read on Windows.
+fn confined_relative_path(relative_path: &str) -> Result<PathBuf> {
+    ensure!(
+        !relative_path.is_empty(),
+        "export file path must not be empty"
+    );
+    ensure!(
+        !relative_path.contains('\0'),
+        "export file path {relative_path:?} contains a NUL byte"
+    );
+    ensure!(
+        !relative_path.starts_with(['/', '\\']),
+        "export file path {relative_path:?} is absolute and escapes the export directory"
+    );
+    let bytes = relative_path.as_bytes();
+    ensure!(
+        bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic(),
+        "export file path {relative_path:?} is absolute and escapes the export directory"
+    );
+    ensure!(
+        !Path::new(relative_path).components().any(|component| {
+            matches!(
+                component,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            )
+        }),
+        "export file path {relative_path:?} escapes the export directory"
+    );
+    let mut normalized = PathBuf::new();
+    for raw in relative_path.split(['/', '\\']) {
+        ensure!(
+            !raw.is_empty(),
+            "export file path {relative_path:?} has an empty path component"
+        );
+        ensure!(
+            raw != "..",
+            "export file path {relative_path:?} escapes the export directory"
+        );
+        if raw != "." {
+            normalized.push(raw);
+        }
+    }
+    ensure!(
+        !normalized.as_os_str().is_empty() && normalized.is_relative(),
+        "export file path {relative_path:?} names no file inside the export directory"
+    );
+    Ok(normalized)
+}
+
+/// Refuse a planned target whose nearest existing ancestor resolves
+/// outside the export directory (a pre-planted link inside the export
+/// directory must not smuggle a write out of it). Checked for every
+/// planned write before anything is written.
+fn ensure_existing_ancestor_inside(canonical_dir: &Path, target: &Path) -> Result<()> {
+    let mut ancestor = target.parent();
+    while let Some(path) = ancestor {
+        if path.exists() {
+            let canonical = std::fs::canonicalize(path).with_context(|| {
+                format!(
+                    "cannot resolve export file {} inside {}",
+                    target.display(),
+                    canonical_dir.display()
+                )
+            })?;
+            ensure!(
+                canonical.starts_with(canonical_dir),
+                "export file {} escapes the export directory through {}",
+                target.display(),
+                path.display()
+            );
+            return Ok(());
+        }
+        ancestor = path.parent();
+    }
+    Ok(())
+}
+
+/// Publish an exported file set into `dir`.
+///
+/// Publishing is all-or-nothing over the planned writes, mirroring the
+/// immutable-revision rule: a published byte is never silently edited,
+/// and a directory is never left holding half of one revision and half
+/// of another. Concretely, in order:
+///
+/// 1. **Validate every path first.** Each [`ExportFile::relative_path`]
+///    must normalize to a plain relative file path confined under `dir`
+///    (no absolute paths, no `..` escapes — see
+///    `confined_relative_path`) and no two files may plan the same
+///    normalized path. A bad or duplicate path is an `Err` before
+///    anything is created or written.
+/// 2. **Inspect every target.** A target that already exists with
+///    byte-identical content is `unchanged` and is left untouched; a
+///    target that exists with different content — or exists but is not
+///    a readable plain file — is a conflict. If any conflict exists,
+///    nothing is written at all: no planned file is created, modified
+///    or deleted, and `dir` is not created either. The returned
+///    [`WriteReport`] carries the conflict list (`written` is empty,
+///    `has_conflicts()` is true) so a caller can name exactly which
+///    files block the publish. Re-running the same export over its own
+///    identical output is therefore a clean `unchanged` success, while
+///    publishing a different revision over an existing export is
+///    refused whole — the caller picks a fresh directory (or removes
+///    the old export) rather than mixing revisions in place.
+/// 3. **Create `dir`** with `create_dir_all`, and confirm no planned
+///    write escapes through a pre-existing ancestor inside `dir`
+///    (see `ensure_existing_ancestor_inside`).
+/// 4. **Write** each remaining file, creating parent directories as
+///    needed, and report it `written`.
+///
+/// The all-or-nothing guarantee covers validation: escapes, duplicates
+/// and conflicts are all decided before the first write. An I/O failure
+/// mid-write (disk full, permissions changed underfoot) is an `Err`
+/// and can leave earlier planned files written; this function does not
+/// roll those back.
+pub fn write_export(dir: &Path, exported_files: &[ExportFile]) -> Result<WriteReport> {
+    // Phase 1: path validation and duplicate detection, before any I/O.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut planned: Vec<PlannedWrite<'_>> = Vec::with_capacity(exported_files.len());
+    for file in exported_files {
+        let normalized = confined_relative_path(&file.relative_path)?;
+        ensure!(
+            seen.insert(normalized.clone()),
+            "duplicate export file path {:?}",
+            file.relative_path
+        );
+        planned.push(PlannedWrite {
+            file,
+            target: dir.join(normalized),
+        });
+    }
+
+    // Phase 2: inspect every existing target; decide conflicts up front.
+    let mut unchanged: Vec<String> = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut to_write: Vec<usize> = Vec::new();
+    for (index, plan) in planned.iter().enumerate() {
+        match std::fs::symlink_metadata(&plan.target) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                to_write.push(index);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("cannot inspect export file {}", plan.target.display())
+                });
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                conflicts.push(plan.file.relative_path.clone());
+            }
+            Ok(_) => match std::fs::read(&plan.target) {
+                Ok(existing) if existing == plan.file.content.as_bytes() => {
+                    unchanged.push(plan.file.relative_path.clone());
+                }
+                Ok(_) => {
+                    conflicts.push(plan.file.relative_path.clone());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // The entry exists but is not a readable file (a
+                    // dangling link, say): it cannot be published over.
+                    conflicts.push(plan.file.relative_path.clone());
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("cannot read existing export file {}", plan.target.display())
+                    });
+                }
+            },
+        }
+    }
+    if !conflicts.is_empty() {
+        return Ok(WriteReport {
+            written: Vec::new(),
+            unchanged,
+            conflicts,
+        });
+    }
+
+    // Phase 3: create the directory, then confirm confinement on disk.
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("cannot create export directory {}", dir.display()))?;
+    let canonical_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("cannot resolve export directory {}", dir.display()))?;
+    for &index in &to_write {
+        ensure_existing_ancestor_inside(&canonical_dir, &planned[index].target)?;
+    }
+
+    // Phase 4: write the surviving planned files.
+    let mut written: Vec<String> = Vec::new();
+    for index in to_write {
+        let plan = &planned[index];
+        if let Some(parent) = plan.target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create export directory {}", parent.display()))?;
+        }
+        std::fs::write(&plan.target, plan.file.content.as_bytes())
+            .with_context(|| format!("cannot write export file {}", plan.target.display()))?;
+        written.push(plan.file.relative_path.clone());
+    }
+    Ok(WriteReport {
+        written,
+        unchanged,
+        conflicts: Vec::new(),
+    })
+}
+
+/// Verify a written export directory end to end and return its pack.
+///
+/// [`load_pack`] runs first — canonical manifest bytes, manifest
+/// validation, and the index's recorded `manifest_sha256:` when
+/// `PACK-INDEX.txt` is present. On top of that, when `AGENTS.md` is
+/// present its recorded `- Manifest SHA-256:` must equal the same
+/// recomputed [`ContextPack::manifest_hash`]; a present `AGENTS.md`
+/// recording no well-formed hash, or a different one, is a hash
+/// mismatch, never silently skipped. An absent `AGENTS.md` makes that
+/// one check inapplicable (a manifest-only directory still verifies,
+/// exactly as it still loads).
+///
+/// A directory written by [`write_export`] from [`export_pack`] output
+/// verifies by construction; this is the check that catches a later
+/// edit to any of the three files.
+pub fn verify_export_dir(dir: &Path) -> Result<ContextPack> {
+    let pack = load_pack(dir)?;
+    verify_agents_manifest_hash(dir, &pack.manifest_hash())?;
+    Ok(pack)
+}
+
+/// Cross-check the agents projection's recorded manifest hash, when the
+/// file is present beside the manifest. Absence is not an error (see
+/// [`verify_export_dir`]); a present file recording no well-formed
+/// `- Manifest SHA-256:` — or a different one — is a hash mismatch.
+fn verify_agents_manifest_hash(dir: &Path, manifest_hash: &str) -> Result<()> {
+    let agents_path = dir.join(EXPORT_AGENTS_PATH);
+    match std::fs::symlink_metadata(&agents_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("cannot inspect pack agents file {}", agents_path.display())
+            });
+        }
+        Ok(_) => {}
+    }
+    let agents = std::fs::read_to_string(&agents_path)
+        .with_context(|| format!("cannot read pack agents file {}", agents_path.display()))?;
+    let recorded = agents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("- Manifest SHA-256:"))
+        .map(str::trim);
+    let recorded = recorded.ok_or_else(|| {
+        anyhow::anyhow!(
+            "pack manifest hash mismatch: {} records no Manifest SHA-256",
+            agents_path.display()
+        )
+    })?;
+    ensure!(
+        is_sha256_hex(recorded),
+        "pack manifest hash mismatch: {} records a malformed Manifest SHA-256 {recorded:?}",
+        agents_path.display()
+    );
+    ensure!(
+        recorded == manifest_hash,
+        "pack manifest hash mismatch: {} records Manifest SHA-256 {recorded} \
+         but {} hashes to {manifest_hash}",
+        agents_path.display(),
+        dir.join(EXPORT_MANIFEST_PATH).display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,5 +1548,372 @@ mod tests {
         let index = export_file(&files, EXPORT_INDEX_PATH);
         assert!(index.content.contains("disclosed: 0"));
         assert!(index.content.contains("withheld: 4"));
+    }
+
+    fn stage_export_files(dir: &std::path::Path, files: &[ExportFile]) {
+        for file in files {
+            std::fs::write(dir.join(&file.relative_path), &file.content)
+                .unwrap_or_else(|err| panic!("write {}: {err}", file.relative_path));
+        }
+    }
+
+    fn full_export(pack: &ContextPack) -> Vec<ExportFile> {
+        // Grants covering every section scope in the sample pack disclose
+        // the whole pack.
+        let viewer = grants(&["team-payments"], &["proj-payments", "proj-other"]);
+        let trimmed = trim_pack(pack, &viewer, &denied(&[]), None);
+        export_pack(pack, &trimmed)
+    }
+
+    #[test]
+    fn load_round_trips_exported_pack() {
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+
+        let loaded = load_pack(dir.path()).expect("exported pack loads");
+        assert_eq!(loaded, pack);
+        assert_eq!(loaded.manifest_hash(), pack.manifest_hash());
+        loaded.validate().expect("loaded pack validates");
+
+        // A trimmed export loads back as exactly the disclosed subset.
+        let viewer = grants(&["team-payments"], &["proj-payments"]);
+        let trimmed = trim_pack(&pack, &viewer, &denied(&[]), None);
+        let subset_dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(subset_dir.path(), &export_pack(&pack, &trimmed));
+        let loaded_subset = load_pack(subset_dir.path()).expect("trimmed export loads");
+        assert_eq!(loaded_subset, trimmed.pack);
+        assert_eq!(loaded_subset.manifest_hash(), trimmed.pack.manifest_hash());
+    }
+
+    #[test]
+    fn load_rejects_tampered_manifest_hash() {
+        let pack = sample_pack();
+
+        // Tamper with the hash recorded in the index: still well-formed
+        // hex, no longer the manifest's hash.
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+        let index_path = dir.path().join(EXPORT_INDEX_PATH);
+        let index = std::fs::read_to_string(&index_path).expect("index reads");
+        let tampered_index = index.replace(&pack.manifest_hash(), &"0".repeat(64));
+        assert_ne!(tampered_index, index);
+        std::fs::write(&index_path, tampered_index).expect("index rewrites");
+
+        let err = load_pack(dir.path()).expect_err("tampered recorded hash refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("manifest hash mismatch"), "{message}");
+
+        // Rewrite the manifest itself without updating the index: the
+        // edited manifest no longer hashes to the recorded hash.
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+        let manifest_path = dir.path().join(EXPORT_MANIFEST_PATH);
+        let manifest = std::fs::read_to_string(&manifest_path).expect("manifest reads");
+        let tampered_manifest = manifest.replace("backend cohort", "tampered cohort");
+        assert_ne!(tampered_manifest, manifest);
+        std::fs::write(&manifest_path, tampered_manifest).expect("manifest rewrites");
+
+        let err = load_pack(dir.path()).expect_err("tampered manifest refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("manifest hash mismatch"), "{message}");
+    }
+
+    #[test]
+    fn load_rejects_noncanonical_manifest_bytes() {
+        // The same sections in a different order are not the canonical
+        // export serialization the manifest hash digests.
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+        let manifest_path = dir.path().join(EXPORT_MANIFEST_PATH);
+        let manifest = std::fs::read_to_string(&manifest_path).expect("manifest reads");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&manifest).expect("manifest parses");
+        let sections = value
+            .as_object_mut()
+            .expect("manifest is an object")
+            .get_mut("sections")
+            .expect("manifest has sections")
+            .as_array_mut()
+            .expect("sections is an array");
+        sections.reverse();
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "{}\n",
+                serde_json::to_string(&value).expect("manifest serializes")
+            ),
+        )
+        .expect("manifest rewrites");
+
+        let err = load_pack(dir.path()).expect_err("non-canonical manifest refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("manifest hash mismatch"), "{message}");
+    }
+
+    #[test]
+    fn load_trimmed_withholds_denied_section() {
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+
+        let viewer = grants(&["team-payments"], &["proj-payments"]);
+        let trimmed = load_pack_trimmed(dir.path(), &viewer, &denied(&["decision-118"]), None)
+            .expect("trimmed load succeeds");
+        assert_eq!(disclosed_ids(&trimmed), vec!["rule-base", "skill-triage"]);
+        assert_eq!(
+            skipped_pairs(&trimmed),
+            vec![
+                ("decision-118", SkipReason::Denied),
+                ("repo-api", SkipReason::NotGranted),
+            ]
+        );
+        assert_eq!(trimmed.offered(), pack.sections.len());
+
+        // The denied section is withheld by the trim, not removed from
+        // disk: an untrimmed load of the same directory still carries it.
+        let loaded = load_pack(dir.path()).expect("exported pack loads");
+        assert_eq!(
+            section_by_id(&loaded, "decision-118").kind,
+            SectionKind::Decision
+        );
+    }
+
+    #[test]
+    fn load_missing_manifest_names_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = load_pack(dir.path()).expect_err("missing manifest refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("cannot read pack manifest"), "{message}");
+        assert!(message.contains(EXPORT_MANIFEST_PATH), "{message}");
+    }
+
+    #[test]
+    fn load_malformed_json_and_unknown_schema_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(EXPORT_MANIFEST_PATH), "{not json").expect("write");
+        let err = load_pack(dir.path()).expect_err("malformed JSON refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("malformed pack manifest JSON"),
+            "{message}"
+        );
+
+        // Unknown schema: well-formed JSON for a manifest this build must
+        // not half-understand.
+        let pack = sample_pack();
+        let mut value = serde_json::to_value(&pack).expect("pack converts");
+        value["schema"] = serde_json::json!("mn-pack/9");
+        let unknown_schema_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            unknown_schema_dir.path().join(EXPORT_MANIFEST_PATH),
+            format!(
+                "{}\n",
+                serde_json::to_string(&value).expect("value serializes")
+            ),
+        )
+        .expect("write");
+        let err = load_pack(unknown_schema_dir.path()).expect_err("unknown schema refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid pack manifest"), "{message}");
+        assert!(message.contains("mn-pack/9"), "{message}");
+    }
+
+    #[test]
+    fn load_refuses_export_that_disclosed_nothing() {
+        // An all-withheld export has an empty section list, which does not
+        // pass validation; loading it is an error, not an empty pack.
+        let pack = sample_pack();
+        let trimmed = trim_pack(&pack, &ViewerGrants::default(), &denied(&[]), None);
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &export_pack(&pack, &trimmed));
+
+        let err = load_pack(dir.path()).expect_err("empty exported pack refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid pack manifest"), "{message}");
+        assert!(message.contains("at least one section"), "{message}");
+    }
+
+    #[test]
+    fn write_then_verify_round_trips_export() {
+        let pack = sample_pack();
+        let base = tempfile::tempdir().expect("tempdir");
+        // The export directory does not exist yet: publishing creates it.
+        let dir = base.path().join("export");
+        let files = full_export(&pack);
+
+        let report = write_export(&dir, &files).expect("fresh export writes");
+        assert_eq!(
+            report.written,
+            vec![
+                EXPORT_MANIFEST_PATH.to_string(),
+                EXPORT_AGENTS_PATH.to_string(),
+                EXPORT_INDEX_PATH.to_string(),
+            ]
+        );
+        assert!(report.unchanged.is_empty(), "{report:?}");
+        assert!(!report.has_conflicts(), "{report:?}");
+        for file in &files {
+            let on_disk = std::fs::read_to_string(dir.join(&file.relative_path))
+                .unwrap_or_else(|err| panic!("read {}: {err}", file.relative_path));
+            assert_eq!(on_disk, file.content, "{}", file.relative_path);
+        }
+
+        let verified = verify_export_dir(&dir).expect("written export verifies");
+        assert_eq!(verified, pack);
+        assert_eq!(verified.manifest_hash(), pack.manifest_hash());
+
+        // Publishing the identical revision again writes nothing and
+        // reports every file unchanged — it is not a conflict.
+        let rerun = write_export(&dir, &files).expect("identical re-export succeeds");
+        assert!(rerun.written.is_empty(), "{rerun:?}");
+        assert_eq!(
+            rerun.unchanged,
+            vec![
+                EXPORT_MANIFEST_PATH.to_string(),
+                EXPORT_AGENTS_PATH.to_string(),
+                EXPORT_INDEX_PATH.to_string(),
+            ]
+        );
+        assert!(!rerun.has_conflicts(), "{rerun:?}");
+        assert_eq!(verify_export_dir(&dir).expect("still verifies"), pack);
+    }
+
+    #[test]
+    fn write_rejects_escape_and_absolute_paths_without_writing() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("export");
+        let good = ExportFile {
+            relative_path: "good.txt".to_string(),
+            content: "good\n".to_string(),
+        };
+
+        // `..` escape: refused before anything is written, including the
+        // well-formed file planned ahead of it.
+        let escape = ExportFile {
+            relative_path: "../evil.txt".to_string(),
+            content: "evil\n".to_string(),
+        };
+        let err = write_export(&dir, &[good.clone(), escape]).expect_err("escaping path refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("escapes"), "{message}");
+        assert!(message.contains("evil.txt"), "{message}");
+        assert!(!base.path().join("evil.txt").exists());
+        assert!(!dir.join("good.txt").exists());
+
+        // A backslash `..` segment is an escape too, on every platform.
+        let backslash_escape = ExportFile {
+            relative_path: "..\\evil-backslash.txt".to_string(),
+            content: "evil\n".to_string(),
+        };
+        let err = write_export(&dir, &[backslash_escape]).expect_err("backslash escape refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("escapes"), "{message}");
+        assert!(!base.path().join("evil-backslash.txt").exists());
+
+        // An absolute path names a location outside the export directory.
+        let absolute_target = base.path().join("absolute-evil.txt");
+        let absolute = ExportFile {
+            relative_path: absolute_target.display().to_string(),
+            content: "evil\n".to_string(),
+        };
+        let err = write_export(&dir, &[absolute]).expect_err("absolute path refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("absolute"), "{message}");
+        assert!(!absolute_target.exists());
+        assert!(!dir.join("good.txt").exists());
+    }
+
+    #[test]
+    fn write_conflict_refuses_and_writes_nothing() {
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = full_export(&pack);
+
+        // Pre-existing state: one differing file (the conflict) and one
+        // byte-identical file (unchanged). Neither may be modified, and
+        // the remaining planned file must not be created at all — the
+        // publish is refused as a whole, never a mixed revision.
+        std::fs::write(
+            dir.path().join(EXPORT_AGENTS_PATH),
+            "pre-existing different content\n",
+        )
+        .expect("pre-write agents");
+        std::fs::write(
+            dir.path().join(EXPORT_INDEX_PATH),
+            &export_file(&files, EXPORT_INDEX_PATH).content,
+        )
+        .expect("pre-write identical index");
+
+        let report = write_export(dir.path(), &files).expect("conflict is reported, not an Err");
+        assert!(report.has_conflicts(), "{report:?}");
+        assert_eq!(report.conflicts, vec![EXPORT_AGENTS_PATH.to_string()]);
+        assert!(report.written.is_empty(), "{report:?}");
+        assert_eq!(report.unchanged, vec![EXPORT_INDEX_PATH.to_string()]);
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(EXPORT_AGENTS_PATH))
+                .expect("agents still reads"),
+            "pre-existing different content\n",
+            "conflicting file must be untouched"
+        );
+        assert!(
+            !dir.path().join(EXPORT_MANIFEST_PATH).exists(),
+            "non-conflicting planned file must not be written on a refused publish"
+        );
+    }
+
+    #[test]
+    fn write_supports_nested_relative_paths() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path().join("export");
+        let files = vec![ExportFile {
+            relative_path: "sub/dir/note.txt".to_string(),
+            content: "nested\n".to_string(),
+        }];
+        let report = write_export(&dir, &files).expect("nested export writes");
+        assert_eq!(report.written, vec!["sub/dir/note.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/dir/note.txt")).expect("nested file reads"),
+            "nested\n"
+        );
+    }
+
+    #[test]
+    fn verify_rejects_tampered_agents_hash() {
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        stage_export_files(dir.path(), &full_export(&pack));
+
+        let agents_path = dir.path().join(EXPORT_AGENTS_PATH);
+        let agents = std::fs::read_to_string(&agents_path).expect("agents reads");
+        let tampered = agents.replace(&pack.manifest_hash(), &"0".repeat(64));
+        assert_ne!(tampered, agents);
+        std::fs::write(&agents_path, tampered).expect("agents rewrites");
+
+        // Loading alone does not consult the agents projection; verifying
+        // the directory does, and the recorded hash no longer matches
+        // the recomputed manifest hash.
+        assert!(load_pack(dir.path()).is_ok());
+        let err = verify_export_dir(dir.path()).expect_err("tampered agents hash refused");
+        let message = format!("{err:#}");
+        assert!(message.contains("manifest hash mismatch"), "{message}");
+        assert!(message.contains(EXPORT_AGENTS_PATH), "{message}");
+    }
+
+    #[test]
+    fn verify_allows_manifest_only_directory() {
+        // The agents/index hash checks apply only where those files are
+        // present; a manifest-only directory still verifies.
+        let pack = sample_pack();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = full_export(&pack);
+        stage_export_files(
+            dir.path(),
+            std::slice::from_ref(export_file(&files, EXPORT_MANIFEST_PATH)),
+        );
+        let verified = verify_export_dir(dir.path()).expect("manifest-only export verifies");
+        assert_eq!(verified, pack);
     }
 }
