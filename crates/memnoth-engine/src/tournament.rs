@@ -243,10 +243,10 @@ pub fn failed_gates(
     if entrant.branch.trim().is_empty() {
         failed.push("invalid_branch".to_string());
     }
-    if let Some(expected) = &policy.expected_verifier_hash {
-        if !entrant.verifier_pin_matches(expected) {
-            failed.push(GATE_NO_TAMPER.to_string());
-        }
+    if let Some(expected) = &policy.expected_verifier_hash
+        && !entrant.verifier_pin_matches(expected)
+    {
+        failed.push(GATE_NO_TAMPER.to_string());
     }
     if scorecard.gates.is_empty() {
         failed.push(GATE_EVIDENCE.to_string());
@@ -574,8 +574,10 @@ mod tests {
 
     #[test]
     fn verifier_pin_mismatch_knocks_out_as_tamper() {
-        let mut policy = ElectionPolicy::default();
-        policy.expected_verifier_hash = Some("pin-1".to_string());
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
         let mut mismatched = entrant("sneaky");
         mismatched.verifier_hash = "pin-other".to_string();
         let scored = vec![ScoredEntrant {
@@ -595,8 +597,10 @@ mod tests {
 
     #[test]
     fn missing_required_gate_and_empty_card_knock_out() {
-        let mut policy = ElectionPolicy::default();
-        policy.required_gates = vec![GATE_VERIFIER.to_string(), GATE_BUDGET.to_string()];
+        let policy = ElectionPolicy {
+            required_gates: vec![GATE_VERIFIER.to_string(), GATE_BUDGET.to_string()],
+            ..ElectionPolicy::default()
+        };
         let scored = vec![
             row("no-budget-gate", passing(&[("bench", 1.0, 1.0)])),
             row("empty", Scorecard::new()),

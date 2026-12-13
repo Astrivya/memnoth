@@ -59,15 +59,23 @@ pub mod audit;
 pub mod brain;
 pub mod consolidation;
 pub mod decay;
+pub mod dividends;
 pub mod durability;
 pub mod hooks;
+pub mod interchange;
+pub mod jury;
 pub mod model;
 pub mod namespace;
+pub mod personas;
 pub mod reflect;
+pub mod scheduler;
+pub mod scopes;
 pub mod share_packet;
 pub mod store;
+pub mod tournament;
 pub mod vault_history;
 pub mod workflow;
+pub mod world_model;
 
 pub use audit::{
     AuditEvent, AuditLedger, AuditSink, AuditVerification, CallbackSink, JsonlFileSink, MemorySink,

@@ -692,7 +692,7 @@ mod tests {
             FactScope::personal("").validate(),
             Err(ScopeError::EmptyScopeId)
         );
-        assert_eq!(FactScope::team(" platform").is_valid(), false);
+        assert!(!FactScope::team(" platform").is_valid());
     }
 
     #[test]
