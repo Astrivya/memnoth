@@ -160,7 +160,7 @@ impl TenantVaults {
             .map(str::to_string)
     }
 
-    /// The org+team-keyed vault a `mcp:team-vault` token routes to, instead
+    /// The org-keyed shared vault a `mcp:team-vault` token routes to, instead
     /// of the per-sub vault: teammates in one org share one hosted team vault.
     ///
     /// Requires tenancy on, a real principal, and an `org:` scope in the
@@ -547,9 +547,9 @@ async fn handle_connection(
     // borrow is for this request only, and opened per request so tenants never
     // contend for the shared store's lock.
     //
-    // A token carrying `mcp:team-vault` routes to the org+team-keyed vault
-    // instead of the per-sub one, so hosted team tools read the shared vault
-    // the mint scoped them to — never the caller's personal tenant file.
+    // A token carrying `mcp:team-vault` routes to the org-keyed shared vault
+    // instead of the per-sub one, so hosted team tools read the one vault
+    // shared by every team in the org — never the caller's personal tenant file.
     let scoped = tenants
         .team_key_for(principal.as_deref(), &scopes)
         .or_else(|| tenants.key_for(principal.as_deref()));
