@@ -802,6 +802,23 @@ pub fn recall_with_contradictions(
     }))
 }
 
+/// Render a list of history event ids as deterministic plain text: one
+/// `event <id>` line per entry, in input order, joined by `\n` with no trailing
+/// newline. An empty list renders as `no history`.
+///
+/// `<id>` is taken verbatim from each entry; nothing is sorted, deduplicated,
+/// or rewritten. Pure: identical input renders identically.
+pub fn render_vault_history(events: &[String]) -> String {
+    if events.is_empty() {
+        return "no history".to_string();
+    }
+    events
+        .iter()
+        .map(|event| format!("event {event}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,5 +1391,20 @@ mod tests {
             0,
             "the half-open boundary excludes an expired belief: {after}"
         );
+    }
+
+    #[test]
+    fn render_vault_history_matches_mixed_fixture_exactly() {
+        let events = vec!["42".to_string(), "alpha".to_string(), "b-7".to_string()];
+        assert_eq!(
+            render_vault_history(&events),
+            "event 42\nevent alpha\nevent b-7"
+        );
+    }
+
+    #[test]
+    fn render_vault_history_matches_empty_fixture_exactly() {
+        let events: &[String] = &[];
+        assert_eq!(render_vault_history(events), "no history");
     }
 }

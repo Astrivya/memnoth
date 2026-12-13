@@ -265,6 +265,57 @@ pub fn total(factors: &RetentionFactors) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+/// Aggregate of a set of decay/retention scores, ignoring inputs that are not
+/// finite. An empty (or entirely non-finite) input yields all zeroes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DecaySummary {
+    /// Number of finite values seen.
+    pub count: f64,
+    /// Smallest finite value.
+    pub min: f64,
+    /// Largest finite value.
+    pub max: f64,
+    /// Sum of the finite values.
+    pub total: f64,
+}
+
+/// Summarise `values`, ignoring NaN and both infinities. Pure: no clock, no IO,
+/// and no dependence on the vault.
+pub fn decay_summary(values: &[f64]) -> DecaySummary {
+    let mut count = 0.0;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut total = 0.0;
+    for &v in values {
+        if !v.is_finite() {
+            continue;
+        }
+        count += 1.0;
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        total += v;
+    }
+    if count == 0.0 {
+        DecaySummary {
+            count: 0.0,
+            min: 0.0,
+            max: 0.0,
+            total: 0.0,
+        }
+    } else {
+        DecaySummary {
+            count,
+            min,
+            max,
+            total,
+        }
+    }
+}
+
 /// Raw per-entity inputs, gathered in one pass over the vault.
 /// W1: expiry-staged rows excluded (same guard as as-of queries).
 fn gather(engine: &MemoryEngine) -> Result<Vec<(Entity, i64, i64, i64)>> {
@@ -466,6 +517,31 @@ mod tests {
 
     fn engine() -> MemoryEngine {
         MemoryEngine::open_in_memory().expect("in-memory vault")
+    }
+
+    #[test]
+    fn decay_summary_ignores_non_finite_values() {
+        let s = decay_summary(&[1.0, f64::NAN, f64::INFINITY, 2.0, f64::NEG_INFINITY, 3.0]);
+        assert_eq!(s.count, 3.0);
+        assert_eq!(s.min, 1.0);
+        assert_eq!(s.max, 3.0);
+        assert_eq!(s.total, 6.0);
+    }
+
+    #[test]
+    fn decay_summary_of_empty_or_all_non_finite_is_zeroed() {
+        let empty = decay_summary(&[]);
+        assert_eq!(
+            empty,
+            DecaySummary {
+                count: 0.0,
+                min: 0.0,
+                max: 0.0,
+                total: 0.0,
+            }
+        );
+        let non_finite = decay_summary(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        assert_eq!(non_finite, empty);
     }
 
     #[test]
