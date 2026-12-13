@@ -142,9 +142,41 @@ pub fn receipt_for(
     }
 }
 
+/// Render a [`QueryReceipt`] as deterministic plain text: three lines joined
+/// by `\n`, with no trailing newline.
+///
+/// ```text
+/// org-brain query caller=<caller_org> owner=<owner_org> scope=<scope> allowed=<true|false>
+/// at_ms=<at_ms>
+/// digest=<digest>
+/// ```
+///
+/// `scope` is [`QueryScope::as_str`]; the caller/owner ids and digest are
+/// taken verbatim from the receipt. Pure: identical receipts render
+/// identically.
+pub fn render_receipt_text(receipt: &QueryReceipt) -> String {
+    format!(
+        "org-brain query caller={} owner={} scope={} allowed={}\nat_ms={}\ndigest={}",
+        receipt.caller_org,
+        receipt.owner_org,
+        receipt.scope.as_str(),
+        receipt.allowed,
+        receipt.at_ms,
+        receipt.digest
+    )
+}
+
+/// True when every receipt in `receipts` was allowed.
+///
+/// Vacuously true for an empty slice: with no receipts there is no denial
+/// to report. A single denied receipt makes the result false.
+pub fn receipts_allow_all(receipts: &[QueryReceipt]) -> bool {
+    receipts.iter().all(|receipt| receipt.allowed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{QueryScope, receipt_for};
+    use super::{QueryScope, receipt_for, receipts_allow_all, render_receipt_text};
 
     #[test]
     fn same_org_receipt_is_allowed_own_org() {
@@ -186,5 +218,47 @@ mod tests {
         let first = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
         let second = receipt_for("org-a", "org-a", true, false, 1_700_000_000_001);
         assert_ne!(first.digest, second.digest);
+    }
+
+    #[test]
+    fn render_receipt_text_matches_allowed_fixture_exactly() {
+        let receipt = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        assert_eq!(
+            render_receipt_text(&receipt),
+            "org-brain query caller=org-a owner=org-a scope=own_org allowed=true\n\
+             at_ms=1700000000000\n\
+             digest=9c24e526710fb1aacbcfd98a22adcf2be26fc1ef6bba37bdfc2d1996b43d598b"
+        );
+    }
+
+    #[test]
+    fn render_receipt_text_matches_denied_fixture_exactly() {
+        let receipt = receipt_for("org-a", "org-b", true, false, 1_700_000_000_000);
+        assert_eq!(
+            render_receipt_text(&receipt),
+            "org-brain query caller=org-a owner=org-b scope=denied allowed=false\n\
+             at_ms=1700000000000\n\
+             digest=d935cd1dabd2065ff7286438dc0c7f69b4b44a4b1ddfabb23bcaf81314c14c46"
+        );
+    }
+
+    #[test]
+    fn receipts_allow_all_is_vacuously_true_when_empty() {
+        assert!(receipts_allow_all(&[]));
+    }
+
+    #[test]
+    fn receipts_allow_all_is_true_when_every_receipt_allowed() {
+        let own = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        let federated = receipt_for("org-a", "org-b", true, true, 1_700_000_000_000);
+        assert!(receipts_allow_all(&[own, federated]));
+    }
+
+    #[test]
+    fn receipts_allow_all_is_false_when_any_receipt_denied() {
+        let own = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        let denied = receipt_for("org-a", "org-b", true, false, 1_700_000_000_000);
+        assert!(!receipts_allow_all(&[own.clone(), denied.clone()]));
+        assert!(!receipts_allow_all(&[denied, own]));
     }
 }
