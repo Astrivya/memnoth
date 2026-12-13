@@ -729,9 +729,24 @@ pub fn index_delta_label(delta: i64) -> &'static str {
     }
 }
 
+/// Sign of a signed reconcile delta: `-1`, `0` or `1`.
+///
+/// Pure arithmetic: no state, no I/O, no clock. Implemented via
+/// [`i64::cmp`] against zero, so the three cases are exact at both ends of
+/// the `i64` range. This is the numeric counterpart of [`index_delta_label`].
+pub fn delta_sign(delta: i64) -> i8 {
+    match delta.cmp(&0) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{index_delta_label, index_delta_signed, index_delta_total, render_index_delta};
+    use super::{
+        delta_sign, index_delta_label, index_delta_signed, index_delta_total, render_index_delta,
+    };
 
     #[test]
     fn render_index_delta_all_zero() {
@@ -833,6 +848,24 @@ mod tests {
                 expected,
                 "index_delta_label({delta})"
             );
+        }
+    }
+
+    #[test]
+    fn delta_sign_table_driven() {
+        let cases: &[(i64, i8)] = &[
+            (i64::MIN, -1),
+            (-1_000, -1),
+            (-5, -1),
+            (-1, -1),
+            (0, 0),
+            (1, 1),
+            (5, 1),
+            (1_000, 1),
+            (i64::MAX, 1),
+        ];
+        for &(delta, expected) in cases {
+            assert_eq!(delta_sign(delta), expected, "delta_sign({delta})");
         }
     }
 }

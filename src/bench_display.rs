@@ -477,6 +477,29 @@ pub fn solved_spread(observations: &[Observation]) -> (usize, usize) {
     (min_solved, max_solved)
 }
 
+/// The solved-count spread as an integer percentage of the largest attempted count.
+///
+/// Pure and deterministic: the numerator is exactly the difference between the
+/// upper and lower extremes from [`solved_spread`], and the denominator is
+/// exactly the upper extreme from [`attempted_range`] — no second scan, no I/O,
+/// clock, global state or floating-point arithmetic. Both extremes are widened
+/// to `u128` before multiplying by 100, so even a saturated [`usize::MAX`]
+/// extreme cannot overflow; the truncating integer division then yields a
+/// whole-number percent in `0..=100`. An empty slice (or any slice whose
+/// largest attempted count is zero) yields zero instead of dividing by zero.
+/// A malformed slice whose solved spread exceeds its largest attempted count
+/// clamps to 100 rather than reporting an impossible rate.
+pub fn solved_spread_rate(observations: &[Observation]) -> u32 {
+    let (min_solved, max_solved) = solved_spread(observations);
+    let (_, max_attempted) = attempted_range(observations);
+    let spread = (max_solved as u128) - (min_solved as u128);
+    let attempted = max_attempted as u128;
+    if attempted == 0 {
+        return 0;
+    }
+    (spread * 100 / attempted).min(100) as u32
+}
+
 /// The `(total solved, maximum solved count)` pair across every observation.
 ///
 /// Pure and deterministic: this is exactly
@@ -1538,6 +1561,114 @@ mod solved_spread_tests {
         let mut malformed = observation(usize::MAX);
         malformed.total = 10; // solved > total is malformed but still recorded
         assert_eq!(solved_spread(&[malformed]), (usize::MAX, usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod solved_spread_rate_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_rates_for_empty_single_mixed_zero_denominator_clamp_and_overflow() {
+        // (rows of (solved, total), expected spread percent) — the solved-count
+        // spread over the largest attempted count, widened to u128, truncating
+        // and clamped. Zero attempted yields zero; an impossible spread clamps.
+        let cases: [(&[(usize, usize)], u32); 12] = [
+            (&[], 0),                                               // empty slice: no denominator -> 0
+            (&[(10, 10)], 0),                                       // single: zero spread
+            (&[(0, 10)], 0),                                        // single: zero spread
+            (&[(0, 0)], 0),                                         // zero attempted -> 0
+            (&[(0, 0), (0, 0)], 0),                                 // zero largest attempted -> 0
+            (&[(47, 500), (3, 10)], 8),                             // spread 44 / 500 = 8
+            (&[(7, 500), (3, 500)], 0),                             // spread 4 / 500 = 0
+            (&[(1, 3), (0, 3)], 33),                                // spread 1 / 3 = 33
+            (&[(0, 500), (500, 500)], 100),                         // spread 500 / 500 = 100
+            (&[(usize::MAX, usize::MAX), (0, 1)], 100),             // MAX*100 in u128, exact 100
+            (&[(usize::MAX, 10), (0, 10)], 100), // malformed spread > denom clamps to 100
+            (&[(usize::MAX - 1, usize::MAX), (0, usize::MAX)], 99), // truncates to 99
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(solved_spread_rate(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same rate.
+            assert_eq!(
+                solved_spread_rate(&observations),
+                solved_spread_rate(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn is_composed_only_from_solved_spread_and_attempted_range() {
+        // No second scan: the rate is exactly the solved spread over the largest
+        // attempted count, both read from the existing range helpers.
+        let cases: [&[(usize, usize)]; 8] = [
+            &[],
+            &[(10, 10)],
+            &[(0, 0)],
+            &[(47, 500), (3, 10)],
+            &[(0, 500), (500, 500)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let (min_solved, max_solved) = solved_spread(&observations);
+            let (_, max_attempted) = attempted_range(&observations);
+            let spread = (max_solved as u128) - (min_solved as u128);
+            let attempted = max_attempted as u128;
+            let expected = if attempted == 0 {
+                0
+            } else {
+                (spread * 100 / attempted).min(100) as u32
+            };
+            assert_eq!(solved_spread_rate(&observations), expected, "rows={rows:?}");
+            assert!(
+                solved_spread_rate(&observations) <= 100,
+                "a percent cannot exceed 100: rows={rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_the_solved_and_total_extremes() {
+        // Malformed or missing metadata cannot change the rate: only the solved
+        // and total extremes that the two range helpers read are consulted.
+        let mut obs = [observation(47, 500), observation(3, 500)];
+        for row in &mut obs {
+            row.seed = None;
+            row.dataset.clear();
+            row.ci_method = "";
+            row.ci = None;
+            row.scorer.clear();
+            row.provenance.clear();
+            row.metric.clear();
+        }
+        assert_eq!(solved_spread_rate(&obs), 8); // (47 - 3) / 500 = 8
     }
 }
 
