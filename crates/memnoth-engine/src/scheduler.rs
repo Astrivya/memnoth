@@ -565,6 +565,20 @@ pub fn plan_consolidation(
     })
 }
 
+/// Render a list of scheduled items as a stable, line-oriented string.
+///
+/// The first line is `scheduled=<n>` with the item count; each item then
+/// follows on its own line in input order. An empty list renders as just
+/// `scheduled=0`. Pure: no clock, no store, and the input is left untouched.
+pub fn render_schedule(items: &[String]) -> String {
+    let mut out = format!("scheduled={}", items.len());
+    for item in items {
+        out.push('\n');
+        out.push_str(item);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,5 +1002,16 @@ mod tests {
             plan_consolidation(&p, &[]),
             Err(ConsolidationPolicyError::NonPositiveInterval { interval_ms: 0 })
         ));
+    }
+
+    #[test]
+    fn render_schedule_renders_mixed_items_in_order() {
+        let items = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        assert_eq!(render_schedule(&items), "scheduled=3\nalpha\nbeta\ngamma");
+    }
+
+    #[test]
+    fn render_schedule_renders_empty_as_zero() {
+        assert_eq!(render_schedule(&[]), "scheduled=0");
     }
 }

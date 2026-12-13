@@ -174,3 +174,59 @@ pub struct Stats {
     /// Total number of observations
     pub observations_total: i64,
 }
+
+/// Render a model's name and capabilities as text.
+///
+/// The first line is `model <name>`, followed by one `cap <cap>` line per
+/// entry in `caps`, in input order. Lines are joined by `\n` with no trailing
+/// newline. An empty `caps` slice renders as `model <name>` only. Pure.
+pub fn render_model_caps(name: &str, caps: &[String]) -> String {
+    let mut lines = Vec::with_capacity(caps.len() + 1);
+    lines.push(format!("model {}", name));
+    lines.extend(caps.iter().map(|cap| format!("cap {}", cap)));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_model_caps_with_no_caps_is_model_line_only() {
+        assert_eq!(
+            render_model_caps("fixture-model", &[]),
+            "model fixture-model"
+        );
+    }
+
+    #[test]
+    fn render_model_caps_single_cap() {
+        let caps = vec!["streaming".to_string()];
+        assert_eq!(
+            render_model_caps("fixture-model", &caps),
+            "model fixture-model\ncap streaming"
+        );
+    }
+
+    #[test]
+    fn render_model_caps_multiple_caps_in_input_order() {
+        let caps = vec![
+            "streaming".to_string(),
+            "tools".to_string(),
+            "long-context".to_string(),
+        ];
+        assert_eq!(
+            render_model_caps("fixture-model", &caps),
+            "model fixture-model\ncap streaming\ncap tools\ncap long-context"
+        );
+    }
+
+    #[test]
+    fn render_model_caps_preserves_duplicate_and_empty_caps() {
+        let caps = vec![String::new(), "alpha".to_string(), "alpha".to_string()];
+        assert_eq!(
+            render_model_caps("m", &caps),
+            "model m\ncap \ncap alpha\ncap alpha"
+        );
+    }
+}

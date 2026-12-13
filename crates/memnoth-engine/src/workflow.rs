@@ -758,6 +758,20 @@ pub fn commit_slice(
     })
 }
 
+/// Render a workflow's stage list as a stable, line-oriented summary.
+///
+/// The first line is `stages=<n>`; every stage name then follows on its own
+/// line in input order. An empty slice renders exactly `stages=0`. Pure and
+/// deterministic: no IO, no allocation beyond the returned string.
+pub fn render_workflow_stages(names: &[String]) -> String {
+    let mut out = format!("stages={}", names.len());
+    for name in names {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -956,6 +970,25 @@ mod tests {
             Some(HookPoint::SubagentStop)
         );
         assert_eq!(HookPoint::parse("unknown"), None);
+    }
+
+    #[test]
+    fn render_workflow_stages_is_exact_and_ordered() {
+        let names = vec![
+            "reproduce".to_string(),
+            "patch".to_string(),
+            "tests".to_string(),
+        ];
+        assert_eq!(
+            render_workflow_stages(&names),
+            "stages=3\nreproduce\npatch\ntests"
+        );
+    }
+
+    #[test]
+    fn render_workflow_stages_empty_is_zero() {
+        assert_eq!(render_workflow_stages(&[]), "stages=0");
+        assert_eq!(render_workflow_stages(&Vec::new()), "stages=0");
     }
 
     #[test]
