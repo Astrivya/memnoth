@@ -1137,12 +1137,10 @@ mod kg_semdiff_tests {
     /// structured results), the registry knows the name, and the Full
     /// profile reaches it by name through the hatch.
     ///
-    /// KNOWN GAP: the narrow `code` profile does not list it yet. Membership
-    /// lives in `memnoth_capability::TOOL_PROFILES`, outside this slice's
-    /// two files; the row it needs is
-    /// `("kg_semdiff", &[Profile::Code, Profile::Full])`. Until that row
-    /// lands the tool is Full-only, and this pin is the place that says so
-    /// — adding the row must flip the last assertion here.
+    /// Membership lives in `memnoth_capability::TOOL_PROFILES`, outside this
+    /// slice's two files; the code-only row is
+    /// `("kg_semdiff", &[Profile::Code, Profile::Full])`, matching the other
+    /// code-graph verdicts. Narrow `code` therefore reaches it too.
     #[test]
     fn semdiff_tool_is_registered_read_only_and_listed_for_full() {
         let definition = tool_definitions()
@@ -1167,14 +1165,17 @@ mod kg_semdiff_tests {
             full_hidden.iter().any(|name| name == "kg_semdiff"),
             "Full reaches kg_semdiff through kg_more: {full_hidden:?}"
         );
-        // KNOWN GAP pin: see the doc comment above.
+        // The `TOOL_PROFILES` row landed: `code` reaches it like the other
+        // code-graph verdicts (through the hatch, since it is not a primary
+        // `kg_*` name), so the old Full-only gap pin is gone.
         assert!(
-            !Profile::Code
-                .tool_names()
-                .iter()
-                .any(|name| name == "kg_semdiff"),
-            "kg_semdiff reached the code profile — the TOOL_PROFILES row landed, \
-             so remove this pin and the limitation it records"
+            Profile::Code.allows("kg_semdiff"),
+            "kg_semdiff must have a Code row in TOOL_PROFILES"
+        );
+        let code_hidden = crate::visible::kg_more_names(Profile::Code);
+        assert!(
+            code_hidden.iter().any(|name| name == "kg_semdiff"),
+            "Code reaches kg_semdiff through kg_more: {code_hidden:?}"
         );
     }
 

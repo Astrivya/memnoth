@@ -184,6 +184,9 @@ pub const TOOL_PROFILES: &[(&str, &[Profile])] = &[
     ("kg_complexity", &[Profile::Code, Profile::Full]),
     ("kg_services", &[Profile::Code, Profile::Full]),
     ("kg_risk", &[Profile::Code, Profile::Full]),
+    // Semantic diff of two revisions: a code-graph verdict like `kg_doctor`,
+    // so it belongs to the profile that owns the code graph (and Full).
+    ("kg_semdiff", &[Profile::Code, Profile::Full]),
     ("fs_list", &[Profile::Code, Profile::Full]),
     ("fs_read", &[Profile::Code, Profile::Full]),
     ("git_status", &[Profile::Code, Profile::Full]),
@@ -396,9 +399,9 @@ mod tests {
             vec![
                 ("micro", 4),
                 ("memory", 22),
-                ("code", 29),
+                ("code", 30),
                 ("coord", 14),
-                ("full", 58)
+                ("full", 59)
             ],
             "a profile changed size: update the published tables with it"
         );
@@ -415,9 +418,9 @@ mod tests {
             vec![
                 ("micro", 4),
                 ("memory", 22),
-                ("code", 29),
+                ("code", 30),
                 ("coord", 14),
-                ("full", 58),
+                ("full", 59),
             ],
             "surface_report must match TOOL_PROFILES membership",
         );
