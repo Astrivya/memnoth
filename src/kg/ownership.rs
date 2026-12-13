@@ -642,6 +642,40 @@ pub fn ranked_candidates(candidates: &[OwnerCandidate]) -> Vec<RankedOwner> {
     ranked
 }
 
+/// The top candidate for one subject in a [`ranked_candidates`] list.
+///
+/// Pure filter over the ranked list: no scoring and no re-ordering, so
+/// the caller's [`OwnerRank`] ordering is reused as-is. The result is
+/// the first eligible row for `subject` — that subject's best eligible
+/// candidate (its per-subject rank 1; its global rank in the list need
+/// not be 1). Abstained rows are skipped, never promoted. Returns
+/// `None` when the subject is unknown, when every row for the subject
+/// abstained, or when `ranked` is empty.
+pub fn top_owner_for_subject(ranked: &[RankedOwner], subject: &str) -> Option<OwnerCandidate> {
+    ranked
+        .iter()
+        .find(|row| row.candidate.subject == subject && row.rank.is_eligible())
+        .map(|row| row.candidate.clone())
+}
+
+/// Subjects in a [`ranked_candidates`] list that have an eligible top.
+///
+/// Pure filter over the ranked list, as in [`top_owner_for_subject`]:
+/// a subject qualifies when at least one of its rows is eligible.
+/// Subjects are returned distinct (duplicates collapsed) and sorted
+/// ascending. Abstain-only subjects are omitted; empty input yields an
+/// empty list.
+pub fn subjects_with_owners(ranked: &[RankedOwner]) -> Vec<String> {
+    let mut subjects: Vec<String> = ranked
+        .iter()
+        .filter(|row| row.rank.is_eligible())
+        .map(|row| row.candidate.subject.clone())
+        .collect();
+    subjects.sort();
+    subjects.dedup();
+    subjects
+}
+
 /// Attestation lifecycle: an inferred candidate, an accepted proposal,
 /// then stale pending evidence-anchored review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1459,5 +1493,92 @@ mod tests {
     #[test]
     fn ranked_candidates_from_empty_input_is_empty() {
         assert!(ranked_candidates(&[]).is_empty());
+    }
+
+    #[test]
+    fn top_owner_for_subject_picks_each_subjects_best_eligible_candidate() {
+        let a_best = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(100, 10, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let a_second = candidate(
+            "src/a.rs",
+            "person-a2",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let b_best = candidate(
+            "src/b.rs",
+            "person-b",
+            basis(50, 5, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let b_second = candidate(
+            "src/b.rs",
+            "person-b2",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let abstain_only = candidate(
+            "src/c.rs",
+            "person-bot",
+            basis(10, 50, 0, 0, Some(0), 990, IdentityStrength::Strong),
+        );
+
+        let ranked = ranked_candidates(&[
+            b_second,
+            abstain_only,
+            a_second,
+            b_best.clone(),
+            a_best.clone(),
+        ]);
+
+        assert_eq!(
+            top_owner_for_subject(&ranked, "src/a.rs"),
+            Some(a_best.clone())
+        );
+        // Per-subject top: not the global rank-1 row, but src/b.rs's own
+        // best eligible candidate.
+        assert_eq!(
+            top_owner_for_subject(&ranked, "src/b.rs"),
+            Some(b_best.clone())
+        );
+        // A subject whose only rows abstained has no owner.
+        assert_eq!(top_owner_for_subject(&ranked, "src/c.rs"), None);
+        // An unknown subject has no owner.
+        assert_eq!(top_owner_for_subject(&ranked, "src/unknown.rs"), None);
+    }
+
+    #[test]
+    fn subjects_with_owners_lists_sorted_subjects_with_an_eligible_top() {
+        // src/z.rs holds the global rank-1 row, so ranked order differs
+        // from alphabetical order; the result must still be sorted.
+        let z_best = candidate(
+            "src/z.rs",
+            "person-z",
+            basis(100, 10, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let z_second = candidate(
+            "src/z.rs",
+            "person-z2",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let a_only = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let abstain_only = candidate(
+            "src/c.rs",
+            "person-bot",
+            basis(10, 50, 0, 0, Some(0), 990, IdentityStrength::Strong),
+        );
+
+        let ranked = ranked_candidates(&[abstain_only, a_only, z_second, z_best]);
+        assert_eq!(
+            subjects_with_owners(&ranked),
+            ["src/a.rs".to_string(), "src/z.rs".to_string()]
+        );
+
+        assert!(subjects_with_owners(&[]).is_empty());
+        assert_eq!(top_owner_for_subject(&[], "src/a.rs"), None);
     }
 }
