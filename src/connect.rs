@@ -1210,6 +1210,20 @@ pub fn connect_target_eq(target: &str, expected: &str) -> bool {
     connect_target_label(target) == connect_target_label(expected)
 }
 
+/// How many connect targets equal `expected` under [`connect_target_eq`].
+///
+/// Each entry passes through the same blank-safe, byte-exact comparison as the
+/// equality helper before being counted, so a blank target matches a blank
+/// (or literal `none`) expectation and padding is trimmed on both sides. Pure:
+/// no I/O, no clock, no context — the only inputs are the borrowed slice and
+/// the expected target.
+pub fn count_matching_targets(targets: &[String], expected: &str) -> usize {
+    targets
+        .iter()
+        .filter(|target| connect_target_eq(target.as_str(), expected))
+        .count()
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2019,6 +2033,48 @@ mod tests {
                 connect_target_eq(target, expected),
                 connect_target_label(target) == connect_target_label(expected),
                 "connect_target_eq({target:?}, {expected:?}) must compose connect_target_label"
+            );
+        }
+    }
+
+    #[test]
+    fn count_matching_targets_exact_cases() {
+        // (targets, expected, want) — `want` is a literal count, never derived
+        // from the helper, so a drift in `connect_target_eq` cannot hide here.
+        let cases: &[(&[&str], &str, usize)] = &[
+            // empty slice: zero for any expectation, blank or real
+            (&[], "provider-a", 0),
+            (&[], "", 0),
+            // mixed: only the exact, real spelling counts
+            (&["provider-a", "provider-b", "provider-a"], "provider-a", 2),
+            (&["provider-a", "provider-b"], "gateway.example", 0),
+            // blanks: empty, spaces and mixed whitespace all normalise to `none`
+            (&["", "   ", "\t\n", "none"], "", 4),
+            (&["", " ", "provider-a"], "none", 2),
+            // padded: trimmed on both sides before comparison
+            (
+                &["  provider-a  ", "\tprovider-a\t", "provider-a"],
+                "provider-a",
+                3,
+            ),
+            (&["  none  ", "none"], "none", 2),
+            // case: byte-exact, no folding
+            (&["provider-a", "Provider-A", "PROVIDER-A"], "provider-a", 1),
+            (&["café", "Café"], "café", 1),
+            // unicode: whitespace padding trimmed, content byte-exact
+            (
+                &["\u{3000}provider\u{3000}", "provider", "\u{3000}"],
+                "provider",
+                2,
+            ),
+            (&["网关", "网关2", "网关"], "网关", 2),
+        ];
+        for &(targets, expected, want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                count_matching_targets(&owned, expected),
+                want,
+                "count_matching_targets({targets:?}, {expected:?})"
             );
         }
     }

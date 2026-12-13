@@ -771,11 +771,26 @@ pub fn render_delta_magnitude(added: usize, removed: usize) -> String {
     format!("delta={}", delta_magnitude(added, removed))
 }
 
+/// Render the direction of a reconcile delta as a one-line label.
+///
+/// Pure formatting: no state, no I/O, no clock. The arguments are the `added`
+/// and `removed` lengths of a [`ReconcileReport`]; the text is `delta: ` followed
+/// by [`index_delta_label`] applied to [`index_delta_signed`], so it carries the
+/// direction without the size. This is the string counterpart of
+/// [`index_delta_label`], composed from the two helpers rather than duplicating
+/// their logic.
+pub fn render_delta_label(added: usize, removed: usize) -> String {
+    format!(
+        "delta: {}",
+        index_delta_label(index_delta_signed(added, removed))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         delta_magnitude, delta_sign, index_delta_label, index_delta_signed, index_delta_total,
-        render_delta_magnitude, render_index_delta,
+        render_delta_label, render_delta_magnitude, render_index_delta,
     };
 
     #[test]
@@ -941,6 +956,26 @@ mod tests {
                 render_delta_magnitude(added, removed),
                 *expected,
                 "render_delta_magnitude({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_delta_label_table_driven() {
+        let cases: &[(usize, usize, &str)] = &[
+            (0, 0, "delta: unchanged"),                   // zero
+            (5, 0, "delta: added"),                       // growth
+            (3, 8, "delta: removed"),                     // shrink
+            (4, 4, "delta: unchanged"),                   // equal
+            (usize::MAX, 0, "delta: added"),              // growth saturates to added
+            (0, usize::MAX, "delta: removed"),            // shrink saturates to removed
+            (usize::MAX, usize::MAX, "delta: unchanged"), // equal at the cap
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                render_delta_label(added, removed),
+                expected,
+                "render_delta_label({added}, {removed})"
             );
         }
     }
