@@ -376,6 +376,22 @@ pub fn average_attempted(observations: &[Observation]) -> usize {
     total_attempted(observations) / observations.len()
 }
 
+/// The integer mean solved-trial count across every observation.
+///
+/// Pure and deterministic: the numerator is exactly [`total_solved`] — no
+/// second summation, no I/O, clock, global state or floating-point arithmetic —
+/// divided by the number of observations with integer (truncating) division. An
+/// empty slice has no mean and yields zero instead of dividing by zero. Because
+/// the numerator saturates at [`usize::MAX`] in [`total_solved`], an overflowing
+/// sum reports the mean of that saturated count rather than a wrapped or
+/// invented one.
+pub fn average_solved(observations: &[Observation]) -> usize {
+    if observations.is_empty() {
+        return 0;
+    }
+    total_solved(observations) / observations.len()
+}
+
 /// The inclusive `(minimum, maximum)` of the real `observation.total` values.
 ///
 /// Pure and deterministic: only each real `observation.total` is read — no I/O,
@@ -396,6 +412,45 @@ pub fn attempted_range(observations: &[Observation]) -> (usize, usize) {
         max_total = max_total.max(observation.total);
     }
     (min_total, max_total)
+}
+
+/// The solved-trial rate as an integer percentage across every observation.
+///
+/// Pure and deterministic: the numerator is exactly [`total_solved`] and the
+/// denominator is exactly [`total_attempted`] — no second summation, no I/O,
+/// clock, global state or floating-point arithmetic. Both counts are widened
+/// to `u128` before multiplying by 100, so even a saturated [`usize::MAX`]
+/// numerator cannot overflow; the truncating integer division then yields a
+/// whole-number percent in `0..=100`. An empty slice (or any slice whose
+/// attempted count is zero) yields zero instead of dividing by zero. A
+/// malformed slice whose solved count exceeds its attempted count is clamped
+/// to 100 rather than reporting an impossible rate.
+pub fn solved_rate(observations: &[Observation]) -> u32 {
+    let solved = total_solved(observations) as u128;
+    let attempted = total_attempted(observations) as u128;
+    if attempted == 0 {
+        return 0;
+    }
+    (solved * 100 / attempted).min(100) as u32
+}
+
+/// The failure rate as an integer percentage: the complement of [`solved_rate`].
+///
+/// Pure and deterministic: this is exactly `100 - solved_rate(observations)` —
+/// a composition of that helper, not a second rate recomputed from the raw
+/// counts, so the two figures can never disagree. No I/O, clock, global state
+/// or floating-point arithmetic is touched. [`solved_rate`] is clamped to
+/// `0..=100`, so its complement is also in `0..=100` and cannot underflow; a
+/// malformed slice whose solved count exceeds its attempted count is clamped
+/// there to 100 and therefore reads as a 0% failure rate.
+///
+/// This is the complement of the *published* solved rate, not an independently
+/// truncated failure count: where [`solved_rate`] truncates (`1/3` reads as 33),
+/// this reads as 67 rather than 66. An empty slice has no denominator, so
+/// [`solved_rate`] reports zero and this reads as 100 — the complement is
+/// always taken of that reported figure, never of an invented denominator.
+pub fn failure_rate(observations: &[Observation]) -> u32 {
+    100 - solved_rate(observations)
 }
 
 /// Format a float without trailing zeroes so a CI reads like a measurement.
@@ -1029,6 +1084,86 @@ mod average_attempted_tests {
 }
 
 #[cfg(test)]
+mod average_solved_tests {
+    use super::*;
+
+    fn observation(solved: usize) -> Observation {
+        Observation {
+            solved,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_averages_for_empty_single_mixed_truncating_and_overflow() {
+        // (solved counts, expected integer mean) — `total_solved(...) / len`.
+        let cases: [(&[usize], usize); 7] = [
+            (&[], 0),                                       // empty slice: zero, never a divide-by-zero
+            (&[47], 47),                                    // single observation
+            (&[47, 500, 1, 0], 137),                        // mixed: 548 / 4 = 137
+            (&[10, 11], 10), // integer division truncates: 21 / 2 = 10
+            (&[usize::MAX - 1, 1], usize::MAX / 2), // exactly max, no saturation
+            (&[u64::MAX as usize, 1], usize::MAX / 2), // u64/usize max saturates: MAX / 2
+            (&[usize::MAX, usize::MAX, 1], usize::MAX / 3), // repeated overflow: MAX / 3
+        ];
+
+        for (solveds, expected) in cases {
+            let observations: Vec<Observation> = solveds.iter().copied().map(observation).collect();
+            assert_eq!(
+                average_solved(&observations),
+                expected,
+                "solveds={solveds:?}"
+            );
+            // Deterministic: the same slice gives the same mean.
+            assert_eq!(average_solved(&observations), average_solved(&observations));
+        }
+    }
+
+    #[test]
+    fn is_total_solved_over_len_and_uses_only_the_solved_field() {
+        // Pure composition: the mean is exactly `total_solved / len`, with no
+        // other field (or a malformed row) contributing to the numerator.
+        let cases: [&[usize]; 6] = [
+            &[],
+            &[47],
+            &[47, 500, 1, 0],
+            &[usize::MAX - 1, 1],
+            &[u64::MAX as usize, 1],
+            &[usize::MAX, usize::MAX, 1],
+        ];
+
+        for solveds in cases {
+            let observations: Vec<Observation> = solveds.iter().copied().map(observation).collect();
+            let expected = if observations.is_empty() {
+                0
+            } else {
+                total_solved(&observations) / observations.len()
+            };
+            assert_eq!(
+                average_solved(&observations),
+                expected,
+                "solveds={solveds:?}"
+            );
+        }
+
+        let mut obs = observation(500);
+        obs.total = 0;
+        obs.seed = None;
+        obs.dataset.clear();
+        obs.ci_method = "";
+        assert_eq!(average_solved(&[obs]), 500);
+    }
+}
+
+#[cfg(test)]
 mod attempted_range_tests {
     use super::*;
 
@@ -1083,5 +1218,183 @@ mod attempted_range_tests {
         obs.seed = None;
         obs.dataset.clear();
         assert_eq!(attempted_range(&[obs]), (500, 500));
+    }
+}
+
+#[cfg(test)]
+mod solved_rate_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_rates_for_empty_all_solved_none_solved_mixed_and_overflow() {
+        // (solved, total) rows -> exact integer percent, truncating and clamped.
+        let cases: [(&[(usize, usize)], u32); 11] = [
+            (&[], 0),                              // empty slice: no denominator -> 0
+            (&[(10, 10)], 100),                    // all solved
+            (&[(500, 500), (7, 7)], 100),          // all solved across rows
+            (&[(0, 500)], 0),                      // none solved
+            (&[(0, 500), (0, 10)], 0),             // none solved across rows
+            (&[(47, 500)], 9),                     // mixed: 4700/500 = 9 (truncating)
+            (&[(1, 3)], 33),                       // mixed: 100/3 = 33 (truncating)
+            (&[(47, 500), (53, 500)], 10),         // mixed aggregate: 5000/1000 = 10
+            (&[(usize::MAX, usize::MAX)], 100),    // overflow: MAX*100 needs u128, exact 100
+            (&[(usize::MAX, 1)], 100),             // malformed solved > total clamps to 100
+            (&[(usize::MAX - 1, usize::MAX)], 99), // one short of full truncates to 99
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(solved_rate(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same rate.
+            assert_eq!(solved_rate(&observations), solved_rate(&observations));
+        }
+    }
+
+    #[test]
+    fn is_composed_only_from_existing_totals() {
+        // No new summation: the rate is exactly `total_solved * 100 /
+        // total_attempted`, widened to u128, zero on a zero denominator and
+        // clamped to 100 — never a second, independently-derived figure.
+        let cases: [&[(usize, usize)]; 6] = [
+            &[],
+            &[(10, 10)],
+            &[(0, 500)],
+            &[(47, 500), (53, 500)],
+            &[(usize::MAX, usize::MAX)],
+            &[(usize::MAX, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let solved = total_solved(&observations) as u128;
+            let attempted = total_attempted(&observations) as u128;
+            let expected = if attempted == 0 {
+                0
+            } else {
+                (solved * 100 / attempted).min(100) as u32
+            };
+            assert_eq!(solved_rate(&observations), expected, "rows={rows:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_rate_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_rates_complement_the_solved_rate_cases() {
+        // (solved, total) rows -> exact integer percent, including the same
+        // empty, all-solved, none-solved, mixed, overflow and clamp rows the
+        // solved_rate table uses. Each expectation is `100 - solved_rate`:
+        // the complement of the published rate, never a second computation.
+        let cases: [(&[(usize, usize)], u32); 12] = [
+            (&[], 100),                                                 // empty: solved_rate 0 -> 100
+            (&[(10, 10)], 0),                                           // all solved: 100 -> 0
+            (&[(500, 500), (7, 7)], 0), // all solved across rows: 100 -> 0
+            (&[(0, 500)], 100),         // none solved: 0 -> 100
+            (&[(0, 500), (0, 10)], 100), // none solved across rows: 0 -> 100
+            (&[(47, 500)], 91),         // 9 truncating -> 91
+            (&[(1, 3)], 67),            // 33 truncating -> 67, not a recomputed 66
+            (&[(47, 500), (53, 500)], 90), // aggregate 10 -> 90
+            (&[(usize::MAX, usize::MAX)], 0), // overflow: MAX*100 in u128, 100 -> 0
+            (&[(usize::MAX, 1)], 0),    // malformed solved > total clamps to 100 -> 0
+            (&[(usize::MAX - 1, usize::MAX)], 1), // one short of full: 99 -> 1
+            (&[(usize::MAX, usize::MAX), (usize::MAX, usize::MAX)], 0), // repeated saturated sum -> 0
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(failure_rate(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same rate.
+            assert_eq!(failure_rate(&observations), failure_rate(&observations));
+        }
+    }
+
+    #[test]
+    fn is_composed_only_from_solved_rate_and_stays_in_range() {
+        // No new summation and no raw recomputation: the complement is exactly
+        // `100 - solved_rate`. Every result is a whole-number percent in 0..=100.
+        let cases: [&[(usize, usize)]; 9] = [
+            &[],
+            &[(10, 10)],
+            &[(0, 500)],
+            &[(47, 500)],
+            &[(1, 3)],
+            &[(47, 500), (53, 500)],
+            &[(usize::MAX, usize::MAX)],
+            &[(usize::MAX, 1)],
+            &[(usize::MAX - 1, usize::MAX)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let solved_rate = solved_rate(&observations);
+            let expected = 100 - solved_rate;
+            assert_eq!(failure_rate(&observations), expected, "rows={rows:?}");
+            assert!(
+                failure_rate(&observations) <= 100,
+                "a percent cannot exceed 100: rows={rows:?}"
+            );
+            assert_eq!(
+                failure_rate(&observations) + solved_rate,
+                100,
+                "the two rates must partition 100: rows={rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_those_solved_rate_reads() {
+        // Malformed or missing metadata cannot change the complement: the rate
+        // reads only the solved/attempted totals that solved_rate already uses.
+        let mut obs = observation(47, 500);
+        obs.seed = None;
+        obs.dataset.clear();
+        obs.ci_method = "";
+        obs.ci = None;
+        assert_eq!(failure_rate(&[obs]), 91);
     }
 }

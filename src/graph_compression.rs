@@ -223,6 +223,33 @@ pub fn saved_spread(summaries: &[CompressionSummary]) -> u64 {
     max_saved(summaries).saturating_sub(min_saved(summaries))
 }
 
+/// Compute the median of the `saved` bytes among several
+/// [`CompressionSummary`] values.
+///
+/// Pure: it reads only each summary's `saved` field, sorts a private copy of
+/// those values, performs no I/O and no clock read, and uses no floating
+/// point. An empty slice has a median of zero. For an odd count the middle
+/// value is returned unchanged; for an even count the two middle values are
+/// averaged and floored with integer arithmetic — `low + (high - low) / 2`
+/// with `low <= high` — so the sum never overflows even when both values are
+/// near [`u64::MAX`].
+pub fn median_saved(summaries: &[CompressionSummary]) -> u64 {
+    let mut values: Vec<u64> = summaries.iter().map(|summary| summary.saved).collect();
+    values.sort_unstable();
+    let count = values.len();
+    if count == 0 {
+        return 0;
+    }
+    let middle = count / 2;
+    if count % 2 == 1 {
+        values[middle]
+    } else {
+        let low = values[middle - 1];
+        let high = values[middle];
+        low + (high - low) / 2
+    }
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1107,6 +1134,34 @@ mod tests {
                 saved_spread(summaries),
                 max_saved(summaries).saturating_sub(min_saved(summaries))
             );
+        }
+    }
+
+    #[test]
+    fn median_saved_medians_all_cases() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+        let saved_max_minus_1 = compression_summary(u64::MAX - 1, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let odd = [saved_150, grew, saved_80]; // sorted 0,80,150 -> 80
+        let even = [saved_150, saved_80]; // sorted 80,150 -> 115
+        let odd_with_max = [saved_max, grew, saved_150]; // sorted 0,150,MAX -> 150
+        let even_near_max = [saved_max, saved_max_minus_1]; // floor((MAX-1+MAX)/2) = MAX-1
+
+        let cases: [(&[CompressionSummary], u64); 6] = [
+            (&empty, 0),
+            (&single, 150),
+            (&odd, 80),
+            (&even, 115),
+            (&odd_with_max, 150),
+            (&even_near_max, u64::MAX - 1),
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(median_saved(summaries), expected);
         }
     }
 
