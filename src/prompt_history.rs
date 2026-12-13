@@ -1,0 +1,102 @@
+//! Session prompt history — Up/Down recall for the prompt line.
+//!
+//! Pure model: no I/O, no clock, no global state. The caller owns the
+//! prompt text; this type owns only what was submitted and where recall
+//! currently sits inside it.
+//!
+//! Rules:
+//!
+//! * Blank submissions (empty or whitespace only) are ignored; surrounding
+//!   whitespace is trimmed from what is stored.
+//! * A submission identical to the newest entry is collapsed — history
+//!   never gains two of the same entry in a row.
+//! * Any non-blank submission ends recall: the cursor and the stashed
+//!   draft are cleared, so the next Up starts at the newest entry and
+//!   stashes the then-current draft.
+//! * The first Up stashes the in-progress draft verbatim. Walking Down
+//!   past the newest entry restores that stash and clears the cursor.
+//! * Up at the oldest entry stays there. Up with no history returns the
+//!   draft unchanged and stashes nothing.
+
+/// Submitted prompts, oldest first, plus the recall cursor into them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptHistory {
+    entries: Vec<String>,
+    draft_stash: Option<String>,
+    cursor: Option<usize>,
+}
+
+impl PromptHistory {
+    /// An empty history: no entries and no recall in progress.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            draft_stash: None,
+            cursor: None,
+        }
+    }
+
+    /// Record a submitted prompt.
+    ///
+    /// Blank text is ignored entirely. A duplicate of the newest entry
+    /// is not stored again. Either way, a non-blank submission resets
+    /// recall, so the next [`up`](Self::up) starts at the newest entry.
+    pub fn submit(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if self.entries.last().map(String::as_str) != Some(text) {
+            self.entries.push(text.to_owned());
+        }
+        self.cursor = None;
+        self.draft_stash = None;
+    }
+
+    /// Recall the next older entry for the prompt line.
+    ///
+    /// The first call stashes `current_draft` verbatim and returns the
+    /// newest entry; later calls ignore `current_draft` and walk older,
+    /// staying at the oldest entry. With no history, the draft comes
+    /// back unchanged.
+    pub fn up(&mut self, current_draft: &str) -> String {
+        if self.entries.is_empty() {
+            return current_draft.to_owned();
+        }
+        let index = match self.cursor {
+            None => {
+                self.draft_stash = Some(current_draft.to_owned());
+                self.entries.len() - 1
+            }
+            Some(0) => 0,
+            Some(index) => index - 1,
+        };
+        self.cursor = Some(index);
+        self.entries[index].clone()
+    }
+
+    /// Recall the next newer entry for the prompt line.
+    ///
+    /// Walking past the newest entry restores the draft stashed by the
+    /// first [`up`](Self::up) and clears the cursor. With no recall in
+    /// progress this returns an empty string and changes nothing, so
+    /// callers apply the result only while recalling.
+    pub fn down(&mut self) -> String {
+        match self.cursor {
+            None => String::new(),
+            Some(index) if index + 1 < self.entries.len() => {
+                self.cursor = Some(index + 1);
+                self.entries[index + 1].clone()
+            }
+            Some(_) => {
+                self.cursor = None;
+                self.draft_stash.take().unwrap_or_default()
+            }
+        }
+    }
+
+    /// The submitted prompts, oldest first.
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+}
