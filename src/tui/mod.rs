@@ -4675,23 +4675,18 @@ fn settle(
             });
             app.context_window_used = answer.context_window_used;
             // What it cost and how it was reached, under the answer: the line
-            // that separates an answer from a claim. Both numbers are known
-            // here, so neither is guessed. Hidden for now: the row is a
-            // receipt, not a status bar, and the receipt is already in the
-            // session file. One switch brings it back.
-            const SHOW_EVIDENCE: bool = false;
-            if SHOW_EVIDENCE {
-                let total = input.saturating_add(output);
-                app.push(
-                    EntryRole::Info,
-                    format!(
-                        "evidence · {} {} · {} tokens",
-                        tools,
-                        if tools == 1 { "tool" } else { "tools" },
-                        human_count(total.min(usize::MAX as u64) as usize)
-                    ),
-                );
-            }
+            // that separates an answer from a claim. Both numbers are the
+            // settled tool count and usage for this turn, so neither is guessed.
+            let total = input.saturating_add(output);
+            app.push(
+                EntryRole::Info,
+                format!(
+                    "evidence · {} {} · {} tokens",
+                    tools,
+                    if tools == 1 { "tool" } else { "tools" },
+                    human_count(total.min(usize::MAX as u64) as usize)
+                ),
+            );
             persist(app, store, session, &busy.prompt, &answer.text);
         }
         Err(error) => {
@@ -6566,6 +6561,72 @@ mod tests {
         assert!(
             !app.follow_ups_visible(),
             "follow-ups obey the turn's mode, not the live app.mode"
+        );
+    }
+
+    #[test]
+    fn a_settled_turn_closes_with_its_evidence_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut session = Session::new("s");
+        let mut app = App::new("s", false);
+        let (_tx, rx) = mpsc::channel();
+        let busy = Busy {
+            rx,
+            turn_id: 1,
+            prompt: "the old prompt".into(),
+            model: "m".into(),
+            context_provider: "m".into(),
+            provider_id: "m".into(),
+            reasoning_effort: None,
+            pricing: None,
+            mode: crate::mode::Mode::Ask,
+            cancel: provider::CancelToken::new(),
+        };
+        settle(
+            &mut app,
+            &store,
+            &mut session,
+            &busy,
+            1,
+            Ok((
+                provider::Answer {
+                    text: "an answer".into(),
+                    input_tokens: 600,
+                    context_window_used: Some(600),
+                    output_tokens: 600,
+                    input_usage_reported: true,
+                    output_usage_reported: true,
+                    provider_requests: 1,
+                    reasoning_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    rounds: 1,
+                    prompt: String::new(),
+                    prefix_hash: 0,
+                    context_tokens: 1200,
+                    layer_tokens: [0; 4],
+                    pieces: 0,
+                    dropped: Vec::new(),
+                    truncated: false,
+                },
+                Vec::new(),
+                Vec::new(),
+            )),
+        );
+        assert!(
+            app.entries.iter().any(|entry| {
+                entry.role == EntryRole::Info && entry.text == "evidence · 1 tool · 1.2k tokens"
+            }),
+            "entries: {:?}",
+            app.entries
+                .iter()
+                .map(|entry| &entry.text)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !app.overlay_stack.has_overlay(),
+            "the per-answer line is not the five-page evidence header"
         );
     }
 
