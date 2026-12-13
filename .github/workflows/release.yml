@@ -984,6 +984,8 @@ jobs:
           # dist.sh reads the first note from this file for manifest.json's
           # `notes` field (MEMNOTH_RELEASE_NOTES still overrides it).
           MEMNOTH_CHANGELOG: CHANGELOG.md
+          # gh release list/download in the previous_versions seed below.
+          GH_TOKEN: ${{ github.token }}
         run: |
           # dist.sh reads MEMNOTH_MINISIGN_SECRET_KEY as the 0600 key-file path
           # exported above: it signs SHA256SUMS and embeds the signature in
@@ -1046,7 +1048,104 @@ jobs:
           esac
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "publishing $tag on the $channel channel"
-          MEMNOTH_CHANNEL="$channel" sh scripts/dist.sh --from artifacts --version "$tag" --out dist
+
+          # HA-60: seed previous_versions from prior releases. dist.sh
+          # snapshots predecessor manifests from $OUT before emptying it,
+          # but CI assembles into a fresh dist/, so the snapshot was always
+          # empty and every published manifest advertised no rollback
+          # targets: the verified rollback path (`mn update --rollback`
+          # beyond the local .old slot) was unreachable on real releases.
+          # Download each prior published release's manifest.json into
+          # dist/<tag>/ first; dist.sh then snapshots, sorts and
+          # de-duplicates exactly as it does for a locally served tree, and
+          # signs SHA256SUMS before writing the manifest, so the
+          # fail-closed signing order is unchanged. A prior is seeded only
+          # when its manifest is one the updater would accept as a rollback
+          # target: same channel, and minisign-signed (an unsigned prior
+          # can never pass verified rollback, so advertising it would list
+          # a target that always fails). Drafts are excluded: they were
+          # never served. --limit 100 bounds the scan; the newest priors
+          # are the rollback targets that matter.
+          prior_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isDraft \
+            --jq '.[] | select(.isDraft == false) | .tagName')"
+          seed_root="$(mktemp -d)"
+          cat > "$seed_root/check_prior.py" <<'PYEOF'
+          import json
+          import sys
+
+          path, want_channel = sys.argv[1], sys.argv[2]
+          try:
+              with open(path, encoding="utf-8") as handle:
+                  doc = json.load(handle)
+          except (OSError, ValueError):
+              sys.exit(1)
+          if doc.get("channel") != want_channel or not doc.get("version"):
+              sys.exit(1)
+          # Same channel with a nameable version: seeded only when signed.
+          sys.exit(0 if (doc.get("signatures") or {}).get("minisign") else 2)
+          PYEOF
+          same_channel=0
+          seeded=0
+          for prior_tag in $prior_tags; do
+            [ "$prior_tag" != "$tag" ] || continue
+            case "$prior_tag" in
+              v[0-9]*) ;;
+              *) echo "::warning::skipping release tag $prior_tag: not a version tag" >&2; continue ;;
+            esac
+            prior_dir="$seed_root/downloads/$prior_tag"
+            mkdir -p "$prior_dir"
+            if ! gh release download "$prior_tag" --repo "$GITHUB_REPOSITORY" \
+                 --pattern 'manifest.json' --dir "$prior_dir" > /dev/null 2>&1; then
+              echo "::warning::prior release $prior_tag has no downloadable manifest.json; not seeding it" >&2
+              continue
+            fi
+            check_rc=0
+            python3 "$seed_root/check_prior.py" "$prior_dir/manifest.json" "$channel" 2> /dev/null || check_rc=$?
+            if [ "$check_rc" -eq 1 ]; then
+              continue
+            fi
+            same_channel=$((same_channel + 1))
+            if [ "$check_rc" -ne 0 ]; then
+              echo "::warning::prior release $prior_tag ($channel) is unsigned; a verified rollback to it would fail closed, so it is not seeded" >&2
+              continue
+            fi
+            mkdir -p "dist/$prior_tag"
+            cp "$prior_dir/manifest.json" "dist/$prior_tag/manifest.json"
+            seeded=$((seeded + 1))
+            echo "seeded previous version $prior_tag"
+          done
+          rm -rf "$seed_root"
+          echo "previous_versions seed: $seeded seeded of $same_channel prior $channel release(s)"
+          if [ "$seeded" -eq 0 ] && [ "$same_channel" -gt 0 ]; then
+            if [ "$channel" = "stable" ]; then
+              echo "::error::prior stable releases exist but none seeded a signed manifest; refusing to publish a stable manifest with an empty previous_versions (verified rollback would be unreachable)" >&2
+              exit 1
+            fi
+            echo "::warning::no prior $channel release seeded; this manifest will advertise an empty previous_versions" >&2
+          fi
+
+          # --force: dist/ is non-empty now by design (the seeded priors
+          # above). dist.sh snapshots them before emptying $OUT, so the
+          # snapshot survives the replacement.
+          MEMNOTH_CHANNEL="$channel" sh scripts/dist.sh --from artifacts --version "$tag" --out dist --force
+
+          # Prove the seeded allowlist reached the published manifest. On a
+          # stable release with priors it must be non-empty.
+          if [ "$channel" = "stable" ] && [ "$same_channel" -gt 0 ]; then
+            python3 - "dist/$tag/manifest.json" <<'PYEOF'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              doc = json.load(handle)
+          previous = doc.get("previous_versions") or []
+          if not previous:
+              print("stable manifest previous_versions is empty after seeding", file=sys.stderr)
+              sys.exit(1)
+          print("previous_versions:", ", ".join(entry.get("version", "?") for entry in previous))
+          PYEOF
+          fi
 
       - name: remove minisign signing key
         if: always()
