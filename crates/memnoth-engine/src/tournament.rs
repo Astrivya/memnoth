@@ -738,6 +738,69 @@ pub fn render_full_text(outcome: &TournamentOutcome) -> String {
     )
 }
 
+/// Which entrants were gated out and which, if any, won.
+///
+/// Derived only from the recorded outcome: the winner comes from
+/// [`ElectionOutcome::Winner`], and a gated-out branch is one whose
+/// recorded `failed_gates` are non-empty (a [`Knockout`] in
+/// [`ElectionOutcome::NoWinner`] or a retained [`LoserLesson`]). The
+/// outcome types carry no notion of an abstaining entrant, so there is
+/// no abstained field here; survivors that merely lost on score or tied
+/// are simply neither gated out nor winners.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntrantBreakdown {
+    /// Branch refs that failed at least one hard gate, in `entrants`
+    /// input order.
+    pub gated_out: Vec<String>,
+    /// Branch ref of the elected winner, if the election produced one.
+    pub winner: Option<String>,
+}
+
+/// Break `entrants` down into gated-out branches and the elected winner
+/// using only [`TournamentOutcome`]'s recorded [`Knockout`]/
+/// [`LoserLesson`] `failed_gates` and [`ElectionOutcome`] fields. Pure:
+/// no I/O, no clock, identical inputs give identical output.
+///
+/// A branch is gated out when the outcome records non-empty
+/// `failed_gates` for it. The winner is `Some` only for
+/// [`ElectionOutcome::Winner`]; a tie or a no-winner round yields `None`.
+/// Branches are emitted in `entrants` input order and deduplicated.
+pub fn entrant_breakdown(entrants: &[Entrant], outcome: &TournamentOutcome) -> EntrantBreakdown {
+    let winner = match &outcome.election {
+        ElectionOutcome::Winner(winner) => Some(winner.branch.clone()),
+        ElectionOutcome::NeedsRound2(_) | ElectionOutcome::NoWinner { .. } => None,
+    };
+
+    let mut gated_branches: Vec<&str> = Vec::new();
+    if let ElectionOutcome::NoWinner { knockouts } = &outcome.election {
+        for knockout in knockouts {
+            if !knockout.failed_gates.is_empty() {
+                gated_branches.push(knockout.branch.as_str());
+            }
+        }
+    }
+    for lesson in &outcome.lessons {
+        if !lesson.failed_gates.is_empty() {
+            gated_branches.push(lesson.branch.as_str());
+        }
+    }
+    gated_branches.sort_unstable();
+    gated_branches.dedup();
+
+    let mut gated_out: Vec<String> = entrants
+        .iter()
+        .filter(|entrant| {
+            gated_branches
+                .binary_search(&entrant.branch.as_str())
+                .is_ok()
+        })
+        .map(|entrant| entrant.branch.clone())
+        .collect();
+    gated_out.dedup();
+
+    EntrantBreakdown { gated_out, winner }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,6 +1388,54 @@ mod tests {
         assert_eq!(
             render_full_text(&outcome),
             "needs round 2: w1, w2\nrefusals=0 lessons=0 gated_out=0 clean=true"
+        );
+    }
+
+    #[test]
+    fn entrant_breakdown_reports_winner_and_gated_out() {
+        let policy = ElectionPolicy::default();
+        let entrants = vec![entrant("winner"), entrant("broken")];
+        let scorecards = vec![
+            passing(&[("bench", 0.9, 1.0)]),
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            entrant_breakdown(&entrants, &outcome),
+            EntrantBreakdown {
+                gated_out: vec!["broken".to_string()],
+                winner: Some("winner".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn entrant_breakdown_tie_has_no_winner_and_no_gated_out() {
+        let policy = ElectionPolicy {
+            tie_margin: 0.05,
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![entrant("w1"), entrant("w2")];
+        let scorecards = vec![
+            passing(&[("bench", 0.5, 1.0)]),
+            passing(&[("bench", 0.5, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            entrant_breakdown(&entrants, &outcome),
+            EntrantBreakdown {
+                gated_out: Vec::new(),
+                winner: None,
+            }
+        );
+    }
+
+    #[test]
+    fn entrant_breakdown_empty_is_default() {
+        let outcome = run_tournament(&[], &[], &ElectionPolicy::default());
+        assert_eq!(
+            entrant_breakdown(&[], &outcome),
+            EntrantBreakdown::default()
         );
     }
 }

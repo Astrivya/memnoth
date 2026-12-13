@@ -170,6 +170,22 @@ pub fn render_budget_text(
     )
 }
 
+/// Validate `budget` and render its configured allowances as a single line:
+/// `connect=<connect_ms>ms call=<call_ms>ms total=<total_ms>ms`.
+///
+/// This echoes the configured allowances verbatim rather than remaining
+/// time ([`render_budget_text`] is the elapsed-time view), and it refuses an
+/// invalid budget by delegating to
+/// [`TimeoutBudget::validate`]. The function is pure: it reads `budget` and
+/// returns either the formatted line or the exact validation error.
+pub fn validate_budget_text(budget: &TimeoutBudget) -> Result<String, TimeoutBudgetError> {
+    budget.validate()?;
+    Ok(format!(
+        "connect={}ms call={}ms total={}ms",
+        budget.connect_ms, budget.call_ms, budget.total_ms
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +336,67 @@ mod tests {
             render_budget_text(&BUDGET, -500, 400),
             "connect=1000ms call=2600ms total=5000ms"
         );
+    }
+
+    #[test]
+    fn validate_budget_text_valid() {
+        // Configured allowances are echoed verbatim, not remaining time.
+        assert_eq!(
+            validate_budget_text(&BUDGET),
+            Ok("connect=1000ms call=2000ms total=5000ms".to_string())
+        );
+
+        // A budget whose total equals the sequential sum is still valid.
+        let exact = TimeoutBudget {
+            connect_ms: 250,
+            call_ms: 750,
+            total_ms: 1_000,
+        };
+        assert_eq!(
+            validate_budget_text(&exact),
+            Ok("connect=250ms call=750ms total=1000ms".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_budget_text_invalid() {
+        // Every refusal mirrors validate()'s error exactly, with no string.
+        let cases = [
+            (
+                TimeoutBudget {
+                    connect_ms: 0,
+                    call_ms: 2_000,
+                    total_ms: 5_000,
+                },
+                TimeoutBudgetError::NonPositiveConnect,
+            ),
+            (
+                TimeoutBudget {
+                    connect_ms: 1_000,
+                    call_ms: -1,
+                    total_ms: 5_000,
+                },
+                TimeoutBudgetError::NonPositiveCall,
+            ),
+            (
+                TimeoutBudget {
+                    connect_ms: 1_000,
+                    call_ms: 2_000,
+                    total_ms: 0,
+                },
+                TimeoutBudgetError::NonPositiveTotal,
+            ),
+            (
+                TimeoutBudget {
+                    connect_ms: 1_000,
+                    call_ms: 2_000,
+                    total_ms: 2_999,
+                },
+                TimeoutBudgetError::TotalTooSmall,
+            ),
+        ];
+        for (budget, expected) in cases {
+            assert_eq!(validate_budget_text(&budget), Err(expected), "{budget:?}");
+        }
     }
 }
