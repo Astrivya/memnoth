@@ -1239,6 +1239,22 @@ pub fn first_matching_target<'a>(targets: &'a [String], expected: &str) -> Optio
         .map(String::as_str)
 }
 
+/// Every connect target equal to `expected` under [`connect_target_eq`].
+///
+/// Each entry is tested with the same blank-safe, byte-exact comparison as the
+/// equality helper. Every match is returned as the borrowed entry itself (padding
+/// and all), not its normalised label, in the original slice order: duplicates
+/// are preserved rather than collapsed, and an empty slice yields an empty vec.
+/// Pure: no I/O, no clock, no context — the only inputs are the borrowed slice
+/// and the expected target.
+pub fn matching_targets<'a>(targets: &'a [String], expected: &str) -> Vec<&'a str> {
+    targets
+        .iter()
+        .filter(|target| connect_target_eq(target.as_str(), expected))
+        .map(String::as_str)
+        .collect()
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2162,6 +2178,83 @@ mod tests {
                 first_matching_target(&owned, expected),
                 first.map(|index| targets[index]),
                 "first_matching_target({targets:?}, {expected:?}) must return the first match"
+            );
+        }
+    }
+
+    #[test]
+    fn matching_targets_exact_cases() {
+        // (targets, expected, want) — `want` is a literal `Vec<&str>`, never
+        // derived from the helper, so a drift in `connect_target_eq` or in the
+        // "every match, original order, duplicates preserved" rule cannot hide
+        // here. Returned entries are the raw strings from the slice, not their
+        // normalised labels.
+        let cases: &[(&[&str], &str, Vec<&str>)] = &[
+            // empty slice: no matches for any expectation, blank or real
+            (&[], "provider-a", vec![]),
+            (&[], "", vec![]),
+            // mixed: only the exact, real spelling is returned, once
+            (
+                &["provider-b", "provider-a", "provider-c"],
+                "provider-a",
+                vec!["provider-a"],
+            ),
+            (&["provider-a", "provider-b"], "gateway.example", vec![]),
+            // duplicates: every match is kept, in original order
+            (
+                &["provider-a", "provider-b", "provider-a"],
+                "provider-a",
+                vec!["provider-a", "provider-a"],
+            ),
+            (
+                &["  provider-a  ", "provider-a", "\tprovider-a\t"],
+                "provider-a",
+                vec!["  provider-a  ", "provider-a", "\tprovider-a\t"],
+            ),
+            // blanks: empty, spaces and mixed whitespace normalise to `none`,
+            // but the raw entries are returned, not the sentinel
+            (
+                &["", "   ", "\t\n", "none"],
+                "",
+                vec!["", "   ", "\t\n", "none"],
+            ),
+            (&["", " ", "provider-a"], "none", vec!["", " "]),
+            (&["none", "provider-a"], "   ", vec!["none"]),
+            // padded: trimmed on both sides before comparison, returned verbatim
+            (
+                &["  provider-a  ", "provider-b", "\tprovider-a\t"],
+                "provider-a",
+                vec!["  provider-a  ", "\tprovider-a\t"],
+            ),
+            // unicode: whitespace padding trimmed, content byte-exact
+            (
+                &["\u{3000}provider\u{3000}", "provider", "\u{3000}"],
+                "provider",
+                vec!["\u{3000}provider\u{3000}", "provider"],
+            ),
+            (&["网关", "网关2", "网关"], "网关", vec!["网关", "网关"]),
+            (&["café", "Café"], "café", vec!["café"]),
+            // case: byte-exact, no folding — no entry matches
+            (&["Provider-A", "PROVIDER-A"], "provider-a", vec![]),
+        ];
+        for &(targets, expected, ref want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                matching_targets(&owned, expected),
+                want.as_slice(),
+                "matching_targets({targets:?}, {expected:?})"
+            );
+            // Exact composition: the entries at every index where the equality
+            // helper holds, with no second spelling of "all matches".
+            let expected_entries: Vec<&str> = targets
+                .iter()
+                .copied()
+                .filter(|target| connect_target_eq(target, expected))
+                .collect();
+            assert_eq!(
+                matching_targets(&owned, expected),
+                expected_entries,
+                "matching_targets({targets:?}, {expected:?}) must return every match"
             );
         }
     }

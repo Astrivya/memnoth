@@ -1093,6 +1093,27 @@ pub fn tier_pair(tier: Option<&str>) -> (&'static str, &'static str) {
     (explicit_tier(tier), outcome_label(explicit_tier(tier)))
 }
 
+/// The canonical `(tier, outcome)` pair for each tier in a batch, in input
+/// order — a pure composition of [`tier_pair`] over the slice.
+///
+/// Every input label is mapped through [`tier_pair`], which resolves it through
+/// [`explicit_tier`] (itself [`fail_closed_tier`] over `tier.unwrap_or("")`) and
+/// projects the canonical tier through [`outcome_label`]. The four exact labels
+/// pair with themselves and their outcome (`T0`/`deny`, `T1` and `T2`/`ask`,
+/// `T3`/`allow`); a label that is unknown, blank, padded or of the wrong case
+/// fails closed to the `T0`/`deny` pair. No word is re-spelled here and no new
+/// label is invented — both words stay inside the typed vocabularies.
+///
+/// Order and duplicates are preserved: one pair per input label, in arrival
+/// order, so each pair maps back to its tier by index. An empty slice yields an
+/// empty vector. The result is a fresh allocation on every call: a caller who
+/// mutates one vector cannot change what another caller sees.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn tier_outcome_map(tiers: &[&str]) -> Vec<(&'static str, &'static str)> {
+    tiers.iter().map(|&tier| tier_pair(Some(tier))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3125,5 +3146,108 @@ mod tests {
                 "typed outcome: tier={tier:?}"
             );
         }
+    }
+
+    #[test]
+    fn tier_outcome_map_maps_each_input_tier_to_its_exact_pair() {
+        // Exact table: one (tier, outcome) pair per input label, in arrival
+        // order. The four exact labels pair with themselves and their outcome;
+        // every label outside that vocabulary fails closed to (T0, deny).
+        // Duplicates are kept, case variants respect the exact match, and an
+        // empty slice yields an empty vector.
+        let deny = (Tier::T0.as_str(), DecisionOutcome::Deny.as_str());
+        let cases: [(&[&str], &[(&str, &str)]); 7] = [
+            (&[], &[]),
+            (
+                &["T0", "T1", "T2", "T3"],
+                &[
+                    ("T0", DecisionOutcome::Deny.as_str()),
+                    ("T1", DecisionOutcome::Ask.as_str()),
+                    ("T2", DecisionOutcome::Ask.as_str()),
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                ],
+            ),
+            (
+                &["T3", "T0", "T2", "T1"],
+                &[
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                    ("T0", DecisionOutcome::Deny.as_str()),
+                    ("T2", DecisionOutcome::Ask.as_str()),
+                    ("T1", DecisionOutcome::Ask.as_str()),
+                ],
+            ),
+            (&["T4", "", " ", "\t", "deny", "gated", "bogus"], &[deny; 7]),
+            (
+                &["T1", "T1", "T3", "T3", "T3"],
+                &[
+                    ("T1", DecisionOutcome::Ask.as_str()),
+                    ("T1", DecisionOutcome::Ask.as_str()),
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                ],
+            ),
+            (&["t0", "t1", "t2", "t3", "T0 ", " T0", "T0\n"], &[deny; 7]),
+            (
+                &["T0", "t0", "T3", "", "T2", "T4"],
+                &[
+                    ("T0", DecisionOutcome::Deny.as_str()),
+                    deny,
+                    ("T3", DecisionOutcome::Allow.as_str()),
+                    deny,
+                    ("T2", DecisionOutcome::Ask.as_str()),
+                    deny,
+                ],
+            ),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(tier_outcome_map(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn tier_outcome_map_is_exactly_tier_pair_per_label_and_is_pure() {
+        // Composition only: each pair is precisely tier_pair(Some(label)) for
+        // every input — there is no independent rule here to drift from the
+        // source. Both words stay inside the typed vocabularies. Same input
+        // gives the same bytes on every call: no I/O, clock, or state leaks in.
+        let tiers = [
+            "T0", "T1", "T2", "T3", "T4", "", " ", "t0", "deny", "T0 ", "T3", "T1",
+        ];
+        let expected: Vec<(&str, &str)> = tiers.iter().map(|&tier| tier_pair(Some(tier))).collect();
+        assert_eq!(tier_outcome_map(&tiers), expected);
+        assert_eq!(tier_outcome_map(&tiers), tier_outcome_map(&tiers));
+        for (tier_label, outcome_label) in tier_outcome_map(&tiers) {
+            assert!(
+                Tier::from_label(tier_label).is_ok(),
+                "typed tier: {tier_label:?}"
+            );
+            assert!(
+                DecisionOutcome::from_label(outcome_label).is_ok(),
+                "typed outcome: {outcome_label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_outcome_map_returns_a_fresh_vector_each_call() {
+        // New allocation per call: mutating one result cannot change another,
+        // and the next call is unaffected by the mutation.
+        let tiers = ["T0", "T3"];
+        let first = tier_outcome_map(&tiers);
+        let second = tier_outcome_map(&tiers);
+        assert_eq!(first, second, "equal contents");
+        assert_ne!(first.as_ptr(), second.as_ptr(), "distinct backing storage");
+        let mut mutated = tier_outcome_map(&tiers);
+        mutated[0] = ("changed", "changed");
+        assert_ne!(mutated, first, "mutating one result leaves another intact");
+        assert_eq!(
+            tier_outcome_map(&tiers),
+            vec![
+                (Tier::T0.as_str(), DecisionOutcome::Deny.as_str()),
+                (Tier::T3.as_str(), DecisionOutcome::Allow.as_str()),
+            ],
+            "next call fresh"
+        );
     }
 }

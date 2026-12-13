@@ -409,6 +409,21 @@ pub fn other_share(counts: &LossPathCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// Render the three loss shares as one stable status line.
+///
+/// Pure: composes [`selection_share`], [`manual_share`] and [`other_share`],
+/// with no I/O, no clock access and no new arithmetic. Each percentage is
+/// computed by its existing helper, so a record outside the two named paths
+/// shows up only in `other`.
+pub fn render_shares(counts: &LossPathCounts) -> String {
+    format!(
+        "selection={}% manual={}% other={}%",
+        selection_share(counts),
+        manual_share(counts),
+        other_share(counts)
+    )
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1501,6 +1516,84 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(other_share(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn render_shares_formats_the_three_shares_exactly() {
+        let large = usize::MAX / 100 + 1;
+        let cases: &[(&str, LossPathCounts, &str)] = &[
+            (
+                "empty",
+                LossPathCounts::default(),
+                "selection=0% manual=0% other=0%",
+            ),
+            (
+                "selection-only",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                "selection=100% manual=0% other=0%",
+            ),
+            (
+                "manual-only",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                "selection=0% manual=100% other=0%",
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                "selection=80% manual=20% other=0%",
+            ),
+            (
+                "mixed-with-other",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                "selection=66% manual=33% other=25%",
+            ),
+            (
+                "all-other",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 0,
+                    total: 3,
+                },
+                "selection=0% manual=0% other=100%",
+            ),
+            (
+                "u128-overflow",
+                LossPathCounts {
+                    selection: usize::MAX,
+                    manual: usize::MAX,
+                    total: usize::MAX,
+                },
+                "selection=100% manual=100% other=0%",
+            ),
+            (
+                "large-values-half",
+                LossPathCounts {
+                    selection: large,
+                    manual: large,
+                    total: large.saturating_mul(2),
+                },
+                "selection=50% manual=50% other=0%",
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(render_shares(counts), *expected, "case: {name}");
         }
     }
 }
