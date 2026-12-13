@@ -20,6 +20,24 @@ use crate::cli::CommitMsgArgs;
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, ExitCode, Outcome};
 
+/// Render a commit message preview from a subject and an optional body.
+///
+/// The subject is the first line, or `no subject` when it is blank. A non-empty
+/// body follows after exactly one blank line. This is a pure helper: it does no
+/// I/O and never adds attribution text.
+pub fn render_commit_msg_preview(subject: &str, body: Option<&str>) -> String {
+    let headline = if subject.trim().is_empty() {
+        "no subject"
+    } else {
+        subject
+    };
+
+    match body.map(str::trim).filter(|body| !body.is_empty()) {
+        Some(body) => format!("{headline}\n\n{body}"),
+        None => headline.to_string(),
+    }
+}
+
 /// Run `mn commit-msg`.
 pub fn run(_ctx: &AppContext, args: &CommitMsgArgs) -> Result<Outcome, ErrorOutcome> {
     let raw = std::fs::read_to_string(&args.file).map_err(|error| {
@@ -145,4 +163,37 @@ fn replace(temporary: &Path, path: &Path) -> std::io::Result<()> {
         }
     }
     std::fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_commit_msg_preview;
+
+    #[test]
+    fn preview_subject_only() {
+        assert_eq!(
+            render_commit_msg_preview("Fix the parser", None),
+            "Fix the parser"
+        );
+    }
+
+    #[test]
+    fn preview_with_body() {
+        assert_eq!(
+            render_commit_msg_preview(
+                "Fix the parser",
+                Some("Handle empty input.\nKeep line breaks.")
+            ),
+            "Fix the parser\n\nHandle empty input.\nKeep line breaks."
+        );
+    }
+
+    #[test]
+    fn preview_blank_subject() {
+        assert_eq!(render_commit_msg_preview("", None), "no subject");
+        assert_eq!(
+            render_commit_msg_preview("   ", Some("body")),
+            "no subject\n\nbody"
+        );
+    }
 }

@@ -144,6 +144,18 @@ pub fn render_completions(shell: Shell) -> Result<Vec<u8>> {
     Ok(registry.build_completions(shell).into_bytes())
 }
 
+/// Render a deterministic summary of a list of shells.
+///
+/// Pure: it only formats its input. The first line is the count, followed by
+/// one line per shell in the exact order given. An empty list renders as just
+/// `completions=0` (no trailing newline).
+pub fn render_completion_summary(shells: &[String]) -> String {
+    let mut lines = Vec::with_capacity(shells.len() + 1);
+    lines.push(format!("completions={}", shells.len()));
+    lines.extend(shells.iter().cloned());
+    lines.join("\n")
+}
+
 /// Print completions to stdout.
 pub fn print_completions(shell: Shell) -> Result<()> {
     use std::io::Write;
@@ -263,5 +275,19 @@ mod tests {
         assert_eq!(completion_filename(Shell::Zsh), "_memnoth");
         assert_eq!(completion_filename(Shell::Fish), "memnoth.fish");
         assert_eq!(completion_filename(Shell::PowerShell), "memnoth.ps1");
+    }
+
+    #[test]
+    fn render_completion_summary_empty() {
+        assert_eq!(render_completion_summary(&[]), "completions=0");
+    }
+
+    #[test]
+    fn render_completion_summary_mixed_in_input_order() {
+        let shells = vec!["zsh".to_string(), "bash".to_string(), "fish".to_string()];
+        assert_eq!(
+            render_completion_summary(&shells),
+            "completions=3\nzsh\nbash\nfish"
+        );
     }
 }
