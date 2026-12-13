@@ -1,5 +1,6 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
-//! an in-memory grant store, and a prompt budget (HA-38 slices 1-2).
+//! an in-memory grant store, a prompt budget, and the pure grant/budget
+//! decision checks over them (HA-38 slices 1-3).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -52,6 +53,17 @@
 //! grants live at a given time, and [`GrantStore::sweep_expired`] drops
 //! grants that expired or were revoked at least a retention period ago.
 //! Nothing here persists; durability belongs to a later slice.
+//!
+//! # Decisions
+//!
+//! [`check_grant`] turns the matching and liveness rules above into a
+//! named verdict: `Allowed` carries the covering grant's id, and `Denied`
+//! carries one [`DenyReason`]. Its action class is a [`TierInput`] label
+//! ([`TierInput::as_str`]); only `T1` and `T2` can be covered. When more
+//! than one deny reason applies, precedence is: class not covered, then
+//! no grant, then tool mismatch, then revoked, then expired — see the
+//! function docs. [`check_budget`] does the same for [`PromptBudget`]: a
+//! pure check against [`PromptBudget::remaining`] that spends nothing.
 
 /// The consent level of one concrete call, as a grant sees it.
 ///
@@ -411,6 +423,203 @@ impl GrantStore {
                 None => true,
             });
         before - self.grants.len()
+    }
+}
+
+/// Why a remembered grant did not cover a call. See [`check_grant`] for
+/// the precedence between reasons when more than one applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DenyReason {
+    /// The store holds no grants at all.
+    NoGrant,
+    /// Grants name this tool and none was revoked, but none is live at
+    /// `now_ms` for a time reason: the expiry was reached, the grant was
+    /// created in the future, or a persisted grant carries no expiry.
+    /// See [`RememberedGrant::is_active_at`].
+    Expired,
+    /// Grants name this tool, none is live, and at least one was revoked.
+    /// Revocation outranks expiry when both are present among the
+    /// matching grants.
+    Revoked,
+    /// The action class is not a grantable tier — `T0`, `T3`, or not a
+    /// tier label at all — so no grant could cover the call whatever
+    /// the store holds.
+    ClassNotCovered,
+    /// The store holds grants, but none names this exact tool.
+    ToolMismatch,
+}
+
+impl DenyReason {
+    /// Every deny reason, in declaration order.
+    pub const ALL: [DenyReason; 5] = [
+        DenyReason::NoGrant,
+        DenyReason::Expired,
+        DenyReason::Revoked,
+        DenyReason::ClassNotCovered,
+        DenyReason::ToolMismatch,
+    ];
+
+    /// The word receipts and logs use.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DenyReason::NoGrant => "no_grant",
+            DenyReason::Expired => "expired",
+            DenyReason::Revoked => "revoked",
+            DenyReason::ClassNotCovered => "class_not_covered",
+            DenyReason::ToolMismatch => "tool_mismatch",
+        }
+    }
+}
+
+/// Whether a remembered grant covers one concrete call, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantDecision {
+    /// A live grant covers the call. `grant_id` names the first such
+    /// grant in insertion order.
+    Allowed {
+        /// The id of the covering grant.
+        grant_id: String,
+    },
+    /// No grant covers the call.
+    Denied {
+        /// The first applicable reason, per [`check_grant`] precedence.
+        reason: DenyReason,
+    },
+}
+
+impl GrantDecision {
+    /// Whether a grant covers the call.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, GrantDecision::Allowed { .. })
+    }
+
+    /// The deny reason, or `None` when allowed.
+    pub const fn reason(&self) -> Option<DenyReason> {
+        match self {
+            GrantDecision::Allowed { .. } => None,
+            GrantDecision::Denied { reason } => Some(*reason),
+        }
+    }
+}
+
+/// The tier an action class names, by exact [`TierInput::as_str`] label.
+/// Matching is case-sensitive, like every other match in this module.
+fn tier_from_action_class(action_class: &str) -> Option<TierInput> {
+    TierInput::ALL
+        .iter()
+        .copied()
+        .find(|tier| tier.as_str() == action_class)
+}
+
+/// Whether any grant in `store` covers a call to `tool` in action class
+/// `action_class` at `now_ms`, naming the covering grant or the reason
+/// none does. Pure and fail-closed; spends nothing and stores nothing.
+///
+/// `action_class` is a [`TierInput`] label (`T0`..`T3`, as
+/// [`TierInput::as_str`] spells it, case-sensitive). Only grantable
+/// tiers (`T1`, `T2`) can be covered, exactly as [`grant_allows`] rules:
+/// the allowed path reuses that rule's halves —
+/// [`GrantStore::list_active`] for liveness and
+/// [`TierInput::is_grantable`] for the tier — and names the first live
+/// grant for the exact tool in insertion order.
+///
+/// When no grant covers the call, the reason is the first that applies,
+/// in this order:
+///
+/// 1. [`DenyReason::ClassNotCovered`] — the class is `T0`, `T3`, or not
+///    a tier label at all. Checked first, mirroring the tier gate in
+///    [`grant_allows`]: no store contents could cover such a class.
+/// 2. [`DenyReason::NoGrant`] — the store holds no grants at all.
+/// 3. [`DenyReason::ToolMismatch`] — grants are stored, but none names
+///    this exact tool (an empty tool name lands here too).
+/// 4. [`DenyReason::Revoked`] — grants name this tool, none is live,
+///    and at least one was revoked.
+/// 5. [`DenyReason::Expired`] — grants name this tool, none is live,
+///    and none was revoked: every match is inactive for a time reason.
+pub fn check_grant(
+    store: &GrantStore,
+    tool: &str,
+    action_class: &str,
+    now_ms: i64,
+) -> GrantDecision {
+    let grantable = tier_from_action_class(action_class).is_some_and(|tier| tier.is_grantable());
+    if !grantable {
+        return GrantDecision::Denied {
+            reason: DenyReason::ClassNotCovered,
+        };
+    }
+    if let Some(grant) = store
+        .list_active(now_ms)
+        .iter()
+        .find(|grant| !tool.is_empty() && grant.tool_pattern == tool)
+    {
+        return GrantDecision::Allowed {
+            grant_id: grant.id.clone(),
+        };
+    }
+    if store.is_empty() {
+        return GrantDecision::Denied {
+            reason: DenyReason::NoGrant,
+        };
+    }
+    let mut saw_matching = false;
+    let mut saw_revoked_matching = false;
+    for grant in store.grants() {
+        if grant.tool_pattern != tool {
+            continue;
+        }
+        saw_matching = true;
+        if grant.is_revoked() {
+            saw_revoked_matching = true;
+        }
+    }
+    let reason = if !saw_matching {
+        DenyReason::ToolMismatch
+    } else if saw_revoked_matching {
+        DenyReason::Revoked
+    } else {
+        DenyReason::Expired
+    };
+    GrantDecision::Denied { reason }
+}
+
+/// Whether a prompt budget covers a cost, and what remains either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudgetDecision {
+    /// The cost fits. `remaining_after` is what the budget would hold
+    /// once the cost is spent.
+    Allowed {
+        /// [`PromptBudget::remaining`] minus the checked cost.
+        remaining_after: u32,
+    },
+    /// The cost exceeds what remains.
+    Denied {
+        /// The cost that was checked.
+        cost: u32,
+        /// [`PromptBudget::remaining`], unchanged.
+        remaining: u32,
+    },
+}
+
+impl BudgetDecision {
+    /// Whether the cost fits in the budget.
+    pub const fn is_allowed(&self) -> bool {
+        matches!(self, BudgetDecision::Allowed { .. })
+    }
+}
+
+/// Whether `budget` covers a prompt `cost` (a count of prompts, as
+/// [`PromptBudget::consume`] spends them one at a time). Pure: the check
+/// spends nothing; the caller spends after an `Allowed` verdict. A cost
+/// of zero always fits, even in an exhausted budget.
+pub fn check_budget(budget: &PromptBudget, cost: u32) -> BudgetDecision {
+    let remaining = budget.remaining();
+    if cost <= remaining {
+        BudgetDecision::Allowed {
+            remaining_after: remaining - cost,
+        }
+    } else {
+        BudgetDecision::Denied { cost, remaining }
     }
 }
 
@@ -895,5 +1104,303 @@ mod tests {
         );
         assert_eq!(store.len(), 1);
         assert!(store.get("session-live").is_some());
+    }
+
+    fn live_store() -> GrantStore {
+        let mut store = GrantStore::new();
+        store
+            .add_grant(store_grant(
+                "g-live",
+                "run_command",
+                GrantScope::Pattern,
+                Some(9_000),
+            ))
+            .expect("live grant");
+        store
+    }
+
+    #[test]
+    fn check_grant_allowed_names_the_covering_grant() {
+        let store = live_store();
+        for class in ["T1", "T2"] {
+            let decision = check_grant(&store, "run_command", class, 2_000);
+            assert_eq!(
+                decision,
+                GrantDecision::Allowed {
+                    grant_id: "g-live".to_string()
+                },
+                "class {class}"
+            );
+            assert!(decision.is_allowed());
+            assert_eq!(decision.reason(), None);
+        }
+
+        // The first live matching grant in insertion order is named: a
+        // revoked match stored earlier does not shadow it.
+        let mut store = GrantStore::new();
+        store
+            .add_grant(store_grant(
+                "g-dead",
+                "run_command",
+                GrantScope::Pattern,
+                Some(9_000),
+            ))
+            .expect("valid grant");
+        store
+            .add_grant(store_grant(
+                "g-live-2",
+                "run_command",
+                GrantScope::Session,
+                None,
+            ))
+            .expect("valid grant");
+        assert!(store.revoke("g-dead", 1_200));
+        assert_eq!(
+            check_grant(&store, "run_command", "T2", 2_000),
+            GrantDecision::Allowed {
+                grant_id: "g-live-2".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn check_grant_no_grant_when_the_store_is_empty() {
+        let decision = check_grant(&GrantStore::new(), "run_command", "T2", 2_000);
+        assert_eq!(
+            decision,
+            GrantDecision::Denied {
+                reason: DenyReason::NoGrant
+            }
+        );
+        assert!(!decision.is_allowed());
+        assert_eq!(decision.reason(), Some(DenyReason::NoGrant));
+    }
+
+    #[test]
+    fn check_grant_tool_mismatch_when_no_grant_names_the_tool() {
+        let store = live_store();
+        for tool in ["web_fetch", "run_command_extra", "Run_Command", ""] {
+            assert_eq!(
+                check_grant(&store, tool, "T2", 2_000),
+                GrantDecision::Denied {
+                    reason: DenyReason::ToolMismatch
+                },
+                "tool {tool:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_grant_expired_when_matching_grants_are_dead_by_time() {
+        let mut store = GrantStore::new();
+        store
+            .add_grant(store_grant(
+                "g-expired",
+                "run_command",
+                GrantScope::Pattern,
+                Some(1_500),
+            ))
+            .expect("valid grant");
+        assert_eq!(
+            check_grant(&store, "run_command", "T2", 1_500),
+            GrantDecision::Denied {
+                reason: DenyReason::Expired
+            },
+            "the expiry instant is already expired"
+        );
+        assert_eq!(
+            check_grant(&store, "run_command", "T2", 2_000),
+            GrantDecision::Denied {
+                reason: DenyReason::Expired
+            }
+        );
+
+        // Not yet created is a time reason too, and folds into Expired:
+        // there is no not-yet-valid reason of its own.
+        let mut future = store_grant("g-future", "web_fetch", GrantScope::Pattern, Some(9_999));
+        future.created_at_ms = 9_000;
+        store.add_grant(future).expect("valid grant");
+        assert_eq!(
+            check_grant(&store, "web_fetch", "T2", 2_000),
+            GrantDecision::Denied {
+                reason: DenyReason::Expired
+            }
+        );
+    }
+
+    #[test]
+    fn check_grant_revoked_when_a_matching_grant_was_revoked() {
+        let mut store = live_store();
+        assert!(store.revoke("g-live", 1_200));
+        assert_eq!(
+            check_grant(&store, "run_command", "T2", 2_000),
+            GrantDecision::Denied {
+                reason: DenyReason::Revoked
+            }
+        );
+
+        // Revocation outranks expiry when matching grants are dead both
+        // ways and none is live.
+        let mut store = GrantStore::new();
+        store
+            .add_grant(store_grant(
+                "g-expired",
+                "run_command",
+                GrantScope::Pattern,
+                Some(1_500),
+            ))
+            .expect("valid grant");
+        store
+            .add_grant(store_grant(
+                "g-revoked",
+                "run_command",
+                GrantScope::Session,
+                None,
+            ))
+            .expect("valid grant");
+        assert!(store.revoke("g-revoked", 1_200));
+        assert_eq!(
+            check_grant(&store, "run_command", "T2", 2_000),
+            GrantDecision::Denied {
+                reason: DenyReason::Revoked
+            }
+        );
+    }
+
+    #[test]
+    fn check_grant_class_not_covered_for_non_grantable_or_unknown_classes() {
+        let store = live_store();
+        for class in ["T0", "T3", "t2", "ask", "session", ""] {
+            assert_eq!(
+                check_grant(&store, "run_command", class, 2_000),
+                GrantDecision::Denied {
+                    reason: DenyReason::ClassNotCovered
+                },
+                "class {class:?}"
+            );
+        }
+        // The class gate comes first: even an empty store reports it,
+        // because no grant could ever cover such a class.
+        assert_eq!(
+            check_grant(&GrantStore::new(), "run_command", "T3", 2_000),
+            GrantDecision::Denied {
+                reason: DenyReason::ClassNotCovered
+            }
+        );
+    }
+
+    #[test]
+    fn check_grant_agrees_with_grant_allows_on_allowed_verdicts() {
+        let mut revoked_store = live_store();
+        assert!(revoked_store.revoke("g-live", 1_200));
+        let mut expired_store = GrantStore::new();
+        expired_store
+            .add_grant(store_grant(
+                "g-expired",
+                "run_command",
+                GrantScope::Pattern,
+                Some(1_500),
+            ))
+            .expect("valid grant");
+        let stores = [
+            GrantStore::new(),
+            live_store(),
+            expired_store,
+            revoked_store,
+        ];
+        for store in &stores {
+            for tier in TierInput::ALL {
+                for tool in ["run_command", "web_fetch", ""] {
+                    for now_ms in [500, 1_500, 2_000, 9_000] {
+                        let decision = check_grant(store, tool, tier.as_str(), now_ms);
+                        assert_eq!(
+                            decision.is_allowed(),
+                            grant_allows(store.grants(), tool, tier, now_ms),
+                            "tool {tool:?} tier {} at {now_ms}",
+                            tier.as_str()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deny_reason_labels_are_stable() {
+        assert_eq!(
+            DenyReason::ALL.map(|reason| reason.as_str()),
+            [
+                "no_grant",
+                "expired",
+                "revoked",
+                "class_not_covered",
+                "tool_mismatch"
+            ]
+        );
+    }
+
+    #[test]
+    fn check_budget_allows_costs_up_to_remaining_without_spending() {
+        let budget = PromptBudget { used: 1, limit: 3 };
+        assert_eq!(budget.remaining(), 2);
+        assert_eq!(
+            check_budget(&budget, 0),
+            BudgetDecision::Allowed { remaining_after: 2 }
+        );
+        assert_eq!(
+            check_budget(&budget, 1),
+            BudgetDecision::Allowed { remaining_after: 1 }
+        );
+        assert_eq!(
+            check_budget(&budget, 2),
+            BudgetDecision::Allowed { remaining_after: 0 }
+        );
+        assert!(check_budget(&budget, 2).is_allowed());
+        assert_eq!(budget.used, 1, "a check spends nothing");
+        assert_eq!(budget.remaining(), 2);
+    }
+
+    #[test]
+    fn check_budget_denies_costs_over_remaining_and_reports_them() {
+        let budget = PromptBudget { used: 1, limit: 3 };
+        assert_eq!(
+            check_budget(&budget, 3),
+            BudgetDecision::Denied {
+                cost: 3,
+                remaining: 2
+            }
+        );
+        assert_eq!(
+            check_budget(&budget, u32::MAX),
+            BudgetDecision::Denied {
+                cost: u32::MAX,
+                remaining: 2
+            }
+        );
+        assert!(!check_budget(&budget, 3).is_allowed());
+
+        let exhausted = PromptBudget::new(0);
+        assert_eq!(
+            check_budget(&exhausted, 0),
+            BudgetDecision::Allowed { remaining_after: 0 },
+            "a zero cost always fits"
+        );
+        assert_eq!(
+            check_budget(&exhausted, 1),
+            BudgetDecision::Denied {
+                cost: 1,
+                remaining: 0
+            }
+        );
+
+        let overdrawn = PromptBudget { used: 5, limit: 2 };
+        assert_eq!(
+            check_budget(&overdrawn, 1),
+            BudgetDecision::Denied {
+                cost: 1,
+                remaining: 0
+            },
+            "remaining saturates at zero past the limit"
+        );
     }
 }
