@@ -1172,6 +1172,47 @@ pub fn tier_outcome_set(tiers: &[&str]) -> Vec<&'static str> {
     .collect()
 }
 
+/// The distinct `(tier, outcome)` pairs a batch of tiers produces, in outcome
+/// declaration order — a pure composition of [`tier_outcome_map`].
+///
+/// Every candidate is a pair [`tier_outcome_map`] actually produces: the first
+/// word is the canonical tier label through [`Tier::as_str`], the second is the
+/// outcome projected by [`outcome_for_tier`] through
+/// [`DecisionOutcome::as_str`]. A label that is unknown, blank, padded or of
+/// the wrong case resolves to the `T0`/`deny` pair there, so a caller's guess
+/// never manufactures a pair outside the two typed vocabularies.
+///
+/// The order is fixed rather than arrival-based: pairs are emitted by outcome
+/// in [`DecisionOutcome`] declaration order — `allow`, then `ask`, then `deny`,
+/// the same order [`tier_matrix`] declares — and within one outcome by tier
+/// declaration order (`T0`..`T3`) from [`Tier::ALL`]. Two batches whose tiers
+/// project to the same pairs therefore yield the same vector however their
+/// tiers are ordered. Distinctness is by pair: each `(tier, outcome)`
+/// combination appears at most once even when many input tiers resolve to it
+/// (every unrecognised label shares the single `T0`/`deny` pair). An empty
+/// slice yields an empty vector.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels — both words
+/// come from [`tier_outcome_map`], itself built only from the typed
+/// vocabularies. The result is a fresh allocation on every call.
+pub fn outcome_pair_set(tiers: &[&str]) -> Vec<(&'static str, &'static str)> {
+    let mapped = tier_outcome_map(tiers);
+    let mut pairs = Vec::with_capacity(mapped.len());
+    for outcome in [
+        DecisionOutcome::Allow,
+        DecisionOutcome::Ask,
+        DecisionOutcome::Deny,
+    ] {
+        for tier in Tier::ALL {
+            let candidate = (tier.as_str(), outcome.as_str());
+            if mapped.contains(&candidate) {
+                pairs.push(candidate);
+            }
+        }
+    }
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3444,5 +3485,119 @@ mod tests {
         mutated[0] = "changed";
         assert_ne!(mutated, first, "mutating one result leaves another intact");
         assert_eq!(first, [deny, ask, allow], "first unchanged");
+    }
+
+    #[test]
+    fn outcome_pair_set_table_empty_real_unknown_blank_and_duplicates() {
+        // Exact vectors, one row per case. Pairs keep tier_outcome_map's
+        // (tier, outcome) shape but are distinct and ordered by outcome
+        // declaration order (allow, ask, deny), ties in tier order (T0..T3).
+        // Every expected word comes from the typed vocabularies.
+        let deny_pair = (Tier::T0.as_str(), DecisionOutcome::Deny.as_str());
+        let ask_t1 = (Tier::T1.as_str(), DecisionOutcome::Ask.as_str());
+        let ask_t2 = (Tier::T2.as_str(), DecisionOutcome::Ask.as_str());
+        let allow_t3 = (Tier::T3.as_str(), DecisionOutcome::Allow.as_str());
+        let cases: [(&[&str], &[(&str, &str)]); 11] = [
+            (&[], &[]),
+            (&["T0"], &[deny_pair]),
+            (&["T1"], &[ask_t1]),
+            (&["T2"], &[ask_t2]),
+            (&["T3"], &[allow_t3]),
+            (
+                &["T0", "T1", "T2", "T3"],
+                &[allow_t3, ask_t1, ask_t2, deny_pair],
+            ),
+            (
+                &["T3", "T0", "T2", "T1"],
+                &[allow_t3, ask_t1, ask_t2, deny_pair],
+            ),
+            (
+                &["T4", "", " ", "\t", "t0", "deny", "gated", "bogus"],
+                &[deny_pair],
+            ),
+            (&["bogus", "T3", ""], &[allow_t3, deny_pair]),
+            (
+                &["T1", "T1", "T3", "T3", "T3", "T2"],
+                &[allow_t3, ask_t1, ask_t2],
+            ),
+            (&["T0", "T0", "T0"], &[deny_pair]),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(outcome_pair_set(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_pair_set_is_distinct_pairs_of_tier_outcome_map_in_outcome_order() {
+        // Every emitted pair is one tier_outcome_map produces, distinct, in
+        // fixed outcome declaration order with tier order as the tie-break.
+        // Reversing the input yields the same bytes. The result is freshly
+        // allocated, and same input gives same bytes: no I/O, clock or state.
+        let tiers = ["T0", "T3", "T1", "T4", "", "T2", "t0", "T3", "T0"];
+        let mapped = tier_outcome_map(&tiers);
+        let actual = outcome_pair_set(&tiers);
+        let allow = DecisionOutcome::Allow.as_str();
+        let ask = DecisionOutcome::Ask.as_str();
+        let deny = DecisionOutcome::Deny.as_str();
+
+        assert_eq!(actual.len(), 4, "all four (tier, outcome) pairs");
+        for &pair in &actual {
+            assert!(
+                mapped.contains(&pair),
+                "pair={pair:?} from tier_outcome_map"
+            );
+            assert!(Tier::from_label(pair.0).is_ok(), "typed tier: {pair:?}");
+            assert!(
+                DecisionOutcome::from_label(pair.1).is_ok(),
+                "typed outcome: {pair:?}"
+            );
+        }
+        let mut seen = Vec::new();
+        for &pair in &actual {
+            assert!(!seen.contains(&pair), "distinct: {pair:?}");
+            seen.push(pair);
+        }
+        let outcome_rank = |label: &str| match DecisionOutcome::from_label(label) {
+            Ok(DecisionOutcome::Allow) => 0,
+            Ok(DecisionOutcome::Ask) => 1,
+            Ok(DecisionOutcome::Deny) => 2,
+            Err(_) => unreachable!("outcome_pair_set emits only typed outcomes"),
+        };
+        for window in actual.windows(2) {
+            let (left, right) = (window[0], window[1]);
+            assert!(
+                outcome_rank(left.1) <= outcome_rank(right.1),
+                "outcome declaration order: {left:?} then {right:?}"
+            );
+            if outcome_rank(left.1) == outcome_rank(right.1) {
+                let left_rank = tier_rank(left.0).expect("known tier");
+                let right_rank = tier_rank(right.0).expect("known tier");
+                assert!(
+                    left_rank < right_rank,
+                    "tier declaration order within an outcome: {left:?} then {right:?}"
+                );
+            }
+        }
+        assert_eq!(
+            actual,
+            [
+                (Tier::T3.as_str(), allow),
+                (Tier::T1.as_str(), ask),
+                (Tier::T2.as_str(), ask),
+                (Tier::T0.as_str(), deny),
+            ],
+            "allow, then ask, then deny"
+        );
+
+        let reordered = ["T3", "T2", "T1", "T0", "T4", "", "T3", "t0", "T0"];
+        assert_eq!(outcome_pair_set(&reordered), actual, "order independent");
+
+        let first = outcome_pair_set(&tiers);
+        let second = outcome_pair_set(&tiers);
+        assert_eq!(first, second, "pure: same bytes each call");
+        assert_ne!(first.as_ptr(), second.as_ptr(), "distinct backing storage");
+        let mut mutated = outcome_pair_set(&tiers);
+        mutated[0] = ("changed", "changed");
+        assert_ne!(mutated, first, "mutating one result leaves another intact");
     }
 }

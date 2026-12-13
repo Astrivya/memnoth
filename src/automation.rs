@@ -94,6 +94,18 @@ pub fn automation_summary(jobs: usize, running: usize) -> String {
     )
 }
 
+/// Map every `(jobs, running)` row to its coarse automation label, in order.
+///
+/// Pure: one [`automation_label`] call per row, preserving input order — no I/O
+/// and no clock. An empty input yields an empty vector. Each element is exactly
+/// what [`automation_label`] returns for that row, so the map cannot disagree
+/// with the single-row helper.
+pub fn automation_label_map(rows: &[(usize, usize)]) -> Vec<&'static str> {
+    rows.iter()
+        .map(|&(jobs, running)| automation_label(jobs, running))
+        .collect()
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -647,8 +659,8 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::{
-        automation_label, automation_summary, idle_share, render_automation_label,
-        render_automation_state, running_share,
+        automation_label, automation_label_map, automation_summary, idle_share,
+        render_automation_label, render_automation_state, running_share,
     };
 
     #[test]
@@ -868,6 +880,59 @@ mod tests {
                     "jobs={jobs} running={running} state={}",
                     automation_label(jobs, running)
                 )
+            );
+        }
+    }
+
+    #[test]
+    fn automation_label_map_exact_cases() {
+        // (input rows, expected labels in the very same order)
+        let cases: &[(&[(usize, usize)], &[&str])] = &[
+            // empty: no rows produces no labels
+            (&[], &[]),
+            // mixed: idle, busy and full in one pass, input order preserved
+            (&[(0, 0), (3, 1), (3, 3)], &["idle", "busy", "full"]),
+            (
+                &[(4, 2), (1, 0), (10, 11), (2, 1)],
+                &["busy", "idle", "full", "busy"],
+            ),
+            // duplicates: the same row maps to the same label every time
+            (&[(3, 2), (3, 2), (3, 2)], &["busy", "busy", "busy"]),
+            (
+                &[(0, 0), (5, 5), (0, 0), (5, 5)],
+                &["idle", "full", "idle", "full"],
+            ),
+            // boundaries: idle/busy/full edges, including usize::MAX
+            (
+                &[
+                    (0, 1),                       // no jobs -> idle
+                    (usize::MAX, 0),              // nothing running -> idle
+                    (2, 1),                       // just above zero -> busy
+                    (usize::MAX, usize::MAX - 1), // just below full -> busy
+                    (1, 1),                       // exact full
+                    (usize::MAX, usize::MAX),     // exact full at the top
+                    (1, 2),                       // over-count -> full
+                ],
+                &["idle", "idle", "busy", "busy", "full", "full", "full"],
+            ),
+        ];
+        for &(rows, expected) in cases {
+            let mapped = automation_label_map(rows);
+            assert_eq!(mapped, expected, "automation_label_map({rows:?})");
+            assert_eq!(mapped.len(), rows.len());
+        }
+    }
+
+    #[test]
+    fn automation_label_map_matches_single_row_helper_in_order() {
+        let rows = [(0, 0), (7, 3), (7, 7), (7, 3), (0, 9), (usize::MAX, 1)];
+        let mapped = automation_label_map(&rows);
+        assert_eq!(mapped.len(), rows.len());
+        for (index, &(jobs, running)) in rows.iter().enumerate() {
+            assert_eq!(
+                mapped[index],
+                automation_label(jobs, running),
+                "row {index}: ({jobs}, {running})"
             );
         }
     }
