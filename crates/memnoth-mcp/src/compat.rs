@@ -128,6 +128,14 @@ pub fn native_index(target: &str) -> Option<usize> {
     native_targets().iter().position(|label| *label == target)
 }
 
+/// The native target label at `index`, composed from `native_targets()` —
+/// `Some(label)` for an in-range index, `None` for a past-the-end index. This is
+/// the positional view of the same live vector `native_index` searches by
+/// label, so there is no second table to drift. No I/O, no clock.
+pub fn native_label(index: usize) -> Option<&'static str> {
+    native_targets().get(index).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +590,68 @@ mod tests {
         for index in resolved {
             assert!(index < canonical_count(), "index {index} is out of range");
         }
+    }
+
+    #[test]
+    fn native_label_pins_all_current_labels_by_index() {
+        // (declaration index, exact native label) — one row per declared target.
+        let cases: [(usize, &str); 3] = [(0, "mem_ingest"), (1, "mem_search"), (2, "mem_add_fact")];
+        for (index, label) in cases {
+            assert_eq!(
+                native_label(index),
+                Some(label),
+                "native_label({index}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn native_label_returns_none_for_out_of_range_indices() {
+        // No invented label for a past-the-end index, including usize::MAX.
+        let cases: [usize; 5] = [3, 4, 9, 100, usize::MAX];
+        for index in cases {
+            assert_eq!(
+                native_label(index),
+                None,
+                "native_label({index}) must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn native_label_agrees_with_native_index_and_native_targets() {
+        // Forward walk: index -> label -> the same index. Reverse walk: label
+        // -> index -> the same label. Both read the one live vector.
+        let targets = native_targets();
+        for (index, label) in targets.iter().enumerate() {
+            assert_eq!(
+                native_label(index),
+                Some(*label),
+                "native_label({index}) disagrees with native_targets"
+            );
+            let got = native_label(index).expect("in-range index must have a label");
+            assert_eq!(
+                native_index(got),
+                Some(index),
+                "label at {index} does not map back to {index}"
+            );
+            assert_eq!(
+                native_index(label),
+                Some(index),
+                "native_index({label}) disagrees with native_targets"
+            );
+        }
+        for label in targets {
+            let index = native_index(label).expect("declared label must have an index");
+            assert_eq!(
+                native_label(index),
+                Some(label),
+                "native_label disagrees with native_index for {label}"
+            );
+        }
+        // The two views agree at the extremes too.
+        assert_eq!(native_label(usize::MAX), None);
+        assert_eq!(native_label(canonical_count()), None);
+        assert_eq!(native_index(native_label(0).unwrap()), Some(0));
     }
 }

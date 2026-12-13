@@ -210,6 +210,19 @@ pub fn saved_range(summaries: &[CompressionSummary]) -> (u64, u64) {
     (min_saved(summaries), max_saved(summaries))
 }
 
+/// Report the spread of the `saved` values of several [`CompressionSummary`]
+/// values as `maximum - minimum`, saturating at zero.
+///
+/// Pure: it composes [`max_saved`] and [`min_saved`] with
+/// [`u64::saturating_sub`] and performs no comparison or fold of its own, no
+/// I/O and no clock read, and reads no field other than what those helpers
+/// read. The maximum is never below the minimum, so the subtraction cannot
+/// underflow for a non-empty slice; saturation keeps the composition total in
+/// every case. An empty slice yields zero because both helpers return zero.
+pub fn saved_spread(summaries: &[CompressionSummary]) -> u64 {
+    max_saved(summaries).saturating_sub(min_saved(summaries))
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1047,6 +1060,52 @@ mod tests {
             assert_eq!(
                 saved_range(summaries),
                 (min_saved(summaries), max_saved(summaries))
+            );
+        }
+    }
+
+    #[test]
+    fn saved_spread_is_max_minus_min_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let with_max = [saved_80, grew, saved_max];
+
+        let cases: [(&[CompressionSummary], u64); 4] = [
+            (&empty, 0),
+            (&single, 0),          // max == min for a single entry
+            (&mixed, 150),         // max 150, min 0 (the grown entry)
+            (&with_max, u64::MAX), // max u64::MAX, min 0
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(saved_spread(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn saved_spread_agrees_with_max_minus_min_composition() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let positive_only = [saved_150, saved_80];
+        let with_max = [saved_max, saved_150];
+
+        let cases: [&[CompressionSummary]; 5] =
+            [&empty, &single, &mixed, &positive_only, &with_max];
+        for summaries in cases {
+            assert_eq!(
+                saved_spread(summaries),
+                max_saved(summaries).saturating_sub(min_saved(summaries))
             );
         }
     }
