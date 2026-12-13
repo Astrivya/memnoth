@@ -344,7 +344,7 @@ pub fn generate_candidates(touches: &[TouchRecord]) -> Vec<OwnerCandidate> {
 /// Why ranking abstained instead of returning candidates.
 ///
 /// Stored on the answer, never on an edge: abstention creates nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AbstainReason {
     /// Too little history to derive anyone.
     InsufficientHistory,
@@ -505,6 +505,141 @@ pub fn candidate_rank(
         })
         .collect();
     RankOutcome::Ranked(ranked)
+}
+
+/// Majority-excluded share, in permille, above which a candidate is
+/// bot-dominated for the config-free classification in
+/// [`ranked_candidates`]: more than half of its attributed lines were
+/// excluded. The configured bar in [`candidate_rank`] still governs
+/// eligibility there; this constant only mirrors "excluded lines
+/// dominate" when no configuration is in scope.
+const BOT_DOMINATED_PERMILLE: u32 = 500;
+
+/// How a candidate stands in [`ranked_candidates`]: eligible with its
+/// 1-based rank and score, or abstained with the reason.
+///
+/// The derived ordering puts every `Eligible` before every `Abstain`,
+/// then orders eligible rows by rank and abstained rows by
+/// [`AbstainReason`] declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OwnerRank {
+    /// Clears the intrinsic abstentions; `rank` is the 1-based
+    /// position among eligible candidates in [`ranked_candidates`]
+    /// output.
+    Eligible {
+        /// 1-based position among eligible candidates.
+        rank: usize,
+        /// Deterministic score under [`DERIVATION_V1`].
+        score_micros: u64,
+    },
+    /// No ranking emitted for this candidate; the reason is the answer.
+    Abstain(AbstainReason),
+}
+
+impl OwnerRank {
+    /// True when the candidate was ranked eligible.
+    pub const fn is_eligible(&self) -> bool {
+        matches!(self, OwnerRank::Eligible { .. })
+    }
+
+    /// The abstention reason, or `None` when eligible.
+    pub const fn abstain_reason(&self) -> Option<AbstainReason> {
+        match self {
+            OwnerRank::Abstain(reason) => Some(*reason),
+            OwnerRank::Eligible { .. } => None,
+        }
+    }
+}
+
+/// One candidate with its [`OwnerRank`], as returned by
+/// [`ranked_candidates`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RankedOwner {
+    /// The candidate, unchanged.
+    pub candidate: OwnerCandidate,
+    /// Eligible rank or abstention flag.
+    pub rank: OwnerRank,
+}
+
+/// Rank a mixed-subject candidate list, eligible first, abstained last.
+///
+/// Pure function of its input: no clock, no I/O, no iteration-order
+/// dependence for distinct `(subject, person)` pairs. Unlike
+/// [`candidate_rank`], which ranks one subject under configured bars,
+/// this function takes no subject or [`RankConfig`]: it flags only the
+/// intrinsic abstentions, in `candidate_rank`'s precedence order —
+/// bot-dominated (excluded share above half), weak-identity decision
+/// records as the only evidence, then a zero basis — and leaves
+/// configured bars to `candidate_rank`. Abstained candidates are
+/// kept, flagged by [`OwnerRank::Abstain`], never dropped.
+///
+/// Eligible candidates are ordered by the `candidate_rank` comparator
+/// under [`DERIVATION_V1`] (the derivation [`generate_candidates`]
+/// stamps): score descending, surviving lines, touches, recency, then
+/// subject and person ascending; that position is the 1-based rank.
+/// The output is then sorted by rank ordering — eligible before
+/// abstain — then subject, then person. Exact `(subject, person)`
+/// duplicates keep input order under the stable sort. Empty input
+/// yields an empty list.
+pub fn ranked_candidates(candidates: &[OwnerCandidate]) -> Vec<RankedOwner> {
+    let abstain_reason = |candidate: &OwnerCandidate| {
+        if candidate.is_bot_dominated(BOT_DOMINATED_PERMILLE) {
+            Some(AbstainReason::BotDominated)
+        } else if candidate.has_only_weak_vault_evidence() {
+            Some(AbstainReason::IdentityAmbiguous)
+        } else if candidate.basis.is_zero() {
+            Some(AbstainReason::InsufficientHistory)
+        } else {
+            None
+        }
+    };
+
+    let mut eligible: Vec<(u64, &OwnerCandidate)> = Vec::new();
+    let mut abstained: Vec<RankedOwner> = Vec::new();
+    for candidate in candidates {
+        match abstain_reason(candidate) {
+            Some(reason) => abstained.push(RankedOwner {
+                candidate: candidate.clone(),
+                rank: OwnerRank::Abstain(reason),
+            }),
+            None => eligible.push((candidate_score(&candidate.basis, &DERIVATION_V1), candidate)),
+        }
+    }
+
+    eligible.sort_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .cmp(score_a)
+            .then_with(|| b.basis.surviving_lines.cmp(&a.basis.surviving_lines))
+            .then_with(|| b.basis.touches.cmp(&a.basis.touches))
+            .then_with(|| {
+                a.basis
+                    .last_touch_days
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.basis.last_touch_days.unwrap_or(u32::MAX))
+            })
+            .then_with(|| a.subject.cmp(&b.subject))
+            .then_with(|| a.person_id.cmp(&b.person_id))
+    });
+
+    let mut ranked: Vec<RankedOwner> = eligible
+        .into_iter()
+        .enumerate()
+        .map(|(index, (score_micros, candidate))| RankedOwner {
+            candidate: candidate.clone(),
+            rank: OwnerRank::Eligible {
+                rank: index + 1,
+                score_micros,
+            },
+        })
+        .collect();
+    ranked.extend(abstained);
+    ranked.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| a.candidate.subject.cmp(&b.candidate.subject))
+            .then_with(|| a.candidate.person_id.cmp(&b.candidate.person_id))
+    });
+    ranked
 }
 
 /// Attestation lifecycle: an inferred candidate, an accepted proposal,
@@ -1150,5 +1285,179 @@ mod tests {
         assert!(detect_drift(&declared, Some(&zero), Some(&candidate), false).is_none());
         let live = basis(50, 5, 0, 0, Some(3), 0, IdentityStrength::Strong);
         assert!(detect_drift(&declared, Some(&live), Some(&candidate), true).is_none());
+    }
+
+    #[test]
+    fn ranked_candidates_puts_eligible_before_abstained_across_subjects() {
+        let best = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(100, 10, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let second = candidate(
+            "src/b.rs",
+            "person-b",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let zero = candidate(
+            "src/c.rs",
+            "person-zero",
+            basis(0, 0, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let bot = candidate(
+            "src/a.rs",
+            "person-bot",
+            basis(10, 50, 0, 0, Some(0), 990, IdentityStrength::Strong),
+        );
+        let weak = candidate(
+            "src/b.rs",
+            "person-weak",
+            basis(0, 0, 0, 4, Some(0), 0, IdentityStrength::Weak),
+        );
+
+        let ranked = ranked_candidates(&[
+            weak.clone(),
+            bot.clone(),
+            second.clone(),
+            zero.clone(),
+            best.clone(),
+        ]);
+        assert_eq!(ranked.len(), 5);
+
+        // Eligible first, by the candidate_rank ordering under DERIVATION_V1.
+        assert_eq!(
+            ranked[0].rank,
+            OwnerRank::Eligible {
+                rank: 1,
+                score_micros: 1250
+            }
+        );
+        assert_eq!(ranked[0].candidate, best);
+        assert_eq!(
+            ranked[1].rank,
+            OwnerRank::Eligible {
+                rank: 2,
+                score_micros: 175
+            }
+        );
+        assert_eq!(ranked[1].candidate, second);
+        assert!(ranked[0].rank.is_eligible() && ranked[1].rank.is_eligible());
+
+        // Abstained kept at the tail, flagged, ordered by reason.
+        assert_eq!(
+            ranked[2].rank,
+            OwnerRank::Abstain(AbstainReason::InsufficientHistory)
+        );
+        assert_eq!(ranked[2].candidate, zero);
+        assert_eq!(
+            ranked[3].rank,
+            OwnerRank::Abstain(AbstainReason::BotDominated)
+        );
+        assert_eq!(ranked[3].candidate, bot);
+        assert_eq!(
+            ranked[4].rank,
+            OwnerRank::Abstain(AbstainReason::IdentityAmbiguous)
+        );
+        assert_eq!(ranked[4].candidate, weak);
+        assert_eq!(
+            ranked[4].rank.abstain_reason(),
+            Some(AbstainReason::IdentityAmbiguous)
+        );
+
+        // The rank ordering itself places eligible before abstain.
+        assert!(
+            OwnerRank::Eligible {
+                rank: 2,
+                score_micros: 0
+            } < OwnerRank::Abstain(AbstainReason::BotDominated)
+        );
+    }
+
+    #[test]
+    fn bot_dominated_candidate_stays_at_tail_despite_a_large_basis() {
+        let eligible = candidate(
+            "src/a.rs",
+            "person-a",
+            basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong),
+        );
+        let bot = candidate(
+            "src/a.rs",
+            "person-bot",
+            basis(1000, 999, 0, 0, Some(0), 99_000, IdentityStrength::Strong),
+        );
+        let ranked = ranked_candidates(&[bot, eligible]);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].candidate.person_id, "person-a");
+        assert!(ranked[0].rank.is_eligible());
+        assert_eq!(ranked[1].candidate.person_id, "person-bot");
+        assert_eq!(
+            ranked[1].rank,
+            OwnerRank::Abstain(AbstainReason::BotDominated)
+        );
+    }
+
+    #[test]
+    fn ranked_candidates_breaks_equal_scores_by_subject_then_person() {
+        let tied = |subject: &str, person_id: &str| {
+            candidate(
+                subject,
+                person_id,
+                basis(100, 10, 0, 0, Some(0), 0, IdentityStrength::Strong),
+            )
+        };
+        let input = vec![
+            tied("src/b.rs", "person-a"),
+            tied("src/a.rs", "person-z"),
+            tied("src/a.rs", "person-a"),
+        ];
+        let ranked = ranked_candidates(&input);
+        let keys: Vec<(&str, &str, OwnerRank)> = ranked
+            .iter()
+            .map(|row| {
+                (
+                    row.candidate.subject.as_str(),
+                    row.candidate.person_id.as_str(),
+                    row.rank,
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (
+                    "src/a.rs",
+                    "person-a",
+                    OwnerRank::Eligible {
+                        rank: 1,
+                        score_micros: 1250
+                    }
+                ),
+                (
+                    "src/a.rs",
+                    "person-z",
+                    OwnerRank::Eligible {
+                        rank: 2,
+                        score_micros: 1250
+                    }
+                ),
+                (
+                    "src/b.rs",
+                    "person-a",
+                    OwnerRank::Eligible {
+                        rank: 3,
+                        score_micros: 1250
+                    }
+                ),
+            ]
+        );
+
+        let mut reversed = input;
+        reversed.reverse();
+        assert_eq!(ranked_candidates(&reversed), ranked);
+    }
+
+    #[test]
+    fn ranked_candidates_from_empty_input_is_empty() {
+        assert!(ranked_candidates(&[]).is_empty());
     }
 }
