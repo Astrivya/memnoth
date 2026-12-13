@@ -3,11 +3,11 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::credentials::CredentialStore;
+use crate::credentials::{CredentialStore, CredentialStoreTrait};
 
 /// Information about a stored access token.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -180,6 +180,80 @@ impl WhoamiInfo {
 /// A refresh callback: `(refresh_token, org_id)` to freshly minted credentials.
 pub type RefreshCallback = Arc<dyn Fn(String, Option<String>) -> Result<TokenInfo> + Send + Sync>;
 
+/// Store key under which an org's token is persisted: `token:<org>`, with
+/// `token:default` for the default (no-org) token.
+fn token_store_key(org_id: Option<&str>) -> String {
+    format!("token:{}", org_id.unwrap_or("default"))
+}
+
+/// Token key names worth probing for on a store that cannot enumerate.
+///
+/// The OS keychain answers `get(name)` but offers no listing, so a token
+/// held only there can only be found by probing names this code already
+/// knows: the default token, tokens for orgs this cache instance already
+/// knows (from an earlier `set`/`load` in this process), and every
+/// `token:` name the store did enumerate. Org ids are open-ended, so a
+/// keyring-only token for an org nothing has seen yet stays undiscoverable
+/// until enumeration (file store) or a prior `set` makes the name known.
+fn token_probe_candidates(
+    known_orgs: &[Option<String>],
+    enumerated_keys: &[String],
+) -> Vec<String> {
+    let mut candidates = BTreeSet::new();
+    candidates.insert(token_store_key(None));
+    for org in known_orgs {
+        candidates.insert(token_store_key(org.as_deref()));
+    }
+    for key in enumerated_keys {
+        if key.starts_with("token:") {
+            candidates.insert(key.clone());
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+/// Forward the store trait to the enum's per-backend dispatch, so a
+/// `CredentialStore` sits behind the same trait object as any other backend
+/// (and test doubles) and `TokenCache` depends only on the trait. This is
+/// what lets `load` probe known names via `list_keys_among` uniformly.
+#[async_trait::async_trait]
+impl CredentialStoreTrait for CredentialStore {
+    async fn get(&self, key: &str) -> Result<Option<String>> {
+        match self {
+            CredentialStore::Keyring(s) => s.get(key).await,
+            CredentialStore::File(s) => s.get(key).await,
+        }
+    }
+
+    async fn set(&self, key: &str, value: String) -> Result<()> {
+        match self {
+            CredentialStore::Keyring(s) => s.set(key, value).await,
+            CredentialStore::File(s) => s.set(key, value).await,
+        }
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        match self {
+            CredentialStore::Keyring(s) => s.delete(key).await,
+            CredentialStore::File(s) => s.delete(key).await,
+        }
+    }
+
+    async fn list_keys(&self) -> Result<Vec<String>> {
+        match self {
+            CredentialStore::Keyring(s) => s.list_keys().await,
+            CredentialStore::File(s) => s.list_keys().await,
+        }
+    }
+
+    async fn list_keys_among(&self, candidates: &[String]) -> Result<Vec<String>> {
+        match self {
+            CredentialStore::Keyring(s) => s.list_keys_among(candidates).await,
+            CredentialStore::File(s) => s.list_keys_among(candidates).await,
+        }
+    }
+}
+
 /// Token cache with automatic refresh logic.
 ///
 /// Stores tokens per organization/context and handles refresh when needed.
@@ -187,7 +261,7 @@ pub struct TokenCache {
     /// In-memory cache: org_id -> TokenInfo (None = default/global)
     cache: Arc<RwLock<HashMap<Option<String>, TokenInfo>>>,
     /// Credential store for persistence
-    store: Arc<CredentialStore>,
+    store: Arc<dyn CredentialStoreTrait>,
     /// Refresh callback: (refresh_token, org_id) -> new TokenInfo
     refresh_fn: Option<RefreshCallback>,
 }
@@ -195,6 +269,17 @@ pub struct TokenCache {
 impl TokenCache {
     /// Create a new token cache with a credential store.
     pub fn new(store: Arc<CredentialStore>) -> Self {
+        Self {
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            store,
+            refresh_fn: None,
+        }
+    }
+
+    /// Test-only constructor over any store backend, including doubles that
+    /// cannot enumerate their keys the way the OS keychain cannot.
+    #[cfg(test)]
+    fn new_with_store(store: Arc<dyn CredentialStoreTrait>) -> Self {
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
             store,
@@ -212,20 +297,40 @@ impl TokenCache {
     }
 
     /// Load all tokens from the credential store.
+    ///
+    /// Enumerated keys alone are not enough: the OS keychain cannot list
+    /// the names it holds, so a token stored only there is invisible to
+    /// `list_keys`. Known token names are therefore also probed with
+    /// `list_keys_among` (see `token_probe_candidates`): the default token,
+    /// tokens for orgs this cache already knows, and every token name the
+    /// store did enumerate. The loaded set is the union of both, loaded
+    /// exactly as enumerated tokens were before, so file-store behaviour
+    /// (arbitrary org discovery by enumeration) is unchanged.
     pub async fn load(&self) -> Result<()> {
-        let keys = self.store.list_keys().await?;
+        let known_orgs: Vec<Option<String>> = {
+            let cache = self.cache.read().await;
+            cache.keys().cloned().collect()
+        };
+        let enumerated = self.store.list_keys().await?;
+        let candidates = token_probe_candidates(&known_orgs, &enumerated);
+        let probed = self.store.list_keys_among(&candidates).await?;
+
+        let mut keys = BTreeSet::new();
+        keys.extend(
+            enumerated
+                .into_iter()
+                .filter(|key| key.starts_with("token:")),
+        );
+        keys.extend(probed);
+
         let mut cache = self.cache.write().await;
-
         for key in keys {
-            if key.starts_with("token:") {
-                let org_id = key.strip_prefix("token:");
-                let org_key = org_id.map(|s| s.to_string());
+            let org_key = key.strip_prefix("token:").map(|s| s.to_string());
 
-                if let Some(value) = self.store.get(&key).await?
-                    && let Ok(token_info) = serde_json::from_str::<TokenInfo>(&value)
-                {
-                    cache.insert(org_key, token_info);
-                }
+            if let Some(value) = self.store.get(&key).await?
+                && let Ok(token_info) = serde_json::from_str::<TokenInfo>(&value)
+            {
+                cache.insert(org_key, token_info);
             }
         }
         Ok(())
@@ -264,7 +369,7 @@ impl TokenCache {
         }
 
         // Try to load from store if not in cache
-        let store_key = format!("token:{}", org_id.unwrap_or("default"));
+        let store_key = token_store_key(org_id);
         if let Some(value) = self.store.get(&store_key).await?
             && let Ok(token_info) = serde_json::from_str::<TokenInfo>(&value)
         {
@@ -318,7 +423,7 @@ impl TokenCache {
         }
 
         // Persist to credential store
-        let store_key = format!("token:{}", org_id.unwrap_or("default"));
+        let store_key = token_store_key(org_id);
         let json = serde_json::to_string(&token).context("failed to serialize token")?;
         self.store.set(&store_key, json).await
     }
@@ -331,7 +436,7 @@ impl TokenCache {
             cache.remove(&org_key);
         }
 
-        let store_key = format!("token:{}", org_id.unwrap_or("default"));
+        let store_key = token_store_key(org_id);
         self.store.delete(&store_key).await
     }
 
@@ -348,7 +453,7 @@ impl TokenCache {
         drop(cache);
 
         for key in keys {
-            let store_key = format!("token:{}", key.as_deref().unwrap_or("default"));
+            let store_key = token_store_key(key.as_deref());
             let _ = self.store.delete(&store_key).await;
         }
 
@@ -419,7 +524,7 @@ impl WhoamiCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{CredentialStore, FileCredentialStore};
+    use crate::credentials::{CredentialStore, CredentialStoreTrait, FileCredentialStore};
     use chrono::Duration;
     use tempfile::tempdir;
 
@@ -509,5 +614,173 @@ mod tests {
         assert!(redacted.contains("user123"));
         assert!(redacted.contains("test@example.com"));
         assert!(redacted.contains("orgs: 0"));
+    }
+
+    /// Stand-in for an OS-keychain-backed store: answers `get` by name but,
+    /// like the keychain, cannot enumerate the names it holds — `list_keys`
+    /// is always empty, so anything `load` finds here was found by probing.
+    struct NonEnumeratingStore {
+        entries: std::sync::Mutex<HashMap<String, String>>,
+    }
+
+    impl NonEnumeratingStore {
+        fn seeded(entries: HashMap<String, String>) -> Self {
+            Self {
+                entries: std::sync::Mutex::new(entries),
+            }
+        }
+
+        fn insert(&self, key: &str, value: String) {
+            self.entries.lock().unwrap().insert(key.to_string(), value);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialStoreTrait for NonEnumeratingStore {
+        async fn get(&self, key: &str) -> Result<Option<String>> {
+            Ok(self.entries.lock().unwrap().get(key).cloned())
+        }
+
+        async fn set(&self, key: &str, value: String) -> Result<()> {
+            self.insert(key, value);
+            Ok(())
+        }
+
+        async fn delete(&self, key: &str) -> Result<()> {
+            self.entries.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        async fn list_keys(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn token_json(token: &TokenInfo) -> String {
+        serde_json::to_string(token).unwrap()
+    }
+
+    #[test]
+    fn probe_candidates_cover_default_known_orgs_and_enumerated() {
+        let known_orgs = vec![None, Some("org-1".to_string())];
+        let enumerated = vec!["token:org-2".to_string(), "api_key".to_string()];
+
+        assert_eq!(
+            token_probe_candidates(&known_orgs, &enumerated),
+            vec![
+                "token:default".to_string(),
+                "token:org-1".to_string(),
+                "token:org-2".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn load_probes_default_token_on_non_enumerating_store() {
+        let store = Arc::new(NonEnumeratingStore::seeded(HashMap::from([(
+            "token:default".to_string(),
+            token_json(&TokenInfo::new("keyring-only-token".to_string())),
+        )])));
+        // The premise, stated plainly: enumeration sees nothing.
+        assert!(store.list_keys().await.unwrap().is_empty());
+
+        let cache = TokenCache::new_with_store(store);
+        cache.load().await.unwrap();
+
+        let loaded = cache
+            .get(Some("default"))
+            .await
+            .unwrap()
+            .expect("probed default token must be loaded");
+        assert_eq!(loaded.access_token, "keyring-only-token");
+    }
+
+    #[tokio::test]
+    async fn load_probes_known_org_token_on_non_enumerating_store() {
+        let seeded = TokenInfo::new("keyring-org-token".to_string());
+        let store = Arc::new(NonEnumeratingStore::seeded(HashMap::from([(
+            "token:org-42".to_string(),
+            token_json(&seeded),
+        )])));
+        let cache = TokenCache::new_with_store(store.clone());
+
+        // Make org-42 a known org for this cache instance, as a prior
+        // `set` in this process would, then restore the seeded store
+        // value (`set` overwrote it) so `load` has something to discover.
+        cache
+            .set(
+                Some("org-42"),
+                TokenInfo::new("placeholder-token".to_string()),
+            )
+            .await
+            .unwrap();
+        store.insert("token:org-42", token_json(&seeded));
+
+        assert!(store.list_keys().await.unwrap().is_empty());
+        cache.load().await.unwrap();
+
+        let loaded = cache
+            .get(Some("org-42"))
+            .await
+            .unwrap()
+            .expect("probed org token must be loaded");
+        assert_eq!(loaded.access_token, "keyring-org-token");
+    }
+
+    #[tokio::test]
+    async fn load_skips_unparsable_probed_token() {
+        let store = Arc::new(NonEnumeratingStore::seeded(HashMap::from([(
+            "token:default".to_string(),
+            "not-json".to_string(),
+        )])));
+        let cache = TokenCache::new_with_store(store);
+
+        cache.load().await.unwrap();
+
+        assert_eq!(cache.get(Some("default")).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn load_still_enumerates_file_store_tokens() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        let store = Arc::new(CredentialStore::File(
+            FileCredentialStore::at_path(&path).await.unwrap(),
+        ));
+        let cache = TokenCache::new(store);
+        cache
+            .set(Some("org-7"), TokenInfo::new("file-org-token".to_string()))
+            .await
+            .unwrap();
+        cache
+            .set(None, TokenInfo::new("file-default-token".to_string()))
+            .await
+            .unwrap();
+
+        // Fresh store and cache over the same file: nothing is known
+        // in-memory, so the org token can only be found by enumeration,
+        // exactly as before the probe was added.
+        let store = Arc::new(CredentialStore::File(
+            FileCredentialStore::at_path(&path).await.unwrap(),
+        ));
+        let fresh = TokenCache::new(store);
+        fresh.load().await.unwrap();
+
+        assert_eq!(
+            fresh
+                .get(Some("org-7"))
+                .await
+                .unwrap()
+                .map(|token| token.access_token),
+            Some("file-org-token".to_string())
+        );
+        assert_eq!(
+            fresh
+                .get(Some("default"))
+                .await
+                .unwrap()
+                .map(|token| token.access_token),
+            Some("file-default-token".to_string())
+        );
     }
 }
