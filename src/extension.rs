@@ -419,6 +419,29 @@ pub fn name_length_range(names: &[String]) -> (usize, usize) {
     (min_name_length(names), max_name_length(names))
 }
 
+/// Return the integer mean length, counted in Unicode scalar values, of the
+/// exact non-blank names. Pure — it only reads its input, with no store access,
+/// I/O, or clock. Length is measured on the exact stored string via
+/// `chars().count()` (characters, not bytes), with no trimming or normalization
+/// applied: a name like `"  beta  "` contributes all of its surrounding
+/// spaces. Blank (empty or whitespace-only) entries are ignored entirely —
+/// they contribute neither a length nor a count. The mean is integer division
+/// (the fractional part is discarded); an empty slice, or a slice whose every
+/// entry is blank, returns 0. Duplicates contribute once per entry, so they
+/// weigh the mean just as they do for the other length helpers.
+pub fn average_name_length(names: &[String]) -> usize {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for name in names {
+        if name.trim().is_empty() {
+            continue;
+        }
+        total += name.chars().count();
+        count += 1;
+    }
+    if count == 0 { 0 } else { total / count }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,6 +1365,69 @@ mod tests {
                 (min_name_length(&names), max_name_length(&names)),
                 "composition case: {label}"
             );
+        }
+    }
+
+    #[test]
+    fn average_name_length_table_driven() {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            ("empty", vec![], 0),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                4,
+            ),
+            ("single", vec!["a".into()], 1),
+            (
+                "duplicates each weigh",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                4,
+            ),
+            (
+                "blanks ignored",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                5,
+            ),
+            (
+                "all blanks",
+                vec!["".into(), "   ".into(), "\t".into(), "\n".into()],
+                0,
+            ),
+            (
+                "unicode whitespace is blank",
+                vec!["\u{2003}".into(), "\u{00A0}".into(), "\u{3000}".into()],
+                0,
+            ),
+            (
+                "length is exact, not trimmed",
+                vec!["  beta  ".into(), "alpha".into()],
+                6,
+            ),
+            (
+                "integer division discards remainder",
+                vec!["a".into(), "bb".into()],
+                1,
+            ),
+            ("chars not bytes for accented", vec!["é".into()], 1),
+            (
+                "unicode chars not bytes",
+                vec!["café".into(), "日本語".into()],
+                3,
+            ),
+            ("CJK chars not bytes", vec!["日本語".into()], 3),
+            (
+                "unicode with blank ignored",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                ],
+                3,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(average_name_length(&names), expected, "case: {label}");
         }
     }
 }

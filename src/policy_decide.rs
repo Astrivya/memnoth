@@ -1048,6 +1048,26 @@ pub fn explicit_outcome(tier: Option<&str>) -> &'static str {
     outcome_label(tier.unwrap_or(default_tier()))
 }
 
+/// The canonical tier label of an explicit tier, or the default tier label
+/// when the caller has no tier — a pure composition of [`fail_closed_tier`]
+/// over `tier.unwrap_or("")`, with no rule of its own.
+///
+/// `explicit_tier(None)` *is* `fail_closed_tier("")`: an absent tier resolves
+/// through the empty label, which names no tier and fails closed to [`Tier::T0`],
+/// the strictest tier that never runs. `explicit_tier(Some(label))` *is*
+/// `fail_closed_tier(label)` for every label: the four exact words resolve to
+/// themselves, while a label that is unknown, blank, padded or of the wrong
+/// case fails closed to `T0`. Every emitted word comes from [`Tier::as_str`]
+/// through [`fail_closed_tier`], so no tier word is re-spelled here and no new
+/// label is invented. The fallback is reached through the empty label, the
+/// same one [`default_tier`] uses, so a caller that has no tier yet gets the
+/// one that permits nothing until a real floor raises it.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn explicit_tier(tier: Option<&str>) -> &'static str {
+    fail_closed_tier(tier.unwrap_or(""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2875,5 +2895,97 @@ mod tests {
         assert_eq!(explicit_outcome(None), allowed_outcome_label());
         assert_eq!(explicit_outcome(None), outcome_for_tier(""));
         assert_eq!(explicit_outcome(None), outcome_label(default_tier()));
+    }
+
+    #[test]
+    fn explicit_tier_maps_none_and_each_real_tier_to_its_exact_label() {
+        // Exact table: None resolves through the empty label to T0, and each
+        // of the four real labels maps to itself. Every expected word comes
+        // from Tier::as_str, and each answer is exactly the composition
+        // fail_closed_tier(tier.unwrap_or("")) — no rule of its own.
+        let cases: [(Option<&str>, &str); 5] = [
+            (None, Tier::T0.as_str()),
+            (Some(Tier::T0.as_str()), Tier::T0.as_str()),
+            (Some(Tier::T1.as_str()), Tier::T1.as_str()),
+            (Some(Tier::T2.as_str()), Tier::T2.as_str()),
+            (Some(Tier::T3.as_str()), Tier::T3.as_str()),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(explicit_tier(tier), expected, "tier={tier:?}");
+            assert_eq!(
+                explicit_tier(tier),
+                fail_closed_tier(tier.unwrap_or("")),
+                "composition: tier={tier:?}"
+            );
+            assert!(
+                Tier::from_label(explicit_tier(tier)).is_ok(),
+                "typed label: tier={tier:?}"
+            );
+        }
+        // Cover every real tier through the typed vocabulary as well: the
+        // table above spells each label once, and this pins the loop to ALL.
+        for tier in Tier::ALL {
+            assert_eq!(
+                explicit_tier(Some(tier.as_str())),
+                tier.as_str(),
+                "tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_tier_fails_closed_to_t0_for_unknown_blank_and_case_variants() {
+        // Every explicit label outside the four exact words fails closed
+        // through fail_closed_tier: an invented tier, a wire/outcome word, a
+        // blank, padding, whitespace, or a wrong case yields T0. The
+        // composition still holds — the explicit label is consumed as given,
+        // never normalised or guessed.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated", "bogus",
+        ];
+        for input in inputs {
+            assert_eq!(
+                explicit_tier(Some(input)),
+                Tier::T0.as_str(),
+                "input={input:?}"
+            );
+            assert_eq!(
+                explicit_tier(Some(input)),
+                fail_closed_tier(input),
+                "composition: input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_tier_agrees_with_default_and_is_pure() {
+        // None resolves through the empty label to the default tier, so it
+        // agrees with fail_closed_tier(""), default_tier() and strictest_tier().
+        // An explicit empty label agrees with it too, as does an explicit
+        // default-tier label. Same input, same bytes: no I/O, clock, or state
+        // leaks into the answer.
+        let cases: [Option<&str>; 8] = [
+            None,
+            Some(Tier::T0.as_str()),
+            Some(Tier::T3.as_str()),
+            Some("T4"),
+            Some(""),
+            Some("t0"),
+            Some("T0 "),
+            Some("deny"),
+        ];
+        for tier in cases {
+            assert_eq!(
+                explicit_tier(tier),
+                explicit_tier(tier),
+                "pure: tier={tier:?}"
+            );
+        }
+        assert_eq!(explicit_tier(None), explicit_tier(Some("")));
+        assert_eq!(explicit_tier(None), fail_closed_tier(""));
+        assert_eq!(explicit_tier(None), default_tier());
+        assert_eq!(explicit_tier(None), strictest_tier());
+        assert_eq!(explicit_tier(None), explicit_tier(Some(default_tier())));
     }
 }
