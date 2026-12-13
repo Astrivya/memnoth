@@ -384,3 +384,102 @@ pub fn validate(manifest: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+/// Exact, case-sensitive row status literals understood by [`compat_counts`].
+///
+/// This module's validator only defines client *verification* statuses
+/// (`live-verified` / `not-live-verified`); it has no row-level status
+/// vocabulary of its own. These three are therefore the fallback literals for
+/// compatibility rows, and are the only strings a row may use to land in a
+/// bucket.
+pub const STATUS_SUPPORTED: &str = "ok";
+pub const STATUS_PARTIAL: &str = "partial";
+pub const STATUS_UNSUPPORTED: &str = "fail";
+
+/// Counts of compatibility rows bucketed by exact status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompatCounts {
+    /// Rows whose status equals [`STATUS_SUPPORTED`] exactly.
+    pub supported: usize,
+    /// Rows whose status equals [`STATUS_PARTIAL`] exactly.
+    pub partial: usize,
+    /// Rows whose status equals [`STATUS_UNSUPPORTED`] exactly.
+    pub unsupported: usize,
+}
+
+/// Count compatibility `rows` by their exact, case-sensitive status literal.
+///
+/// The match is byte-exact: `"OK"`, `"Ok"`, `" ok"`, `"ok "` and `"FAIL"` are
+/// all unknown. **Unknown statuses are ignored** — they are never folded into
+/// `unsupported` and they do not produce an error. A row is counted only when
+/// it equals one of the three literals above exactly. Consequently the sum of
+/// the three counts may be smaller than `rows.len()`, and an all-unknown slice
+/// yields a zeroed [`CompatCounts`].
+pub fn compat_counts(rows: &[String]) -> CompatCounts {
+    let mut counts = CompatCounts::default();
+    for row in rows {
+        match row.as_str() {
+            STATUS_SUPPORTED => counts.supported += 1,
+            STATUS_PARTIAL => counts.partial += 1,
+            STATUS_UNSUPPORTED => counts.unsupported += 1,
+            _ => {} // unknown statuses are ignored, never counted as unsupported
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn compat_counts_mixed_rows() {
+        assert_eq!(
+            compat_counts(&rows(&["ok", "partial", "fail", "ok", "fail", "fail"])),
+            CompatCounts {
+                supported: 2,
+                partial: 1,
+                unsupported: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn compat_counts_ignores_unknown_statuses() {
+        // Only the one byte-exact `ok` counts. Case variants, padding, empty
+        // strings and unrelated statuses are ignored — notably NOT tallied as
+        // unsupported, which is the pinned behaviour.
+        assert_eq!(
+            compat_counts(&rows(&[
+                "ok",
+                "OK",
+                "Ok",
+                " ok",
+                "ok ",
+                "unknown",
+                "",
+                "PARTIAL",
+                "FAIL",
+                "not-live-verified",
+            ])),
+            CompatCounts {
+                supported: 1,
+                partial: 0,
+                unsupported: 0,
+            }
+        );
+        assert_eq!(
+            compat_counts(&rows(&["mystery", "N/A"])),
+            CompatCounts::default()
+        );
+    }
+
+    #[test]
+    fn compat_counts_empty_slice_is_zeroed() {
+        assert_eq!(compat_counts(&[]), CompatCounts::default());
+    }
+}

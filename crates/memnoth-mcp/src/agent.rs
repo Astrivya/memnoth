@@ -32,6 +32,19 @@ pub const AGENT_TOOLS: &[&str] = &[
     "agent_set_model",
 ];
 
+/// Render a tool-name list as a stable, human-readable summary: one
+/// `agent tools=<n>` header followed by one `<name>` line per entry, in input
+/// order. Pure, with no trailing newline, so callers can log it verbatim or
+/// append further text. An empty slice renders as `agent tools=0`.
+pub fn render_agent_tools(tools: &[String]) -> String {
+    let mut out = format!("agent tools={}", tools.len());
+    for name in tools {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
 /// Idle time after which an abandoned session connection is reaped.
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -793,3 +806,25 @@ fn session_ttl_from_env() -> Duration {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod render_tools_tests {
+    use super::render_agent_tools;
+
+    #[test]
+    fn render_agent_tools_mixed() {
+        let tools: Vec<String> = ["agent_prompt", "agent_wait", "agent_events"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            render_agent_tools(&tools),
+            "agent tools=3\nagent_prompt\nagent_wait\nagent_events"
+        );
+    }
+
+    #[test]
+    fn render_agent_tools_empty() {
+        assert_eq!(render_agent_tools(&[]), "agent tools=0");
+    }
+}
