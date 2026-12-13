@@ -95,6 +95,42 @@ fn post_feedback(
     result.context("the control plane refused the feedback")
 }
 
+/// Tallies a batch of feedback by the kind the control plane reports back.
+/// Pure: no network, no state, no config — just a case-sensitive, exact-match
+/// count of the labels. Anything that is not exactly `"accepted"` or
+/// `"rejected"` lands in `other`, which keeps new/unknown kinds from being
+/// silently dropped or miscounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FeedbackCounts {
+    pub accepted: usize,
+    pub rejected: usize,
+    pub other: usize,
+}
+
+/// Count `accepted` / `rejected` / `other` from a slice of kind labels.
+pub fn feedback_counts(kinds: &[String]) -> FeedbackCounts {
+    let mut counts = FeedbackCounts::default();
+    for kind in kinds {
+        match kind.as_str() {
+            "accepted" => counts.accepted += 1,
+            "rejected" => counts.rejected += 1,
+            _ => counts.other += 1,
+        }
+    }
+    counts
+}
+
+/// Render a batch of feedback labels as one line per label, in input order.
+/// Pure: no network, no state, no clock. Each label is written verbatim —
+/// never trimmed and never deduplicated — so blank labels stay as blank lines
+/// and repeats stay as repeats. An empty batch reads `no feedback`.
+pub fn render_feedback_lines(labels: &[String]) -> String {
+    if labels.is_empty() {
+        return "no feedback".to_string();
+    }
+    labels.join("\n")
+}
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -1162,6 +1198,64 @@ mod tests {
 
     fn app() -> App {
         App::new("s", false)
+    }
+
+    #[test]
+    fn feedback_counts_mixed_including_case_variants() {
+        let kinds = ["accepted", "rejected", "accepted", "pending", "Accepted"].map(String::from);
+        assert_eq!(
+            feedback_counts(&kinds),
+            FeedbackCounts {
+                accepted: 2,
+                rejected: 1,
+                other: 2,
+            },
+            "matching is case-sensitive: capitalised Accepted is other"
+        );
+    }
+
+    #[test]
+    fn feedback_counts_empty_is_all_zero() {
+        assert_eq!(feedback_counts(&[]), FeedbackCounts::default());
+    }
+
+    #[test]
+    fn feedback_counts_unknown_kinds_are_other() {
+        let kinds = ["", "PENDING", "accepted ", "rejected!"].map(String::from);
+        assert_eq!(
+            feedback_counts(&kinds),
+            FeedbackCounts {
+                accepted: 0,
+                rejected: 0,
+                other: 4,
+            },
+            "whitespace and near-misses are never a match"
+        );
+    }
+
+    #[test]
+    fn render_feedback_lines_is_verbatim_and_order_preserving() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("empty", &[], "no feedback"),
+            ("single", &["accepted"], "accepted"),
+            (
+                "mixed",
+                &["accepted", "rejected", "pending"],
+                "accepted\nrejected\npending",
+            ),
+            ("duplicates", &["bug", "bug", "bug"], "bug\nbug\nbug"),
+            // No trim: a blank label is a blank line and spaces survive.
+            ("blank labels", &["", "accepted", "  "], "\naccepted\n  "),
+            (
+                "unicode",
+                &["café", "東京", "✅ done"],
+                "café\n東京\n✅ done",
+            ),
+        ];
+        for (name, labels, expected) in cases {
+            let labels: Vec<String> = labels.iter().map(|label| (*label).to_string()).collect();
+            assert_eq!(render_feedback_lines(&labels), *expected, "case: {name}");
+        }
     }
 
     fn opened() -> FeedbackOverlay {

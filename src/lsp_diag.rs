@@ -90,6 +90,16 @@ pub fn after_write_with(
     }
 }
 
+/// A single-line, machine-readable summary of an LSP diagnostic count.
+///
+/// This is pure: the same counts always render the same line, with no server,
+/// environment, or file-system dependency. It is the shape callers embed when
+/// they need only the counts, not the full paragraph from [`after_write`].
+#[must_use]
+pub fn render_lsp_diagnostics(errors: usize, warnings: usize) -> String {
+    format!("lsp errors={errors} warnings={warnings}")
+}
+
 /// `MEMNOTH_AUTO_LSP=1` opts in; `MEMNOTH_LSP_ALLOW=rust,python` narrows the
 /// languages. Absent either, the default policy refuses every start.
 fn policy_from_env() -> AutoStartPolicy {
@@ -162,6 +172,14 @@ fn diagnostic_code(diagnostic: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lsp_counts_render_as_one_exact_line() {
+        assert_eq!(render_lsp_diagnostics(0, 0), "lsp errors=0 warnings=0");
+        assert_eq!(render_lsp_diagnostics(3, 7), "lsp errors=3 warnings=7");
+        assert_eq!(render_lsp_diagnostics(12, 0), "lsp errors=12 warnings=0");
+        assert_eq!(render_lsp_diagnostics(0, 42), "lsp errors=0 warnings=42");
+    }
 
     #[test]
     fn a_clean_file_returns_no_paragraph_at_all() {

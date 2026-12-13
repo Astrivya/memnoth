@@ -123,6 +123,18 @@ fn available_commands(extension: &InstalledExtension) -> String {
     }
 }
 
+/// Render an extension-command list for display.
+///
+/// Pure: it only formats its input. The first line is the count, followed by
+/// one line per command in the exact order given. An empty list renders as just
+/// `commands=0` (no trailing newline).
+pub fn render_extension_commands(names: &[String]) -> String {
+    let mut lines = Vec::with_capacity(names.len() + 1);
+    lines.push(format!("commands={}", names.len()));
+    lines.extend(names.iter().cloned());
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +239,23 @@ mod tests {
         store.uninstall("reviewer").unwrap();
         assert!(store.list().unwrap().is_empty());
         assert!(resolve(home, "reviewer:review").is_err());
+    }
+
+    #[test]
+    fn render_extension_commands_mixed_in_input_order() {
+        let names = vec![
+            "review".to_string(),
+            "ship".to_string(),
+            "review".to_string(),
+        ];
+        assert_eq!(
+            render_extension_commands(&names),
+            "commands=3\nreview\nship\nreview"
+        );
+    }
+
+    #[test]
+    fn render_extension_commands_empty() {
+        assert_eq!(render_extension_commands(&[]), "commands=0");
     }
 }
