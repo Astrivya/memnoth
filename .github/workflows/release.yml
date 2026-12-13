@@ -527,14 +527,16 @@ jobs:
           Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
           Add-MpPreference -ExclusionPath "D:\a\_temp"
 
-      # Two packages, not one. `memnoth mcp serve` execs a separate
+      # Three packages, not one. `memnoth mcp serve` execs a separate
       # `memnoth-mcp` server, so an archive that carries only `memnoth` has no
       # server to start: it either fails, or — worse — starts whatever
       # `memnoth-mcp` happens to be on PATH, which is how a stale beta.1 server
       # served a beta.2 CLI and answered writes in a read-only session.
+      # `memnoth-docs` ships beside them: it is a separate read-only docs
+      # server binary, so it is built and archived with the other two.
       - name: cargo build
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}" -p memnoth -p memnoth-mcp
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p memnoth -p memnoth-mcp -p memnoth-docs
 
       # A binary that builds and does not run is the failure this step exists
       # for: it is caught here, on the runner, rather than by whoever installs
@@ -625,8 +627,17 @@ jobs:
             echo "no server at $server" >&2
             exit 1
           fi
+          docs_server="target/$target/release/memnoth-docs"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            docs_server="$docs_server.exe"
+          fi
+          if [ ! -f "$docs_server" ]; then
+            echo "no docs server at $docs_server" >&2
+            exit 1
+          fi
           cp "$binary" "$stage/"
           cp "$server" "$stage/"
+          cp "$docs_server" "$stage/"
           cp README.md "$stage/"
 
           artifact="memnoth-$target"
@@ -634,10 +645,10 @@ jobs:
             artifact="$artifact.zip"
             # A relative destination: 7z is a native executable and Git Bash
             # mangles a POSIX absolute path into something it cannot open.
-            (cd "$stage" && 7z a -tzip "../../$artifact" memnoth.exe memnoth-mcp.exe README.md > /dev/null)
+            (cd "$stage" && 7z a -tzip "../../$artifact" memnoth.exe memnoth-mcp.exe memnoth-docs.exe README.md > /dev/null)
           else
             artifact="$artifact.tar.gz"
-            tar -czf "$artifact" -C "$stage" memnoth memnoth-mcp README.md
+            tar -czf "$artifact" -C "$stage" memnoth memnoth-mcp memnoth-docs README.md
           fi
 
       # Signing happens before the digest is written: a re-signed or notarized
@@ -833,10 +844,11 @@ jobs:
             (cd "$dir" && sha256sum -c "$(basename "$sha")")
           done
 
-          # Both binaries, every archive. `memnoth mcp serve` execs
+          # Every shipped binary, every archive. `memnoth mcp serve` execs
           # `memnoth-mcp` from beside the CLI, so an archive carrying only the
           # CLI sends the resolver to PATH — where a server from an older
-          # install answers with the old tool surface.
+          # install answers with the old tool surface. `memnoth-docs` is
+          # checked the same way: it ships beside the server in each archive.
           for archive in artifacts/*/*.tar.gz artifacts/*/*.zip; do
             test -f "$archive" || continue
             case "$archive" in
@@ -845,6 +857,10 @@ jobs:
             esac
             echo "$listing" | grep -E 'memnoth-mcp(\.exe)?$' > /dev/null || {
               echo "$archive has no memnoth-mcp" >&2
+              exit 1
+            }
+            echo "$listing" | grep -E 'memnoth-docs(\.exe)?$' > /dev/null || {
+              echo "$archive has no memnoth-docs" >&2
               exit 1
             }
             echo "$listing" | grep -E '/?memnoth(\.exe)?$' > /dev/null || {
