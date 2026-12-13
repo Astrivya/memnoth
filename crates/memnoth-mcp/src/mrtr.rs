@@ -199,6 +199,18 @@ pub fn decision(tool: &str, args: &Value, params: &Value, principal: Option<&str
     )
 }
 
+/// Render a decision as one machine-readable line: `mrtr <allow|refuse>
+/// reason=<reason|none>`.
+///
+/// Pure: no environment, no state, no I/O — the same inputs always give the
+/// same line. An empty reason is spelled `none` so the line never ends with a
+/// dangling `reason=`; a refusal carries the reason it was refused for.
+pub fn render_mrtr_decision(refused: bool, reason: &str) -> String {
+    let verdict = if refused { "refuse" } else { "allow" };
+    let reason = if reason.is_empty() { "none" } else { reason };
+    format!("mrtr {verdict} reason={reason}")
+}
+
 /// Build the `InputRequiredResult` for a bulk write.
 fn ask(tool: &str, args: &Value, principal: Option<&str>) -> Decision {
     let target = args
@@ -628,6 +640,27 @@ mod tests {
         assert!(
             len <= NONCE_LOG_CAP,
             "the log must not grow without bound (len {len})"
+        );
+    }
+
+    #[test]
+    fn render_mrtr_decision_exact_cases() {
+        // The wire shape is fixed, so assert whole strings — not substrings.
+        assert_eq!(render_mrtr_decision(false, ""), "mrtr allow reason=none");
+        assert_eq!(render_mrtr_decision(true, ""), "mrtr refuse reason=none");
+        assert_eq!(
+            render_mrtr_decision(false, "requested by user"),
+            "mrtr allow reason=requested by user"
+        );
+        assert_eq!(
+            render_mrtr_decision(true, "not confirmed"),
+            "mrtr refuse reason=not confirmed"
+        );
+        // A literal "none" reason is indistinguishable from the empty case,
+        // which is fine: both mean "no reason given" on the wire.
+        assert_eq!(
+            render_mrtr_decision(true, "none"),
+            "mrtr refuse reason=none"
         );
     }
 }

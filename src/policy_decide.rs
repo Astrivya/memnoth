@@ -675,6 +675,47 @@ pub fn decision_counts(rows: &[(&str, &str, Option<&str>)]) -> DecisionCounts {
     counts
 }
 
+/// Stable reason labels for the rows a caller cannot accept because a label
+/// fails to parse, in input order.
+///
+/// Each row is `(outcome label, tier label, reason)`, the same shape
+/// [`render_decision_batch`] and [`decision_counts`] take. The helper reports
+/// only *why* a row is unacceptable; the `reason` field is deliberately not
+/// consulted, since it never affects whether a label parses.
+///
+/// The returned labels are a fixed two-word vocabulary, declared here and
+/// pinned by tests. They name a parse failure, not a verdict, and introduce no
+/// new outcome or tier word — the only parsing is delegated to
+/// [`DecisionOutcome::from_label`] and [`Tier::from_label`]:
+///
+/// * `unknown_outcome` — the row's outcome label fails
+///   [`DecisionOutcome::from_label`].
+/// * `unknown_tier` — the outcome label parses, but the row's tier label fails
+///   [`Tier::from_label`].
+///
+/// Precedence matches [`render_decision_batch`] and [`decision_counts`]: the
+/// outcome is checked first, so a row whose **both** labels are unknown
+/// contributes exactly one `unknown_outcome` and its tier is never consulted.
+/// A row whose two labels both parse contributes nothing. Duplicates are kept
+/// — one label per failing row, in arrival order — so each reason maps back
+/// to its row by index. An empty batch yields an empty vector.
+///
+/// Pure and total: no I/O, no clock, no state.
+pub fn refusal_reasons(rows: &[(&str, &str, Option<&str>)]) -> Vec<&'static str> {
+    const UNKNOWN_OUTCOME: &str = "unknown_outcome";
+    const UNKNOWN_TIER: &str = "unknown_tier";
+
+    let mut reasons = Vec::with_capacity(rows.len());
+    for &(outcome, tier, _) in rows {
+        if DecisionOutcome::from_label(outcome).is_err() {
+            reasons.push(UNKNOWN_OUTCOME);
+        } else if Tier::from_label(tier).is_err() {
+            reasons.push(UNKNOWN_TIER);
+        }
+    }
+    reasons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,5 +1311,99 @@ mod tests {
             rows.len()
         );
         assert_eq!(decision_counts(&rows), decision_counts(&rows));
+    }
+
+    #[test]
+    fn refusal_reasons_labels_only_unparseable_rows_in_order() {
+        // One label per failing row, in arrival order; valid rows and the
+        // reason field contribute nothing. Outcome-first precedence pins the
+        // both-unknown cell to `unknown_outcome` (tier never consulted).
+        let cases: [(&[Row], &[&str]); 6] = [
+            (&[], &[]),
+            (
+                &[
+                    ("allow", "T1", None),
+                    ("ask", "T3", Some("tier:t3-gated")),
+                    ("deny", "T0", None),
+                ],
+                &[],
+            ),
+            (
+                &[
+                    ("allow", "T1", None),
+                    ("bogus", "T1", None),
+                    ("ALLOW", "T1", Some("reason ignored")),
+                ],
+                &["unknown_outcome", "unknown_outcome"],
+            ),
+            (
+                &[("allow", "T9", None), ("deny", "t0", None)],
+                &["unknown_tier", "unknown_tier"],
+            ),
+            (
+                &[
+                    ("bogus", "T9", None),
+                    ("allow", "T1", None),
+                    ("nope", "T4", None),
+                ],
+                &["unknown_outcome", "unknown_outcome"],
+            ),
+            (
+                &[
+                    ("bogus", "T1", None),
+                    ("bogus", "T1", None),
+                    ("allow", "T9", Some("a")),
+                    ("allow", "T9", Some("b")),
+                ],
+                &[
+                    "unknown_outcome",
+                    "unknown_outcome",
+                    "unknown_tier",
+                    "unknown_tier",
+                ],
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(refusal_reasons(rows), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn refusal_reasons_agrees_with_decision_counts_on_refused_rows() {
+        // Every row the tallies mark `refused` yields exactly one label, and
+        // the labels land in the same relative order as the rows.
+        let rows: [Row; 7] = [
+            ("allow", "T1", None),
+            ("bogus", "T1", None),
+            ("ask", "T2", Some("tier:t2-ask")),
+            ("deny", "T4", None),
+            ("bogus", "T9", None),
+            ("allow", "T3", None),
+            ("deny", "t0", None),
+        ];
+        let reasons = refusal_reasons(&rows);
+        let counts = decision_counts(&rows);
+        assert_eq!(
+            reasons,
+            [
+                "unknown_outcome",
+                "unknown_tier",
+                "unknown_outcome",
+                "unknown_tier"
+            ]
+        );
+        assert_eq!(reasons.len(), counts.refused);
+    }
+
+    #[test]
+    fn refusal_reasons_is_pure() {
+        let rows: [Row; 3] = [
+            ("allow", "T1", None),
+            ("bogus", "T9", None),
+            ("deny", "t0", None),
+        ];
+        let first = refusal_reasons(&rows);
+        assert_eq!(first, refusal_reasons(&rows));
+        assert_eq!(first, ["unknown_outcome", "unknown_tier"]);
     }
 }
