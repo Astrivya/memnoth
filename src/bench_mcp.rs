@@ -976,6 +976,24 @@ pub fn gate_index_label(index: usize) -> &'static str {
     gate_label(index).unwrap_or("none")
 }
 
+/// Real gate label at each index in `indices`, or `"none"` for an out-of-range
+/// index, in input order.
+///
+/// Pure: maps every index through [`gate_index_label`] and keeps one result per
+/// index — no skipping, no I/O, no clock, no invented gate label. Input order is
+/// preserved and duplicates are kept (each occurrence yields its own label), so
+/// the result length always equals the input length. An empty input yields an
+/// empty vector; all-out-of-range indices yield one `"none"` per index. Every
+/// non-`"none"` label comes from the real [`GATE_NAMES`] constant via
+/// [`gate_index_label`], so no label can be invented and the fallback can never
+/// collide with a real gate.
+pub fn gate_index_labels(indices: &[usize]) -> Vec<&'static str> {
+    indices
+        .iter()
+        .map(|index| gate_index_label(*index))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2071,6 +2089,82 @@ mod tests {
             assert!(index >= gate_count());
         }
         // The fallback is not itself a real gate label.
+        assert!(!GATE_NAMES.contains(&"none"));
+    }
+
+    #[test]
+    fn gate_index_labels_matches_exact_table() {
+        // Table-driven exact expectations: each index maps through
+        // gate_index_label, including "none" for out-of-range indices, in input
+        // order. Unlike gate_sequence, nothing is skipped: the result length is
+        // always the input length and duplicates are kept as separate labels.
+        let cases: Vec<(Vec<usize>, Vec<&'static str>)> = vec![
+            // empty: no indices, no labels
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                vec![
+                    "handshake",
+                    "tools_list_stability",
+                    "call_latency",
+                    "read_only_denial",
+                    "config_parity",
+                ],
+            ),
+            // mixed: out-of-range slots become "none" in place, survivors keep
+            // their exact positions
+            (
+                vec![0, 5, 2, 99, 4],
+                vec!["handshake", "none", "call_latency", "none", "config_parity"],
+            ),
+            // all invalid: one "none" per index, order and length preserved
+            (
+                vec![5, 6, 7, usize::MAX],
+                vec!["none", "none", "none", "none"],
+            ),
+            // duplicates: every occurrence yields its own label, including
+            // repeated out-of-range indices
+            (
+                vec![0, 0, 2, 2, 9, 9],
+                vec![
+                    "handshake",
+                    "handshake",
+                    "call_latency",
+                    "call_latency",
+                    "none",
+                    "none",
+                ],
+            ),
+        ];
+
+        for (indices, expected) in cases {
+            let labels = gate_index_labels(&indices);
+            assert_eq!(labels, expected, "indices: {indices:?}");
+            // Length always equals input length — nothing is skipped.
+            assert_eq!(labels.len(), indices.len(), "indices: {indices:?}");
+        }
+    }
+
+    #[test]
+    fn gate_index_labels_agrees_with_gate_index_label() {
+        // Composition invariant: position for position, the label is exactly
+        // gate_index_label of that input index — no skipping, no reordering.
+        let indices = [0, 1, 2, 3, 4, 5, 6, 99, usize::MAX, 2, 0];
+        let labels = gate_index_labels(&indices);
+        assert_eq!(labels.len(), indices.len());
+        for (index, label) in indices.iter().zip(labels.iter()) {
+            assert_eq!(*label, gate_index_label(*index), "index: {index}");
+            if let Some(real) = gate_label(*index) {
+                assert_eq!(*label, real, "index: {index}");
+                assert_ne!(*label, "none", "real label collides with fallback");
+                assert!(GATE_NAMES.contains(label), "invented label: {label}");
+            } else {
+                assert_eq!(*label, "none", "index: {index}");
+            }
+        }
+        // Empty input yields an empty vector; the fallback is not a real gate.
+        assert!(gate_index_labels(&[]).is_empty());
         assert!(!GATE_NAMES.contains(&"none"));
     }
 }

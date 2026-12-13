@@ -303,6 +303,18 @@ pub fn encrypted_label(encrypted: bool) -> &'static str {
     if encrypted { "encrypted" } else { "plaintext" }
 }
 
+/// Compare two key *identifiers* by their loggable label.
+///
+/// Pure and display-only: this is a composition of [`crypto_key_label`] on both
+/// inputs, so it takes identifiers, never key bytes or a recovery phrase, and
+/// performs no I/O and reads no clock. Two identifiers compare equal exactly
+/// when their labels are equal: `None`, empty and whitespace-only inputs all
+/// collapse to `none`, and present ids are trimmed before comparison. Case is
+/// not folded — only the whitespace trim in [`crypto_key_label`] is applied.
+pub fn crypto_key_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    crypto_key_label(a) == crypto_key_label(b)
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -908,6 +920,63 @@ mod tests {
                     "encrypted={encrypted}, key_id={key_id:?}"
                 );
             }
+        }
+    }
+
+    /// Exact, table-driven semantics for `crypto_key_eq`: every None/blank/
+    /// real/padded combination compares by the label `crypto_key_label` would
+    /// render, using an independent oracle of hard-coded expected labels — not
+    /// the function under test. Unicode whitespace, padded ids and case are
+    /// included; only whitespace is trimmed, never case.
+    #[test]
+    fn crypto_key_eq_exact_cases() {
+        // (identifier, expected crypto_key_label for that identifier).
+        let ids: &[(Option<&str>, &str)] = &[
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("   "), "none"),
+            (Some("\t\n"), "none"),
+            (Some("\u{3000}"), "none"), // ideographic space is Unicode whitespace
+            (Some("key-7"), "key-7"),
+            (Some("  key-7  "), "key-7"),
+            (Some("\tkey-7\n"), "key-7"),
+            (Some("clé-🔑"), "clé-🔑"),
+            (Some("  鍵-七  "), "鍵-七"),
+            (Some("key-8"), "key-8"),
+            (Some("Key-7"), "Key-7"), // case is not folded
+        ];
+        // Full cross product: every pair of shapes above.
+        for (a, label_a) in ids {
+            for (b, label_b) in ids {
+                assert_eq!(
+                    crypto_key_eq(*a, *b),
+                    label_a == label_b,
+                    "a={a:?}, b={b:?}"
+                );
+            }
+        }
+    }
+
+    /// `crypto_key_eq` is exactly the composition of `crypto_key_label` on both
+    /// arguments, and nothing more (no I/O, clock or key material involved).
+    #[test]
+    fn crypto_key_eq_is_label_composition() {
+        let pairs: &[(Option<&str>, Option<&str>)] = &[
+            (None, None),
+            (None, Some("   ")),
+            (Some("\u{3000}"), Some("\t\n")),
+            (Some("key-7"), Some("  key-7  ")),
+            (Some("  key-7  "), Some("\tkey-7\n")),
+            (Some("key-7"), Some("key-8")),
+            (Some("Key-7"), Some("key-7")),
+            (Some("  鍵-七  "), Some("鍵-七")),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(
+                crypto_key_eq(*a, *b),
+                crypto_key_label(*a) == crypto_key_label(*b),
+                "a={a:?}, b={b:?}"
+            );
         }
     }
 }

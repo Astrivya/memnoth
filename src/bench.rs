@@ -514,6 +514,12 @@ pub fn render_bench_summary(cases: usize, passed: usize) -> String {
     format!("bench cases={cases} passed={passed}")
 }
 
+/// Clamp a reported pass count to the number of cases, so an over-count can
+/// never exceed the suite size. Pure: no I/O and no clock access.
+pub fn bench_pass_count(cases: usize, passed: usize) -> usize {
+    passed.min(cases)
+}
+
 /// Percentile-bootstrap CI on the mean of `scores`.
 fn bootstrap_ci(scores: &[f64], ci_level: f64, n_bootstrap: usize, seed: u64) -> (f64, f64) {
     let n = scores.len();
@@ -713,6 +719,31 @@ mod tests {
         assert_eq!(text, "bench cases=12 passed=9");
         assert!(!text.contains('\n'));
         assert!(!text.contains('\r'));
+    }
+
+    #[test]
+    fn bench_pass_count_exact_table() {
+        // (cases, passed, expected) — zero, mixed, over-count, usize::MAX.
+        let table: &[(usize, usize, usize)] = &[
+            (0, 0, 0),                                    // zero cases, zero passed
+            (0, 5, 0),                                    // zero cases clamps positive passed
+            (10, 7, 7),                                   // mixed
+            (3, 0, 0),                                    // mixed, none passed
+            (256, 255, 255),                              // mixed, near-full
+            (10, 10, 10),                                 // exact, passed equals cases
+            (5, 9, 5),                                    // over-count
+            (1, usize::MAX, 1),                           // over-count clamps to small cases
+            (usize::MAX, usize::MAX, usize::MAX),         // max boundary, equal
+            (usize::MAX, 0, 0),                           // max cases, zero passed
+            (usize::MAX - 1, usize::MAX, usize::MAX - 1), // over-count at the max boundary
+        ];
+        for &(cases, passed, expected) in table {
+            assert_eq!(
+                bench_pass_count(cases, passed),
+                expected,
+                "cases={cases} passed={passed}"
+            );
+        }
     }
 
     #[test]
