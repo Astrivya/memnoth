@@ -30,6 +30,21 @@ pub fn render_automation_state(jobs: usize, running: usize) -> String {
     format!("automation jobs={jobs} running={running}")
 }
 
+/// Integer percentage of jobs that are running.
+///
+/// Pure: the result depends only on the two counts — no I/O and no clock.
+/// `jobs == 0` yields 0. The percentage is clamped to 100 so a running count
+/// greater than the job count cannot report more than a whole share. The
+/// division is done in `u128` so `running * 100` cannot overflow `usize`
+/// (including when `running` is `usize::MAX`).
+pub fn running_share(jobs: usize, running: usize) -> u32 {
+    if jobs == 0 {
+        return 0;
+    }
+    let percent = (running as u128) * 100 / (jobs as u128);
+    percent.min(100) as u32
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -582,7 +597,7 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_automation_state;
+    use super::{render_automation_state, running_share};
 
     #[test]
     fn render_automation_state_exact_cases() {
@@ -605,5 +620,43 @@ mod tests {
         assert!(!rendered.contains('\n'));
         assert!(!rendered.contains('\r'));
         assert_eq!(rendered.lines().count(), 1);
+    }
+
+    #[test]
+    fn running_share_exact_cases() {
+        // (jobs, running, expected percent)
+        let cases = [
+            // empty: no jobs means 0, even with a nonzero running count
+            (0, 0, 0),
+            (0, 1, 0),
+            (0, usize::MAX, 0),
+            // mixed: integer floor of running / jobs * 100
+            (4, 1, 25),
+            (4, 2, 50),
+            (4, 3, 75),
+            (3, 1, 33),
+            (7, 2, 28),
+            (10, 1, 10),
+            (1000, 999, 99),
+            // all running: exactly 100
+            (1, 1, 100),
+            (5, 5, 100),
+            (100, 100, 100),
+            // over-count: clamped to 100
+            (3, 5, 100),
+            (10, 11, 100),
+            (1, usize::MAX, 100),
+            // usize::MAX: no overflow, 100 / 0 as appropriate
+            (usize::MAX, usize::MAX, 100),
+            (usize::MAX, 0, 0),
+            (usize::MAX, 1, 0),
+        ];
+        for (jobs, running, expected) in cases {
+            assert_eq!(
+                running_share(jobs, running),
+                expected,
+                "running_share({jobs}, {running})"
+            );
+        }
     }
 }

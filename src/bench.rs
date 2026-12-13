@@ -526,6 +526,20 @@ pub fn bench_fail_count(cases: usize, passed: usize) -> usize {
     cases.saturating_sub(bench_pass_count(cases, passed))
 }
 
+/// Integer percentage of failed cases, derived from [`bench_fail_count`].
+/// Uses `u128` intermediates so a `usize::MAX` count cannot overflow before the
+/// division, returns 0 when there are no cases, and clamps to 100. Pure: no I/O,
+/// no clock access and no floating-point arithmetic.
+pub fn bench_fail_rate(cases: usize, passed: usize) -> u32 {
+    if cases == 0 {
+        return 0;
+    }
+    let failures = bench_fail_count(cases, passed) as u128;
+    let total = cases as u128;
+    let percent = (failures * 100) / total;
+    percent.min(100) as u32
+}
+
 /// Percentile-bootstrap CI on the mean of `scores`.
 fn bootstrap_ci(scores: &[f64], ci_level: f64, n_bootstrap: usize, seed: u64) -> (f64, f64) {
     let n = scores.len();
@@ -771,6 +785,35 @@ mod tests {
         for &(cases, passed, expected) in table {
             assert_eq!(
                 bench_fail_count(cases, passed),
+                expected,
+                "cases={cases} passed={passed}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_fail_rate_exact_table() {
+        // (cases, passed, expected percent) — empty, mixed, over-count, usize::MAX.
+        let table: &[(usize, usize, u32)] = &[
+            (0, 0, 0),                       // empty, zero passed
+            (0, 5, 0),                       // empty, over-count
+            (10, 7, 30),                     // mixed: 3/10 = 30%
+            (3, 0, 100),                     // mixed, none passed: 3/3 = 100%
+            (256, 255, 0),                   // mixed, near-full: 1/256 floors to 0%
+            (10, 10, 0),                     // exact, all passed
+            (5, 9, 0),                       // over-count clamps to zero failures
+            (1, usize::MAX, 0),              // over-count clamps to zero failures
+            (usize::MAX, usize::MAX, 0),     // max boundary, equal
+            (usize::MAX, 0, 100),            // max cases, zero passed: MAX/MAX = 100%
+            (usize::MAX - 1, usize::MAX, 0), // over-count at the max boundary
+            (3, 2, 33),                      // floor: 1/3 = 33%
+            (8, 7, 12),                      // floor: 1/8 = 12%
+            (100, 0, 100),                   // all failed
+            (1000, 999, 0),                  // 1/1000 floors to 0%
+        ];
+        for &(cases, passed, expected) in table {
+            assert_eq!(
+                bench_fail_rate(cases, passed),
                 expected,
                 "cases={cases} passed={passed}"
             );

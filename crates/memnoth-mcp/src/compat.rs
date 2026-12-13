@@ -206,6 +206,26 @@ pub fn is_native_target(target: &str) -> bool {
     native_targets().iter().any(|label| *label == target)
 }
 
+/// Whether `prefix` is an exact, case-sensitive member of `alias_prefixes()` —
+/// the boolean view of the leading segments derived from the live alias keys,
+/// composed from `alias_prefixes()` rather than re-derived from the table, so
+/// there is no second list to drift. Unknown strings, blank input, case
+/// variants and full alias keys (which contain `_`) are all `false`. No I/O,
+/// no clock.
+pub fn has_alias_prefix(prefix: &str) -> bool {
+    alias_prefixes()
+        .iter()
+        .any(|candidate| *candidate == prefix)
+}
+
+/// The number of distinct leading-segment prefixes of the alias keys, composed
+/// from `alias_prefixes()` — no I/O, no clock, and no count that is not already
+/// implied by that live vector. Composed rather than re-derived from the table,
+/// so there is no second prefix list or count to drift.
+pub fn alias_prefix_count() -> usize {
+    alias_prefixes().len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1149,149 @@ mod tests {
                 "resolved target {target} must be a native target"
             );
         }
+    }
+
+    #[test]
+    fn has_alias_prefix_matches_exact_membership_table() {
+        // (candidate, expected) — exact, case-sensitive membership in
+        // alias_prefixes(). All five real prefixes are true; unknown names,
+        // blank input, case variants and full alias keys are all false.
+        let cases: [(&str, bool); 16] = [
+            ("add", true),
+            ("create", true),
+            ("recall", true),
+            ("retain", true),
+            ("search", true),
+            ("", false),
+            ("   ", false),
+            ("forget", false),
+            ("mem", false),
+            ("kg", false),
+            ("ADD", false),
+            ("Create", false),
+            ("RECALL", false),
+            ("ReTaIn", false),
+            ("SEARCH", false),
+            ("add_memory", false), // a full alias key, not a leading segment
+        ];
+        for (candidate, expected) in cases {
+            assert_eq!(
+                has_alias_prefix(candidate),
+                expected,
+                "has_alias_prefix({candidate:?}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn has_alias_prefix_agrees_with_alias_prefixes() {
+        let prefixes = alias_prefixes();
+        for prefix in &prefixes {
+            assert!(
+                has_alias_prefix(prefix),
+                "declared prefix {prefix} must be accepted"
+            );
+            assert_eq!(has_alias_prefix(prefix), prefixes.contains(prefix));
+        }
+        let accepted = prefixes
+            .iter()
+            .filter(|prefix| has_alias_prefix(prefix))
+            .count();
+        assert_eq!(accepted, prefixes.len());
+        assert_eq!(accepted, 5);
+        // Every alias key's leading segment is accepted. A key with no `_` is
+        // its own leading segment; a key with `_` is not itself a prefix.
+        for key in alias_set() {
+            let head = key.split_once('_').map_or(key, |(prefix, _)| prefix);
+            assert!(
+                has_alias_prefix(head),
+                "leading segment {head} of alias {key} must be accepted"
+            );
+            if key.contains('_') {
+                assert!(
+                    !has_alias_prefix(key),
+                    "full alias key {key} is not a prefix"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alias_prefix_count_pins_the_current_count() {
+        // (sorted position, exact leading segment) — one row per distinct
+        // prefix, pinned so a silent edit to the derivation fails here.
+        let cases: [(usize, &str); 5] = [
+            (0, "add"),
+            (1, "create"),
+            (2, "recall"),
+            (3, "retain"),
+            (4, "search"),
+        ];
+        assert_eq!(cases.len(), 5, "the pin table itself drifted");
+        assert_eq!(alias_prefix_count(), 5, "prefix count changed silently");
+        let prefixes = alias_prefixes();
+        for (position, prefix) in cases {
+            assert_eq!(
+                prefixes[position], prefix,
+                "alias_prefixes[{position}] is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_prefix_count_agrees_with_alias_prefixes() {
+        let prefixes = alias_prefixes();
+        // Derived only from the live prefix vector: no hard-coded number.
+        assert_eq!(alias_prefix_count(), prefixes.len());
+        // It counts distinct prefixes, so dedup must not change the length.
+        let mut distinct = prefixes.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(alias_prefix_count(), distinct.len());
+        // One row per prefix, counted by its position in the live vector.
+        let counted: Vec<(usize, &str)> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(index, prefix)| (index, *prefix))
+            .collect();
+        assert_eq!(counted.len(), alias_prefix_count());
+        for (index, prefix) in counted {
+            assert_eq!(prefixes[index], prefix);
+        }
+    }
+
+    #[test]
+    fn alias_prefix_count_agrees_with_has_alias_prefix() {
+        // (candidate, accepted by has_alias_prefix) — exact, case-sensitive
+        // membership. Exactly the five real prefixes are accepted; unknown
+        // names, blank input, case variants and full alias keys are rejected.
+        let cases: [(&str, bool); 11] = [
+            ("add", true),
+            ("create", true),
+            ("recall", true),
+            ("retain", true),
+            ("search", true),
+            ("", false),
+            ("   ", false),
+            ("forget", false),
+            ("mem", false),
+            ("ADD", false),
+            ("add_memory", false), // a full alias key, not a leading segment
+        ];
+        for (candidate, expected) in cases {
+            assert_eq!(
+                has_alias_prefix(candidate),
+                expected,
+                "has_alias_prefix({candidate:?}) is wrong"
+            );
+        }
+        // The count is exactly the number of live prefixes that
+        // has_alias_prefix accepts, and no more.
+        let accepted = alias_prefixes()
+            .iter()
+            .filter(|prefix| has_alias_prefix(prefix))
+            .count();
+        assert_eq!(alias_prefix_count(), accepted);
+        assert_eq!(accepted, 5);
     }
 }
