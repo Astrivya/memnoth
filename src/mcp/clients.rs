@@ -101,6 +101,24 @@ pub struct Registration {
     pub enabled: Option<bool>,
 }
 
+/// How the generic JSON writer names the transport in a written entry.
+///
+/// A host that reads the transport from this field treats a url-only entry as
+/// a local process, so its template carries the field for every entry. A
+/// template that marks only its local entries leaves the remote shape to be
+/// read by its fields. The remaining generic-JSON hosts read shape alone and
+/// carry no field, so this writer must not invent one for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportMarker {
+    /// Never write the field.
+    Never,
+    /// Write it for local entries only; a remote entry carries none, so a
+    /// stale field from a previous local write is removed instead.
+    StdioOnly,
+    /// Write it for every entry, naming the transport it holds.
+    Always,
+}
+
 /// A client whose config this build can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientKind {
@@ -190,6 +208,18 @@ impl ClientKind {
             Self::VSCode => "servers",
             Self::Codex => "mcp_servers",
             Self::OpenCode => "mcp.servers",
+        }
+    }
+
+    /// Whether the generic JSON writer names the transport for this host.
+    ///
+    /// Hosts with dedicated writers never reach the generic JSON path; they
+    /// answer [`TransportMarker::Never`] so the match stays exhaustive.
+    fn transport_marker(self) -> TransportMarker {
+        match self {
+            Self::Claude | Self::VSCode => TransportMarker::Always,
+            Self::Cursor => TransportMarker::StdioOnly,
+            Self::Zed | Self::Codex | Self::OpenCode => TransportMarker::Never,
         }
     }
 
@@ -481,6 +511,21 @@ impl Entry {
 
     fn authorization(&self) -> Option<String> {
         self.token.as_ref().map(|token| format!("Bearer {token}"))
+    }
+
+    /// The entry the JSON-shaped clients hold, with the transport named the
+    /// way `kind`'s template names it (see [`ClientKind::transport_marker`]).
+    fn json_for(&self, kind: ClientKind) -> Value {
+        let mut value = self.json();
+        let typed = match kind.transport_marker() {
+            TransportMarker::Always => Some(if self.is_stdio() { "stdio" } else { "http" }),
+            TransportMarker::StdioOnly => self.is_stdio().then_some("stdio"),
+            TransportMarker::Never => None,
+        };
+        if let (Some(typed), Value::Object(object)) = (typed, &mut value) {
+            object.insert("type".into(), json!(typed));
+        }
+        value
     }
 
     /// The entry the JSON-shaped clients hold.
@@ -1599,7 +1644,7 @@ pub fn write_named_for_workspace(
                 entry,
                 dry_run,
                 true,
-                kind == ClientKind::Claude,
+                kind.transport_marker(),
             )?
         }
         ClientKind::OpenCode => write_opencode_backup(&path, name, entry, dry_run, true)?,
@@ -1700,13 +1745,19 @@ fn write_json(
     entry: &Entry,
     dry_run: bool,
 ) -> Result<()> {
-    write_json_backup(path, container, name, entry, dry_run, false, false)
+    write_json_backup(
+        path,
+        container,
+        name,
+        entry,
+        dry_run,
+        false,
+        TransportMarker::Never,
+    )
 }
 
-/// `typed` names the transport in the written entry. One host reads a
-/// typeless entry by its fields and treats a url-only entry as a local
-/// process, so its direct-file fallback must say which transport it means;
-/// the other JSON hosts keep their untyped shape.
+/// `marker` names the transport in the written entry where the host's
+/// template carries it; see [`ClientKind::transport_marker`].
 fn write_json_backup(
     path: &Path,
     container: &str,
@@ -1714,7 +1765,7 @@ fn write_json_backup(
     entry: &Entry,
     dry_run: bool,
     backup_once: bool,
-    typed: bool,
+    marker: TransportMarker,
 ) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -1784,11 +1835,23 @@ fn write_json_backup(
         merged.remove("args");
         merged.remove("env");
     }
-    if typed {
-        merged.insert(
-            "type".to_string(),
-            json!(if entry.is_stdio() { "stdio" } else { "http" }),
-        );
+    match marker {
+        TransportMarker::Always => {
+            merged.insert(
+                "type".to_string(),
+                json!(if entry.is_stdio() { "stdio" } else { "http" }),
+            );
+        }
+        TransportMarker::StdioOnly => {
+            if entry.is_stdio() {
+                merged.insert("type".to_string(), json!("stdio"));
+            } else {
+                // The remote template carries no field; a stale one from a
+                // local entry would misname the transport now held.
+                merged.remove("type");
+            }
+        }
+        TransportMarker::Never => {}
     }
     // Registering a server is its on state. A disabled entry that is written
     // again must not come back still disabled under a fresh install.
@@ -2565,11 +2628,11 @@ pub fn snippet(kind: ClientKind, entry: &Entry) -> String {
             ),
             ClientKind::Cursor => format!(
                 "// ~/.cursor/mcp.json\n\"{SERVER_NAME}\": {}",
-                serde_json::to_string_pretty(&entry.json()).unwrap_or_default()
+                serde_json::to_string_pretty(&entry.json_for(kind)).unwrap_or_default()
             ),
             ClientKind::VSCode => format!(
                 "// .vscode/mcp.json (or the user mcp.json)\n\"{SERVER_NAME}\": {}",
-                serde_json::to_string_pretty(&entry.json()).unwrap_or_default()
+                serde_json::to_string_pretty(&entry.json_for(kind)).unwrap_or_default()
             ),
             ClientKind::Codex => {
                 let mut table = toml::map::Map::new();
@@ -2606,7 +2669,7 @@ pub fn snippet(kind: ClientKind, entry: &Entry) -> String {
             }
             ClientKind::Zed => format!(
                 "Zed: Command Palette -> `agent: add context server`, then paste:\n{{\n  \"{SERVER_NAME}\": {}\n}}",
-                serde_json::to_string_pretty(&entry.json()).unwrap_or_default()
+                serde_json::to_string_pretty(&entry.json_for(kind)).unwrap_or_default()
             ),
             ClientKind::OpenCode => {
                 let mut argv = vec![command.to_string()];
@@ -2635,7 +2698,7 @@ pub fn snippet(kind: ClientKind, entry: &Entry) -> String {
             mask_token(entry.token.as_deref())
         ),
         ClientKind::VSCode => format!(
-            "// .vscode/mcp.json (or the user mcp.json)\n\"{SERVER_NAME}\": {{\n  \"url\": \"{}\",\n  \"headers\": {{ \"Authorization\": \"{}\" }}\n}}",
+            "// .vscode/mcp.json (or the user mcp.json)\n\"{SERVER_NAME}\": {{\n  \"type\": \"http\",\n  \"url\": \"{}\",\n  \"headers\": {{ \"Authorization\": \"{}\" }}\n}}",
             entry.url,
             mask_token(entry.token.as_deref())
         ),
@@ -3621,7 +3684,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".claude.json");
 
-        write_json_backup(&path, "mcpServers", "memnoth", &entry(), false, false, true).unwrap();
+        write_json_backup(
+            &path,
+            "mcpServers",
+            "memnoth",
+            &entry(),
+            false,
+            false,
+            TransportMarker::Always,
+        )
+        .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let written = &root["mcpServers"][SERVER_NAME];
         assert_eq!(written["type"], "http", "{written}");
@@ -3634,13 +3706,133 @@ mod tests {
             &local_entry(),
             false,
             false,
-            true,
+            TransportMarker::Always,
         )
         .unwrap();
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let written = &root["mcpServers"][SERVER_NAME];
         assert_eq!(written["type"], "stdio", "{written}");
         assert!(written.get("url").is_none(), "{written}");
+    }
+
+    #[test]
+    fn generic_writer_names_transport_only_where_the_template_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let read_written = |status: &ClientStatus, container: &str| -> Value {
+            let root: Value =
+                serde_json::from_str(&std::fs::read_to_string(&status.path).unwrap()).unwrap();
+            root[container][SERVER_NAME].clone()
+        };
+
+        // Every-entry templates: both transports name theirs, and switching
+        // transports renames the field instead of leaving the old value.
+        for kind in [ClientKind::Claude, ClientKind::VSCode] {
+            let status =
+                write_for_workspace(kind, &home, Some(&workspace), &entry(), false).unwrap();
+            let written = read_written(&status, kind.container_key());
+            assert_eq!(written["type"], "http", "{}: {written}", kind.name());
+            assert_eq!(written["url"], entry().url, "{}: {written}", kind.name());
+
+            let status =
+                write_for_workspace(kind, &home, Some(&workspace), &local_entry(), false).unwrap();
+            let written = read_written(&status, kind.container_key());
+            assert_eq!(written["type"], "stdio", "{}: {written}", kind.name());
+            assert!(written.get("url").is_none(), "{}: {written}", kind.name());
+            assert_eq!(
+                written["command"],
+                local_entry().command.unwrap(),
+                "{}: {written}",
+                kind.name()
+            );
+        }
+
+        // Local-only template: the local entry is marked, the remote shape
+        // carries no field, and switching to remote drops the stale mark.
+        let kind = ClientKind::Cursor;
+        let status =
+            write_for_workspace(kind, &home, Some(&workspace), &local_entry(), false).unwrap();
+        let written = read_written(&status, kind.container_key());
+        assert_eq!(written["type"], "stdio", "{}: {written}", kind.name());
+
+        let status = write_for_workspace(kind, &home, Some(&workspace), &entry(), false).unwrap();
+        let written = read_written(&status, kind.container_key());
+        assert!(
+            written.get("type").is_none(),
+            "{} remote must carry no transport field: {written}",
+            kind.name()
+        );
+        assert_eq!(written["url"], entry().url, "{}: {written}", kind.name());
+
+        // Shape-read hosts carry no field on either transport.
+        let kind = ClientKind::Zed;
+        for candidate in [entry(), local_entry()] {
+            let status =
+                write_for_workspace(kind, &home, Some(&workspace), &candidate, false).unwrap();
+            let written = read_written(&status, kind.container_key());
+            assert!(
+                written.get("type").is_none(),
+                "{} must carry no transport field: {written}",
+                kind.name()
+            );
+        }
+
+        // The paste templates carry the same marks as the written files.
+        assert!(snippet(ClientKind::VSCode, &entry()).contains("\"type\": \"http\""));
+        assert!(snippet(ClientKind::VSCode, &local_entry()).contains("\"type\": \"stdio\""));
+        assert!(snippet(ClientKind::Cursor, &local_entry()).contains("\"type\": \"stdio\""));
+        assert!(!snippet(ClientKind::Cursor, &entry()).contains("\"type\""));
+        assert!(!snippet(ClientKind::Zed, &entry()).contains("\"type\""));
+        assert!(!snippet(ClientKind::Zed, &local_entry()).contains("\"type\""));
+    }
+
+    #[test]
+    fn dedicated_writers_keep_their_existing_transport_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let kind = ClientKind::OpenCode;
+        let status =
+            write_for_workspace(kind, &home, Some(&workspace), &local_entry(), false).unwrap();
+        let root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&status.path).unwrap()).unwrap();
+        let written = &root["mcp"]["servers"][SERVER_NAME];
+        assert_eq!(written["type"], "local", "{written}");
+        assert_eq!(written["command"][0], "/usr/local/bin/memnoth", "{written}");
+        assert!(written.get("url").is_none(), "{written}");
+
+        let status = write_for_workspace(kind, &home, Some(&workspace), &entry(), false).unwrap();
+        let root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&status.path).unwrap()).unwrap();
+        let written = &root["mcp"]["servers"][SERVER_NAME];
+        assert_eq!(written["type"], "remote", "{written}");
+        assert_eq!(written["url"], entry().url, "{written}");
+        assert_eq!(written["oauth"], json!(false), "{written}");
+        assert_eq!(
+            written["headers"]["Authorization"], "Bearer secret-token",
+            "{written}"
+        );
+        assert!(written.get("command").is_none(), "{written}");
+
+        let kind = ClientKind::Codex;
+        for candidate in [entry(), local_entry()] {
+            let status =
+                write_for_workspace(kind, &home, Some(&workspace), &candidate, false).unwrap();
+            let root: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&status.path).unwrap()).unwrap();
+            let written = &root["mcp_servers"][SERVER_NAME];
+            assert!(
+                written.get("type").is_none(),
+                "{} must carry no transport field: {written:?}",
+                kind.name()
+            );
+        }
     }
 
     #[test]
