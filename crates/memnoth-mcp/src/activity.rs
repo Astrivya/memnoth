@@ -33,6 +33,17 @@ pub fn client() -> Option<(String, String)> {
     CLIENT.get().cloned()
 }
 
+/// Render a numbered activity summary for `/stats`: a count header followed by
+/// one line per event in the order supplied. Pure — no I/O, no global state.
+pub fn render_activity(events: &[String]) -> String {
+    let mut out = format!("activity={}", events.len());
+    for event in events {
+        out.push('\n');
+        out.push_str(event);
+    }
+    out
+}
+
 /// One completed call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Call {
@@ -198,6 +209,24 @@ mod tests {
         assert!(kept.contains("t5"));
         assert!(!kept.contains("t0"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_activity_empty() {
+        assert_eq!(render_activity(&[]), "activity=0");
+    }
+
+    #[test]
+    fn render_activity_mixed_events_in_order() {
+        let events = vec![
+            "kg_search".to_string(),
+            "vault_read".to_string(),
+            "kg_search".to_string(),
+        ];
+        assert_eq!(
+            render_activity(&events),
+            "activity=3\nkg_search\nvault_read\nkg_search"
+        );
     }
 
     #[test]

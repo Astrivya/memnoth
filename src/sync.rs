@@ -213,6 +213,19 @@ pub fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs(delay.min(MAX_RETRY_DELAY_SECS))
 }
 
+/// Render the compact, single-line sync status.
+///
+/// Pure: the returned text depends only on the two inputs, so every branch can
+/// be unit tested without an `AppContext`, a config file or a cloud client.
+/// The boolean is lowercased (`true`/`false`) and a missing timestamp reads
+/// `never`.
+pub fn render_sync_status_text(enabled: bool, last_ms: Option<i64>) -> String {
+    format!(
+        "sync enabled={enabled} last_ms={}",
+        last_ms.map_or_else(|| "never".to_string(), |ms| ms.to_string())
+    )
+}
+
 /// Get the sync queue directory path
 fn sync_queue_dir(ctx: &AppContext) -> PathBuf {
     ctx.home.join("sync_queue")
@@ -1316,6 +1329,38 @@ mod tests {
         assert_eq!(backoff_delay(1), Duration::from_secs(4));
         assert_eq!(backoff_delay(2), Duration::from_secs(8));
         assert_eq!(backoff_delay(10), Duration::from_secs(300)); // capped
+    }
+
+    #[test]
+    fn render_sync_status_text_enabled_with_timestamp() {
+        assert_eq!(
+            render_sync_status_text(true, Some(1234)),
+            "sync enabled=true last_ms=1234"
+        );
+    }
+
+    #[test]
+    fn render_sync_status_text_enabled_without_timestamp() {
+        assert_eq!(
+            render_sync_status_text(true, None),
+            "sync enabled=true last_ms=never"
+        );
+    }
+
+    #[test]
+    fn render_sync_status_text_disabled_with_timestamp() {
+        assert_eq!(
+            render_sync_status_text(false, Some(1234)),
+            "sync enabled=false last_ms=1234"
+        );
+    }
+
+    #[test]
+    fn render_sync_status_text_disabled_without_timestamp() {
+        assert_eq!(
+            render_sync_status_text(false, None),
+            "sync enabled=false last_ms=never"
+        );
     }
 
     #[test]
