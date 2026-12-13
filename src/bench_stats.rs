@@ -849,7 +849,7 @@ mod tests {
 
         for (name, report, expected) in cases {
             assert_eq!(
-                render_report_summary(*report),
+                render_report_summary(report),
                 *expected,
                 "case '{name}' rendered differently"
             );

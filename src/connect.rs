@@ -2229,7 +2229,7 @@ mod tests {
             // equality helper holds, with no second spelling of "first".
             let first = targets
                 .iter()
-                .position(|target| connect_target_eq(*target, expected));
+                .position(|target| connect_target_eq(target, expected));
             assert_eq!(
                 first_matching_target(&owned, expected),
                 first.map(|index| targets[index]),
@@ -2410,7 +2410,7 @@ mod tests {
                 .chain(unmatched_targets(&owned, expected))
                 .collect();
             split.sort_unstable();
-            let mut all: Vec<&str> = targets.iter().copied().collect();
+            let mut all: Vec<&str> = targets.to_vec();
             all.sort_unstable();
             assert_eq!(
                 split, all,

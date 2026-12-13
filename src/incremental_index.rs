@@ -710,7 +710,7 @@ pub fn index_delta_total(added: usize, changed: usize, removed: usize) -> usize 
 /// `i64`. The difference of two capped operands lies in `[-i64::MAX, i64::MAX]`,
 /// so the subtraction itself cannot overflow.
 pub fn index_delta_signed(added: usize, removed: usize) -> i64 {
-    let cap = usize::MAX.min(i64::MAX as usize);
+    let cap = i64::MAX as usize;
     let added = added.min(cap) as i64;
     let removed = removed.min(cap) as i64;
     added - removed
@@ -762,7 +762,7 @@ pub fn delta_sign(delta: i64) -> i8 {
 /// the sum alone is not enough. Counts above that cap fall back to a direct
 /// comparison, because the signed helper saturates there and loses the top bit.
 pub fn delta_magnitude(added: usize, removed: usize) -> usize {
-    let cap = usize::MAX.min(i64::MAX as usize);
+    let cap = i64::MAX as usize;
     if added <= cap && removed <= cap {
         let sum = index_delta_total(added, removed, 0);
         let diff = index_delta_signed(added, removed).unsigned_abs() as usize;
@@ -1059,7 +1059,7 @@ mod tests {
 
     #[test]
     fn delta_magnitude_table_driven() {
-        let cap = usize::MAX.min(i64::MAX as usize);
+        let cap = i64::MAX as usize;
         let above_cap = cap.saturating_add(1);
         let cases: &[(usize, usize, usize)] = &[
             (0, 0, 0),                            // zero
