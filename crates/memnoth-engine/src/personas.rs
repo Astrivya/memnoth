@@ -14,11 +14,21 @@
 //! [`ZeroAuthority`], whose authority flags are fixed to `false` by
 //! construction and have no setters. Advisory pre-review and rehearsal
 //! use are recorded separately and grant nothing.
+//!
+//! Cards can also be built from raw facet evidence via
+//! [`build_persona_card_from_evidence`]. Evidence that has expired at
+//! the build instant is skipped, never re-layered into a weaker layer:
+//! an expired attested facet is not downgraded to derived, because a
+//! derived facet is not an attestation and layers are never merged.
 
 use std::fmt;
 
 /// Format identifier for this card shape.
 pub const PERSONA_CARD_FORMAT: &str = "mn-persona-card/1";
+
+/// Derivation version stamped on cards built from facet evidence by
+/// [`build_persona_card_from_evidence`].
+pub const PERSONA_DERIVATION_VERSION: &str = "derivation/1";
 
 /// Errors rejected at build or validation time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,6 +653,161 @@ pub fn build_persona_card(input: PersonaCardBuild) -> Result<PersonaCard, Person
     Ok(card)
 }
 
+/// One piece of facet evidence supplied to
+/// [`build_persona_card_from_evidence`], with its own optional expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaEvidenceRef {
+    /// The pinned evidence this input carries.
+    pub evidence: EvidenceRef,
+    /// Evidence expiry instant (ms since epoch); `None` means the
+    /// evidence does not expire. Evidence at or before the build
+    /// instant is expired and is skipped, not pinned into the card.
+    pub expires_at_ms: Option<i64>,
+}
+
+impl PersonaEvidenceRef {
+    /// Evidence with no expiry.
+    pub fn new(evidence: EvidenceRef) -> Self {
+        PersonaEvidenceRef {
+            evidence,
+            expires_at_ms: None,
+        }
+    }
+
+    /// Evidence expiring at `expires_at_ms` (ms since epoch).
+    pub fn expiring(evidence: EvidenceRef, expires_at_ms: i64) -> Self {
+        PersonaEvidenceRef {
+            evidence,
+            expires_at_ms: Some(expires_at_ms),
+        }
+    }
+
+    fn is_expired_at(&self, built_at_ms: i64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= built_at_ms)
+    }
+}
+
+/// One facet of raw evidence, mirroring [`PersonaFacet`] before expiry
+/// filtering. The verifier reference is required for attested facets
+/// and rejected everywhere else, exactly as on the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaEvidenceFacet {
+    /// Opaque subject key (org-scoped alias, team handle, or rotation
+    /// alias) — never a display name presented as the card's author.
+    pub subject_key: String,
+    /// Short basis summary shown beside the evidence.
+    pub basis_summary: String,
+    /// How strongly the subject identity is established.
+    pub identity_strength: IdentityStrength,
+    /// Evidence backing this facet, each with its own expiry.
+    pub evidence_refs: Vec<PersonaEvidenceRef>,
+    /// Verifier reference for attested facets; required there and
+    /// forbidden in every other layer.
+    pub verifier_ref: Option<String>,
+}
+
+impl PersonaEvidenceFacet {
+    /// A facet with no verifier reference, for a non-attested layer.
+    pub fn new(
+        subject_key: impl Into<String>,
+        identity_strength: IdentityStrength,
+        evidence_refs: Vec<PersonaEvidenceRef>,
+    ) -> Self {
+        PersonaEvidenceFacet {
+            subject_key: subject_key.into(),
+            basis_summary: String::new(),
+            identity_strength,
+            evidence_refs,
+            verifier_ref: None,
+        }
+    }
+
+    /// An attested facet carrying its verifier reference.
+    pub fn attested(
+        subject_key: impl Into<String>,
+        identity_strength: IdentityStrength,
+        evidence_refs: Vec<PersonaEvidenceRef>,
+        verifier_ref: impl Into<String>,
+    ) -> Self {
+        PersonaEvidenceFacet {
+            verifier_ref: Some(verifier_ref.into()),
+            ..PersonaEvidenceFacet::new(subject_key, identity_strength, evidence_refs)
+        }
+    }
+
+    /// Attach a basis summary.
+    pub fn with_basis_summary(mut self, basis_summary: impl Into<String>) -> Self {
+        self.basis_summary = basis_summary.into();
+        self
+    }
+}
+
+/// Build input for [`build_persona_card_from_evidence`].
+///
+/// There is deliberately no display-name or derivation-version field
+/// here: the name is derived from the scope and world reference, and
+/// the derivation version is stamped from [`PERSONA_DERIVATION_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaEvidenceInputs {
+    /// The scope the card models.
+    pub scope: PersonaScope,
+    /// World the evidence was read at (commit or digest), used for the
+    /// scope-derived display name.
+    pub world_ref: String,
+    /// Opaque key of the principal deriving the card.
+    pub deriving_principal_key: String,
+    /// Build instant (ms since epoch); evidence expiry and card
+    /// expiry are judged against it.
+    pub built_at_ms: i64,
+    /// Expiry instant for the card (ms since epoch); required, and
+    /// must be after `built_at_ms`.
+    pub expires_at_ms: i64,
+    /// Declared-layer facet evidence.
+    pub declared_facets: Vec<PersonaEvidenceFacet>,
+    /// Derived-layer facet evidence.
+    pub derived_facets: Vec<PersonaEvidenceFacet>,
+    /// Attested-layer facet evidence; each live facet requires a
+    /// verifier reference.
+    pub attested_facets: Vec<PersonaEvidenceFacet>,
+    /// Operational-layer facet evidence, kept separate from expertise.
+    pub operational_facets: Vec<PersonaEvidenceFacet>,
+}
+
+/// Build a card from raw facet evidence, stamping
+/// [`PERSONA_DERIVATION_VERSION`] and delegating name derivation and
+/// validation to [`build_persona_card`].
+///
+/// Expired-evidence rule (spec §4): evidence expired at `built_at_ms`
+/// is skipped, never downgraded. A facet keeps only its live evidence
+/// references; a facet whose evidence has all expired is omitted from
+/// the card entirely — in particular an expired attested facet never
+/// reappears in the derived layer, because layers are never merged and
+/// a derived facet is not an attestation. Live facets are validated
+/// exactly as on [`PersonaCardBuild`], so an attested facet without a
+/// verifier reference is rejected, and the card expiry supplied in
+/// `inputs` must be after the build instant.
+pub fn build_persona_card_from_evidence(
+    inputs: PersonaEvidenceInputs,
+) -> Result<PersonaCard, PersonaError> {
+    let built_at_ms = inputs.built_at_ms;
+    build_persona_card(PersonaCardBuild {
+        scope: inputs.scope,
+        world_ref: inputs.world_ref,
+        deriving_principal_key: inputs.deriving_principal_key,
+        derivation_version: PERSONA_DERIVATION_VERSION.to_string(),
+        expires_at_ms: inputs.expires_at_ms,
+        built_at_ms,
+        declared_facets: evidence_facets_to_persona_facets(inputs.declared_facets, built_at_ms),
+        derived_facets: evidence_facets_to_persona_facets(inputs.derived_facets, built_at_ms),
+        attested_facets: evidence_facets_to_persona_facets(inputs.attested_facets, built_at_ms),
+        operational_facets: evidence_facets_to_persona_facets(
+            inputs.operational_facets,
+            built_at_ms,
+        ),
+    })
+}
+
 /// Validate a card at `now_ms`: unexpired, scope-derived name intact,
 /// zero authority, and every facet evidence-backed with layer rules
 /// honoured (attested facets require a verifier reference; no other
@@ -711,6 +876,44 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
 
 fn short_world_ref(world_ref: &str) -> String {
     world_ref.chars().take(12).collect()
+}
+
+fn evidence_facets_to_persona_facets(
+    facets: Vec<PersonaEvidenceFacet>,
+    built_at_ms: i64,
+) -> Vec<PersonaFacet> {
+    facets
+        .into_iter()
+        .filter_map(|facet| evidence_facet_to_persona_facet(facet, built_at_ms))
+        .collect()
+}
+
+/// Convert one facet of raw evidence, dropping its expired references.
+/// Returns `None` when the facet started with evidence and every
+/// reference has expired: the facet is skipped, never re-layered. A
+/// facet that started with no evidence is kept empty so the usual
+/// validation rejects it.
+fn evidence_facet_to_persona_facet(
+    facet: PersonaEvidenceFacet,
+    built_at_ms: i64,
+) -> Option<PersonaFacet> {
+    let had_evidence = !facet.evidence_refs.is_empty();
+    let evidence_refs: Vec<EvidenceRef> = facet
+        .evidence_refs
+        .into_iter()
+        .filter(|evidence| !evidence.is_expired_at(built_at_ms))
+        .map(|evidence| evidence.evidence)
+        .collect();
+    if had_evidence && evidence_refs.is_empty() {
+        return None;
+    }
+    Some(PersonaFacet {
+        subject_key: facet.subject_key,
+        basis_summary: facet.basis_summary,
+        identity_strength: facet.identity_strength,
+        evidence_refs,
+        verifier_ref: facet.verifier_ref,
+    })
 }
 
 fn normalize_facets(facets: Vec<PersonaFacet>) -> Vec<PersonaFacet> {
@@ -832,6 +1035,36 @@ mod tests {
                 "verifier-c",
             )],
             operational_facets: vec![facet("payments-primary")],
+        }
+    }
+
+    fn evidence_facet(subject_key: &str) -> PersonaEvidenceFacet {
+        PersonaEvidenceFacet::new(
+            subject_key,
+            IdentityStrength::Strong,
+            vec![PersonaEvidenceRef::new(evidence())],
+        )
+    }
+
+    fn valid_evidence_inputs() -> PersonaEvidenceInputs {
+        PersonaEvidenceInputs {
+            scope: scope(),
+            world_ref: "a1b2c3d4e5f60718".to_string(),
+            deriving_principal_key: "principal-key-1".to_string(),
+            built_at_ms: BUILT_AT_MS,
+            expires_at_ms: EXPIRES_AT_MS,
+            declared_facets: vec![evidence_facet("team-payments")],
+            derived_facets: vec![
+                evidence_facet("contributor-a")
+                    .with_basis_summary("41% surviving lines, 23 touches"),
+            ],
+            attested_facets: vec![PersonaEvidenceFacet::attested(
+                "deputy-b",
+                IdentityStrength::Strong,
+                vec![PersonaEvidenceRef::new(evidence())],
+                "verifier-c",
+            )],
+            operational_facets: vec![evidence_facet("payments-primary")],
         }
     }
 
@@ -1026,5 +1259,92 @@ mod tests {
             build_persona_card(build),
             Err(PersonaError::EmptyDerivingPrincipalKey)
         );
+    }
+
+    #[test]
+    fn evidence_builder_builds_card_with_scope_derived_name_and_const_derivation_version() {
+        let card = build_persona_card_from_evidence(valid_evidence_inputs()).unwrap();
+        assert_eq!(
+            card.display_name(),
+            "payments/refunds expertise model @a1b2c3d4e5f6"
+        );
+        assert_eq!(card.derivation_version(), PERSONA_DERIVATION_VERSION);
+        assert_eq!(card.expires_at_ms(), EXPIRES_AT_MS);
+        assert_eq!(card.declared_facets()[0].subject_key, "team-payments");
+        assert_eq!(card.derived_facets()[0].subject_key, "contributor-a");
+        assert_eq!(card.attested_facets()[0].subject_key, "deputy-b");
+        assert_eq!(
+            card.attested_facets()[0].verifier_ref.as_deref(),
+            Some("verifier-c")
+        );
+        assert_eq!(card.operational_facets()[0].subject_key, "payments-primary");
+        assert!(card.validate(BUILT_AT_MS).is_ok());
+    }
+
+    #[test]
+    fn evidence_builder_rejects_attested_facet_without_verifier() {
+        let mut inputs = valid_evidence_inputs();
+        inputs.attested_facets = vec![evidence_facet("deputy-b")];
+        assert_eq!(
+            build_persona_card_from_evidence(inputs),
+            Err(PersonaError::MissingVerifierRef {
+                subject_key: "deputy-b".to_string(),
+            })
+        );
+
+        let mut inputs = valid_evidence_inputs();
+        inputs.attested_facets = vec![PersonaEvidenceFacet::attested(
+            "deputy-b",
+            IdentityStrength::Weak,
+            vec![PersonaEvidenceRef::new(evidence())],
+            "  ",
+        )];
+        assert!(matches!(
+            build_persona_card_from_evidence(inputs),
+            Err(PersonaError::MissingVerifierRef { .. })
+        ));
+    }
+
+    #[test]
+    fn evidence_builder_skips_expired_evidence_without_downgrading_layer() {
+        let mut inputs = valid_evidence_inputs();
+        // Sole attested evidence expired at the build instant: the
+        // facet is skipped, not moved into the derived layer.
+        inputs.attested_facets = vec![PersonaEvidenceFacet::attested(
+            "deputy-b",
+            IdentityStrength::Strong,
+            vec![PersonaEvidenceRef::expiring(evidence(), BUILT_AT_MS)],
+            "verifier-c",
+        )];
+        // One expired and one live reference: the facet survives on
+        // its live evidence only.
+        inputs.derived_facets = vec![PersonaEvidenceFacet::new(
+            "contributor-a",
+            IdentityStrength::Strong,
+            vec![
+                PersonaEvidenceRef::expiring(
+                    EvidenceRef::at("src/stale.rs", "a1b2c3d4e5f60718", Some(1)),
+                    BUILT_AT_MS - 1,
+                ),
+                PersonaEvidenceRef::expiring(evidence(), EXPIRES_AT_MS),
+            ],
+        )];
+        let card = build_persona_card_from_evidence(inputs).unwrap();
+        assert!(card.attested_facets().is_empty());
+        assert_eq!(card.derived_facets().len(), 1);
+        assert_eq!(card.derived_facets()[0].subject_key, "contributor-a");
+        assert!(
+            card.derived_facets()
+                .iter()
+                .all(|facet| facet.subject_key != "deputy-b")
+        );
+        assert_eq!(card.derived_facets()[0].evidence_refs.len(), 1);
+        assert_eq!(
+            card.derived_facets()[0].evidence_refs[0].source_uri,
+            "CODEOWNERS"
+        );
+        assert_eq!(card.declared_facets()[0].subject_key, "team-payments");
+        assert_eq!(card.operational_facets()[0].subject_key, "payments-primary");
+        assert!(card.validate(BUILT_AT_MS).is_ok());
     }
 }
