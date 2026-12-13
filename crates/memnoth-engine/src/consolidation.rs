@@ -29,6 +29,9 @@ use rusqlite::params;
 
 use crate::model::Entity;
 use crate::now_ms;
+use crate::scheduler::{
+    ConsolidationCandidate, ConsolidationKind, ConsolidationPolicy, plan_consolidation,
+};
 use crate::store::MemoryEngine;
 
 /// The comparison form: lowercase alphanumerics, single-spaced.
@@ -577,16 +580,46 @@ pub struct ConsolidationOutcome {
     pub contradicted: usize,
     /// Skipped by stale-verify (already consolidated under this watermark).
     pub skipped_stale: usize,
+    /// Eligible candidate ids the policy plan deferred past this run
+    /// (over a cap). Empty when no policy was supplied, and empty when
+    /// nothing was deferred; candidates excluded by kind or watermark
+    /// are not deferred and do not appear here.
+    pub deferred_ids: Vec<i64>,
+    /// Suggested actions recorded as proposals instead of applied,
+    /// under a propose-only resolved autonomy. Zero on the apply path
+    /// (including the no-policy path).
+    pub proposed: usize,
+}
+
+/// Entity ids named by any duplicate pair at `at`.
+fn duplicate_entity_ids(engine: &MemoryEngine, at: i64) -> Result<std::collections::HashSet<i64>> {
+    let mut ids = std::collections::HashSet::new();
+    for cand in duplicate_candidates(engine, at)? {
+        ids.insert(cand.left.id);
+        ids.insert(cand.right.id);
+    }
+    Ok(ids)
+}
+
+/// When one entity was last consolidated (`consolidated_at`), if ever.
+fn load_consolidated_at(engine: &MemoryEngine, entity_id: i64) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let cur: Option<Option<i64>> = engine
+        .connection()
+        .query_row(
+            "SELECT consolidated_at FROM entities WHERE id = ?1",
+            params![entity_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(cur.flatten())
 }
 
 /// Run one consolidation batch over existing tables.
 ///
-/// `llm` is the injected small-model triage call: request → dup/contradicted
-/// offset indices. Items are grouped `llm_chunk`-per-call (≤8); each item is
-/// stale-verified, triaged, and applied (create-vs-refine: dup → merge-or-keep
-/// with evidence fold; contradicted → journey synthesis; neither → refine mark
-/// followed by a bounded observation trim). One witness job covers the batch;
-/// the watermark advances only after the whole batch commits.
+/// This is [`run_consolidation_batch_with_policy`] with no policy: the
+/// store watermark selects the batch and every verdict is applied, exactly
+/// as before policy gating existed.
 pub fn run_consolidation_batch(
     engine: &MemoryEngine,
     llm: impl Fn(&TriageRequest) -> Result<TriageResponse>,
@@ -595,10 +628,84 @@ pub fn run_consolidation_batch(
     at: i64,
     reason: &str,
 ) -> Result<ConsolidationOutcome> {
+    run_consolidation_batch_with_policy(engine, llm, limit, llm_chunk, at, reason, None)
+}
+
+/// Run one consolidation batch over existing tables, optionally gated by a
+/// scheduler policy.
+///
+/// `llm` is the injected small-model triage call: request → dup/contradicted
+/// offset indices. Items are grouped `llm_chunk`-per-call (≤8); each item is
+/// stale-verified, triaged, and applied (create-vs-refine: dup → merge-or-keep
+/// with evidence fold; contradicted → journey synthesis; neither → refine mark
+/// followed by a bounded observation trim). One witness job covers the batch;
+/// the watermark advances only after the whole batch commits.
+///
+/// When `policy` is `None`, behaviour is identical to the pre-policy runner.
+/// When present, the loaded batch is mapped to planner candidates and
+/// selection goes through [`plan_consolidation`]: the policy watermark
+/// (for loading and stale-verify), the eligible-kinds filter, the caps,
+/// and the resolved (scope-clamped) autonomy. An entity named by a
+/// duplicate pair is planned as [`ConsolidationKind::DedupeMerge`]; any
+/// other loaded entity is planned as [`ConsolidationKind::ContradictionScan`],
+/// the runner's remaining verdict path. Kinds this runner does not produce
+/// select nothing. The endpoint is the entity kind, so the plan's
+/// per-endpoint cap bounds one entity kind per run. Plan-deferred ids are
+/// reported in [`ConsolidationOutcome::deferred_ids`]; `scanned` counts
+/// selected candidates only.
+///
+/// When the resolved autonomy is propose-only, triage still runs but
+/// nothing is applied: each suggested merge or contradiction journey is
+/// recorded as a `propose_merge` / `propose_contradiction` job action and
+/// counted in [`ConsolidationOutcome::proposed`]. Rows are left unmarked,
+/// so they stay behind the watermark for a later human or auto-apply run.
+pub fn run_consolidation_batch_with_policy(
+    engine: &MemoryEngine,
+    llm: impl Fn(&TriageRequest) -> Result<TriageResponse>,
+    limit: usize,
+    llm_chunk: usize,
+    at: i64,
+    reason: &str,
+    policy: Option<&ConsolidationPolicy>,
+) -> Result<ConsolidationOutcome> {
     let at = crate::store::normalize_instant(at);
     let llm_chunk = llm_chunk.clamp(1, LLM_BATCH_SIZE);
-    let watermark = engine.consolidation_watermark()?;
-    let batch = load_consolidation_batch(engine, watermark, limit)?;
+    let watermark = match policy {
+        Some(policy) => policy.watermark_ms,
+        None => engine.consolidation_watermark()?,
+    };
+    let loaded = load_consolidation_batch(engine, watermark, limit)?;
+    let (batch, plan) = match policy {
+        Some(policy) => {
+            let dup_ids = duplicate_entity_ids(engine, at)?;
+            let mut metadata = Vec::with_capacity(loaded.len());
+            for ent in &loaded {
+                let kind = if dup_ids.contains(&ent.id) {
+                    ConsolidationKind::DedupeMerge
+                } else {
+                    ConsolidationKind::ContradictionScan
+                };
+                metadata.push(ConsolidationCandidate::new(
+                    ent.id,
+                    kind,
+                    ent.kind.as_str(),
+                    load_consolidated_at(engine, ent.id)?,
+                ));
+            }
+            let plan = plan_consolidation(policy, &metadata)?;
+            let selected: std::collections::HashSet<i64> =
+                plan.eligible_ids.iter().copied().collect();
+            let batch: Vec<Entity> = loaded
+                .into_iter()
+                .filter(|ent| selected.contains(&ent.id))
+                .collect();
+            (batch, Some(plan))
+        }
+        None => (loaded, None),
+    };
+    let auto_apply = plan
+        .as_ref()
+        .is_none_or(|plan| plan.autonomy.allows_auto_apply());
     let job_id = engine.begin_job(at)?;
     let mut out = ConsolidationOutcome {
         scanned: batch.len(),
@@ -607,6 +714,11 @@ pub fn run_consolidation_batch(
         merged: 0,
         contradicted: 0,
         skipped_stale: 0,
+        deferred_ids: plan
+            .as_ref()
+            .map(|plan| plan.deferred_ids.clone())
+            .unwrap_or_default(),
+        proposed: 0,
     };
     for chunk in batch.chunks(llm_chunk.max(1)) {
         for ent in chunk {
@@ -635,52 +747,91 @@ pub fn run_consolidation_batch(
             };
             let resp = llm(&req)?;
             validate_triage_response(&resp, req.candidates.len())?;
-            let mut handled = false;
-            for i in &resp.dup_idx {
-                let cand = &req.candidates[*i];
-                // Create-vs-refine: dup → merge-or-keep against the keeper
-                // (lower id keeps the lineage stable).
-                let (from, into) = if ent.id < cand.entity_id {
-                    (cand.entity_id, ent.id)
-                } else {
-                    (ent.id, cand.entity_id)
-                };
-                if from == into {
-                    continue;
+            if auto_apply {
+                let mut handled = false;
+                for i in &resp.dup_idx {
+                    let cand = &req.candidates[*i];
+                    // Create-vs-refine: dup → merge-or-keep against the keeper
+                    // (lower id keeps the lineage stable).
+                    let (from, into) = if ent.id < cand.entity_id {
+                        (cand.entity_id, ent.id)
+                    } else {
+                        (ent.id, cand.entity_id)
+                    };
+                    if from == into {
+                        continue;
+                    }
+                    if merge_or_keep(engine, job_id, from, into, reason, at)? {
+                        out.merged += 1;
+                    }
+                    handled = true;
                 }
-                if merge_or_keep(engine, job_id, from, into, reason, at)? {
-                    out.merged += 1;
+                for i in &resp.contradicted_idx {
+                    let cand = &req.candidates[*i];
+                    synthesize_journey(engine, job_id, cand.entity_id, ent.id, reason, at)?;
+                    engine.bump_proof_count(ent.id, 1)?;
+                    out.contradicted += 1;
+                    handled = true;
                 }
-                handled = true;
+                if !handled {
+                    // Neither (refine): mark + proof bump + bounded trim + episode.
+                    engine.bump_proof_count(ent.id, 1)?;
+                    engine.trim_observations(ent.id, OBSERVATION_HISTORY_KEEP, at)?;
+                    let ep = engine.append_episode(
+                        "refine",
+                        None,
+                        Some(&format!("refined {}", ent.name)),
+                        at,
+                    )?;
+                    engine.close_episode(ep, at)?;
+                    out.refined += 1;
+                }
+                engine.mark_consolidated(ent.id, at)?;
+            } else {
+                // Propose-only resolved autonomy: record each suggested
+                // action as a job action and apply nothing. Rows stay
+                // unmarked, so they remain behind the watermark.
+                for i in &resp.dup_idx {
+                    let cand = &req.candidates[*i];
+                    let (from, into) = if ent.id < cand.entity_id {
+                        (cand.entity_id, ent.id)
+                    } else {
+                        (ent.id, cand.entity_id)
+                    };
+                    if from == into {
+                        continue;
+                    }
+                    engine.record_job_action(
+                        job_id,
+                        "propose_merge",
+                        &ent.name,
+                        &serde_json::json!({"from": from, "into": into, "reason": reason}),
+                        at,
+                    )?;
+                    out.proposed += 1;
+                }
+                for i in &resp.contradicted_idx {
+                    let cand = &req.candidates[*i];
+                    engine.record_job_action(
+                        job_id,
+                        "propose_contradiction",
+                        &ent.name,
+                        &serde_json::json!({"from": cand.entity_id, "into": ent.id, "reason": reason}),
+                        at,
+                    )?;
+                    out.proposed += 1;
+                }
             }
-            for i in &resp.contradicted_idx {
-                let cand = &req.candidates[*i];
-                synthesize_journey(engine, job_id, cand.entity_id, ent.id, reason, at)?;
-                engine.bump_proof_count(ent.id, 1)?;
-                out.contradicted += 1;
-                handled = true;
-            }
-            if !handled {
-                // Neither (refine): mark + proof bump + bounded trim + episode.
-                engine.bump_proof_count(ent.id, 1)?;
-                engine.trim_observations(ent.id, OBSERVATION_HISTORY_KEEP, at)?;
-                let ep = engine.append_episode(
-                    "refine",
-                    None,
-                    Some(&format!("refined {}", ent.name)),
-                    at,
-                )?;
-                engine.close_episode(ep, at)?;
-                out.refined += 1;
-            }
-            engine.mark_consolidated(ent.id, at)?;
         }
     }
-    engine.finish_job(
-        job_id,
-        &serde_json::json!({"scanned": out.scanned, "merged": out.merged, "contradicted": out.contradicted, "refined": out.refined}),
-        at,
-    )?;
+    let mut stats = serde_json::json!({"scanned": out.scanned, "merged": out.merged, "contradicted": out.contradicted, "refined": out.refined});
+    if let Some(plan) = &plan {
+        stats["deferred_ids"] = serde_json::json!(plan.deferred_ids);
+        stats["proposed"] = serde_json::json!(out.proposed);
+        stats["autonomy"] = serde_json::json!(plan.autonomy.as_str());
+        stats["scope"] = serde_json::json!(plan.scope.as_str());
+    }
+    engine.finish_job(job_id, &stats, at)?;
     engine.set_consolidation_watermark(at)?;
     Ok(out)
 }
@@ -988,3 +1139,290 @@ pub fn resolve_name(engine: &MemoryEngine, name: &str, as_of: i64) -> Result<Opt
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod policy_runner_tests {
+    use super::*;
+    use crate::model::EntityKind;
+    use crate::scheduler::{ConsolidationAutonomy, ConsolidationCadence, ConsolidationScope};
+    use std::cell::Cell;
+
+    const T0: i64 = 1_700_000_000_000;
+
+    fn engine() -> MemoryEngine {
+        MemoryEngine::open_in_memory().unwrap()
+    }
+
+    fn test_policy(
+        scope: ConsolidationScope,
+        autonomy: ConsolidationAutonomy,
+        kinds: Vec<ConsolidationKind>,
+    ) -> ConsolidationPolicy {
+        ConsolidationPolicy::new(
+            scope,
+            ConsolidationCadence::Manual,
+            T0 + 10_000,
+            kinds,
+            autonomy,
+        )
+        .unwrap()
+    }
+
+    fn consolidated_at(e: &MemoryEngine, id: i64) -> Option<i64> {
+        e.connection()
+            .query_row(
+                "SELECT consolidated_at FROM entities WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn scalar_count(e: &MemoryEngine, sql: &str) -> i64 {
+        e.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// A duplicate pair (`a`, `b`: same comparison form) plus a lone entity.
+    fn seed_dup_and_lone(e: &MemoryEngine) -> (i64, i64, i64) {
+        let a = e
+            .add_entity(EntityKind::Concept, "Postgres", 0.9, T0)
+            .unwrap();
+        let b = e
+            .add_entity(EntityKind::Concept, "postgres", 0.9, T0)
+            .unwrap();
+        let c = e
+            .add_entity(EntityKind::Concept, "Unique Ledger", 0.9, T0)
+            .unwrap();
+        (a, b, c)
+    }
+
+    fn seed_pair(e: &MemoryEngine) -> (i64, i64) {
+        let a = e
+            .add_entity(EntityKind::Concept, "Postgres", 0.9, T0)
+            .unwrap();
+        let b = e
+            .add_entity(EntityKind::Concept, "postgres", 0.9, T0)
+            .unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn policy_kind_filter_excludes_other_candidates() {
+        let e = engine();
+        let (a, b, c) = seed_dup_and_lone(&e);
+        // The pair plans as DedupeMerge; the lone entity as
+        // ContradictionScan. Allowing only the latter selects it alone.
+        let policy = test_policy(
+            ConsolidationScope::Personal,
+            ConsolidationAutonomy::AutoApplyDeterministic,
+            vec![ConsolidationKind::ContradictionScan],
+        );
+        let calls = Cell::new(0_usize);
+        let neither = |_req: &TriageRequest| -> Result<TriageResponse> {
+            calls.set(calls.get() + 1);
+            Ok(TriageResponse {
+                dup_idx: vec![],
+                contradicted_idx: vec![],
+            })
+        };
+        let out = run_consolidation_batch_with_policy(
+            &e,
+            neither,
+            50,
+            8,
+            T0 + 100_000,
+            "policy-test",
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(out.scanned, 1, "{out:?}");
+        assert_eq!(out.refined, 1, "{out:?}");
+        assert_eq!(out.merged, 0, "{out:?}");
+        assert_eq!(out.proposed, 0, "{out:?}");
+        assert!(out.deferred_ids.is_empty(), "{out:?}");
+        assert_eq!(calls.get(), 1, "only the selected candidate is triaged");
+        assert_eq!(consolidated_at(&e, a), None, "kind-excluded pair unmarked");
+        assert_eq!(consolidated_at(&e, b), None, "kind-excluded pair unmarked");
+        assert!(
+            consolidated_at(&e, c).is_some(),
+            "selected candidate marked"
+        );
+    }
+
+    #[test]
+    fn policy_caps_defer_overflow_and_report_ids() {
+        let e = engine();
+        let ids: Vec<i64> = (0..35)
+            .map(|i| {
+                e.add_entity(EntityKind::Concept, &format!("lone-{i:02}"), 0.5, T0)
+                    .unwrap()
+            })
+            .collect();
+        // One endpoint (concept) caps a run at the plan's per-endpoint
+        // bound; the overflow is deferred, never silently dropped.
+        let policy = test_policy(
+            ConsolidationScope::Personal,
+            ConsolidationAutonomy::AutoApplyDeterministic,
+            ConsolidationKind::ALL.to_vec(),
+        );
+        let neither = |_req: &TriageRequest| -> Result<TriageResponse> {
+            Ok(TriageResponse {
+                dup_idx: vec![],
+                contradicted_idx: vec![],
+            })
+        };
+        let out = run_consolidation_batch_with_policy(
+            &e,
+            neither,
+            50,
+            8,
+            T0 + 100_000,
+            "policy-test",
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(out.scanned, 30, "{out:?}");
+        assert_eq!(out.deferred_ids, ids[30..].to_vec(), "{out:?}");
+        assert_eq!(consolidated_at(&e, ids[34]), None, "deferred unmarked");
+        assert!(consolidated_at(&e, ids[29]).is_some(), "selected marked");
+    }
+
+    #[test]
+    fn team_scope_auto_request_resolves_propose_only_and_never_applies() {
+        let e = engine();
+        let (a, b) = seed_pair(&e);
+        let policy = test_policy(
+            ConsolidationScope::Team,
+            ConsolidationAutonomy::AutoApplyDeterministic,
+            ConsolidationKind::ALL.to_vec(),
+        );
+        assert_eq!(
+            policy.resolved_autonomy(),
+            ConsolidationAutonomy::ProposeOnly
+        );
+        let calls = Cell::new(0_usize);
+        let dup_all = |req: &TriageRequest| -> Result<TriageResponse> {
+            calls.set(calls.get() + 1);
+            Ok(TriageResponse {
+                dup_idx: (0..req.candidates.len()).collect(),
+                contradicted_idx: vec![],
+            })
+        };
+        let out = run_consolidation_batch_with_policy(
+            &e,
+            dup_all,
+            50,
+            8,
+            T0 + 100_000,
+            "policy-test",
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 2, "both candidates triaged: {out:?}");
+        assert_eq!(out.merged, 0, "{out:?}");
+        assert_eq!(out.contradicted, 0, "{out:?}");
+        assert_eq!(out.refined, 0, "{out:?}");
+        assert_eq!(out.proposed, 2, "one proposal per candidate: {out:?}");
+        let proposals = scalar_count(
+            &e,
+            "SELECT COUNT(*) FROM consolidation_actions WHERE action_type = 'propose_merge'",
+        );
+        assert_eq!(proposals, 2);
+        let live = scalar_count(&e, "SELECT COUNT(*) FROM entities WHERE valid_to IS NULL");
+        assert_eq!(live, 2, "nothing merged or closed");
+        assert_eq!(scalar_count(&e, "SELECT COUNT(*) FROM episodes"), 0);
+        assert_eq!(scalar_count(&e, "SELECT COUNT(*) FROM memory_links"), 0);
+        assert_eq!(consolidated_at(&e, a), None, "proposal pending, unmarked");
+        assert_eq!(consolidated_at(&e, b), None, "proposal pending, unmarked");
+    }
+
+    #[test]
+    fn personal_scope_auto_policy_applies_the_merge() {
+        let e = engine();
+        let (a, b) = seed_pair(&e);
+        let policy = test_policy(
+            ConsolidationScope::Personal,
+            ConsolidationAutonomy::AutoApplyDeterministic,
+            ConsolidationKind::ALL.to_vec(),
+        );
+        let dup_all = |req: &TriageRequest| -> Result<TriageResponse> {
+            Ok(TriageResponse {
+                dup_idx: (0..req.candidates.len()).collect(),
+                contradicted_idx: vec![],
+            })
+        };
+        // Limit 1: the first candidate merges the pair in one pass.
+        let out = run_consolidation_batch_with_policy(
+            &e,
+            dup_all,
+            1,
+            8,
+            T0 + 100_000,
+            "policy-test",
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(out.scanned, 1, "{out:?}");
+        assert_eq!(out.merged, 1, "{out:?}");
+        assert_eq!(out.proposed, 0, "{out:?}");
+        let b_closed: i64 = e
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM entities WHERE id = ?1 AND valid_to IS NOT NULL",
+                params![b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_closed, 1, "loser closed by the applied merge");
+        assert!(consolidated_at(&e, a).is_some(), "survivor marked");
+    }
+
+    #[test]
+    fn absent_policy_is_unchanged_from_the_original_entry() {
+        fn seed(e: &MemoryEngine) {
+            for name in ["Alpha", "Beta", "Gamma"] {
+                e.add_entity(EntityKind::Concept, name, 0.5, T0).unwrap();
+            }
+        }
+        let noop = |_req: &TriageRequest| -> Result<TriageResponse> {
+            Ok(TriageResponse {
+                dup_idx: vec![],
+                contradicted_idx: vec![],
+            })
+        };
+        let e1 = engine();
+        seed(&e1);
+        let original =
+            run_consolidation_batch(&e1, noop, 50, 8, T0 + 100_000, "absent-test").unwrap();
+        let e2 = engine();
+        seed(&e2);
+        let with_none = run_consolidation_batch_with_policy(
+            &e2,
+            noop,
+            50,
+            8,
+            T0 + 100_000,
+            "absent-test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(original, with_none);
+        assert_eq!(original.refined, 3, "{original:?}");
+        assert_eq!(original.merged, 0, "{original:?}");
+        assert_eq!(original.created, 0, "{original:?}");
+        assert!(original.deferred_ids.is_empty(), "{original:?}");
+        assert_eq!(original.proposed, 0, "{original:?}");
+        assert_eq!(
+            e1.consolidation_watermark().unwrap(),
+            T0 + 100_000,
+            "watermark advances as before"
+        );
+        let second =
+            run_consolidation_batch(&e1, noop, 50, 8, T0 + 200_000, "absent-test").unwrap();
+        assert_eq!(
+            second.refined + second.created,
+            0,
+            "second run still a no-op: {second:?}"
+        );
+    }
+}
