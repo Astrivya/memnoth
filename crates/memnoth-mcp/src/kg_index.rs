@@ -169,3 +169,39 @@ pub(crate) fn kg_index_scope(root: &Path, args: &Value) -> Result<IndexScope> {
         .with_context(|| format!("resolving codebases for {}", root.display()))?;
     Ok(IndexScope::from_dirs(dirs))
 }
+
+/// Render the indexed-codebase paths as a status block.
+///
+/// The first line is `kg indexes=<n>`; each path then gets its own line, in
+/// input order. An empty slice renders as the single line `kg indexes=0`.
+pub fn render_kg_index_status(paths: &[String]) -> String {
+    let mut text = format!("kg indexes={}", paths.len());
+    for path in paths {
+        text.push('\n');
+        text.push_str(path);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_kg_index_status_empty_is_zero() {
+        assert_eq!(render_kg_index_status(&[]), "kg indexes=0");
+    }
+
+    #[test]
+    fn render_kg_index_status_lists_paths_in_input_order() {
+        let paths = vec![
+            "crates/memnoth-mcp".to_string(),
+            "CLI".to_string(),
+            "web".to_string(),
+        ];
+        assert_eq!(
+            render_kg_index_status(&paths),
+            "kg indexes=3\ncrates/memnoth-mcp\nCLI\nweb"
+        );
+    }
+}

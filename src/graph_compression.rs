@@ -35,7 +35,7 @@
 //! by the caller (`<store path> + ".compact"` by convention, see
 //! [`sidecar_path`]). The original `graph.db` bytes are never modified.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use memnoth_codegraph::Store as ExistingStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -362,6 +362,24 @@ pub fn bucket_total(counts: &BucketCounts) -> usize {
         .none
         .saturating_add(counts.partial)
         .saturating_add(counts.full)
+}
+
+/// Report the whole percentage of summaries that landed in the `full` bucket.
+///
+/// Pure: it composes [`bucket_total`] with the counts' `full` field, reads no
+/// other state, and performs no I/O and no clock read. The division is carried
+/// out in `u128` so `full * 100` cannot overflow on any [`usize`] inputs, and no
+/// floating point is used. A zero total (an all-zero [`BucketCounts`]) yields
+/// zero instead of dividing. The result is clamped to 100, so it is always a
+/// whole percent in `0..=100`: saturation in [`bucket_total`] can only leave the
+/// total at least as large as `full`, never smaller, but the clamp keeps the
+/// helper total in every case.
+pub fn bucket_ratio(counts: &BucketCounts) -> u32 {
+    let total = bucket_total(counts);
+    if total == 0 {
+        return 0;
+    }
+    ((counts.full as u128) * 100 / (total as u128)).min(100) as u32
 }
 
 /// Render a [`BucketCounts`] as one stable, single-line report.
@@ -1621,6 +1639,71 @@ mod tests {
         ];
         for (counts, expected) in cases {
             assert_eq!(bucket_total(&counts), expected);
+        }
+    }
+
+    #[test]
+    fn bucket_ratio_computes_full_percentage_case() {
+        let cases: [(BucketCounts, u32); 7] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                0,
+            ), // empty: zero total yields zero
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                50,
+            ), // mixed: 3 of 6
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 3,
+                },
+                100,
+            ), // all-full
+            (
+                BucketCounts {
+                    none: 3,
+                    partial: 0,
+                    full: 1,
+                },
+                25,
+            ), // exact quarter
+            (
+                BucketCounts {
+                    none: 2,
+                    partial: 0,
+                    full: 1,
+                },
+                33,
+            ), // 100 / 3 truncates to a whole percent
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: usize::MAX,
+                },
+                100,
+            ), // u128 intermediate: usize::MAX * 100 cannot overflow u128
+            (
+                BucketCounts {
+                    none: usize::MAX,
+                    partial: usize::MAX,
+                    full: usize::MAX,
+                },
+                100,
+            ), // saturating total stays >= full; ratio clamps to 100
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(bucket_ratio(&counts), expected);
         }
     }
 

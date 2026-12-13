@@ -54,6 +54,23 @@ pub fn idle_share(jobs: usize, running: usize) -> u32 {
     100 - running_share(jobs, running)
 }
 
+/// Coarse automation state label derived only from the two counts.
+///
+/// Pure: the result depends only on `jobs` and `running` — no I/O and no
+/// clock. `idle` wins whenever nothing is running (`running == 0`) or there
+/// are no jobs at all (`jobs == 0`, even when `running` is nonzero). Otherwise
+/// `busy` while fewer than all jobs are running, and `full` once every job is
+/// running — including an over-count where `running > jobs`.
+pub fn automation_label(jobs: usize, running: usize) -> &'static str {
+    if running == 0 || jobs == 0 {
+        "idle"
+    } else if running < jobs {
+        "busy"
+    } else {
+        "full"
+    }
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -606,7 +623,7 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{idle_share, render_automation_state, running_share};
+    use super::{automation_label, idle_share, render_automation_state, running_share};
 
     #[test]
     fn render_automation_state_exact_cases() {
@@ -709,6 +726,46 @@ mod tests {
                 idle_share(jobs, running) + running_share(jobs, running),
                 100,
                 "shares must sum to 100 for ({jobs}, {running})"
+            );
+        }
+    }
+
+    #[test]
+    fn automation_label_exact_cases() {
+        // (jobs, running, expected label)
+        let cases: &[(usize, usize, &str)] = &[
+            // idle: nothing running, regardless of the job count
+            (0, 0, "idle"),
+            (1, 0, "idle"),
+            (3, 0, "idle"),
+            (usize::MAX, 0, "idle"),
+            // idle: no jobs at all, even with a nonzero running count
+            (0, 1, "idle"),
+            (0, 3, "idle"),
+            (0, usize::MAX, "idle"),
+            // busy: strictly between zero and the job count
+            (2, 1, "busy"),
+            (3, 1, "busy"),
+            (3, 2, "busy"),
+            (4, 3, "busy"),
+            (1000, 999, "busy"),
+            (usize::MAX, 1, "busy"),
+            (usize::MAX, usize::MAX - 1, "busy"),
+            // full: every job running, exact boundary
+            (1, 1, "full"),
+            (3, 3, "full"),
+            (100, 100, "full"),
+            (usize::MAX, usize::MAX, "full"),
+            // full: over-count clamps to full
+            (1, 2, "full"),
+            (3, 5, "full"),
+            (1, usize::MAX, "full"),
+        ];
+        for &(jobs, running, expected) in cases {
+            assert_eq!(
+                automation_label(jobs, running),
+                expected,
+                "automation_label({jobs}, {running})"
             );
         }
     }
