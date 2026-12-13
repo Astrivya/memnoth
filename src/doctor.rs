@@ -20,7 +20,7 @@ use crate::completion;
 use crate::context::AppContext;
 use crate::kg;
 use crate::mcp::clients::{self, ClientKind, Entry};
-use crate::output::{Outcome, human_bytes};
+use crate::output::{ExitCode, Outcome, human_bytes};
 use crate::vault;
 use memnoth_auth;
 use memnoth_context::Scope;
@@ -33,7 +33,7 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
     let profiles = profile_section();
     let instructions = instruction_section(ctx);
     let sandbox = sandbox_section(ctx);
-    let rows = checks(ctx, false)?;
+    let rows = checks(ctx)?;
 
     let mut text = String::new();
     text.push_str(&format!(
@@ -59,6 +59,7 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
         text.push_str("\n\n");
     }
     text.push_str(&checks_text(&rows));
+    text.push_str(&checks_summary(&rows));
     text.push('\n');
 
     let next = next_step(&vault, &graph, &provider, &mcp);
@@ -91,7 +92,9 @@ pub fn report(ctx: &AppContext) -> Result<Outcome> {
         data["next_step"] = json!(first);
     }
 
-    Ok(Outcome::new("doctor", text, data))
+    let mut outcome = Outcome::new("doctor", text, data);
+    outcome.exit_code = doctor_exit_code(&rows);
+    Ok(outcome)
 }
 /// `memnoth doctor` with optional `--fix` or `--bundle`.
 pub fn run(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
@@ -280,9 +283,11 @@ fn failed(name: &'static str, detail: impl Into<String>) -> Check {
 
 /// Every check, without applying anything.
 ///
-/// `auth` is passed rather than always computed: a plain `mn doctor` reads files
-/// and paths, and a diagnostic should not touch the keyring to print a path.
-fn checks(ctx: &AppContext, auth: bool) -> Result<Vec<Check>> {
+/// The `auth` row is part of every run, `--fix` or not: its probe is the
+/// read-only `signed_in_readonly`, which creates nothing, so a plain
+/// `mn doctor` can name the sign-in remedy instead of leaving the one row
+/// that needs an account out of the report entirely.
+fn checks(ctx: &AppContext) -> Result<Vec<Check>> {
     let mut rows = Vec::new();
 
     rows.push(if ctx.home.is_dir() {
@@ -301,24 +306,8 @@ fn checks(ctx: &AppContext, auth: bool) -> Result<Vec<Check>> {
         )
     });
 
-    rows.push(if ctx.vault_path.is_file() {
-        observed("vault", "initialised".to_string())
-    } else {
-        warn(
-            "vault",
-            format!("{} missing", ctx.vault_path.display()),
-            true,
-        )
-    });
-
-    rows.push(match crate::kg::status(ctx) {
-        Ok(status) if status.indexed => observed(
-            "graph",
-            format!("{} files · {} symbols", status.files, status.symbols),
-        ),
-        Ok(_) => warn("graph", "not indexed", true),
-        Err(error) => failed("graph", format!("{error:#}")),
-    });
+    rows.push(vault_check(ctx));
+    rows.push(graph_check(ctx));
 
     let shell = completion::detect_shell();
     rows.push(path_check(ctx, shell));
@@ -330,23 +319,106 @@ fn checks(ctx: &AppContext, auth: bool) -> Result<Vec<Check>> {
     rows.push(telemetry_check(ctx));
     rows.push(trust_check(ctx));
 
-    if auth {
-        // Use the read-only probe: the real auth_status opens a credential
-        // store that creates ~/.memnoth, which would make a `--dry-run` flip
-        // the very "state" check it is comparing.
-        rows.push(if crate::auth::signed_in_readonly() {
-            observed("auth", "signed in".to_string())
-        } else {
-            warn(
-                "auth",
-                "not signed in — run `mn auth login` (never run automatically by --fix)"
-                    .to_string(),
-                false,
-            )
-        });
-    }
+    // Use the read-only probe: the real auth_status opens a credential
+    // store that creates ~/.memnoth, which would make a `--dry-run` flip
+    // the very "state" check it is comparing.
+    rows.push(if crate::auth::signed_in_readonly() {
+        observed("auth", "signed in".to_string())
+    } else {
+        warn(
+            "auth",
+            "not signed in — run `mn auth login` (never run automatically by --fix)".to_string(),
+            false,
+        )
+    });
 
     Ok(rows)
+}
+
+/// The vault row, from the same open the vault section performs, so the two
+/// cannot disagree: a vault file that exists but cannot be opened — an
+/// audit chain that refuses to resume, say — is `Fail`, where a bare
+/// existence test reported `Ok "initialised"` beside a section printing
+/// `unreadable`.
+fn vault_check(ctx: &AppContext) -> Check {
+    if !ctx.vault_path.is_file() {
+        return warn(
+            "vault",
+            format!("{} missing", ctx.vault_path.display()),
+            true,
+        );
+    }
+    match ctx.open_vault() {
+        Ok(engine) => match engine.stats() {
+            Ok(_) => observed("vault", "initialised".to_string()),
+            Err(error) => failed("vault", format!("unreadable {error:#}")),
+        },
+        Err(error) => failed("vault", format!("unreadable {error:#}")),
+    }
+}
+
+fn graph_check(ctx: &AppContext) -> Check {
+    match crate::kg::status(ctx) {
+        Ok(status) => graph_check_for(&status),
+        Err(error) => failed("graph", format!("{error:#}")),
+    }
+}
+
+/// The graph row for a status the graph section already printed, so the
+/// section's own bad news downgrades the row: stale files, a capped stale
+/// sweep, or a graph built from another root is `Warn`, never the `Ok` an
+/// indexed-only test reported beside them.
+fn graph_check_for(status: &kg::IndexStatus) -> Check {
+    if !status.indexed {
+        return warn("graph", "not indexed", true);
+    }
+    let mut detail = format!("{} files · {} symbols", status.files, status.symbols);
+    let mut downgraded = false;
+    if status.wrong_root {
+        downgraded = true;
+        detail.push_str(&format!(
+            "; root mismatch — graph built from {}, not {}",
+            status.root, status.workspace
+        ));
+    }
+    if status.stale_files > 0 {
+        downgraded = true;
+        detail.push_str(&format!("; {} stale file(s)", status.stale_files));
+    }
+    if status.truncated {
+        downgraded = true;
+        detail.push_str("; checked capped — the stale count is a lower bound");
+    }
+    if downgraded {
+        warn("graph", detail, true)
+    } else {
+        observed("graph", detail)
+    }
+}
+
+/// Process exit for a doctor report, mirroring `mn mcp doctor` (whose
+/// `commands` handler maps a not-ok report to `ExitCode::Unexpected`): any
+/// `Fail` row exits 1. Warns are facts a fresh install legitimately
+/// carries — no vault yet, telemetry on by default — so a warn-only report
+/// still exits 0 and says how many of each it found.
+fn doctor_exit_code(rows: &[Check]) -> u8 {
+    if rows.iter().any(|check| check.state == CheckState::Fail) {
+        ExitCode::Unexpected as u8
+    } else {
+        ExitCode::Ok as u8
+    }
+}
+
+fn checks_summary(rows: &[Check]) -> String {
+    let fails = rows
+        .iter()
+        .filter(|check| check.state == CheckState::Fail)
+        .count();
+    let warns = rows
+        .iter()
+        .filter(|check| check.state == CheckState::Warn)
+        .count();
+    format!("summary   {fails} fail · {warns} warn\n")
 }
 
 /// Whether this folder is trusted, named as a state rather than a problem.
@@ -626,7 +698,7 @@ enum Applied {
 /// in** without `--yes`: a diagnostic that rewrites `.zshrc` or opens a browser
 /// has become a side effect.
 fn fix(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
-    let before = checks(ctx, true)?;
+    let before = checks(ctx)?;
     let plan: Vec<Fix> = before
         .iter()
         .filter(|check| check.fixable && check.state != CheckState::Ok)
@@ -647,7 +719,7 @@ fn fix(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
         }
     }
 
-    let after = checks(ctx, true)?;
+    let after = checks(ctx)?;
 
     let mut text = format!(
         "memnoth {} · {} · {}\n\n",
@@ -690,6 +762,7 @@ fn fix(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
     }
 
     text.push_str(&checks_text(&after));
+    text.push_str(&checks_summary(&after));
     text.push('\n');
     if after.iter().all(|check| check.state == CheckState::Ok) {
         text.push_str("nothing to fix — every check is green\n");
@@ -698,7 +771,7 @@ fn fix(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
     }
 
     let report = report(ctx)?;
-    Ok(Outcome::new(
+    let mut outcome = Outcome::new(
         "doctor.fix",
         text,
         json!({
@@ -711,7 +784,11 @@ fn fix(ctx: &AppContext, args: &DoctorArgs) -> Result<Outcome> {
             "before": checks_json(&before),
             "report": report.data,
         }),
-    ))
+    );
+    // The verdict is the post-fix row set: a `Fail` the fixes could not
+    // clear (or, dry-run, did not attempt to) still gates the exit code.
+    outcome.exit_code = doctor_exit_code(&after);
+    Ok(outcome)
 }
 
 fn apply(ctx: &AppContext, fix: &Fix, yes: bool) -> Result<Applied> {
@@ -1018,6 +1095,7 @@ fn next_step_for(check: &Check) -> Option<&'static str> {
         "completions" => "mn completion install",
         "mcp_config" => "mn mcp add --local",
         "auth" => "mn auth login",
+        "telemetry" => "mn telemetry off",
         // The trust gate is a flag on the same verb, not a new account step.
         "trust" => "mn doctor --trust-folder",
         _ => return None,
@@ -1534,5 +1612,177 @@ mod bundle_tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "second");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+    }
+}
+
+#[cfg(test)]
+mod checks_tests {
+    use super::*;
+
+    fn row(state: CheckState) -> Check {
+        Check {
+            name: "x",
+            state,
+            fixable: false,
+            detail: String::new(),
+        }
+    }
+
+    fn context(root: &std::path::Path) -> AppContext {
+        AppContext {
+            root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: root.join("home"),
+            vault_path: root.join("home").join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: root.join(".memnoth").join("graph.db"),
+            sessions_dir: root.join("home").join("sessions"),
+            config_path: root.join("home").join("config.toml"),
+            config: crate::context::Config::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        }
+    }
+
+    fn status(
+        indexed: bool,
+        stale_files: usize,
+        truncated: bool,
+        wrong_root: bool,
+    ) -> kg::IndexStatus {
+        kg::IndexStatus {
+            indexed,
+            workspace: "/ws".to_string(),
+            root: "/ws".to_string(),
+            path: "/ws/graph.db".to_string(),
+            files: 10,
+            symbols: 20,
+            references: 30,
+            built_at_ms: 0,
+            stale_files,
+            truncated,
+            wrong_root,
+            languages: Vec::new(),
+            embed_model: None,
+        }
+    }
+
+    #[test]
+    fn any_fail_row_exits_one_and_warn_only_exits_zero() {
+        assert_eq!(doctor_exit_code(&[]), ExitCode::Ok as u8);
+        assert_eq!(
+            doctor_exit_code(&[row(CheckState::Ok), row(CheckState::Ok)]),
+            ExitCode::Ok as u8
+        );
+        assert_eq!(
+            doctor_exit_code(&[row(CheckState::Ok), row(CheckState::Warn)]),
+            ExitCode::Ok as u8,
+            "warns alone must not gate the exit code, as they do not for mcp doctor rows that are merely absent"
+        );
+        assert_eq!(
+            doctor_exit_code(&[row(CheckState::Warn), row(CheckState::Fail)]),
+            ExitCode::Unexpected as u8
+        );
+        assert_eq!(
+            doctor_exit_code(&[row(CheckState::Fail)]),
+            ExitCode::Unexpected as u8
+        );
+    }
+
+    #[test]
+    fn summary_counts_fail_and_warn_rows() {
+        let rows = [
+            row(CheckState::Ok),
+            row(CheckState::Warn),
+            row(CheckState::Warn),
+            row(CheckState::Fail),
+        ];
+        assert_eq!(checks_summary(&rows), "summary   1 fail · 2 warn\n");
+        assert_eq!(checks_summary(&[]), "summary   0 fail · 0 warn\n");
+    }
+
+    #[test]
+    fn auth_and_telemetry_warns_name_their_remedies() {
+        let auth = warn("auth", "not signed in", false);
+        assert_eq!(next_step_for(&auth), Some("mn auth login"));
+        let telemetry = warn("telemetry", "on", false);
+        assert_eq!(next_step_for(&telemetry), Some("mn telemetry off"));
+        let telemetry_off = observed("telemetry", "off");
+        assert_eq!(next_step_for(&telemetry_off), None);
+    }
+
+    #[test]
+    fn a_missing_vault_is_a_fixable_warn_and_an_unreadable_one_is_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let missing = vault_check(&ctx);
+        assert_eq!(missing.state, CheckState::Warn);
+        assert!(missing.fixable);
+
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        std::fs::write(&ctx.vault_path, b"not a sqlite database").unwrap();
+        let unreadable = vault_check(&ctx);
+        assert_eq!(
+            unreadable.state,
+            CheckState::Fail,
+            "an existing vault that cannot be opened must not read as initialised: {}",
+            unreadable.detail
+        );
+        assert!(
+            unreadable.detail.contains("unreadable"),
+            "{}",
+            unreadable.detail
+        );
+    }
+
+    #[test]
+    fn graph_stale_wrong_root_or_capped_sweep_is_warn_never_ok() {
+        assert_eq!(
+            graph_check_for(&status(true, 0, false, false)).state,
+            CheckState::Ok
+        );
+        let not_indexed = graph_check_for(&status(false, 0, false, false));
+        assert_eq!(not_indexed.state, CheckState::Warn);
+        assert_eq!(not_indexed.detail, "not indexed");
+
+        let stale = graph_check_for(&status(true, 3, false, false));
+        assert_eq!(stale.state, CheckState::Warn);
+        assert!(stale.fixable, "re-indexing is the fix: {}", stale.detail);
+        assert!(stale.detail.contains("3 stale file(s)"), "{}", stale.detail);
+
+        let wrong = graph_check_for(&status(true, 0, false, true));
+        assert_eq!(wrong.state, CheckState::Warn);
+        assert!(wrong.detail.contains("root mismatch"), "{}", wrong.detail);
+
+        let capped = graph_check_for(&status(true, 0, true, false));
+        assert_eq!(capped.state, CheckState::Warn);
+        assert!(capped.detail.contains("lower bound"), "{}", capped.detail);
+    }
+
+    #[test]
+    fn a_plain_report_includes_the_auth_row_and_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let outcome = report(&ctx).expect("report");
+        let checks = outcome.data["checks"].as_array().expect("checks");
+        assert!(
+            checks.iter().any(|check| check["name"] == "auth"),
+            "plain doctor must carry the auth row: {checks:?}"
+        );
+        assert!(
+            outcome.text.contains("summary   0 fail ·"),
+            "the fail/warn summary belongs in the text:\n{}",
+            outcome.text
+        );
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::Ok as u8,
+            "a fresh fixture carries warns only, so the plain report exits 0:\n{}",
+            outcome.text
+        );
     }
 }
