@@ -129,6 +129,23 @@ pub fn render_profile_text(profile: &HostProfile) -> String {
     text
 }
 
+/// Render `profiles` as text: one line per profile, in order, separated by
+/// newlines.
+///
+/// Each line comes from [`render_profile_text`], so the per-profile format
+/// stays in one place. An empty slice renders as the single line
+/// `no profiles`.
+pub fn render_profiles_text(profiles: &[HostProfile]) -> String {
+    if profiles.is_empty() {
+        return "no profiles".to_string();
+    }
+    profiles
+        .iter()
+        .map(render_profile_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +181,22 @@ mod tests {
             render_profile_text(&profile),
             "host alpha-host kind=toml config={config_dir}/config.toml transport=http env=EXAMPLE_CONFIG_DIR"
         );
+    }
+
+    #[test]
+    fn renders_two_profiles_one_line_each() {
+        let profiles = vec![
+            profile_for("json-servers").expect("json-servers profile"),
+            profile_for("toml").expect("toml profile"),
+        ];
+        assert_eq!(
+            render_profiles_text(&profiles),
+            "host json-servers kind=json-servers config={config_dir}/mcp.json transport=stdio\nhost toml kind=toml config={config_dir}/config.toml transport=stdio"
+        );
+    }
+
+    #[test]
+    fn renders_empty_profiles_as_no_profiles() {
+        assert_eq!(render_profiles_text(&[]), "no profiles");
     }
 }

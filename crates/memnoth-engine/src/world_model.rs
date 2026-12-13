@@ -378,13 +378,28 @@ impl BacktestResult {
     }
 }
 
+/// Render just a [`Prediction`]'s interval as `[<low>, <high>]`, with both
+/// bounds rounded to four decimal places.
+///
+/// This is the interval fragment of [`render_prediction_text`], factored out
+/// so callers that need only the bounds do not duplicate its formatting. It
+/// is pure: the result depends only on the prediction's interval bounds.
+pub fn render_interval_text(prediction: &Prediction) -> String {
+    format!(
+        "[{:.4}, {:.4}]",
+        prediction.interval.low, prediction.interval.high
+    )
+}
+
 /// Render a [`Prediction`] as one line:
 /// `p=<probability> interval=[<low>, <high>] n=<trials>`, with the
 /// probability and interval bounds rounded to four decimal places.
 pub fn render_prediction_text(prediction: &Prediction) -> String {
     format!(
-        "p={:.4} interval=[{:.4}, {:.4}] n={}",
-        prediction.probability, prediction.interval.low, prediction.interval.high, prediction.n
+        "p={:.4} interval={} n={}",
+        prediction.probability,
+        render_interval_text(prediction),
+        prediction.n
     )
 }
 
@@ -857,6 +872,50 @@ mod tests {
             result.baseline_brier
         );
         assert!(result.beats_baseline());
+    }
+
+    #[test]
+    fn render_interval_text_formats_exact_bounds() {
+        let pred = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 0.25,
+            interval: Interval {
+                low: 0.1,
+                high: 0.5,
+            },
+            n: 42,
+        };
+        assert_eq!(render_interval_text(&pred), "[0.1000, 0.5000]");
+
+        // The fragment is exactly the interval slice of the full line, so
+        // extracting it left `render_prediction_text` unchanged.
+        assert_eq!(
+            render_prediction_text(&pred),
+            format!("p=0.2500 interval={} n=42", render_interval_text(&pred))
+        );
+
+        // Boundary bounds and a tight interval round exactly.
+        let boundary = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 1.0,
+            interval: Interval {
+                low: 0.0,
+                high: 1.0,
+            },
+            n: 10,
+        };
+        assert_eq!(render_interval_text(&boundary), "[0.0000, 1.0000]");
+
+        let tight = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 0.25,
+            interval: Interval {
+                low: 0.125,
+                high: 0.375,
+            },
+            n: 7,
+        };
+        assert_eq!(render_interval_text(&tight), "[0.1250, 0.3750]");
     }
 
     #[test]
