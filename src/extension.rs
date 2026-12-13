@@ -389,6 +389,23 @@ pub fn max_name_length(names: &[String]) -> usize {
         .unwrap_or(0)
 }
 
+/// Return the least length, counted in Unicode scalar values, of the exact
+/// non-blank names. Pure — it only reads its input, with no store access, I/O,
+/// or clock. Length is measured on the exact stored string via
+/// `chars().count()` (characters, not bytes), with no trimming or normalization
+/// applied: a name like `"  beta  "` counts all of its surrounding spaces.
+/// Blank (empty or whitespace-only) entries are ignored entirely — they never
+/// contribute a length. An empty slice, or a slice whose every entry is blank,
+/// returns 0.
+pub fn min_name_length(names: &[String]) -> usize {
+    names
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| name.chars().count())
+        .min()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1228,54 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(max_name_length(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn min_name_length_table_driven() {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            ("empty", vec![], 0),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                3,
+            ),
+            ("single", vec!["a".into()], 1),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                4,
+            ),
+            (
+                "blanks ignored",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                5,
+            ),
+            (
+                "all blanks",
+                vec!["".into(), "   ".into(), "\t".into(), "\n".into()],
+                0,
+            ),
+            (
+                "unicode whitespace is blank",
+                vec!["\u{2003}".into(), "\u{00A0}".into(), "\u{3000}".into()],
+                0,
+            ),
+            (
+                "length is exact, not trimmed",
+                vec!["  beta  ".into(), "alpha".into()],
+                5,
+            ),
+            ("chars not bytes for accented", vec!["é".into()], 1),
+            (
+                "unicode chars not bytes",
+                vec!["café".into(), "日本語".into()],
+                3,
+            ),
+            ("CJK chars not bytes", vec!["日本語".into()], 3),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(min_name_length(&names), expected, "case: {label}");
         }
     }
 }
