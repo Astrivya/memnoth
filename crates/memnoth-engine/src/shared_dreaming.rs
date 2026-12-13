@@ -8,9 +8,12 @@
 //! proposal carrying per-fact approval states, the coordinator apply gate,
 //! and a compounding guard that makes replaying a proposal idempotent.
 //!
-//! Everything here is data and predicates — no vault access, no I/O, no
-//! clock, no model calls. Persistence, leasing, review surfaces and the
-//! actual vault append land in later slices and consume these types.
+//! The core is data and predicates — no vault access, no I/O, no clock, no
+//! model calls. [`apply_ready`] is the one impure bridge: on the coordinator
+//! side it evaluates the gate, offers the proposal to the compounding guard,
+//! and enqueues each approved fact as a proposal through the engine's
+//! existing propose path. Leasing, persistence of the guard across
+//! processes, and review surfaces land in later slices.
 //!
 //! Fail-closed rules baked into the gate:
 //!
@@ -28,6 +31,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::model::EntityKind;
+use crate::reflect::DREAM_KIND;
+use crate::store::MemoryEngine;
 
 /// Wire-format identifier carried in the proposal-hash preimage.
 pub const FLEET_DREAM_PROPOSAL_FORMAT: &str = "mn-fleet-dream-proposal/1";
@@ -439,6 +446,38 @@ pub fn evaluate_apply_gate<S: AsRef<str>>(
     }
 }
 
+/// Approved fact approvals from one proposal, in proposal order.
+///
+/// Only `Approved` entries are returned, in the order they appear in the
+/// proposal's approval list; `Pending`, `Edited` and `Rejected` entries
+/// are excluded. This is a pure extraction with no engine mutation: it
+/// does not validate slices, bindings or duplicates, so
+/// [`evaluate_apply_gate`] remains the authority on whether applying
+/// these facts is permitted.
+pub fn apply_ready_facts(proposal: &FleetDreamProposal) -> Vec<FactApproval> {
+    proposal
+        .fact_approvals
+        .iter()
+        .filter(|approval| approval.state.is_approved())
+        .cloned()
+        .collect()
+}
+
+/// Withheld (blocking) and rejected fact identifiers for one proposal,
+/// mirroring the apply gate's lists.
+///
+/// Returns `(blocking, rejected)`, where `blocking` is the gate's
+/// withheld list — consolidated diff entries with no approval, a
+/// `Pending` or `Edited` state, or a blank identifier — and `rejected`
+/// is the gate's rejected list. Both lists follow the gate's computation
+/// over the consolidated diff references, so they match
+/// [`evaluate_apply_gate`] exactly; slice-level gate failures are not
+/// part of this summary.
+pub fn withheld_summary(proposal: &FleetDreamProposal) -> (Vec<String>, Vec<String>) {
+    let decision = evaluate_apply_gate(proposal, &[] as &[&str]);
+    (decision.withheld_fact_ids, decision.rejected_fact_ids)
+}
+
 /// Outcome of offering a proposal to the compounding guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompoundingOutcome {
@@ -531,6 +570,142 @@ pub fn dedupe_proposals_by_hash(proposals: &[FleetDreamProposal]) -> Vec<FleetDr
         }
     }
     out
+}
+
+/// Outcome of offering one fleet proposal to [`apply_ready`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// Whether approved facts were compounded into the proposal queue in
+    /// this call. False when the gate blocked the proposal, or when the
+    /// compounding guard skipped it as a replay.
+    pub applied: bool,
+    /// Whether the compounding guard skipped this proposal as a replay of
+    /// an already-applied content hash. Nothing was written in that case.
+    pub replay_skipped: bool,
+    /// Content hash of the proposal this outcome binds to.
+    pub proposal_hash: String,
+    /// Engine proposal ids newly created by this call, in gate (diff)
+    /// order. A fact that joined an identical already-open card
+    /// contributes no id here; that card is findable through the engine's
+    /// proposal list.
+    pub created_proposal_ids: Vec<i64>,
+    /// Facts the gate approved, in diff order. On a blocked call this is
+    /// the gate's accounting only — none of them were written.
+    pub approved_fact_ids: Vec<String>,
+    /// Facts the gate withheld: no approval, a `Pending`/`Edited` state,
+    /// or a blank identifier.
+    pub withheld_fact_ids: Vec<String>,
+    /// Facts the gate recorded as rejected: decided, excluded from apply,
+    /// retained as evidence of the decision.
+    pub rejected_fact_ids: Vec<String>,
+}
+
+/// Compound the approved facts of one fleet proposal into the proposal
+/// queue — the coordinator-side bridge from review to shared truth.
+///
+/// The ordering is the safety story, and each step is fail-closed:
+///
+/// * a blank `entity_name` is refused before the gate or the guard are
+///   touched;
+/// * the gate runs first ([`evaluate_apply_gate`] against
+///   `expected_slice_ids`). A blocked proposal writes nothing, is not
+///   offered to `guard`, and returns with `applied: false` plus the
+///   gate's withheld and rejected lists — so the same content hash may
+///   still apply once the gate passes;
+/// * a ready proposal is offered to [`CompoundingGuard::apply_once`]
+///   before anything is written. A replay returns
+///   `replay_skipped: true` and writes nothing, however it was labelled;
+/// * each approved fact, in gate (diff) order, is enqueued through
+///   [`MemoryEngine::propose_belief_with`] — the engine's one propose
+///   path — with the fact's diff reference as its content, the
+///   consolidation dream kind ([`DREAM_KIND`]), no owner and no
+///   effective time. Landing there matters: an approved fact becomes a
+///   queued proposal card, never a belief. No observation is written, so
+///   recall and search cannot see it until a person accepts the card.
+///
+/// The proposal types carry no per-fact entity, kind or confidence, so
+/// the caller names the entity these facts are about (`entity_name` /
+/// `entity_kind`) and confidence is recorded at 1.0: the proposal records
+/// a human approval per fact, and no finer number exists to record.
+/// Provenance names the origin, the proposal id and hash, the fact, and
+/// the slice ids the fact rests on.
+///
+/// Writes are per-fact, as in [`crate::workflow::commit_slice`]: if the
+/// engine refuses a later fact, the error propagates, cards already
+/// created stay queued, and the guard has already admitted the hash, so
+/// a retry is a replay rather than a partial second apply. Later slices
+/// that resolve a diff reference to richer fact payloads can extend the
+/// per-fact mapping without changing this gate-then-guard ordering.
+pub fn apply_ready<S: AsRef<str>>(
+    engine: &MemoryEngine,
+    proposal: &FleetDreamProposal,
+    expected_slice_ids: &[S],
+    entity_name: &str,
+    entity_kind: EntityKind,
+    guard: &mut CompoundingGuard,
+    now: i64,
+) -> anyhow::Result<ApplyOutcome> {
+    let entity_name = entity_name.trim();
+    if entity_name.is_empty() {
+        anyhow::bail!("applying a fleet dream proposal needs the entity its facts are about");
+    }
+
+    let decision = evaluate_apply_gate(proposal, expected_slice_ids);
+    let hash = proposal_hash(proposal);
+    let mut outcome = ApplyOutcome {
+        applied: false,
+        replay_skipped: false,
+        proposal_hash: hash.clone(),
+        created_proposal_ids: Vec::new(),
+        approved_fact_ids: decision.approved_fact_ids.clone(),
+        withheld_fact_ids: decision.withheld_fact_ids.clone(),
+        rejected_fact_ids: decision.rejected_fact_ids.clone(),
+    };
+    if !decision.is_apply_ready() {
+        return Ok(outcome);
+    }
+
+    match guard.apply_once(proposal) {
+        CompoundingOutcome::Apply(_) => {}
+        CompoundingOutcome::ReplaySkipped(_) => {
+            outcome.replay_skipped = true;
+            return Ok(outcome);
+        }
+    }
+
+    let slice_ids: Vec<&str> = proposal
+        .slices
+        .iter()
+        .map(|slice| slice.slice_id.as_str())
+        .collect();
+    for fact_id in &decision.approved_fact_ids {
+        let provenance = serde_json::json!({
+            "origin_kind": "shared_dreaming",
+            "extractor_id": "shared_dreaming",
+            "extractor_version": env!("CARGO_PKG_VERSION"),
+            "proposal_id": proposal.proposal_id,
+            "proposal_hash": hash.as_str(),
+            "fact_id": fact_id,
+            "slice_ids": slice_ids,
+        })
+        .to_string();
+        let (id, created) = engine.propose_belief_with(
+            entity_name,
+            entity_kind,
+            fact_id,
+            DREAM_KIND,
+            1.0,
+            &provenance,
+            now,
+            None,
+            None,
+        )?;
+        if created {
+            outcome.created_proposal_ids.push(id);
+        }
+    }
+    outcome.applied = true;
+    Ok(outcome)
 }
 
 fn sha256_hex(preimage: &str) -> String {
@@ -759,5 +934,295 @@ mod tests {
         let batch = vec![first.clone(), other.clone(), first.clone()];
         let deduped = dedupe_proposals_by_hash(&batch);
         assert_eq!(deduped, vec![first, other]);
+    }
+
+    #[test]
+    fn apply_ready_facts_returns_only_approved_in_proposal_order() {
+        let proposal = proposal(
+            vec![sealed_slice("a")],
+            &["f1", "f2", "f3", "f4", "f5"],
+            vec![
+                FactApproval::new("f4", FactApprovalState::Rejected),
+                approved("f3"),
+                FactApproval::new("f2", FactApprovalState::Pending),
+                approved("f1"),
+                FactApproval::new("f5", FactApprovalState::Edited),
+            ],
+        );
+        let ready = apply_ready_facts(&proposal);
+        assert_eq!(ready, vec![approved("f3"), approved("f1")]);
+        assert!(ready.iter().all(|approval| approval.state.is_approved()));
+    }
+
+    #[test]
+    fn apply_ready_facts_empty_when_nothing_approved() {
+        let undecided = proposal(
+            vec![sealed_slice("a")],
+            &["f1", "f2"],
+            vec![
+                FactApproval::new("f1", FactApprovalState::Pending),
+                FactApproval::new("f2", FactApprovalState::Rejected),
+            ],
+        );
+        assert!(apply_ready_facts(&undecided).is_empty());
+
+        let empty = proposal(vec![], &[], vec![]);
+        assert!(apply_ready_facts(&empty).is_empty());
+    }
+
+    #[test]
+    fn withheld_summary_mirrors_gate_lists() {
+        let proposal = proposal(
+            vec![sealed_slice("a")],
+            &["f1", "f2", "f3", "f4", "f5", "f2", " "],
+            vec![
+                approved("f1"),
+                FactApproval::new("f2", FactApprovalState::Pending),
+                FactApproval::new("f3", FactApprovalState::Edited),
+                FactApproval::new("f5", FactApprovalState::Rejected),
+            ],
+        );
+        let decision = evaluate_apply_gate(&proposal, &["a"]);
+        let (blocking, rejected) = withheld_summary(&proposal);
+        assert_eq!(blocking, decision.withheld_fact_ids);
+        assert_eq!(rejected, decision.rejected_fact_ids);
+        assert_eq!(blocking, strings(&["f2", "f3", "f4", " "]));
+        assert_eq!(rejected, strings(&["f5"]));
+    }
+
+    #[test]
+    fn withheld_summary_empty_blocking_when_all_decided() {
+        let proposal = proposal(
+            vec![sealed_slice("a")],
+            &["f1", "f2"],
+            vec![
+                approved("f1"),
+                FactApproval::new("f2", FactApprovalState::Rejected),
+            ],
+        );
+        let (blocking, rejected) = withheld_summary(&proposal);
+        assert!(blocking.is_empty());
+        assert_eq!(rejected, strings(&["f2"]));
+    }
+
+    const T0: i64 = 1_760_000_000_000;
+
+    fn observation_count(engine: &MemoryEngine) -> i64 {
+        engine
+            .connection()
+            .query_row("SELECT COUNT(*) FROM observations", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn ready_proposal() -> FleetDreamProposal {
+        proposal(
+            vec![sealed_slice("a")],
+            &["the deploy runs on fridays", "the queue is redis"],
+            vec![
+                approved("the deploy runs on fridays"),
+                approved("the queue is redis"),
+            ],
+        )
+    }
+
+    #[test]
+    fn apply_ready_enqueues_approved_facts_as_proposals_not_beliefs() {
+        let engine = MemoryEngine::open_in_memory().unwrap();
+        let ready = ready_proposal();
+        let mut guard = CompoundingGuard::new();
+
+        let outcome = apply_ready(
+            &engine,
+            &ready,
+            &["a"],
+            "acme",
+            EntityKind::Concept,
+            &mut guard,
+            T0,
+        )
+        .unwrap();
+
+        assert!(outcome.applied);
+        assert!(!outcome.replay_skipped);
+        assert_eq!(outcome.proposal_hash, proposal_hash(&ready));
+        assert_eq!(
+            outcome.approved_fact_ids,
+            strings(&["the deploy runs on fridays", "the queue is redis"])
+        );
+        assert!(outcome.withheld_fact_ids.is_empty());
+        assert!(outcome.rejected_fact_ids.is_empty());
+        assert_eq!(outcome.created_proposal_ids.len(), 2);
+        assert!(guard.has_applied(&ready));
+
+        // Proposals, not beliefs: queued cards exist, no observation does,
+        // so search cannot see the facts yet.
+        assert_eq!(observation_count(&engine), 0);
+        assert!(
+            engine
+                .search_observations("fridays", 10, T0)
+                .unwrap()
+                .is_empty()
+        );
+        let queued = engine.list_proposals(Some("proposed"), T0).unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].id, outcome.created_proposal_ids[0]);
+        assert_eq!(queued[1].id, outcome.created_proposal_ids[1]);
+        assert_eq!(queued[0].content, "the deploy runs on fridays");
+        assert_eq!(queued[1].content, "the queue is redis");
+        assert_eq!(queued[0].entity_name, "acme");
+        assert_eq!(queued[0].entity_kind, EntityKind::Concept.as_str());
+        assert_eq!(queued[0].kind, DREAM_KIND);
+        assert!(
+            queued[0]
+                .provenance
+                .contains("\"origin_kind\":\"shared_dreaming\"")
+        );
+        assert!(
+            queued[0]
+                .provenance
+                .contains(&format!("\"proposal_hash\":\"{}\"", outcome.proposal_hash))
+        );
+        assert_eq!(queued[0].owner, None);
+        assert_eq!(queued[0].effective_at, None);
+    }
+
+    #[test]
+    fn apply_ready_replay_is_skipped_by_the_guard_and_writes_nothing() {
+        let engine = MemoryEngine::open_in_memory().unwrap();
+        let ready = ready_proposal();
+        let mut guard = CompoundingGuard::new();
+
+        let first = apply_ready(
+            &engine,
+            &ready,
+            &["a"],
+            "acme",
+            EntityKind::Concept,
+            &mut guard,
+            T0,
+        )
+        .unwrap();
+        assert!(first.applied);
+        assert_eq!(first.created_proposal_ids.len(), 2);
+
+        // The same sealed content under a fresh label is the same
+        // proposal: the guard admits it exactly once.
+        let mut replay = ready.clone();
+        replay.proposal_id = "re-delivered".to_string();
+        let outcome = apply_ready(
+            &engine,
+            &replay,
+            &["a"],
+            "acme",
+            EntityKind::Concept,
+            &mut guard,
+            T0 + 1000,
+        )
+        .unwrap();
+
+        assert!(!outcome.applied);
+        assert!(outcome.replay_skipped);
+        assert_eq!(outcome.proposal_hash, first.proposal_hash);
+        assert!(outcome.created_proposal_ids.is_empty());
+        assert_eq!(outcome.approved_fact_ids, first.approved_fact_ids);
+        assert_eq!(guard.len(), 1);
+        assert_eq!(
+            engine.list_proposals(None, T0 + 1000).unwrap().len(),
+            2,
+            "a replay compounds nothing a second time"
+        );
+        assert_eq!(observation_count(&engine), 0);
+    }
+
+    #[test]
+    fn apply_ready_gate_blocked_writes_nothing_and_leaves_guard_untouched() {
+        let engine = MemoryEngine::open_in_memory().unwrap();
+        let blocked = proposal(
+            vec![sealed_slice("a")],
+            &["f1", "f2", "f3"],
+            vec![
+                approved("f1"),
+                FactApproval::new("f2", FactApprovalState::Pending),
+                FactApproval::new("f3", FactApprovalState::Rejected),
+            ],
+        );
+        let mut guard = CompoundingGuard::new();
+
+        let outcome = apply_ready(
+            &engine,
+            &blocked,
+            &["a"],
+            "acme",
+            EntityKind::Concept,
+            &mut guard,
+            T0,
+        )
+        .unwrap();
+
+        assert!(!outcome.applied);
+        assert!(!outcome.replay_skipped);
+        assert!(outcome.created_proposal_ids.is_empty());
+        assert_eq!(outcome.approved_fact_ids, strings(&["f1"]));
+        assert_eq!(outcome.withheld_fact_ids, strings(&["f2"]));
+        assert_eq!(outcome.rejected_fact_ids, strings(&["f3"]));
+        assert!(guard.is_empty(), "a blocked proposal is never offered");
+        assert!(engine.list_proposals(None, T0).unwrap().is_empty());
+        assert_eq!(observation_count(&engine), 0);
+    }
+
+    #[test]
+    fn apply_ready_excludes_rejected_facts_but_still_applies_the_rest() {
+        let engine = MemoryEngine::open_in_memory().unwrap();
+        let ready = proposal(
+            vec![sealed_slice("a")],
+            &["keep this fact", "drop this fact"],
+            vec![
+                approved("keep this fact"),
+                FactApproval::new("drop this fact", FactApprovalState::Rejected),
+            ],
+        );
+        let mut guard = CompoundingGuard::new();
+
+        let outcome = apply_ready(
+            &engine,
+            &ready,
+            &["a"],
+            "acme",
+            EntityKind::Concept,
+            &mut guard,
+            T0,
+        )
+        .unwrap();
+
+        assert!(outcome.applied);
+        assert_eq!(outcome.approved_fact_ids, strings(&["keep this fact"]));
+        assert_eq!(outcome.rejected_fact_ids, strings(&["drop this fact"]));
+        assert!(outcome.withheld_fact_ids.is_empty());
+        assert_eq!(outcome.created_proposal_ids.len(), 1);
+        let queued = engine.list_proposals(Some("proposed"), T0).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].content, "keep this fact");
+        assert_eq!(observation_count(&engine), 0);
+    }
+
+    #[test]
+    fn apply_ready_refuses_a_blank_entity_before_gate_or_guard() {
+        let engine = MemoryEngine::open_in_memory().unwrap();
+        let ready = ready_proposal();
+        let mut guard = CompoundingGuard::new();
+
+        let refused = apply_ready(
+            &engine,
+            &ready,
+            &["a"],
+            "  ",
+            EntityKind::Concept,
+            &mut guard,
+            T0,
+        );
+        assert!(refused.is_err());
+        assert!(guard.is_empty());
+        assert!(engine.list_proposals(None, T0).unwrap().is_empty());
+        assert_eq!(observation_count(&engine), 0);
     }
 }

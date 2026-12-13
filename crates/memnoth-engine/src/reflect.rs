@@ -37,11 +37,34 @@
 //! unchanged vault produces the same content and writes nothing. That property
 //! is asserted by test, because a reflection pass that duplicates itself every
 //! turn would be worse than no reflection pass at all.
+//!
+//! # Dreaming (the batch producer over this module)
+//!
+//! [`dream_propose`] is the deterministic-first sleep-time producer: it takes
+//! no model call, gathers the observations (accepted reflections included)
+//! that are still believed at `now` for the entities in a [`DreamScope`],
+//! clusters them by entity, and enqueues one consolidation proposal per
+//! cluster at or above the source floor. Like a reflection, a dream item is
+//! a proposal, not a belief — it lives only in the proposals queue, carries
+//! `origin_kind: "dream"` and its parent observation ids in provenance, and
+//! is invisible to recall/search until a person accepts it through the
+//! normal proposal path. The proposals substrate has no supersede column
+//! (its knobs are owner and effective time), so parent linkage rides in
+//! provenance and acceptance does not close the parents; a consolidation
+//! summarises its parents, it does not replace them.
+//!
+//! Run size reuses the consolidation runner's existing caps rather than
+//! inventing new ones: at most
+//! [`CONSOLIDATION_BATCH_LIMIT`](crate::consolidation::CONSOLIDATION_BATCH_LIMIT)
+//! items per run and at most
+//! [`OBSERVATION_HISTORY_KEEP`](crate::consolidation::OBSERVATION_HISTORY_KEEP)
+//! parents per entity cluster, both clamped in [`DreamPolicy`].
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Observation;
+use crate::consolidation::{CONSOLIDATION_BATCH_LIMIT, OBSERVATION_HISTORY_KEEP};
+use crate::model::{Entity, Observation};
 use crate::store::MemoryEngine;
 
 /// Observation kinds that carry enough signal to be worth reflecting on.
@@ -50,6 +73,12 @@ pub const REFLECTABLE_KINDS: [&str; 3] = ["fact", "decision", "gotcha"];
 /// The kind stamped on a synthesized reflection: the proposal kind while it
 /// waits in the queue, and the observation kind once a person accepts it.
 pub const REFLECTION_KIND: &str = "reflection";
+
+/// The proposal/observation kind of a dream consolidation item.
+pub const DREAM_KIND: &str = "consolidation";
+
+/// The `origin_kind` recorded in a dream item's provenance.
+pub const DREAM_ORIGIN_KIND: &str = "dream";
 
 /// Tunables for one reflection pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +302,291 @@ pub fn reflect_all(
         out.extend(reflect_entity(engine, entity.id, now, policy, apply)?);
     }
     Ok(out)
+}
+
+/// Which entities one dream run covers. The engine has no scope column of
+/// its own, so a scope is expressed in the vocabulary the rest of this
+/// module already uses: entity ids.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DreamScope {
+    /// Every entity believed at `now`.
+    All,
+    /// One entity, by id.
+    Entity(i64),
+    /// An explicit set of entities, by id (duplicates are collapsed).
+    Entities(Vec<i64>),
+}
+
+/// Tunables for one dream run. The caps default to the consolidation
+/// runner's own constants and are clamped to them, so a caller can ask for
+/// less than a batch but never for more than the established limits allow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DreamPolicy {
+    /// Source floor and quoting rules, shared with reflection passes.
+    pub reflect: ReflectPolicy,
+    /// Max consolidation items emitted per run, clamped to
+    /// [`CONSOLIDATION_BATCH_LIMIT`].
+    pub max_items: usize,
+    /// Max parent observations considered per entity cluster, clamped to
+    /// [`OBSERVATION_HISTORY_KEEP`]. The most recent parents win.
+    pub max_parents: usize,
+    /// Optional recency window in milliseconds: only observations with
+    /// `valid_from >= now - window_ms` are gathered. `None` gathers every
+    /// observation still believed at `now`.
+    pub window_ms: Option<i64>,
+}
+
+impl Default for DreamPolicy {
+    fn default() -> Self {
+        Self {
+            reflect: ReflectPolicy::default(),
+            max_items: CONSOLIDATION_BATCH_LIMIT,
+            max_parents: OBSERVATION_HISTORY_KEEP,
+            window_ms: None,
+        }
+    }
+}
+
+/// One planned or enqueued dream item: a consolidation proposal over the
+/// parent observations of a single entity. Like [`Reflection`], it is a
+/// proposal, not a belief, until a person accepts it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DreamItem {
+    /// Entity the item belongs to.
+    pub entity_id: i64,
+    /// Entity name at run time.
+    pub entity_name: String,
+    /// The enqueued proposal id (`None` on a dry run, or when an identical
+    /// item is already believed).
+    pub proposal_id: Option<i64>,
+    /// The synthesized consolidation text, including its provenance clause.
+    pub content: String,
+    /// Ids of the observations it was built from (the provenance `parents`).
+    pub parents: Vec<i64>,
+    /// Derived confidence (never above the best parent), computed with
+    /// [`reflection_confidence`].
+    pub confidence: f64,
+    /// `false` on a dry run, when an open identical proposal was joined, or
+    /// when an identical item was already believed.
+    pub created: bool,
+}
+
+/// What one dream run planned or enqueued. Counts make the producer's
+/// restraint visible: clusters below the source floor and clusters dropped
+/// by the batch cap are reported, never silently swallowed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DreamReport {
+    /// `true` when the run planned without writing.
+    pub dry_run: bool,
+    /// Entities in scope that were considered.
+    pub entities_considered: usize,
+    /// Observations gathered as candidate parents across the scope (after
+    /// the window filter, before the per-cluster parent cap; consolidation
+    /// items themselves are never parents).
+    pub observations_seen: usize,
+    /// In-scope entities whose cluster was below the source floor.
+    pub below_floor: usize,
+    /// Eligible clusters not emitted because the per-run item cap was hit.
+    pub capped_items: usize,
+    /// The planned or enqueued items, in entity-id order.
+    pub items: Vec<DreamItem>,
+}
+
+impl DreamReport {
+    /// How many items this run actually enqueued as new proposals.
+    pub fn created_count(&self) -> usize {
+        self.items.iter().filter(|item| item.created).count()
+    }
+}
+
+/// Build the consolidation text for one entity cluster. Pure and total, so
+/// the same inputs always produce the same bytes — the property the
+/// proposal dedupe rests on.
+pub fn dream_text(entity_name: &str, sources: &[Observation], policy: &DreamPolicy) -> String {
+    let plural = if sources.len() == 1 { "" } else { "s" };
+    let mut quoted: Vec<String> = sources
+        .iter()
+        .take(policy.reflect.max_quoted.max(1))
+        .map(|o| {
+            let text: String = o
+                .content
+                .chars()
+                .take(policy.reflect.quote_chars.max(1))
+                .collect();
+            text.replace('\n', " ")
+        })
+        .collect();
+    if sources.len() > quoted.len() {
+        quoted.push(format!("+{} more", sources.len() - quoted.len()));
+    }
+    let ids = sources
+        .iter()
+        .map(|o| format!("#{}", o.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "consolidation of {} observation{} about {}: {} (from observations {})",
+        sources.len(),
+        plural,
+        entity_name,
+        quoted.join(" | "),
+        ids
+    )
+}
+
+fn dream_scope_entities(
+    engine: &MemoryEngine,
+    scope: &DreamScope,
+    now: i64,
+) -> Result<Vec<Entity>> {
+    let mut entities: Vec<Entity> = match scope {
+        DreamScope::All => engine.entities_as_of(now)?,
+        DreamScope::Entity(id) => engine.entity_at(*id, now)?.into_iter().collect(),
+        DreamScope::Entities(ids) => {
+            let mut found = Vec::new();
+            for id in ids {
+                if let Some(entity) = engine.entity_at(*id, now)? {
+                    found.push(entity);
+                }
+            }
+            found
+        }
+    };
+    entities.sort_by_key(|e| e.id);
+    entities.dedup_by_key(|e| e.id);
+    Ok(entities)
+}
+
+/// Run one deterministic dream pass over `scope` at instant `now` with the
+/// default [`DreamPolicy`], enqueueing consolidation proposals. No model
+/// call is made; see [`dream_propose_with_policy`].
+pub fn dream_propose(engine: &MemoryEngine, scope: &DreamScope, now: i64) -> Result<DreamReport> {
+    dream_propose_with_policy(engine, scope, now, &DreamPolicy::default(), true)
+}
+
+/// Run one deterministic dream pass over `scope` at instant `now`.
+///
+/// Gathers the observations still believed at `now` (accepted beliefs,
+/// accepted reflections included; consolidation items are never re-dreamed),
+/// clusters them by entity, and emits one consolidation proposal per
+/// cluster at or above the reflect source floor via
+/// [`MemoryEngine::propose_belief_with`]. Each item's provenance records
+/// `origin_kind: "dream"`, the extractor identity and `parents` — the
+/// source observation ids. The substrate offers no supersede linkage, so
+/// parents are summarised, never closed, when an item is accepted later.
+///
+/// `apply == false` is a dry run: the same report is planned and nothing
+/// is written. Items per run and parents per cluster are clamped to
+/// [`CONSOLIDATION_BATCH_LIMIT`] and [`OBSERVATION_HISTORY_KEEP`].
+pub fn dream_propose_with_policy(
+    engine: &MemoryEngine,
+    scope: &DreamScope,
+    now: i64,
+    policy: &DreamPolicy,
+    apply: bool,
+) -> Result<DreamReport> {
+    let max_items = policy.max_items.clamp(1, CONSOLIDATION_BATCH_LIMIT);
+    let max_parents = policy.max_parents.clamp(1, OBSERVATION_HISTORY_KEEP);
+    let floor = policy.reflect.min_sources.max(2);
+    let window_from = policy.window_ms.map(|w| now.saturating_sub(w.max(0)));
+
+    let entities = dream_scope_entities(engine, scope, now)?;
+    let mut report = DreamReport {
+        dry_run: !apply,
+        entities_considered: entities.len(),
+        observations_seen: 0,
+        below_floor: 0,
+        capped_items: 0,
+        items: Vec::new(),
+    };
+
+    for entity in &entities {
+        let believed = engine.observations_for(entity.id, now)?;
+        // An identical item that is already believed needs no new card.
+        let believed_contents: std::collections::HashSet<String> = believed
+            .iter()
+            .filter(|o| o.kind == DREAM_KIND)
+            .map(|o| o.content.clone())
+            .collect();
+        let mut parents: Vec<Observation> = believed
+            .into_iter()
+            .filter(|o| o.kind != DREAM_KIND)
+            .filter(|o| window_from.is_none_or(|from| o.valid_from >= from))
+            .collect();
+        report.observations_seen += parents.len();
+        if parents.len() < floor {
+            report.below_floor += 1;
+            continue;
+        }
+        if report.items.len() >= max_items {
+            report.capped_items += 1;
+            continue;
+        }
+        // Most recent parents first (the per-cluster cap), then id order so
+        // the same vault produces the same text.
+        parents.sort_by(|a, b| {
+            b.valid_from
+                .cmp(&a.valid_from)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        parents.truncate(max_parents);
+        parents.sort_by_key(|o| o.id);
+
+        let content = dream_text(&entity.name, &parents, policy);
+        let confidence = reflection_confidence(&parents);
+        let parent_ids: Vec<i64> = parents.iter().map(|o| o.id).collect();
+        if believed_contents.contains(&content) {
+            report.items.push(DreamItem {
+                entity_id: entity.id,
+                entity_name: entity.name.clone(),
+                proposal_id: None,
+                content,
+                parents: parent_ids,
+                confidence,
+                created: false,
+            });
+            continue;
+        }
+        // The one write path, shared with every other inferred write.
+        // Proposal dedupe (content hash + canonical entity while the card
+        // is open) is the idempotency key: a second run joins the open
+        // card instead of writing a second one. No observation is written,
+        // so recall and search cannot see the draft.
+        let (proposal_id, created) = if apply {
+            let provenance = serde_json::json!({
+                "origin_kind": DREAM_ORIGIN_KIND,
+                "extractor_id": "dream",
+                "extractor_version": env!("CARGO_PKG_VERSION"),
+                "parents": parent_ids,
+                "entity_id": entity.id,
+            })
+            .to_string();
+            let (id, created) = engine.propose_belief_with(
+                &entity.name,
+                entity.kind,
+                &content,
+                DREAM_KIND,
+                confidence,
+                &provenance,
+                now,
+                None,
+                None,
+            )?;
+            (Some(id), created)
+        } else {
+            (None, false)
+        };
+        report.items.push(DreamItem {
+            entity_id: entity.id,
+            entity_name: entity.name.clone(),
+            proposal_id,
+            content,
+            parents: parent_ids,
+            confidence,
+            created,
+        });
+    }
+    Ok(report)
 }
 
 /// Current reflection observations attached to an entity.
@@ -552,5 +866,201 @@ mod tests {
         let once = reflection_text("ledger", "fact", &obs, &policy);
         let twice = reflection_text("ledger", "fact", &obs, &policy);
         assert_eq!(once, twice);
+    }
+
+    fn consolidation_beliefs(e: &MemoryEngine, entity_id: i64, now: i64) -> usize {
+        e.observations_for(entity_id, now)
+            .expect("observations")
+            .iter()
+            .filter(|o| o.kind == DREAM_KIND)
+            .count()
+    }
+
+    #[test]
+    fn dream_propose_creates_consolidation_proposals_not_beliefs() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let id = seed(&e, "ledger", now);
+
+        let report = dream_propose(&e, &DreamScope::All, now).expect("dream");
+        assert!(!report.dry_run);
+        assert_eq!(report.created_count(), 1);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].entity_id, id);
+        assert_eq!(report.items[0].parents.len(), 3);
+        assert!(report.items[0].proposal_id.is_some());
+        assert!(report.items[0].confidence <= 0.8);
+
+        // Proposals, not beliefs: no consolidation observation exists, the
+        // three seeded facts are untouched, and search cannot see the draft.
+        assert_eq!(consolidation_beliefs(&e, id, now), 0);
+        assert_eq!(e.observations_for(id, now).expect("obs").len(), 3);
+        let hits = e.search_observations("ledger", 10, now).expect("search");
+        assert!(
+            hits.iter().all(|(o, _)| o.kind != DREAM_KIND),
+            "an unapproved dream item must not surface in search: {hits:?}"
+        );
+
+        // The queue card carries the dream origin and its parents.
+        let queue = e.list_proposals(Some("proposed"), now).expect("queue");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue[0].id,
+            report.items[0].proposal_id.expect("proposal id")
+        );
+        assert_eq!(queue[0].kind, DREAM_KIND);
+        let provenance: serde_json::Value =
+            serde_json::from_str(&queue[0].provenance).expect("provenance json");
+        assert_eq!(provenance["origin_kind"], "dream");
+        assert_eq!(provenance["extractor_id"], "dream");
+        assert_eq!(
+            provenance["parents"],
+            serde_json::json!(report.items[0].parents),
+            "parents ride on the proposal provenance"
+        );
+    }
+
+    #[test]
+    fn dream_second_run_dedupes_no_new_cards() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let id = seed(&e, "ledger", now);
+
+        let first = dream_propose(&e, &DreamScope::All, now).expect("first");
+        let second = dream_propose(&e, &DreamScope::All, now).expect("second");
+        assert_eq!(second.created_count(), 0);
+        assert_eq!(second.items.len(), 1);
+        assert!(!second.items[0].created);
+        // The open card is joined, not duplicated, and still no belief exists.
+        assert_eq!(second.items[0].proposal_id, first.items[0].proposal_id);
+        assert_eq!(
+            e.list_proposals(Some("proposed"), now)
+                .expect("queue")
+                .len(),
+            1
+        );
+        assert_eq!(consolidation_beliefs(&e, id, now), 0);
+    }
+
+    #[test]
+    fn dream_dry_run_writes_nothing() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let id = seed(&e, "ledger", now);
+
+        let report =
+            dream_propose_with_policy(&e, &DreamScope::All, now, &DreamPolicy::default(), false)
+                .expect("plan");
+        assert!(report.dry_run);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.created_count(), 0);
+        assert!(report.items[0].proposal_id.is_none());
+        assert!(!report.items[0].created);
+        assert!(e.list_proposals(None, now).expect("queue").is_empty());
+        assert_eq!(consolidation_beliefs(&e, id, now), 0);
+        assert_eq!(e.observations_for(id, now).expect("obs").len(), 3);
+    }
+
+    #[test]
+    fn dream_includes_accepted_reflections_as_parents() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let id = seed(&e, "ledger", now);
+        // An accepted reflection is a belief like any other, so the next
+        // dream run may build on it.
+        let made = reflect_entity(&e, id, now, &ReflectPolicy::default(), true).expect("reflect");
+        let reflection_id = e
+            .accept_proposal(made[0].proposal_id.expect("proposal id"), "priya", now)
+            .expect("accept")
+            .observation_id
+            .expect("observation id");
+
+        let report = dream_propose(&e, &DreamScope::Entity(id), now).expect("dream");
+        assert_eq!(report.items.len(), 1);
+        assert!(
+            report.items[0].parents.contains(&reflection_id),
+            "the accepted reflection is a dream parent: {:?}",
+            report.items[0].parents
+        );
+    }
+
+    #[test]
+    fn dream_scope_and_floor_limit_what_is_gathered() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let ledger = seed(&e, "ledger", now);
+        let thin = e
+            .add_entity(EntityKind::Concept, "thin", 0.8, now)
+            .expect("add");
+        for text in ["a", "b"] {
+            e.add_observation(thin, text, "fact", 0.8, now)
+                .expect("obs");
+        }
+
+        // Scoped to one entity: the other entity is not even considered.
+        let scoped = dream_propose(&e, &DreamScope::Entity(ledger), now).expect("scoped");
+        assert_eq!(scoped.entities_considered, 1);
+        assert_eq!(scoped.items.len(), 1);
+        assert_eq!(scoped.items[0].entity_id, ledger);
+
+        // Whole vault: the thin entity is below the floor and reported.
+        let all = dream_propose(&e, &DreamScope::All, now).expect("all");
+        assert_eq!(all.entities_considered, 2);
+        assert_eq!(all.below_floor, 1);
+        assert_eq!(all.items.len(), 1);
+        assert_eq!(all.items[0].entity_id, ledger);
+    }
+
+    #[test]
+    fn dream_caps_reuse_consolidation_limits_and_count_the_rest() {
+        assert_eq!(DreamPolicy::default().max_items, CONSOLIDATION_BATCH_LIMIT);
+        assert_eq!(DreamPolicy::default().max_parents, OBSERVATION_HISTORY_KEEP);
+
+        let e = engine();
+        let now = 1_000_000_000_000;
+        seed(&e, "ledger", now);
+        seed(&e, "atlas", now);
+        // An over-large ask is clamped, and a tight cap drops the overflow
+        // cluster as a counted cap, not a silent skip.
+        let policy = DreamPolicy {
+            max_items: 1,
+            ..DreamPolicy::default()
+        };
+        let report =
+            dream_propose_with_policy(&e, &DreamScope::All, now, &policy, true).expect("dream");
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.capped_items, 1);
+        assert_eq!(
+            e.list_proposals(Some("proposed"), now)
+                .expect("queue")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_accepted_dream_item_is_not_reproposed() {
+        let e = engine();
+        let now = 1_000_000_000_000;
+        let id = seed(&e, "ledger", now);
+        let first = dream_propose(&e, &DreamScope::All, now).expect("first");
+        e.accept_proposal(
+            first.items[0].proposal_id.expect("proposal id"),
+            "priya",
+            now,
+        )
+        .expect("accept");
+
+        let again = dream_propose(&e, &DreamScope::All, now).expect("second");
+        assert_eq!(again.items.len(), 1);
+        assert!(!again.items[0].created);
+        assert_eq!(again.items[0].proposal_id, None);
+        assert!(
+            e.list_proposals(Some("proposed"), now)
+                .expect("queue")
+                .is_empty(),
+            "a believed consolidation must not be re-enqueued"
+        );
+        assert_eq!(consolidation_beliefs(&e, id, now), 1);
     }
 }
