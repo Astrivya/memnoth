@@ -170,6 +170,16 @@ pub fn byte_ratio(rows: &[(usize, usize)]) -> u32 {
     }
 }
 
+/// One-line rendering of a finished set of streams' byte share: the integer
+/// percent from [`byte_ratio`] followed by a `%`. Pure composition of
+/// [`byte_ratio`] — it formats only the number it is given, so the same rows
+/// always render the same line without touching the wire, the screen or the
+/// clock. An empty slice, or one whose byte and chunk sums are both zero,
+/// renders `byte-ratio=0%`.
+pub fn render_byte_ratio(rows: &[(usize, usize)]) -> String {
+    format!("byte-ratio={}%", byte_ratio(rows))
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1252,6 +1262,34 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(byte_ratio(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn render_byte_ratio_is_exact_for_empty_mixed_zero_clamp_and_overflow() {
+        // (rows of (chunks, bytes), expected one-line rendering) — the integer
+        // percent from `byte_ratio` followed by `%`. Empty and zero-share
+        // slices render `0%`; bytes-only slices clamp to `100%`; mixed values
+        // truncate; u128 arithmetic keeps two usize::MAX halves from wrapping.
+        let cases: &[(&[(usize, usize)], &str)] = &[
+            (&[], "byte-ratio=0%"),                          // empty: defined as zero
+            (&[(0, 0), (0, 0)], "byte-ratio=0%"),            // zero: both sums zero
+            (&[(5, 0), (3, 0)], "byte-ratio=0%"),            // chunks only: 0 / 8 = 0
+            (&[(0, 10)], "byte-ratio=100%"),                 // bytes only: clamp to 100
+            (&[(0, 10), (0, 5)], "byte-ratio=100%"),         // bytes only, multiple rows
+            (&[(3, 1)], "byte-ratio=25%"),                   // mixed: 1 / 4 = 25
+            (&[(1, 3)], "byte-ratio=75%"),                   // mixed: 3 / 4 = 75
+            (&[(3, 10), (2, 20), (0, 5)], "byte-ratio=87%"), // 35 / 40 = 87.5 -> 87
+            (&[(1, 1000)], "byte-ratio=99%"),                // just under 100: 1000 / 1001
+            (&[(usize::MAX, usize::MAX)], "byte-ratio=50%"), // overflow: MAX / (MAX + MAX)
+            (&[(1, usize::MAX)], "byte-ratio=99%"),          // overflow, bytes dominant
+            (&[(usize::MAX, 0), (0, usize::MAX)], "byte-ratio=50%"), // overflow across rows
+            (&[(usize::MAX, usize::MAX), (0, 1)], "byte-ratio=50%"), // saturation of both totals
+        ];
+        for (rows, expected) in cases {
+            let line = render_byte_ratio(rows);
+            assert_eq!(line, *expected, "rows={rows:?}");
+            assert!(!line.contains('\n'), "ratio must stay on one line");
         }
     }
 

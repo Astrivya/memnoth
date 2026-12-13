@@ -2559,14 +2559,14 @@ mod render_spread_mode_tests {
         // 1..=99 and `full` at 100, including the clamp and the saturating
         // usize::MAX rows.
         let cases: [(&[(usize, usize)], &str); 10] = [
-            (&[], "spread: none"),                                  // empty slice: ratio 0
-            (&[(47, 500)], "spread: none"),                         // single: zero spread
-            (&[(0, 0)], "spread: none"),                            // zero attempted total -> 0
-            (&[(7, 500), (7, 500)], "spread: none"),                // equal solved counts -> 0
-            (&[(47, 500), (3, 10)], "spread: partial"),             // ratio 8
-            (&[(1, 3), (0, 3)], "spread: partial"),                 // ratio 16
-            (&[(0, 500), (500, 500)], "spread: partial"),           // ratio 50
-            (&[(usize::MAX, usize::MAX)], "spread: none"),          // max full solve: zero spread
+            (&[], "spread: none"),                         // empty slice: ratio 0
+            (&[(47, 500)], "spread: none"),                // single: zero spread
+            (&[(0, 0)], "spread: none"),                   // zero attempted total -> 0
+            (&[(7, 500), (7, 500)], "spread: none"),       // equal solved counts -> 0
+            (&[(47, 500), (3, 10)], "spread: partial"),    // ratio 8
+            (&[(1, 3), (0, 3)], "spread: partial"),        // ratio 16
+            (&[(0, 500), (500, 500)], "spread: partial"),  // ratio 50
+            (&[(usize::MAX, usize::MAX)], "spread: none"), // max full solve: zero spread
             (
                 &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
                 "spread: partial",
