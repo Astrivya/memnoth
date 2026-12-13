@@ -166,6 +166,20 @@ pub fn render_receipt_text(receipt: &QueryReceipt) -> String {
     )
 }
 
+/// Render receipts as deterministic plain text, joining each
+/// [`render_receipt_text`] output with `\n---\n` between receipts.
+///
+/// There is no trailing separator, a single receipt renders exactly as
+/// [`render_receipt_text`] renders it, and an empty slice renders as the
+/// empty string. Pure: identical receipts render identically.
+pub fn render_receipts_text(receipts: &[QueryReceipt]) -> String {
+    receipts
+        .iter()
+        .map(render_receipt_text)
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
 /// True when every receipt in `receipts` was allowed.
 ///
 /// Vacuously true for an empty slice: with no receipts there is no denial
@@ -188,7 +202,7 @@ pub fn denial_count(receipts: &[QueryReceipt]) -> usize {
 mod tests {
     use super::{
         QueryReceipt, QueryScope, denial_count, denied_receipts, receipt_for, receipts_allow_all,
-        render_receipt_text,
+        render_receipt_text, render_receipts_text,
     };
 
     #[test]
@@ -306,5 +320,43 @@ mod tests {
         let receipts: &[QueryReceipt] = &[];
         assert!(denied_receipts(receipts).is_empty());
         assert_eq!(denial_count(receipts), 0);
+    }
+
+    #[test]
+    fn render_receipts_text_joins_two_receipts_exactly() {
+        let receipts = vec![
+            receipt_for("org-a", "org-a", true, false, 1_700_000_000_000),
+            receipt_for("org-a", "org-b", true, false, 1_700_000_000_000),
+        ];
+        assert_eq!(
+            render_receipts_text(&receipts),
+            "org-brain query caller=org-a owner=org-a scope=own_org allowed=true\n\
+             at_ms=1700000000000\n\
+             digest=9c24e526710fb1aacbcfd98a22adcf2be26fc1ef6bba37bdfc2d1996b43d598b\n\
+             ---\n\
+             org-brain query caller=org-a owner=org-b scope=denied allowed=false\n\
+             at_ms=1700000000000\n\
+             digest=d935cd1dabd2065ff7286438dc0c7f69b4b44a4b1ddfabb23bcaf81314c14c46"
+        );
+    }
+
+    #[test]
+    fn render_receipts_text_single_receipt_has_no_separator() {
+        let receipts = vec![receipt_for(
+            "org-a",
+            "org-a",
+            true,
+            false,
+            1_700_000_000_000,
+        )];
+        let rendered = render_receipts_text(&receipts);
+        assert_eq!(rendered, render_receipt_text(&receipts[0]));
+        assert!(!rendered.contains("---"));
+    }
+
+    #[test]
+    fn render_receipts_text_is_empty_when_input_is_empty() {
+        let receipts: &[QueryReceipt] = &[];
+        assert_eq!(render_receipts_text(receipts), "");
     }
 }
