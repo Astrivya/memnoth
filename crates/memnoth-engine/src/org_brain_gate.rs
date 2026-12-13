@@ -198,11 +198,26 @@ pub fn denial_count(receipts: &[QueryReceipt]) -> usize {
     receipts.iter().filter(|receipt| !receipt.allowed).count()
 }
 
+/// Render a one-line denial summary for `receipts`:
+/// `receipts=<total> denied=<denied>`, with no trailing newline.
+///
+/// `<total>` is the slice length and `<denied>` is
+/// [`denied_receipts`]`.len()`, so the summary composes the denied
+/// filter rather than re-deriving it. Pure: identical receipts render
+/// identically.
+pub fn render_denial_summary_text(receipts: &[QueryReceipt]) -> String {
+    format!(
+        "receipts={} denied={}",
+        receipts.len(),
+        denied_receipts(receipts).len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         QueryReceipt, QueryScope, denial_count, denied_receipts, receipt_for, receipts_allow_all,
-        render_receipt_text, render_receipts_text,
+        render_denial_summary_text, render_receipt_text, render_receipts_text,
     };
 
     #[test]
@@ -358,5 +373,31 @@ mod tests {
     fn render_receipts_text_is_empty_when_input_is_empty() {
         let receipts: &[QueryReceipt] = &[];
         assert_eq!(render_receipts_text(receipts), "");
+    }
+
+    #[test]
+    fn render_denial_summary_text_matches_mixed_fixture_exactly() {
+        let receipts = vec![
+            receipt_for("org-a", "org-a", true, false, 1_700_000_000_000),
+            receipt_for("org-a", "org-b", true, false, 1_700_000_000_001),
+            receipt_for("org-a", "org-b", true, true, 1_700_000_000_002),
+            receipt_for("org-c", "org-c", false, false, 1_700_000_000_003),
+        ];
+        assert_eq!(render_denial_summary_text(&receipts), "receipts=4 denied=2");
+    }
+
+    #[test]
+    fn render_denial_summary_text_matches_empty_fixture_exactly() {
+        let receipts: &[QueryReceipt] = &[];
+        assert_eq!(render_denial_summary_text(receipts), "receipts=0 denied=0");
+    }
+
+    #[test]
+    fn render_denial_summary_text_matches_all_allowed_fixture_exactly() {
+        let receipts = vec![
+            receipt_for("org-a", "org-a", true, false, 1_700_000_000_000),
+            receipt_for("org-a", "org-b", true, true, 1_700_000_000_000),
+        ];
+        assert_eq!(render_denial_summary_text(&receipts), "receipts=2 denied=0");
     }
 }

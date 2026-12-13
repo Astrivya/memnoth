@@ -144,6 +144,41 @@ pub fn verify_digest(receipt: &TourReceipt) -> bool {
     receipt.verify_digest()
 }
 
+/// Render a [`TourReceipt`] as deterministic plain text, with no trailing
+/// newline.
+///
+/// ```text
+/// tour <stop_id> on <held_on> commit=<binary_commit>
+/// all acts passed: <true|false>
+/// act <name>: <passed|failed> <detail>
+/// ...
+/// digest: <digest>
+/// ```
+///
+/// The verdict line comes from [`TourReceipt::all_acts_passed`]. Acts render
+/// in witnessed order, each as `passed` or `failed` followed by its detail;
+/// ids, the held-on date and the digest are taken verbatim from the receipt.
+/// Pure: identical receipts render identically.
+pub fn render_receipt_text(receipt: &TourReceipt) -> String {
+    let mut lines = vec![
+        format!(
+            "tour {} on {} commit={}",
+            receipt.stop_id, receipt.held_on, receipt.binary_commit
+        ),
+        format!("all acts passed: {}", receipt.all_acts_passed()),
+    ];
+    for act in &receipt.acts {
+        lines.push(format!(
+            "act {}: {} {}",
+            act.name,
+            if act.passed { "passed" } else { "failed" },
+            act.detail
+        ));
+    }
+    lines.push(format!("digest: {}", receipt.digest));
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +274,41 @@ mod tests {
                 "abc1234",
                 &acts[..acts.len() - 1]
             )
+        );
+    }
+
+    #[test]
+    fn render_receipt_text_matches_exact_fixture() {
+        assert_eq!(
+            render_receipt_text(&sample_receipt()),
+            "tour stop-2026-12-13 on 2026-12-13 commit=abc1234\n\
+             all acts passed: true\n\
+             act forget: passed absent after forget\n\
+             act as-of: passed belief at T matched\n\
+             digest: ad6ac52fd10ef959305cb56c56893c5b3495ca5276dd47abc2c66be00b3804bd"
+        );
+    }
+
+    #[test]
+    fn render_receipt_text_matches_failed_act_fixture() {
+        let receipt = TourReceipt::new(
+            "stop-2026-12-13",
+            "2026-12-13",
+            "abc1234",
+            vec![
+                TourAct::new("forget", true, "absent after forget"),
+                TourAct::new("as-of", false, "belief at T mismatched"),
+            ],
+        );
+        assert!(receipt.verify_digest());
+        assert!(!receipt.all_acts_passed());
+        assert_eq!(
+            render_receipt_text(&receipt),
+            "tour stop-2026-12-13 on 2026-12-13 commit=abc1234\n\
+             all acts passed: false\n\
+             act forget: passed absent after forget\n\
+             act as-of: failed belief at T mismatched\n\
+             digest: 638b74a4d7190b64377e62226f91e781206e8f6571f40cca6a24c489daad27c8"
         );
     }
 }
