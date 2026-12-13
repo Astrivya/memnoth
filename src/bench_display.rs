@@ -334,6 +334,20 @@ pub fn total_cases(observations: &[Observation]) -> usize {
     })
 }
 
+/// The total number of solved trials across every observation, summed with saturation.
+///
+/// Pure and deterministic: only each real `observation.solved` is read — no I/O,
+/// clock or global state is touched, and nothing is invented (a row contributes
+/// its recorded `solved` verbatim, even when other fields are malformed). Every
+/// addition saturates at [`usize::MAX`] rather than wrapping, so an overflowing
+/// sum reports the largest representable count instead of a fabricated small
+/// one. An empty slice sums to zero.
+pub fn total_solved(observations: &[Observation]) -> usize {
+    observations.iter().fold(0usize, |sum, observation| {
+        sum.saturating_add(observation.solved)
+    })
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -757,5 +771,56 @@ mod total_cases_tests {
         obs.seed = None;
         obs.dataset.clear();
         assert_eq!(total_cases(&[obs]), 500);
+    }
+}
+
+#[cfg(test)]
+mod total_solved_tests {
+    use super::*;
+
+    fn observation(solved: usize) -> Observation {
+        Observation {
+            solved,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_sums_for_empty_single_mixed_and_overflow() {
+        // (solved counts, expected sum) — saturating addition of each real `solved`.
+        let cases: [(&[usize], usize); 6] = [
+            (&[], 0),                                   // empty slice
+            (&[47], 47),                                // single observation
+            (&[47, 500, 1, 0], 548),                    // mixed solved counts
+            (&[usize::MAX - 1, 1], usize::MAX),         // exactly max, no overflow
+            (&[usize::MAX, 1], usize::MAX),             // overflow saturates
+            (&[usize::MAX, usize::MAX, 1], usize::MAX), // repeated overflow
+        ];
+
+        for (solveds, expected) in cases {
+            let observations: Vec<Observation> = solveds.iter().copied().map(observation).collect();
+            assert_eq!(total_solved(&observations), expected, "solveds={solveds:?}");
+            // Deterministic: the same slice gives the same sum.
+            assert_eq!(total_solved(&observations), total_solved(&observations));
+        }
+    }
+
+    #[test]
+    fn uses_only_the_real_solved_field_not_other_fields() {
+        // A row contributes its recorded `solved` verbatim; no other field,
+        // including a malformed total < solved, changes the sum.
+        let mut obs = observation(47);
+        obs.total = 0;
+        obs.seed = None;
+        obs.dataset.clear();
+        assert_eq!(total_solved(&[obs]), 47);
     }
 }

@@ -740,6 +740,17 @@ pub fn gate_names() -> Vec<&'static str> {
     GATE_NAMES.to_vec()
 }
 
+/// Number of expected gates, as reported by [`gate_names`].
+///
+/// Pure composition: this delegates entirely to [`gate_names`] and counts its
+/// labels, so the count can never disagree with the canonical gate set about
+/// how many gates exist. No I/O, no clock, and no duplicated gate list — the
+/// gate names live in exactly one place, so adding or removing a gate changes
+/// this count without a second list to keep in sync.
+pub fn gate_count() -> usize {
+    gate_names().len()
+}
+
 /// Whether every real gate row passed, fail-closed when none are present.
 ///
 /// Pure: reads only `Gate::passed` from `summary` and matches row names against
@@ -1000,6 +1011,53 @@ mod tests {
                 .iter()
                 .all(|label| names.contains(label))
         );
+    }
+
+    #[test]
+    fn gate_count_matches_exact_table() {
+        // The count is pinned at the current canonical size: changing the gate
+        // set must update this literal deliberately, not drift silently.
+        const CURRENT_COUNT: usize = 5;
+
+        let names = gate_names();
+        let make = |name: &'static str, passed: bool| Gate {
+            name: name.to_string(),
+            passed,
+            ms: 0,
+            detail: String::new(),
+        };
+
+        // Table: (scenario label, summary whose failing rows are the full set,
+        // expected failing labels). One row — the count has no input — but it
+        // is a table so every agreement invariant is checked per scenario.
+        let cases: Vec<(&str, GateSummary, Vec<&'static str>)> = vec![(
+            "all gates failing",
+            GateSummary {
+                gates: names.iter().map(|name| make(name, false)).collect(),
+            },
+            names.clone(),
+        )];
+
+        // Exact pin: composition helper, the constant and gate_names agree on
+        // the same literal number of gates.
+        assert_eq!(gate_count(), CURRENT_COUNT, "canonical count changed");
+        assert_eq!(gate_count(), GATE_NAMES.len());
+        assert_eq!(gate_count(), gate_names().len());
+
+        for (label, summary, expected_labels) in cases {
+            let labels = failed_gate_labels(&summary);
+            assert_eq!(labels, expected_labels, "scenario: {label}");
+            // Agreement with failed_gate_labels: an all-failing summary has
+            // exactly gate_count() failing labels, and every one is real.
+            assert_eq!(labels.len(), gate_count(), "scenario: {label}");
+            assert!(
+                labels.iter().all(|label| names.contains(label)),
+                "invented label in {label}: {labels:?}"
+            );
+            // Agreement with gate_names: the count is its length, call after
+            // call, so the two helpers can never disagree.
+            assert_eq!(gate_count(), gate_names().len(), "scenario: {label}");
+        }
     }
 
     #[test]

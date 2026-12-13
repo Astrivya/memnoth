@@ -171,6 +171,18 @@ pub fn average_saved(summaries: &[CompressionSummary]) -> u64 {
     }
 }
 
+/// Find the largest `saved` value among several [`CompressionSummary`] values.
+///
+/// Pure: it reads only each summary's `saved` field, performs no I/O and no
+/// clock read, and uses an integer `max` fold so the largest value is returned
+/// unchanged — no floating point is involved. An empty slice has a maximum of
+/// zero, which also seeds the fold so growth (saved zero) never skews it.
+pub fn max_saved(summaries: &[CompressionSummary]) -> u64 {
+    summaries
+        .iter()
+        .fold(0u64, |maximum, summary| maximum.max(summary.saved))
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -913,6 +925,29 @@ mod tests {
         ];
         for (summaries, expected) in cases {
             assert_eq!(average_saved(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn max_saved_finds_largest_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let with_max = [saved_80, grew, saved_max];
+
+        let cases: [(&[CompressionSummary], u64); 4] = [
+            (&empty, 0),
+            (&single, 150),
+            (&mixed, 150),
+            (&with_max, u64::MAX),
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(max_saved(summaries), expected);
         }
     }
 
