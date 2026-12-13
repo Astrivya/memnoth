@@ -956,6 +956,21 @@ pub fn coverage_label(indices: &[usize]) -> &'static str {
     }
 }
 
+/// One-line `coverage: <label>` rendering of [`coverage_label`] for a sequence
+/// of declaration indices.
+///
+/// Pure and deterministic: this is exactly
+/// `format!("coverage: {}", coverage_label(indices))`. The label comes only from
+/// [`coverage_label`], the module's own declared bucketing of [`arm_coverage`],
+/// with no I/O, no clock, no model, no new math and no invented label. It is a
+/// deliberately different wire shape from [`render_arm_coverage`]
+/// (`coverage=<pct>%`): this line carries the coarse bucket instead of the
+/// numeric percentage. The result never contains a newline and is always one
+/// of `coverage: none`, `coverage: partial` or `coverage: full`.
+pub fn render_coverage_label(indices: &[usize]) -> String {
+    format!("coverage: {}", coverage_label(indices))
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2243,5 +2258,47 @@ mod tests {
         }
         assert_eq!(none_count, 1, "exactly one 0% point");
         assert_eq!(full_count, 1, "exactly one 100% point");
+    }
+
+    #[test]
+    fn render_coverage_label_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: the rendered line is exactly "coverage: <label>" where
+        // the label comes only from coverage_label(), the module's own declared
+        // bucketing of arm_coverage(). This is a distinct wire shape from
+        // render_arm_coverage() ("coverage=<pct>%"): it carries the coarse
+        // bucket, not the number. No I/O, clock, new math or invented label;
+        // every result is a single line.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let cases: Vec<(&str, Vec<usize>, &str)> = vec![
+            ("empty", Vec::new(), "coverage: none"),
+            ("all", all.clone(), "coverage: full"),
+            ("partial", vec![0, 2], "coverage: partial"),
+            ("duplicates", vec![1, 1, 3, 3, 1], "coverage: partial"),
+            ("invalid-only", vec![4, 5, 99, usize::MAX], "coverage: none"),
+        ];
+        for (name, indices, expected) in cases {
+            let line = render_coverage_label(&indices);
+            assert_eq!(line, expected, "{name}");
+            assert!(!line.contains('\n'), "{name}: must be one line");
+            // Composition: the line is exactly the formatting of the declared
+            // bucket, so the table cannot drift from coverage_label().
+            assert_eq!(
+                line,
+                format!("coverage: {}", coverage_label(&indices)),
+                "{name}: composition"
+            );
+            // The bucket word is one of the three declared labels, never an
+            // invented one, and the line is not the numeric wire shape.
+            let label = coverage_label(&indices);
+            assert!(
+                matches!(label, "none" | "partial" | "full"),
+                "{name}: invented label {label}"
+            );
+            assert_ne!(
+                line,
+                render_arm_coverage(&indices),
+                "{name}: distinct from the numeric rendering"
+            );
+        }
     }
 }
