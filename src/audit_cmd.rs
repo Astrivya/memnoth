@@ -86,6 +86,21 @@ pub fn audit_total(records: usize, failures: usize) -> usize {
     records.saturating_add(failures)
 }
 
+/// Status label for an audit pass.
+///
+/// Pure: no I/O and no clock. An empty trail (`records == 0`) is always
+/// `clean`, as is a pass with no failures. A partial failure is `degraded`;
+/// a pass where failures reach or exceed the record count is `failed`.
+pub fn audit_status_label(records: usize, failures: usize) -> &'static str {
+    if records == 0 || failures == 0 {
+        "clean"
+    } else if failures < records {
+        "degraded"
+    } else {
+        "failed"
+    }
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -387,6 +402,32 @@ mod tests {
         for &(records, failures, expected) in cases {
             assert_eq!(
                 audit_total(records, failures),
+                expected,
+                "records={records} failures={failures}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_status_label_matches_exact_table() {
+        // (records, failures, expected label)
+        let cases: &[(usize, usize, &str)] = &[
+            (0, 0, "clean"),                    // empty trail
+            (0, 9, "clean"),                    // empty trail ignores stray failures
+            (1, 0, "clean"),                    // single success
+            (12, 3, "degraded"),                // mixed, failures below records
+            (3, 1, "degraded"),                 // mixed
+            (11, 10, "degraded"),               // mixed, one short of all-fail
+            (1, 1, "failed"),                   // all fail, single record
+            (7, 7, "failed"),                   // all fail
+            (4, 9, "failed"),                   // failures beyond records
+            (usize::MAX, 0, "clean"),           // huge record count, no failures
+            (usize::MAX, 1, "degraded"),        // huge count, one failure
+            (usize::MAX, usize::MAX, "failed"), // both overflow-sized
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_status_label(records, failures),
                 expected,
                 "records={records} failures={failures}"
             );

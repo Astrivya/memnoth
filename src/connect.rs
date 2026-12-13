@@ -1224,6 +1224,21 @@ pub fn count_matching_targets(targets: &[String], expected: &str) -> usize {
         .count()
 }
 
+/// First connect target equal to `expected` under [`connect_target_eq`].
+///
+/// Entries are tested in slice order and the first match is returned as the
+/// borrowed entry itself (padding and all), not its normalised label: a blank
+/// entry comes back as the original whitespace string rather than the `none`
+/// sentinel, and a padded entry keeps its padding. `None` means no entry
+/// matched, which includes the empty slice. Pure: no I/O, no clock, no context
+/// — the only inputs are the borrowed slice and the expected target.
+pub fn first_matching_target<'a>(targets: &'a [String], expected: &str) -> Option<&'a str> {
+    targets
+        .iter()
+        .find(|target| connect_target_eq(target.as_str(), expected))
+        .map(String::as_str)
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2075,6 +2090,78 @@ mod tests {
                 count_matching_targets(&owned, expected),
                 want,
                 "count_matching_targets({targets:?}, {expected:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn first_matching_target_exact_cases() {
+        // (targets, expected, want) — `want` is a literal `Option<&str>`, never
+        // derived from the helper, so a drift in `connect_target_eq` or in the
+        // "first entry wins" ordering cannot hide here. The returned entry is
+        // the raw string from the slice, not its normalised label.
+        let cases: &[(&[&str], &str, Option<&str>)] = &[
+            // empty slice: None for any expectation, blank or real
+            (&[], "provider-a", None),
+            (&[], "", None),
+            // mixed: the one exact, real spelling is returned
+            (
+                &["provider-b", "provider-a", "provider-c"],
+                "provider-a",
+                Some("provider-a"),
+            ),
+            (&["provider-a", "provider-b"], "gateway.example", None),
+            // duplicates: the first match wins, with its original padding
+            (
+                &["  provider-a  ", "provider-a"],
+                "provider-a",
+                Some("  provider-a  "),
+            ),
+            (
+                &["\tprovider-a\t", "provider-a", "provider-a"],
+                "provider-a",
+                Some("\tprovider-a\t"),
+            ),
+            // blanks: empty, spaces and mixed whitespace normalise to `none`;
+            // the raw first matching entry is returned, not the sentinel
+            (&["", "   ", "\t\n", "none"], "", Some("")),
+            (&["provider-a", "   ", "none"], "none", Some("   ")),
+            (&["", " ", "provider-a"], "none", Some("")),
+            (&["none", "provider-a"], "   ", Some("none")),
+            // padded: trimmed on both sides, but the entry is returned verbatim
+            (
+                &["  provider-a  ", "provider-b"],
+                "provider-a",
+                Some("  provider-a  "),
+            ),
+            (
+                &["\u{3000}provider\u{3000}", "provider"],
+                "provider",
+                Some("\u{3000}provider\u{3000}"),
+            ),
+            // unicode: whitespace padding trimmed, content byte-exact
+            (&["café", "Café"], "café", Some("café")),
+            (&["网关", "网关2"], "网关", Some("网关")),
+            // case: byte-exact, no folding — no entry matches
+            (&["Provider-A", "PROVIDER-A"], "provider-a", None),
+            (&["Café", "café2"], "café", None),
+        ];
+        for &(targets, expected, want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                first_matching_target(&owned, expected),
+                want,
+                "first_matching_target({targets:?}, {expected:?})"
+            );
+            // Exact composition: the entry at the first index where the
+            // equality helper holds, with no second spelling of "first".
+            let first = targets
+                .iter()
+                .position(|target| connect_target_eq(*target, expected));
+            assert_eq!(
+                first_matching_target(&owned, expected),
+                first.map(|index| targets[index]),
+                "first_matching_target({targets:?}, {expected:?}) must return the first match"
             );
         }
     }

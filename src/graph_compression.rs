@@ -349,6 +349,21 @@ pub fn bucket_counts(summaries: &[CompressionSummary]) -> BucketCounts {
     counts
 }
 
+/// Sum the three buckets of a [`BucketCounts`] into a single total.
+///
+/// Pure: it reads only the counts' fields, performs no I/O and no clock read,
+/// and uses saturating addition so the total never overflows. An all-zero
+/// result sums to zero. Because every summary lands in exactly one bucket,
+/// this total equals the number of summaries that produced the counts;
+/// saturation keeps the helper total even if that number were ever pushed
+/// past `usize::MAX`.
+pub fn bucket_total(counts: &BucketCounts) -> usize {
+    counts
+        .none
+        .saturating_add(counts.partial)
+        .saturating_add(counts.full)
+}
+
 /// Render a [`BucketCounts`] as one stable, single-line report.
 ///
 /// Pure: it reads only the counts' fields and performs no I/O and no clock
@@ -1565,6 +1580,47 @@ mod tests {
             let counts = bucket_counts(summaries);
             assert_eq!(counts, expected);
             assert_eq!(counts.none + counts.partial + counts.full, summaries.len());
+        }
+    }
+
+    #[test]
+    fn bucket_total_sums_all_cases() {
+        let cases: [(BucketCounts, usize); 4] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                0,
+            ), // empty
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                6,
+            ), // mixed
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 3,
+                },
+                3,
+            ), // all-full
+            (
+                BucketCounts {
+                    none: usize::MAX,
+                    partial: usize::MAX,
+                    full: usize::MAX,
+                },
+                usize::MAX,
+            ), // saturates at usize::MAX
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(bucket_total(&counts), expected);
         }
     }
 
