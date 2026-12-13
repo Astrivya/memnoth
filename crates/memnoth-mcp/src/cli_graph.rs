@@ -1119,3 +1119,45 @@ fn is_call_site(context: &str) -> bool {
         || context.ends_with(");")
         || context.contains('<')
 }
+
+/// Render a one-line stats summary for the CLI graph, for human review: the
+/// number of indexed generations, symbols and reference edges.
+///
+/// Pure — it reads only its arguments, touches no filesystem and mutates
+/// nothing, so identical arguments render identically. The line has no trailing
+/// newline; the counts are taken as given.
+pub(crate) fn render_cli_graph_stats(generations: usize, symbols: usize, edges: usize) -> String {
+    format!("graph generations={generations} symbols={symbols} edges={edges}")
+}
+
+#[cfg(test)]
+mod render_stats_tests {
+    use super::*;
+
+    #[test]
+    fn render_cli_graph_stats_is_a_single_exact_line() {
+        assert_eq!(
+            render_cli_graph_stats(3, 7, 11),
+            "graph generations=3 symbols=7 edges=11"
+        );
+    }
+
+    #[test]
+    fn render_cli_graph_stats_formats_zero_and_large_counts() {
+        assert_eq!(
+            render_cli_graph_stats(0, 0, 0),
+            "graph generations=0 symbols=0 edges=0"
+        );
+        assert_eq!(
+            render_cli_graph_stats(usize::MAX, 1, 2),
+            format!("graph generations={} symbols=1 edges=2", usize::MAX)
+        );
+    }
+
+    #[test]
+    fn render_cli_graph_stats_has_no_trailing_newline() {
+        let line = render_cli_graph_stats(2, 4, 6);
+        assert!(!line.contains('\n'));
+        assert_eq!(line.lines().count(), 1);
+    }
+}

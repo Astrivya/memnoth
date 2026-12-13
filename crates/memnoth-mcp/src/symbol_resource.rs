@@ -21,6 +21,18 @@ pub(crate) fn template() -> Value {
     })
 }
 
+/// A one-line, deterministic rendering of a symbol resource. Pure: no I/O, no graph, no clock —
+/// the same inputs always produce the same bytes. A blank symbol is written as `<none>` so a
+/// reader never has to tell an absent name from an empty string at the call site.
+pub(crate) fn render_symbol_resource(symbol: &str, lines: usize) -> String {
+    let name = if symbol.trim().is_empty() {
+        "<none>"
+    } else {
+        symbol
+    };
+    format!("symbol {name} lines={lines}")
+}
+
 /// One symbol, as the graph and the file agree on it.
 ///
 /// The source comes from the file the graph points at, not from a copy in the database: the
@@ -119,5 +131,32 @@ mod tests {
     fn a_stray_percent_is_a_literal_not_a_failure() {
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("a%zzb"), "a%zzb");
+    }
+
+    #[test]
+    fn render_symbol_resource_uses_the_symbol_and_line_count() {
+        assert_eq!(
+            render_symbol_resource("demo::lib::run", 42),
+            "symbol demo::lib::run lines=42"
+        );
+        assert_eq!(render_symbol_resource("main", 0), "symbol main lines=0");
+        assert_eq!(
+            render_symbol_resource("crate::mod::Type::method", 1),
+            "symbol crate::mod::Type::method lines=1"
+        );
+    }
+
+    #[test]
+    fn render_symbol_resource_names_a_blank_symbol_none() {
+        assert_eq!(render_symbol_resource("", 3), "symbol <none> lines=3");
+        assert_eq!(render_symbol_resource("   ", 7), "symbol <none> lines=7");
+        assert_eq!(render_symbol_resource("\t\n", 0), "symbol <none> lines=0");
+    }
+
+    #[test]
+    fn render_symbol_resource_is_a_single_line() {
+        let rendered = render_symbol_resource("demo::run", 9);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
     }
 }
