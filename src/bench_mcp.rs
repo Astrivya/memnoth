@@ -912,6 +912,21 @@ pub fn all_gate_count() -> usize {
     render_all_gates().lines().count()
 }
 
+/// Every real gate label as a fresh, owned vector, in declaration order.
+///
+/// Pure composition: this delegates entirely to [`gate_names`] and returns its
+/// freshly allocated vector unchanged, so the full label set can never disagree
+/// with the canonical gate set about which gates exist or how they are named.
+/// No I/O, no clock, and no duplicated gate list — every label comes from the
+/// real [`GATE_NAMES`] constant via [`gate_names`]. Each call allocates a new
+/// vector, so mutating the returned value cannot change the constant, another
+/// caller's copy, or a later call's result. With the five current gates this is
+/// `["handshake", "tools_list_stability", "call_latency", "read_only_denial",
+/// "config_parity"]`.
+pub fn all_gate_labels() -> Vec<&'static str> {
+    gate_names()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,5 +1797,71 @@ mod tests {
             assert_eq!(gate_label(index), Some(*name));
             assert!(GATE_NAMES.contains(&label), "invented label: {line}");
         }
+    }
+
+    #[test]
+    fn all_gate_labels_matches_exact_table() {
+        // The helper has no input, so the table has one row; it pins the full
+        // label list as a literal that can only change by a deliberate edit.
+        // Each label is pinned to its declaration position, and the length
+        // assertion pins the set, so no name can be added or dropped.
+        let cases: [(&str, Vec<&'static str>); 1] = [(
+            "all gates in declaration order",
+            vec![
+                "handshake",
+                "tools_list_stability",
+                "call_latency",
+                "read_only_denial",
+                "config_parity",
+            ],
+        )];
+        for (scenario, expected) in cases {
+            let labels = all_gate_labels();
+            assert_eq!(labels, expected, "scenario: {scenario}");
+            assert_eq!(labels.len(), 5, "label count: {scenario}");
+            for (index, label) in labels.iter().enumerate() {
+                assert_eq!(GATE_NAMES[index], *label, "label at index {index}");
+            }
+            assert!(
+                labels.iter().all(|label| GATE_NAMES.contains(label)),
+                "invented label in {scenario}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_gate_labels_returns_a_fresh_vector_each_call() {
+        let first = all_gate_labels();
+        let second = all_gate_labels();
+        // Equal contents ...
+        assert_eq!(first, second);
+        assert_eq!(first, GATE_NAMES.to_vec());
+        // ... but distinct allocations: mutating one call's result leaves the
+        // other call, the constant, and a later call untouched.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = "overwritten";
+        assert_eq!(second[0], "handshake");
+        assert_eq!(GATE_NAMES[0], "handshake");
+        assert_eq!(all_gate_labels()[0], "handshake");
+    }
+
+    #[test]
+    fn all_gate_labels_agrees_with_all_gate_count_and_gate_label() {
+        // Composition invariants: the label vector's length is exactly
+        // all_gate_count (which is gate_count and gate_names().len()), and each
+        // label is exactly gate_label at its declaration index. No label can be
+        // invented and no count can disagree.
+        let labels = all_gate_labels();
+        assert_eq!(labels.len(), all_gate_count());
+        assert_eq!(labels.len(), gate_count());
+        assert_eq!(labels.len(), gate_names().len());
+        assert_eq!(labels.len(), GATE_NAMES.len());
+        for (index, label) in labels.iter().enumerate() {
+            assert_eq!(gate_label(index), Some(*label), "index: {index}");
+            assert_eq!(*label, GATE_NAMES[index], "index: {index}");
+        }
+        // One past the last label has no gate_label.
+        assert_eq!(gate_label(labels.len()), None);
     }
 }
