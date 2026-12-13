@@ -106,6 +106,15 @@ pub fn alias_prefixes() -> Vec<&'static str> {
     prefixes
 }
 
+/// The alias prefixes as an owned vector, in the same sorted, deduplicated
+/// order as `alias_prefixes()` — a pure composition of that live vector, built
+/// fresh on every call, so there is no second prefix list to drift. No I/O, no
+/// clock, and no prefix that is not already a leading segment of a real alias
+/// key. For callers that need the prefixes without re-deriving them.
+pub fn alias_prefix_list() -> Vec<&'static str> {
+    alias_prefixes()
+}
+
 /// The native target labels as an owned vector, in declaration order. Every call
 /// builds a fresh vector from the real `NATIVE_TARGETS` table — no I/O, no clock,
 /// and no targets that are not already declared above. For callers that need to
@@ -224,6 +233,15 @@ pub fn has_alias_prefix(prefix: &str) -> bool {
 /// so there is no second prefix list or count to drift.
 pub fn alias_prefix_count() -> usize {
     alias_prefixes().len()
+}
+
+/// The alias prefixes as a set-shaped owned vector: the sorted, deduplicated
+/// leading segments from `alias_prefixes()`, returned as a fresh vector on every
+/// call. A pure composition of that live vector — no I/O, no clock, and no
+/// prefix that is not already a leading segment of a real alias key. For
+/// callers that need a stable set view of the prefixes without re-deriving them.
+pub fn alias_prefix_set() -> Vec<&'static str> {
+    alias_prefixes()
 }
 
 #[cfg(test)]
@@ -525,6 +543,67 @@ mod tests {
                 "prefix {prefix} is not the leading segment of any alias key"
             );
         }
+    }
+
+    #[test]
+    fn alias_prefix_list_pins_the_exact_list() {
+        // (sorted position, exact leading segment) — one row per distinct prefix.
+        let cases: [(usize, &str); 5] = [
+            (0, "add"),
+            (1, "create"),
+            (2, "recall"),
+            (3, "retain"),
+            (4, "search"),
+        ];
+        let list = alias_prefix_list();
+        assert_eq!(list.len(), cases.len(), "list size changed silently");
+        for (position, prefix) in cases {
+            assert_eq!(
+                list[position], prefix,
+                "alias_prefix_list[{position}] is wrong"
+            );
+        }
+        // The whole list is pinned too, not just its individual rows.
+        let expected: Vec<&str> = cases.iter().map(|(_, prefix)| *prefix).collect();
+        assert_eq!(list, expected);
+    }
+
+    #[test]
+    fn alias_prefix_list_is_a_fresh_vector_each_call() {
+        let expected = alias_prefix_list();
+        let mut first = alias_prefix_list();
+        let second = alias_prefix_list();
+        assert_eq!(first, second);
+        assert_eq!(first, expected);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, expected);
+        assert_eq!(second, alias_prefix_list());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), expected.len());
+    }
+
+    #[test]
+    fn alias_prefix_list_is_pure_composition_of_alias_prefixes() {
+        // Built only from the live prefix vector: no second table to drift.
+        let source = alias_prefixes();
+        assert_eq!(alias_prefix_list(), source);
+        assert_eq!(alias_prefix_list().len(), source.len());
+        for prefix in &source {
+            assert!(
+                alias_prefix_list().contains(prefix),
+                "prefix {prefix} from alias_prefixes is missing from the list"
+            );
+        }
+        // Sorted ascending with no duplicates, just like its source.
+        let mut sorted = alias_prefix_list();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(alias_prefix_list(), sorted);
     }
 
     #[test]
@@ -1293,5 +1372,66 @@ mod tests {
             .count();
         assert_eq!(alias_prefix_count(), accepted);
         assert_eq!(accepted, 5);
+    }
+
+    #[test]
+    fn alias_prefix_set_pins_the_exact_list() {
+        // (sorted position, exact leading segment) — one row per distinct prefix.
+        let cases: [(usize, &str); 5] = [
+            (0, "add"),
+            (1, "create"),
+            (2, "recall"),
+            (3, "retain"),
+            (4, "search"),
+        ];
+        let set = alias_prefix_set();
+        assert_eq!(set.len(), cases.len(), "list size changed silently");
+        for (position, prefix) in cases {
+            assert_eq!(
+                set[position], prefix,
+                "alias_prefix_set[{position}] is wrong"
+            );
+        }
+        // The whole list is pinned too, not just its individual rows.
+        let expected: Vec<&str> = cases.iter().map(|(_, prefix)| *prefix).collect();
+        assert_eq!(set, expected);
+    }
+
+    #[test]
+    fn alias_prefix_set_is_a_fresh_vector_each_call() {
+        let expected = alias_prefix_set();
+        let mut first = alias_prefix_set();
+        let second = alias_prefix_set();
+        assert_eq!(first, second);
+        assert_eq!(first, expected);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, expected);
+        assert_eq!(second, alias_prefix_set());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), expected.len());
+    }
+
+    #[test]
+    fn alias_prefix_set_is_pure_composition_of_alias_prefixes() {
+        // Built only from the live prefix vector: no second table to drift.
+        let source = alias_prefixes();
+        assert_eq!(alias_prefix_set(), source);
+        assert_eq!(alias_prefix_set().len(), source.len());
+        for prefix in &source {
+            assert!(
+                alias_prefix_set().contains(prefix),
+                "prefix {prefix} from alias_prefixes is missing from the set"
+            );
+        }
+        // Sorted ascending with no duplicates, just like its source.
+        let mut sorted = alias_prefix_set();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(alias_prefix_set(), sorted);
     }
 }

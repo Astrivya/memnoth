@@ -25,6 +25,8 @@ use memnoth_context::{StableHasher, estimate_tokens, hex};
 use memnoth_session::{Message, Role};
 use serde::{Deserialize, Serialize};
 
+use crate::teams::ratio_label;
+
 /// Wire schema of every record in this module.
 pub const SCHEMA: &str = "mn-compaction-loss/1";
 
@@ -436,6 +438,24 @@ pub fn share_total(counts: &LossPathCounts) -> u32 {
     selection_share(counts)
         .saturating_add(manual_share(counts))
         .saturating_add(other_share(counts))
+}
+
+/// Short labels for the three loss shares, in `selection`, `manual`, `other`
+/// order.
+///
+/// Pure: composes [`selection_share`], [`manual_share`] and [`other_share`] —
+/// the one source of truth for each percentage — with [`ratio_label`], which
+/// yields `none` at 0, `partial` for 1–99 and `full` at 100. No arithmetic or
+/// classification is re-derived here, and there is no I/O or clock access.
+/// Safe for every [`LossPathCounts`], `usize::MAX` fields included, because
+/// each share helper scales through `u128`, clamps to 100 and defines an empty
+/// denominator as zero.
+pub fn share_labels(counts: &LossPathCounts) -> [&'static str; 3] {
+    [
+        ratio_label(selection_share(counts)),
+        ratio_label(manual_share(counts)),
+        ratio_label(other_share(counts)),
+    ]
 }
 
 /// The speaker-role → fact-kind map shared by both compaction paths.
@@ -1682,6 +1702,61 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(share_total(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn share_labels_maps_each_share_through_ratio_label() {
+        let cases: &[(&str, LossPathCounts, [&str; 3])] = &[
+            ("empty", LossPathCounts::default(), ["none", "none", "none"]),
+            (
+                "all-selection",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                ["full", "none", "none"],
+            ),
+            (
+                "all-manual",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                ["none", "full", "none"],
+            ),
+            (
+                "all-other",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 0,
+                    total: 3,
+                },
+                ["none", "none", "full"],
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                ["partial", "partial", "none"],
+            ),
+            (
+                "mixed-with-other",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                ["partial", "partial", "partial"],
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(share_labels(counts), *expected, "case: {name}");
         }
     }
 }
