@@ -539,3 +539,166 @@ pub fn run(args: &OfficialVerifyArgs) -> Result<Outcome> {
     }
     Ok(outcome)
 }
+
+/// Render the one-line official-result summary from a validation report.
+///
+/// Pure and self-contained: it reads only the report's real fields — no I/O,
+/// clock, mutation, suite name or score is invented or involved. The failed
+/// count saturates, so a malformed report whose `tasks_passed` exceeds
+/// `tasks_total` renders `failed=0` instead of wrapping or panicking.
+pub fn render_official_summary(report: &ValidationReport) -> String {
+    let failed = report.tasks_total.saturating_sub(report.tasks_passed);
+    format!(
+        "suite={} status={} identity={} tasks={} passed={} failed={} failures={} publishable={}",
+        report.suite_id,
+        protocol_label(report.status),
+        identity_label(report.identity_state),
+        report.tasks_total,
+        report.tasks_passed,
+        failed,
+        report.failures.len(),
+        report.publishable_official,
+    )
+}
+
+/// The status label is the exact `snake_case` spelling of [`ProtocolStatus`].
+fn protocol_label(status: ProtocolStatus) -> &'static str {
+    match status {
+        ProtocolStatus::Official => "official",
+        ProtocolStatus::Adapted => "adapted",
+        ProtocolStatus::Derived => "derived",
+    }
+}
+
+/// The identity label is the exact `snake_case` spelling of [`IdentityState`].
+fn identity_label(state: IdentityState) -> &'static str {
+    match state {
+        IdentityState::Pinned => "pinned",
+        IdentityState::Unknown => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(
+        suite_id: &str,
+        status: ProtocolStatus,
+        identity_state: IdentityState,
+        tasks_total: usize,
+        tasks_passed: usize,
+        failures: usize,
+    ) -> ValidationReport {
+        ValidationReport {
+            suite_id: suite_id.to_owned(),
+            status,
+            identity_state,
+            publishable_official: status == ProtocolStatus::Official
+                && identity_state == IdentityState::Pinned,
+            tasks_total,
+            tasks_passed,
+            failures: (0..failures)
+                .map(|index| format!("t{index}: timeout"))
+                .collect(),
+            caveats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn render_official_summary_is_one_line_and_exact() {
+        let max = usize::MAX;
+        for (case, expected) in [
+            (
+                report(
+                    "swe-bench-lite",
+                    ProtocolStatus::Official,
+                    IdentityState::Pinned,
+                    300,
+                    300,
+                    0,
+                ),
+                "suite=swe-bench-lite status=official identity=pinned tasks=300 passed=300 failed=0 failures=0 publishable=true"
+                    .to_owned(),
+            ),
+            (
+                report(
+                    "swe-bench-lite",
+                    ProtocolStatus::Adapted,
+                    IdentityState::Pinned,
+                    3,
+                    1,
+                    2,
+                ),
+                "suite=swe-bench-lite status=adapted identity=pinned tasks=3 passed=1 failed=2 failures=2 publishable=false"
+                    .to_owned(),
+            ),
+            (
+                report(
+                    "ruler",
+                    ProtocolStatus::Derived,
+                    IdentityState::Unknown,
+                    0,
+                    0,
+                    0,
+                ),
+                "suite=ruler status=derived identity=unknown tasks=0 passed=0 failed=0 failures=0 publishable=false"
+                    .to_owned(),
+            ),
+            (
+                report(
+                    "swe-bench-lite",
+                    ProtocolStatus::Official,
+                    IdentityState::Pinned,
+                    0,
+                    max,
+                    0,
+                ),
+                format!("suite=swe-bench-lite status=official identity=pinned tasks=0 passed={max} failed=0 failures=0 publishable=true"),
+            ),
+            (
+                report(
+                    "swe-bench-lite",
+                    ProtocolStatus::Official,
+                    IdentityState::Pinned,
+                    max,
+                    max,
+                    0,
+                ),
+                format!("suite=swe-bench-lite status=official identity=pinned tasks={max} passed={max} failed=0 failures=0 publishable=true"),
+            ),
+        ] {
+            assert_eq!(render_official_summary(&case), expected, "case: {case:?}");
+        }
+    }
+
+    #[test]
+    fn summary_labels_use_the_existing_snake_case_vocabulary() {
+        for status in [
+            ProtocolStatus::Official,
+            ProtocolStatus::Adapted,
+            ProtocolStatus::Derived,
+        ] {
+            let wire = serde_json::to_value(status).unwrap();
+            assert_eq!(protocol_label(status), wire.as_str().unwrap());
+        }
+        for state in [IdentityState::Pinned, IdentityState::Unknown] {
+            let wire = serde_json::to_value(state).unwrap();
+            assert_eq!(identity_label(state), wire.as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn render_official_summary_is_single_line() {
+        let text = render_official_summary(&report(
+            "swe-bench-pro-v2",
+            ProtocolStatus::Official,
+            IdentityState::Pinned,
+            12,
+            9,
+            3,
+        ));
+        assert!(!text.contains('\n'), "multi-line output: {text}");
+        assert!(!text.contains('\r'), "carriage return: {text}");
+    }
+}

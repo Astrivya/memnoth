@@ -374,6 +374,22 @@ pub fn render(story: &Story) -> String {
     out
 }
 
+// --------------------------------------------------------- the state line
+
+/// Render one compact state line, with no vault, clock, or I/O involved.
+///
+/// The whole answer is a single line of the form `demo <scenario> step=<n>`.
+/// A blank scenario is written as `none` so the line never carries a dangling
+/// separator where a name should be.
+pub fn render_demo_state(scenario: &str, step: usize) -> String {
+    let name = if scenario.trim().is_empty() {
+        "none"
+    } else {
+        scenario
+    };
+    format!("demo {name} step={step}")
+}
+
 // ------------------------------------------------------------------ seeding
 
 /// Seed the scenario into `engine` and read the story back out.
@@ -721,4 +737,34 @@ fn relation_times(engine: &MemoryEngine, relation_id: i64) -> Result<(i64, Optio
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .with_context(|| format!("read relation {relation_id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_scenario_and_step_render_as_one_exact_line() {
+        assert_eq!(
+            render_demo_state("why-temporal", 3),
+            "demo why-temporal step=3"
+        );
+        assert_eq!(render_demo_state("alpha", 0), "demo alpha step=0");
+        assert_eq!(render_demo_state("beta", 12), "demo beta step=12");
+    }
+
+    #[test]
+    fn a_blank_scenario_renders_as_none() {
+        assert_eq!(render_demo_state("", 0), "demo none step=0");
+        assert_eq!(render_demo_state("   ", 7), "demo none step=7");
+        assert_eq!(render_demo_state("\t\n", 1), "demo none step=1");
+    }
+
+    #[test]
+    fn the_state_line_is_always_a_single_line() {
+        let line = render_demo_state("gamma", 9);
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(!line.contains('\r'), "{line:?}");
+        assert_eq!(line.split_whitespace().count(), 3, "{line:?}");
+    }
 }
