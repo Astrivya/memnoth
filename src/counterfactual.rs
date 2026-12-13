@@ -14,7 +14,10 @@
 //! accounts for every input row as either offered or skipped with a reason.
 //! [`replay_branch`] folds overlay ops in branch-seq order over trunk facts
 //! into a [`BranchState`], accounting for every overlay entry as applied
-//! or skipped with a reason.
+//! or skipped with a reason; [`render_branch_state_text`] renders such a
+//! state as deterministic plain text. [`detect_conflicts`] replays two branches over
+//! the same trunk and reports per-id conflicts between their final states,
+//! judged against the trunk so that one-sided edits are not conflicts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -859,6 +862,182 @@ pub fn replay_branch(trunk: &[FactRef], overlay: &[BranchOverlayEntry]) -> Branc
     }
 }
 
+/// Render a [`BranchState`] as deterministic plain text.
+///
+/// One newline-terminated line per row, in this order:
+///
+/// ```text
+/// facts: <n>
+/// <id> <content_hash_hex>
+/// ...
+/// closed: <id>, <id>|none
+/// revoked: <id>, <id>|none
+/// offered=<o> applied=<a> skipped=<s>
+/// ```
+///
+/// Facts render in stored order — [`replay_branch`] stores them sorted
+/// by id — and this function never re-sorts. `closed` and `revoked` ids
+/// render in set (id) order, comma-separated, or `none` when empty. The
+/// accounting line takes applied and skipped from
+/// [`BranchState::accounting`] and offered from the state's `offered`
+/// field, which replay sets equal to total. Pure: no I/O, no clock.
+pub fn render_branch_state_text(state: &BranchState) -> String {
+    let join_ids = |ids: &BTreeSet<String>| -> String {
+        if ids.is_empty() {
+            "none".to_string()
+        } else {
+            ids.iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let (_total, applied, skipped) = state.accounting();
+
+    let mut out = format!("facts: {}\n", state.facts.len());
+    for fact in &state.facts {
+        out.push_str(&format!("{} {}\n", fact.id, fact.content_hash.to_hex()));
+    }
+    out.push_str(&format!("closed: {}\n", join_ids(&state.closed)));
+    out.push_str(&format!("revoked: {}\n", join_ids(&state.revoked)));
+    out.push_str(&format!(
+        "offered={} applied={} skipped={}\n",
+        state.offered, applied, skipped
+    ));
+    out
+}
+
+/// Why the two branch final states conflict on one id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchConflictKind {
+    /// Both branches end live on the id with different content hashes, and
+    /// both changed the id relative to trunk (each edited the trunk fact,
+    /// or both created the same new id). Identical edits do not conflict,
+    /// and neither does a one-sided edit the other branch left at the
+    /// trunk content.
+    SameIdDifferentContent,
+    /// One branch ends with the id world-closed or revoked, while the
+    /// other ends live on the id with an edited fact (changed relative to
+    /// trunk, or newly created). The blocked side's hash is `None`; a
+    /// close or revoke of an id the other branch left untouched is not a
+    /// conflict.
+    BlockedVsEdited,
+}
+
+/// One id on which two branches forked from the same trunk disagree.
+///
+/// `a_hash` and `b_hash` are the final live content hashes in branch A
+/// and branch B respectively. A side that ends blocked (world-closed or
+/// revoked) on the id has no live fact, so its hash is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchConflict {
+    pub id: String,
+    pub kind: BranchConflictKind,
+    pub a_hash: Option<ContentHash>,
+    pub b_hash: Option<ContentHash>,
+}
+
+/// Whether a final live hash counts as an edit of the trunk fact: a new
+/// id created in-branch, or a trunk id whose hash changed. Retaining the
+/// trunk content — including re-asserting it — is not an edit, and an
+/// absent fact is judged by the blocked/live rules, not here.
+fn edited_live(trunk_hash: Option<ContentHash>, branch_hash: Option<ContentHash>) -> bool {
+    match (trunk_hash, branch_hash) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(trunk), Some(hash)) => hash != trunk,
+    }
+}
+
+/// Detect conflicts between two branches forked from the same trunk.
+///
+/// Pure: both branches replay over `trunk` via [`replay_branch`], inputs
+/// are borrowed and never mutated, and equal inputs always yield an equal
+/// result. Trunk facts seed each replay by id, first occurrence winning,
+/// exactly as in [`replay_branch`].
+///
+/// A conflict is reported per id, at most one per id, sorted by id:
+///
+/// - [`BranchConflictKind::SameIdDifferentContent`]: both final states
+///   hold a live fact for the id, the hashes differ, and both sides
+///   edited the id relative to trunk. A one-sided edit (the other side
+///   still at trunk content) merges cleanly, so disjoint edits to
+///   different ids — and identical edits to the same id — are clean.
+/// - [`BranchConflictKind::BlockedVsEdited`]: one final state holds the
+///   id in its closed or revoked set while the other ends live with an
+///   edited fact for the id (an assert of new content, a same-id
+///   correction, or a new id the blocked side created and then closed).
+///   The blocked side reports `None` for its hash.
+///
+/// Judgement is per id over final live/blocked outcomes: a correction
+/// that moves a fact to a different replacement id is judged under that
+/// replacement id, not under the corrected-away target.
+pub fn detect_conflicts(
+    trunk: &[FactRef],
+    branch_a: &[BranchOverlayEntry],
+    branch_b: &[BranchOverlayEntry],
+) -> Vec<BranchConflict> {
+    let state_a = replay_branch(trunk, branch_a);
+    let state_b = replay_branch(trunk, branch_b);
+
+    let mut trunk_by_id: BTreeMap<String, ContentHash> = BTreeMap::new();
+    for fact in trunk {
+        trunk_by_id
+            .entry(fact.id.clone())
+            .or_insert(fact.content_hash);
+    }
+    let a_by_id: BTreeMap<String, ContentHash> = state_a
+        .facts
+        .iter()
+        .map(|fact| (fact.id.clone(), fact.content_hash))
+        .collect();
+    let b_by_id: BTreeMap<String, ContentHash> = state_b
+        .facts
+        .iter()
+        .map(|fact| (fact.id.clone(), fact.content_hash))
+        .collect();
+    let a_blocked: BTreeSet<String> = state_a.closed.union(&state_a.revoked).cloned().collect();
+    let b_blocked: BTreeSet<String> = state_b.closed.union(&state_b.revoked).cloned().collect();
+
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    ids.extend(trunk_by_id.keys().cloned());
+    ids.extend(a_by_id.keys().cloned());
+    ids.extend(b_by_id.keys().cloned());
+    ids.extend(a_blocked.iter().cloned());
+    ids.extend(b_blocked.iter().cloned());
+
+    let mut conflicts = Vec::new();
+    for id in ids {
+        let trunk_hash = trunk_by_id.get(&id).copied();
+        let a_hash = a_by_id.get(&id).copied();
+        let b_hash = b_by_id.get(&id).copied();
+        let kind = match (a_hash, b_hash) {
+            (Some(a), Some(b))
+                if a != b && edited_live(trunk_hash, a_hash) && edited_live(trunk_hash, b_hash) =>
+            {
+                Some(BranchConflictKind::SameIdDifferentContent)
+            }
+            (None, Some(_)) if a_blocked.contains(&id) && edited_live(trunk_hash, b_hash) => {
+                Some(BranchConflictKind::BlockedVsEdited)
+            }
+            (Some(_), None) if b_blocked.contains(&id) && edited_live(trunk_hash, a_hash) => {
+                Some(BranchConflictKind::BlockedVsEdited)
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            conflicts.push(BranchConflict {
+                id,
+                kind,
+                a_hash,
+                b_hash,
+            });
+        }
+    }
+    conflicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1487,6 +1666,290 @@ mod tests {
     }
 
     #[test]
+    fn detect_conflicts_identical_edits_do_not_conflict() {
+        let trunk = vec![fact("svc.port", "8080"), fact("svc.host", "x")];
+        let branch_a = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "svc.port".to_string(),
+                replacement: fact("svc.port", "9090"),
+                valid_from: Some("2026-09-10".to_string()),
+            },
+        )];
+        // Branch B reaches the same final content by an assert instead of
+        // a correction; the conflict judgement is over final states.
+        let branch_b = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("svc.port", "9090"),
+            },
+        )];
+        assert_eq!(detect_conflicts(&trunk, &branch_a, &branch_b), vec![]);
+        // Both branches creating the same new id identically is also clean.
+        let new_a = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("svc.region", "eu"),
+            },
+        )];
+        let new_b = new_a.clone();
+        assert_eq!(detect_conflicts(&trunk, &new_a, &new_b), vec![]);
+    }
+
+    #[test]
+    fn detect_conflicts_divergent_content_on_same_id() {
+        let trunk = vec![fact("svc.port", "8080")];
+        let branch_a = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "svc.port".to_string(),
+                replacement: fact("svc.port", "9090"),
+                valid_from: None,
+            },
+        )];
+        let branch_b = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "svc.port".to_string(),
+                replacement: fact("svc.port", "7070"),
+                valid_from: None,
+            },
+        )];
+        assert_eq!(
+            detect_conflicts(&trunk, &branch_a, &branch_b),
+            vec![BranchConflict {
+                id: "svc.port".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("9090")),
+                b_hash: Some(ContentHash::from_text("7070")),
+            }]
+        );
+        // Swapping the branches swaps the reported hashes.
+        assert_eq!(
+            detect_conflicts(&trunk, &branch_b, &branch_a),
+            vec![BranchConflict {
+                id: "svc.port".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("7070")),
+                b_hash: Some(ContentHash::from_text("9090")),
+            }]
+        );
+        // Both branches creating the same new id with different content
+        // conflicts the same way.
+        let created_a = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("svc.region", "eu"),
+            },
+        )];
+        let created_b = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("svc.region", "us"),
+            },
+        )];
+        assert_eq!(
+            detect_conflicts(&trunk, &created_a, &created_b),
+            vec![BranchConflict {
+                id: "svc.region".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("eu")),
+                b_hash: Some(ContentHash::from_text("us")),
+            }]
+        );
+    }
+
+    #[test]
+    fn detect_conflicts_close_vs_edit_is_blocked_vs_edited() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let closer = vec![entry(
+            1,
+            OverlayOp::WorldClose {
+                target_id: "a".to_string(),
+            },
+        )];
+        let corrector = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "a".to_string(),
+                replacement: fact("a", "9"),
+                valid_from: None,
+            },
+        )];
+        assert_eq!(
+            detect_conflicts(&trunk, &closer, &corrector),
+            vec![BranchConflict {
+                id: "a".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: None,
+                b_hash: Some(ContentHash::from_text("9")),
+            }]
+        );
+        // Revocation blocks the same way, and an assert of new content on
+        // the blocked side's target is the edited side.
+        let revoker = vec![entry(
+            1,
+            OverlayOp::Revoke {
+                target_id: "a".to_string(),
+            },
+        )];
+        let asserter = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("a", "7"),
+            },
+        )];
+        assert_eq!(
+            detect_conflicts(&trunk, &asserter, &revoker),
+            vec![BranchConflict {
+                id: "a".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: Some(ContentHash::from_text("7")),
+                b_hash: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn detect_conflicts_disjoint_edits_are_clean() {
+        let trunk = vec![fact("x", "1"), fact("y", "2")];
+        let branch_a = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "x".to_string(),
+                replacement: fact("x", "9"),
+                valid_from: None,
+            },
+        )];
+        let branch_b = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "y".to_string(),
+                replacement: fact("y", "9"),
+                valid_from: None,
+            },
+        )];
+        assert_eq!(detect_conflicts(&trunk, &branch_a, &branch_b), vec![]);
+    }
+
+    #[test]
+    fn detect_conflicts_one_sided_edit_and_untouched_close_are_clean() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let editor = vec![entry(
+            1,
+            OverlayOp::Correct {
+                target_id: "a".to_string(),
+                replacement: fact("a", "9"),
+                valid_from: None,
+            },
+        )];
+        // Only one side changed the id; the other still holds trunk content.
+        assert_eq!(detect_conflicts(&trunk, &editor, &[]), vec![]);
+        assert_eq!(detect_conflicts(&trunk, &[], &editor), vec![]);
+        // Closing an id the other branch left untouched stands alone.
+        let closer = vec![entry(
+            1,
+            OverlayOp::WorldClose {
+                target_id: "a".to_string(),
+            },
+        )];
+        assert_eq!(detect_conflicts(&trunk, &closer, &[]), vec![]);
+        // Both branches closing the same id agree on the outcome.
+        assert_eq!(detect_conflicts(&trunk, &closer, &closer.clone()), vec![]);
+        // One branch creating a new id the other never mentions is clean.
+        let creator = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("c", "3"),
+            },
+        )];
+        assert_eq!(detect_conflicts(&trunk, &creator, &[]), vec![]);
+    }
+
+    #[test]
+    fn detect_conflicts_sorted_by_id_at_most_one_per_id() {
+        let trunk = vec![fact("b", "1"), fact("a", "1")];
+        let branch_a = vec![
+            entry(
+                1,
+                OverlayOp::Correct {
+                    target_id: "b".to_string(),
+                    replacement: fact("b", "2"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "a".to_string(),
+                    replacement: fact("a", "2"),
+                    valid_from: None,
+                },
+            ),
+        ];
+        let branch_b = vec![
+            entry(
+                1,
+                OverlayOp::WorldClose {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "b".to_string(),
+                    replacement: fact("b", "3"),
+                    valid_from: None,
+                },
+            ),
+        ];
+        let conflicts = detect_conflicts(&trunk, &branch_a, &branch_b);
+        assert_eq!(
+            conflicts,
+            vec![
+                BranchConflict {
+                    id: "a".to_string(),
+                    kind: BranchConflictKind::BlockedVsEdited,
+                    a_hash: Some(ContentHash::from_text("2")),
+                    b_hash: None,
+                },
+                BranchConflict {
+                    id: "b".to_string(),
+                    kind: BranchConflictKind::SameIdDifferentContent,
+                    a_hash: Some(ContentHash::from_text("2")),
+                    b_hash: Some(ContentHash::from_text("3")),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_conflicts_does_not_mutate_inputs_and_is_deterministic() {
+        let trunk = vec![fact("a", "1")];
+        let branch_a = vec![entry(
+            1,
+            OverlayOp::WorldClose {
+                target_id: "a".to_string(),
+            },
+        )];
+        let branch_b = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("a", "9"),
+            },
+        )];
+        let trunk_before = trunk.clone();
+        let a_before = branch_a.clone();
+        let b_before = branch_b.clone();
+        let first = detect_conflicts(&trunk, &branch_a, &branch_b);
+        let second = detect_conflicts(&trunk, &branch_a, &branch_b);
+        assert_eq!(first, second);
+        assert_eq!(trunk, trunk_before);
+        assert_eq!(branch_a, a_before);
+        assert_eq!(branch_b, b_before);
+    }
+
+    #[test]
     fn status_transitions_require_open_branch() {
         let fork = ForkPoint::from_hashes(1, Vec::new());
         let mut overlay = BranchOverlay::new(BranchId::new("b").expect("branch id"), fork);
@@ -1495,5 +1958,93 @@ mod tests {
             overlay.mark_discarded(),
             Err(CounterfactualError::BranchNotOpen(BranchStatus::Promoted))
         );
+    }
+
+    #[test]
+    fn render_branch_state_text_empty_state_is_exact() {
+        let state = replay_branch(&[], &[]);
+        assert_eq!(
+            render_branch_state_text(&state),
+            "facts: 0\nclosed: none\nrevoked: none\noffered=0 applied=0 skipped=0\n"
+        );
+    }
+
+    #[test]
+    fn render_branch_state_text_populated_state_is_exact() {
+        // Trunk order is shuffled; replay stores facts sorted by id, and
+        // the renderer emits them in that stored order.
+        let trunk = vec![
+            fact("e", "5"),
+            fact("d", "4"),
+            fact("a", "1"),
+            fact("c", "3"),
+            fact("b", "2"),
+        ];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::WorldClose {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Revoke {
+                    target_id: "b".to_string(),
+                },
+            ),
+            entry(
+                3,
+                OverlayOp::WorldClose {
+                    target_id: "e".to_string(),
+                },
+            ),
+            entry(
+                4,
+                OverlayOp::Correct {
+                    target_id: "c".to_string(),
+                    replacement: fact("c", "9"),
+                    valid_from: None,
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        assert!(state.is_clean());
+        let expected = format!(
+            "facts: 2\nc {}\nd {}\nclosed: a, e\nrevoked: b\noffered=4 applied=4 skipped=0\n",
+            ContentHash::from_text("9").to_hex(),
+            ContentHash::from_text("4").to_hex(),
+        );
+        assert_eq!(render_branch_state_text(&state), expected);
+    }
+
+    #[test]
+    fn render_branch_state_text_skipped_accounting_line() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::Revoke {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Assert {
+                    fact: fact("a", "9"),
+                },
+            ),
+            entry(
+                3,
+                OverlayOp::Assert {
+                    fact: fact("c", "3"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        assert_eq!(state.accounting(), (3, 2, 1));
+        let text = render_branch_state_text(&state);
+        assert_eq!(text.lines().last(), Some("offered=3 applied=2 skipped=1"));
+        assert!(text.ends_with("offered=3 applied=2 skipped=1\n"));
     }
 }

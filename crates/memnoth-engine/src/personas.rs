@@ -20,6 +20,8 @@
 //! the build instant is skipped, never re-layered into a weaker layer:
 //! an expired attested facet is not downgraded to derived, because a
 //! derived facet is not an attestation and layers are never merged.
+//! [`build_persona_card_from_evidence_with_report`] additionally
+//! surfaces every facet omitted that way as a [`SkippedFacet`].
 
 use std::fmt;
 
@@ -216,6 +218,10 @@ impl FacetLayer {
         }
     }
 }
+
+/// The evidence layer a facet sits in. Alias for [`FacetLayer`], the
+/// type every facet list on a card is already keyed by.
+pub type PersonaLayer = FacetLayer;
 
 /// How the scope is identified. A scope is never a bare person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,6 +780,43 @@ pub struct PersonaEvidenceInputs {
     pub operational_facets: Vec<PersonaEvidenceFacet>,
 }
 
+/// Why a facet was omitted from a card built from facet evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// Every evidence reference on the facet had expired at the build
+    /// instant, so the facet was omitted entirely rather than kept on
+    /// dead evidence or re-layered.
+    ExpiredEvidence,
+}
+
+/// One facet omitted from a card built from facet evidence because
+/// none of its evidence survived expiry filtering. A facet that keeps
+/// at least one live reference is not a skipped facet: it appears on
+/// the card with only its live references and is not listed here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFacet {
+    /// Layer the facet was supplied in, captured before filtering.
+    pub layer: PersonaLayer,
+    /// Subject key of the omitted facet, captured before filtering
+    /// and trimmed as facet normalization trims kept facets.
+    pub subject_key: String,
+    /// Why the facet was omitted.
+    pub reason: SkipReason,
+}
+
+/// The card built by [`build_persona_card_from_evidence_with_report`]
+/// together with the facets omitted during the build. `skipped` is
+/// in layer order, then input order within each layer, and is empty
+/// when every supplied facet kept at least one live reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaBuildReport {
+    /// The built card, identical to the one
+    /// [`build_persona_card_from_evidence`] builds from the same input.
+    pub card: PersonaCard,
+    /// Facets omitted entirely because all of their evidence expired.
+    pub skipped: Vec<SkippedFacet>,
+}
+
 /// Build a card from raw facet evidence, stamping
 /// [`PERSONA_DERIVATION_VERSION`] and delegating name derivation and
 /// validation to [`build_persona_card`].
@@ -786,26 +829,70 @@ pub struct PersonaEvidenceInputs {
 /// a derived facet is not an attestation. Live facets are validated
 /// exactly as on [`PersonaCardBuild`], so an attested facet without a
 /// verifier reference is rejected, and the card expiry supplied in
-/// `inputs` must be after the build instant.
+/// `inputs` must be after the build instant. This entry point
+/// discards the skipped-facet list; call
+/// [`build_persona_card_from_evidence_with_report`] to surface it.
 pub fn build_persona_card_from_evidence(
     inputs: PersonaEvidenceInputs,
 ) -> Result<PersonaCard, PersonaError> {
+    Ok(build_persona_card_from_evidence_with_report(inputs)?.card)
+}
+
+/// Build a card from raw facet evidence, as
+/// [`build_persona_card_from_evidence`] does, and also report the
+/// facets that expiry filtering omitted entirely.
+///
+/// A facet is reported in [`PersonaBuildReport::skipped`] only when
+/// it started with evidence and every reference had expired at
+/// `built_at_ms`; its layer and subject key are captured before
+/// filtering drops it. A facet with at least one live reference
+/// survives on that reference alone and is not reported. A facet
+/// that started with no evidence is not reported either: it is kept
+/// empty so the usual validation rejects it. The card in the report
+/// is identical to the one [`build_persona_card_from_evidence`]
+/// builds from the same input.
+pub fn build_persona_card_from_evidence_with_report(
+    inputs: PersonaEvidenceInputs,
+) -> Result<PersonaBuildReport, PersonaError> {
     let built_at_ms = inputs.built_at_ms;
-    build_persona_card(PersonaCardBuild {
+    let (declared_facets, declared_skipped) = evidence_facets_to_persona_facets_with_skipped(
+        FacetLayer::Declared,
+        inputs.declared_facets,
+        built_at_ms,
+    );
+    let (derived_facets, derived_skipped) = evidence_facets_to_persona_facets_with_skipped(
+        FacetLayer::Derived,
+        inputs.derived_facets,
+        built_at_ms,
+    );
+    let (attested_facets, attested_skipped) = evidence_facets_to_persona_facets_with_skipped(
+        FacetLayer::Attested,
+        inputs.attested_facets,
+        built_at_ms,
+    );
+    let (operational_facets, operational_skipped) = evidence_facets_to_persona_facets_with_skipped(
+        FacetLayer::Operational,
+        inputs.operational_facets,
+        built_at_ms,
+    );
+    let mut skipped = Vec::new();
+    skipped.extend(declared_skipped);
+    skipped.extend(derived_skipped);
+    skipped.extend(attested_skipped);
+    skipped.extend(operational_skipped);
+    let card = build_persona_card(PersonaCardBuild {
         scope: inputs.scope,
         world_ref: inputs.world_ref,
         deriving_principal_key: inputs.deriving_principal_key,
         derivation_version: PERSONA_DERIVATION_VERSION.to_string(),
         expires_at_ms: inputs.expires_at_ms,
         built_at_ms,
-        declared_facets: evidence_facets_to_persona_facets(inputs.declared_facets, built_at_ms),
-        derived_facets: evidence_facets_to_persona_facets(inputs.derived_facets, built_at_ms),
-        attested_facets: evidence_facets_to_persona_facets(inputs.attested_facets, built_at_ms),
-        operational_facets: evidence_facets_to_persona_facets(
-            inputs.operational_facets,
-            built_at_ms,
-        ),
-    })
+        declared_facets,
+        derived_facets,
+        attested_facets,
+        operational_facets,
+    })?;
+    Ok(PersonaBuildReport { card, skipped })
 }
 
 /// Validate a card at `now_ms`: unexpired, scope-derived name intact,
@@ -878,42 +965,51 @@ fn short_world_ref(world_ref: &str) -> String {
     world_ref.chars().take(12).collect()
 }
 
-fn evidence_facets_to_persona_facets(
+/// Convert one layer of raw evidence facets, dropping expired
+/// references. Returns the surviving facets plus the facets omitted
+/// entirely because every reference expired; each skipped facet's
+/// layer and subject key are captured before filtering drops it. A
+/// facet that started with no evidence is kept empty, not reported
+/// as skipped, so the usual validation rejects it.
+fn evidence_facets_to_persona_facets_with_skipped(
+    layer: FacetLayer,
     facets: Vec<PersonaEvidenceFacet>,
     built_at_ms: i64,
-) -> Vec<PersonaFacet> {
-    facets
-        .into_iter()
-        .filter_map(|facet| evidence_facet_to_persona_facet(facet, built_at_ms))
-        .collect()
-}
-
-/// Convert one facet of raw evidence, dropping its expired references.
-/// Returns `None` when the facet started with evidence and every
-/// reference has expired: the facet is skipped, never re-layered. A
-/// facet that started with no evidence is kept empty so the usual
-/// validation rejects it.
-fn evidence_facet_to_persona_facet(
-    facet: PersonaEvidenceFacet,
-    built_at_ms: i64,
-) -> Option<PersonaFacet> {
-    let had_evidence = !facet.evidence_refs.is_empty();
-    let evidence_refs: Vec<EvidenceRef> = facet
-        .evidence_refs
-        .into_iter()
-        .filter(|evidence| !evidence.is_expired_at(built_at_ms))
-        .map(|evidence| evidence.evidence)
-        .collect();
-    if had_evidence && evidence_refs.is_empty() {
-        return None;
+) -> (Vec<PersonaFacet>, Vec<SkippedFacet>) {
+    let mut persona_facets = Vec::new();
+    let mut skipped = Vec::new();
+    for facet in facets {
+        let PersonaEvidenceFacet {
+            subject_key,
+            basis_summary,
+            identity_strength,
+            evidence_refs: raw_evidence_refs,
+            verifier_ref,
+        } = facet;
+        let skipped_subject_key = subject_key.trim().to_string();
+        let had_evidence = !raw_evidence_refs.is_empty();
+        let evidence_refs: Vec<EvidenceRef> = raw_evidence_refs
+            .into_iter()
+            .filter(|evidence| !evidence.is_expired_at(built_at_ms))
+            .map(|evidence| evidence.evidence)
+            .collect();
+        if had_evidence && evidence_refs.is_empty() {
+            skipped.push(SkippedFacet {
+                layer,
+                subject_key: skipped_subject_key,
+                reason: SkipReason::ExpiredEvidence,
+            });
+            continue;
+        }
+        persona_facets.push(PersonaFacet {
+            subject_key,
+            basis_summary,
+            identity_strength,
+            evidence_refs,
+            verifier_ref,
+        });
     }
-    Some(PersonaFacet {
-        subject_key: facet.subject_key,
-        basis_summary: facet.basis_summary,
-        identity_strength: facet.identity_strength,
-        evidence_refs,
-        verifier_ref: facet.verifier_ref,
-    })
+    (persona_facets, skipped)
 }
 
 fn normalize_facets(facets: Vec<PersonaFacet>) -> Vec<PersonaFacet> {
@@ -1346,5 +1442,65 @@ mod tests {
         assert_eq!(card.declared_facets()[0].subject_key, "team-payments");
         assert_eq!(card.operational_facets()[0].subject_key, "payments-primary");
         assert!(card.validate(BUILT_AT_MS).is_ok());
+    }
+
+    #[test]
+    fn evidence_report_lists_fully_expired_attested_facet() {
+        let mut inputs = valid_evidence_inputs();
+        // Sole attested evidence expired at the build instant: the
+        // facet is omitted entirely and reported as skipped.
+        inputs.attested_facets = vec![PersonaEvidenceFacet::attested(
+            "deputy-b",
+            IdentityStrength::Strong,
+            vec![PersonaEvidenceRef::expiring(evidence(), BUILT_AT_MS)],
+            "verifier-c",
+        )];
+        let expected_card = build_persona_card_from_evidence(inputs.clone()).unwrap();
+        let report = build_persona_card_from_evidence_with_report(inputs).unwrap();
+        assert_eq!(report.card, expected_card);
+        assert!(report.card.attested_facets().is_empty());
+        assert_eq!(
+            report.skipped,
+            vec![SkippedFacet {
+                layer: FacetLayer::Attested,
+                subject_key: "deputy-b".to_string(),
+                reason: SkipReason::ExpiredEvidence,
+            }]
+        );
+    }
+
+    #[test]
+    fn evidence_report_does_not_list_partially_surviving_facet() {
+        let mut inputs = valid_evidence_inputs();
+        // One expired and one live reference: the facet survives on
+        // its live evidence only and is not a skipped facet.
+        inputs.derived_facets = vec![PersonaEvidenceFacet::new(
+            "contributor-a",
+            IdentityStrength::Strong,
+            vec![
+                PersonaEvidenceRef::expiring(
+                    EvidenceRef::at("src/stale.rs", "a1b2c3d4e5f60718", Some(1)),
+                    BUILT_AT_MS - 1,
+                ),
+                PersonaEvidenceRef::expiring(evidence(), EXPIRES_AT_MS),
+            ],
+        )];
+        let report = build_persona_card_from_evidence_with_report(inputs).unwrap();
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.card.derived_facets().len(), 1);
+        assert_eq!(report.card.derived_facets()[0].subject_key, "contributor-a");
+        assert_eq!(report.card.derived_facets()[0].evidence_refs.len(), 1);
+        assert_eq!(
+            report.card.derived_facets()[0].evidence_refs[0].source_uri,
+            "CODEOWNERS"
+        );
+    }
+
+    #[test]
+    fn evidence_report_skipped_empty_for_clean_build() {
+        let expected_card = build_persona_card_from_evidence(valid_evidence_inputs()).unwrap();
+        let report = build_persona_card_from_evidence_with_report(valid_evidence_inputs()).unwrap();
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.card, expected_card);
     }
 }
