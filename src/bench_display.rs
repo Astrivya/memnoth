@@ -669,6 +669,28 @@ pub fn mode_count(observations: &[Observation]) -> usize {
     observations.len()
 }
 
+/// One fixed coverage token per observation, in input order.
+///
+/// Pure and deterministic: each row is classified on its own by applying
+/// [`spread_label`] to a single-element slice containing just that row, so a
+/// token depends only on that row's own counts and never on any neighbouring
+/// row. No I/O, clock, global state or new arithmetic is touched and nothing is
+/// invented: every token is the very three-way `none`/`partial`/`full` token
+/// [`spread_label`] reports for that row. A single row has zero solved-count
+/// spread, so its own coverage is always `none` — unlike the whole-slice label
+/// [`spread_label`] reports when several rows are passed together.
+///
+/// The input order is preserved and duplicates are kept: a row whose token is
+/// `none` twice yields two `none` tokens, never one. The result has exactly
+/// [`mode_count`] entries; an empty slice yields an empty vector, never a
+/// sentinel row.
+pub fn mode_labels(observations: &[Observation]) -> Vec<&'static str> {
+    observations
+        .iter()
+        .map(|observation| spread_label(std::slice::from_ref(observation)))
+        .collect()
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -2704,5 +2726,143 @@ mod mode_count_tests {
         row.solved = usize::MAX;
         row.total = 0;
         assert_eq!(mode_count(&[row]), 1);
+    }
+}
+
+#[cfg(test)]
+mod mode_labels_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_empty_single_mixed_clamp_and_overflow() {
+        // (rows of (solved, total), expected per-row tokens) — each row is
+        // classified on its own via `spread_label`, so every single-row label is
+        // `none` (zero solved-count spread) regardless of what the other rows
+        // say. Input order and duplicates are preserved verbatim.
+        let cases: [(&[(usize, usize)], &[&str]); 7] = [
+            (&[], &[]),                // empty slice: no labels at all
+            (&[(47, 500)], &["none"]), // single observation
+            (&[(47, 500), (3, 10), (0, 0)], &["none", "none", "none"]), // mixed rows: the whole slice would read `partial`
+            (
+                &[(47, 500), (47, 500), (47, 500)],
+                &["none", "none", "none"],
+            ), // duplicate rows keep duplicate tokens
+            (&[(usize::MAX, 10), (0, 10)], &["none", "none"]), // clamp row: the whole slice would read `full`
+            (&[(usize::MAX, usize::MAX), (0, 1)], &["none", "none"]), // overflow row: the whole slice would read `full`
+            (
+                &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+                &["none", "none"],
+            ), // large, near-full row: the whole slice would read `partial`
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let labels = mode_labels(&observations);
+            assert_eq!(labels, expected.to_vec(), "rows={rows:?}");
+            for label in &labels {
+                assert!(
+                    matches!(*label, "none" | "partial" | "full"),
+                    "only the three-way spread tokens are valid: {label:?}"
+                );
+                assert!(
+                    !label.contains('\n') && !label.contains(' '),
+                    "token must be a single fixed word: {label:?}"
+                );
+            }
+            // Deterministic: the same slice gives the same labels.
+            assert_eq!(labels, mode_labels(&observations));
+        }
+    }
+
+    #[test]
+    fn is_one_spread_label_per_row_in_input_order() {
+        // No new classification: each entry is exactly `spread_label` applied to
+        // that row alone, so order and duplication come straight from the slice.
+        let cases: [&[(usize, usize)]; 6] = [
+            &[],
+            &[(47, 500)],
+            &[(47, 500), (3, 10), (0, 0)],
+            &[(7, 7), (7, 7), (7, 7)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected: Vec<&str> = observations
+                .iter()
+                .map(|row| spread_label(std::slice::from_ref(row)))
+                .collect();
+            let labels = mode_labels(&observations);
+            assert_eq!(labels, expected, "rows={rows:?}");
+            assert_eq!(labels.len(), mode_count(&observations), "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn does_not_use_the_whole_slice_label() {
+        // The per-row labels are not the whole-slice coverage token repeated:
+        // a multi-row slice can be `partial`/`full` as a whole while each of its
+        // rows is `none` on its own.
+        let cases: [&[(usize, usize)]; 5] = [
+            &[(47, 500), (3, 10)],
+            &[(1, 3), (0, 3)],
+            &[(0, 500), (500, 500)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let whole = spread_label(&observations);
+            assert_ne!(whole, "none", "rows must form a non-none whole: {rows:?}");
+            let labels = mode_labels(&observations);
+            assert_eq!(labels, vec!["none"; observations.len()], "rows={rows:?}");
+            assert!(
+                labels.iter().all(|label| *label != whole),
+                "per-row labels must not borrow the whole-slice label: {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_the_rows_own_counts() {
+        // Malformed or missing metadata cannot change a row's token: only the
+        // solved/total counts that `spread_label` reads are consulted.
+        let mut rows = [observation(47, 500), observation(3, 10)];
+        for row in &mut rows {
+            row.seed = None;
+            row.dataset.clear();
+            row.ci_method = "";
+            row.ci = None;
+            row.scorer.clear();
+            row.provenance.clear();
+            row.metric.clear();
+        }
+        assert_eq!(mode_labels(&rows), vec!["none", "none"]);
     }
 }

@@ -36,6 +36,8 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::teams::ratio_label;
+
 /// A workspace-relative path. Always stored with forward slashes so Windows and
 /// Unix produce the same fingerprints, hashes and cache files.
 pub type RelPath = String;
@@ -874,12 +876,26 @@ pub fn delta_ratio(added: usize, removed: usize) -> u32 {
     (((added as u128) * 100) / denominator).min(100) as u32
 }
 
+/// Coarse label for the addition share of a reconcile delta.
+///
+/// Pure composition: no state, no I/O, no clock, no new math. This is exactly
+/// [`ratio_label`] applied to [`delta_ratio`], so the label cannot disagree with
+/// the percentage it describes: `none` when there are no additions (which
+/// includes an empty delta), `full` when every touched path is an addition, and
+/// `partial` for anything in between. Safe for every `usize` input —
+/// [`usize::MAX`] included — because [`delta_ratio`] computes in `u128` and
+/// clamps to 100 before [`ratio_label`] classifies the result.
+pub fn delta_percent_label(added: usize, removed: usize) -> &'static str {
+    ratio_label(delta_ratio(added, removed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_ratio, delta_sign, delta_summary, dominant_delta, equal_delta_count,
-        index_delta_label, index_delta_signed, index_delta_total, render_delta_label,
-        render_delta_magnitude, render_index_delta, signed_label, unequal_delta_count,
+        delta_magnitude, delta_percent_label, delta_ratio, delta_sign, delta_summary,
+        dominant_delta, equal_delta_count, index_delta_label, index_delta_signed,
+        index_delta_total, render_delta_label, render_delta_magnitude, render_index_delta,
+        signed_label, unequal_delta_count,
     };
 
     #[test]
@@ -1222,6 +1238,38 @@ mod tests {
                 delta_ratio(added, removed),
                 expected,
                 "delta_ratio({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_percent_label_table_driven() {
+        // The label is `ratio_label(delta_ratio(added, removed))`: `none` for a
+        // zero addition share, `full` for 100, `partial` for 1..=99. Both sides
+        // are covered at their boundaries, including empty, added-only,
+        // removed-only and mixed deltas whose share truncates to 0 or 99.
+        let cases: &[(usize, usize, &'static str)] = &[
+            (0, 0, "none"),                      // empty: share 0
+            (5, 0, "full"),                      // added-only: share 100
+            (0, 5, "none"),                      // removed-only: share 0
+            (1, 1, "partial"),                   // mixed even: share 50
+            (1, 2, "partial"),                   // mixed: share 33, truncating
+            (2, 1, "partial"),                   // mixed: share 66, truncating
+            (1, 99, "partial"),                  // mixed: share 1, lowest partial
+            (99, 1, "partial"),                  // mixed: share 99, highest partial
+            (49, 51, "partial"),                 // mixed: share 49, below half
+            (51, 49, "partial"),                 // mixed: share 51, above half
+            (1, usize::MAX, "none"),             // mixed: share truncates to 0
+            (usize::MAX, 1, "partial"),          // mixed: share 99 at the cap
+            (usize::MAX, 0, "full"),             // added-only at the cap
+            (0, usize::MAX, "none"),             // removed-only at the cap
+            (usize::MAX, usize::MAX, "partial"), // equal at the cap: share 50
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                delta_percent_label(added, removed),
+                expected,
+                "delta_percent_label({added}, {removed})"
             );
         }
     }
