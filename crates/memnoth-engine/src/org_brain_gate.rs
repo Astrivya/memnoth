@@ -174,9 +174,22 @@ pub fn receipts_allow_all(receipts: &[QueryReceipt]) -> bool {
     receipts.iter().all(|receipt| receipt.allowed)
 }
 
+/// The receipts in `receipts` that were denied, in input order.
+pub fn denied_receipts<'a>(receipts: &'a [QueryReceipt]) -> Vec<&'a QueryReceipt> {
+    receipts.iter().filter(|receipt| !receipt.allowed).collect()
+}
+
+/// The number of denied receipts in `receipts`.
+pub fn denial_count(receipts: &[QueryReceipt]) -> usize {
+    receipts.iter().filter(|receipt| !receipt.allowed).count()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{QueryScope, receipt_for, receipts_allow_all, render_receipt_text};
+    use super::{
+        QueryReceipt, QueryScope, denial_count, denied_receipts, receipt_for, receipts_allow_all,
+        render_receipt_text,
+    };
 
     #[test]
     fn same_org_receipt_is_allowed_own_org() {
@@ -260,5 +273,38 @@ mod tests {
         let denied = receipt_for("org-a", "org-b", true, false, 1_700_000_000_000);
         assert!(!receipts_allow_all(&[own.clone(), denied.clone()]));
         assert!(!receipts_allow_all(&[denied, own]));
+    }
+
+    #[test]
+    fn denied_receipts_returns_denied_in_input_order() {
+        let receipts = vec![
+            receipt_for("org-a", "org-a", true, false, 1_700_000_000_000),
+            receipt_for("org-a", "org-b", true, false, 1_700_000_000_001),
+            receipt_for("org-a", "org-b", true, true, 1_700_000_000_002),
+            receipt_for("org-c", "org-c", false, false, 1_700_000_000_003),
+        ];
+        let denied = denied_receipts(&receipts);
+        assert_eq!(denied, vec![&receipts[1], &receipts[3]]);
+        assert!(denied.iter().all(|receipt| !receipt.allowed));
+        assert_eq!(denied[0].at_ms, 1_700_000_000_001);
+        assert_eq!(denied[1].at_ms, 1_700_000_000_003);
+        assert_eq!(denial_count(&receipts), 2);
+    }
+
+    #[test]
+    fn denied_receipts_is_empty_when_all_receipts_allowed() {
+        let receipts = vec![
+            receipt_for("org-a", "org-a", true, false, 1_700_000_000_000),
+            receipt_for("org-a", "org-b", true, true, 1_700_000_000_000),
+        ];
+        assert!(denied_receipts(&receipts).is_empty());
+        assert_eq!(denial_count(&receipts), 0);
+    }
+
+    #[test]
+    fn denied_receipts_is_empty_when_input_is_empty() {
+        let receipts: &[QueryReceipt] = &[];
+        assert!(denied_receipts(receipts).is_empty());
+        assert_eq!(denial_count(receipts), 0);
     }
 }
