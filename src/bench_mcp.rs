@@ -784,6 +784,18 @@ pub fn has_gate(name: &str) -> bool {
     gate_names().iter().any(|candidate| *candidate == name)
 }
 
+/// Declaration index of `name` in [`gate_names`], or `None` when it is not an
+/// exact real gate label.
+///
+/// Pure: delegates entirely to [`gate_names`] and compares labels with exact,
+/// case-sensitive string equality — no I/O, no clock, no invented strings.
+/// Matching is on the whole label: blank, case-variant, prefixed, suffixed and
+/// unknown names all return `None`. The canonical gate set lives in exactly one
+/// place, so this index can never drift from [`GATE_NAMES`].
+pub fn gate_index(name: &str) -> Option<usize> {
+    gate_names().iter().position(|candidate| *candidate == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1187,6 +1199,52 @@ mod tests {
                 gate_names().iter().any(|real| *real == name)
             );
             assert_eq!(has_gate(name), GATE_NAMES.contains(&name));
+        }
+    }
+
+    #[test]
+    fn gate_index_matches_exact_table() {
+        // Exact, case-sensitive, whole-label index. Every real gate maps to its
+        // declaration position; unknown, blank, case-variant, whitespace and
+        // partial names return None. The table pins each expectation literally.
+        let cases: [(&str, Option<usize>); 14] = [
+            // all five real gates, exact -> their declaration index
+            ("handshake", Some(0)),
+            ("tools_list_stability", Some(1)),
+            ("call_latency", Some(2)),
+            ("read_only_denial", Some(3)),
+            ("config_parity", Some(4)),
+            // unknown names -> None
+            ("unexpected_row", None),
+            ("not_a_gate", None),
+            // blank -> None
+            ("", None),
+            ("   ", None),
+            // case variants -> None (matching is case-sensitive)
+            ("Handshake", None),
+            ("TOOLS_LIST_STABILITY", None),
+            ("Call_Latency", None),
+            // whitespace and partial label -> None (whole-label match)
+            (" handshake", None),
+            ("handshake ", None),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(gate_index(name), expected, "name: {name:?}");
+            // Agreement with has_gate: a label has an index exactly when it is
+            // a real gate, and the index points back at that same real label.
+            assert_eq!(
+                gate_index(name).is_some(),
+                has_gate(name),
+                "agreement with has_gate for {name:?}"
+            );
+            assert_eq!(
+                gate_index(name),
+                gate_names().iter().position(|real| *real == name)
+            );
+            if let Some(index) = gate_index(name) {
+                assert_eq!(gate_names()[index], name);
+                assert!(index < gate_count());
+            }
         }
     }
 }

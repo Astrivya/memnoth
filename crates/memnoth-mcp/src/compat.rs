@@ -111,6 +111,14 @@ pub fn is_alias(alias: &str) -> bool {
     canonical_for_alias(alias).is_some()
 }
 
+/// The number of canonical native targets, composed from `native_targets()` —
+/// no I/O, no clock, and no count that is not already implied by the live
+/// vector. Composed rather than re-derived from the table, so there is no
+/// second count to drift.
+pub fn canonical_count() -> usize {
+    native_targets().len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +475,37 @@ mod tests {
                 .count(),
             alias_pairs().len()
         );
+    }
+
+    #[test]
+    fn canonical_count_pins_the_current_count() {
+        // Exact pin: a silent edit to the native target table fails here.
+        assert_eq!(canonical_count(), 3);
+    }
+
+    #[test]
+    fn canonical_count_agrees_with_native_targets_and_summary() {
+        // (source label, count derived independently from that source)
+        let cases: [(&str, usize); 3] = [
+            ("native_targets()", native_targets().len()),
+            ("NATIVE_TARGETS", NATIVE_TARGETS.len()),
+            (
+                "render_alias_summary()",
+                render_alias_summary()
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("targets="))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .expect("summary must carry a targets=<n> field"),
+            ),
+        ];
+        for (label, count) in cases {
+            assert_eq!(
+                canonical_count(),
+                count,
+                "canonical_count disagrees with {label}"
+            );
+        }
+        // The summary must also report the exact pinned number.
+        assert!(render_alias_summary().contains("targets=3"));
     }
 }
