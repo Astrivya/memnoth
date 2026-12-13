@@ -550,6 +550,37 @@ impl Graph {
         Ok(out)
     }
 
+    /// Mentions inside the given files, capped at `limit`.
+    ///
+    /// The path-shaped counterpart to [`Self::refs_for`]: a file argument is a
+    /// path, so asking for its mentions by name answers nothing.
+    pub fn refs_in_paths(&self, paths: &[String], limit: usize) -> Result<Vec<RefRow>> {
+        if paths.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT DISTINCT name, path, line, COALESCE(container, '')
+             FROM refs WHERE path IN ({})
+             ORDER BY path, line LIMIT {}",
+            placeholders(paths.len()),
+            limit
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(paths.iter()), |row| {
+            Ok(RefRow {
+                name: row.get(0)?,
+                path: row.get(1)?,
+                line: row.get::<_, i64>(2)?.max(0) as usize,
+                container: empty_to_none(row.get(3)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Mentions of `names` inside one declaration, capped at `limit`.
     ///
     /// This is the callee half of the graph: `refs.container` is the innermost
@@ -855,5 +886,37 @@ mod tests {
         assert_eq!(graph.symbols_under("src/app.ts").unwrap().len(), 2);
         assert_eq!(graph.symbols_under("src").unwrap().len(), 3);
         assert_eq!(graph.symbols_under("").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn refs_are_looked_up_by_path_as_well_as_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = Graph::open(&dir.path().join("graph.db")).unwrap();
+        graph
+            .insert_refs(
+                "src/app.ts",
+                &[
+                    ("alpha".to_string(), 1, None),
+                    ("beta".to_string(), 2, None),
+                ],
+            )
+            .unwrap();
+        graph
+            .insert_refs("src/other.ts", &[("alpha".to_string(), 3, None)])
+            .unwrap();
+
+        let in_app = graph
+            .refs_in_paths(&["src/app.ts".to_string()], 10)
+            .unwrap();
+        let names: Vec<&str> = in_app.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert!(in_app.iter().all(|row| row.path == "src/app.ts"));
+        assert!(graph.refs_in_paths(&[], 10).unwrap().is_empty());
+        assert!(
+            graph
+                .refs_in_paths(&["src/app.ts".to_string()], 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

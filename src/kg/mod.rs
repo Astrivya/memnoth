@@ -2616,9 +2616,11 @@ pub fn hotspots(ctx: &AppContext) -> Result<HotspotsReport> {
             continue;
         }
 
-        // Complexity = number of symbols in file
+        // Complexity = number of symbols in file. By path: `file.path` is a
+        // path, and `definitions_for` looks names up, so keying it by path
+        // answered zero for every file and skipped them all.
         let symbols = graph
-            .definitions_for(std::slice::from_ref(&file.path))
+            .symbols_in_paths(std::slice::from_ref(&file.path))
             .unwrap_or_default();
         let complexity = symbols.len();
 
@@ -2704,36 +2706,113 @@ pub fn unused_exports(ctx: &AppContext) -> Result<UnusedExportsReport> {
 }
 
 /// `memnoth kg deps` — import graph for a file.
+///
+/// Both directions are file questions, answered by path first: the argument
+/// is resolved to stored paths (`workspace_relative` + `match_paths`, as
+/// `outline` does), declarations are read with `symbols_in_paths`, and only
+/// then are names used to walk mentions. Passing the path itself to a name
+/// lookup found no declarations, so both lists were always empty.
 pub fn deps(ctx: &AppContext, file: &str) -> Result<DepsReport> {
     let graph = open_for_read(ctx)?;
+    let wanted = workspace_relative(&ctx.root, file);
+    let paths = match_paths(&graph, &wanted);
+    let path_set: HashSet<&str> = paths.iter().map(String::as_str).collect();
 
-    let symbols = graph
-        .definitions_for(&[file.to_string()])
-        .unwrap_or_default();
-    let mut edges = Vec::new();
-
+    let symbols = graph.symbols_in_paths(&paths).unwrap_or_default();
+    let mut own_names: Vec<String> = Vec::new();
+    let mut declaring: HashMap<String, Vec<String>> = HashMap::new();
     for symbol in &symbols {
-        let refs = graph.refs_for(std::slice::from_ref(&symbol.name), MAX_IMPACT_REFS)?;
-        for ref_row in refs {
-            if ref_row.path != file {
-                edges.push(ImportEdge {
-                    from: file.to_string(),
-                    to: ref_row.path,
-                    kind: "reference".to_string(),
-                    line: ref_row.line,
-                });
-            }
+        if !own_names.contains(&symbol.name) {
+            own_names.push(symbol.name.clone());
+        }
+        let targets = declaring.entry(symbol.name.clone()).or_default();
+        if !targets.contains(&symbol.path) {
+            targets.push(symbol.path.clone());
         }
     }
 
-    edges.sort_by(|a, b| a.to.cmp(&b.to).then(a.line.cmp(&b.line)));
+    // `imported_by`: another file mentions a name this file declares. The
+    // edge points from the mentioning file into this one, at the mention line.
+    let mut imported_by = Vec::new();
+    if !own_names.is_empty() {
+        for ref_row in graph.refs_for(&own_names, MAX_REFS)? {
+            if path_set.contains(ref_row.path.as_str()) {
+                continue;
+            }
+            if let Some(targets) = declaring.get(&ref_row.name) {
+                for target in targets {
+                    imported_by.push(ImportEdge {
+                        from: ref_row.path.clone(),
+                        to: target.clone(),
+                        kind: "reference".to_string(),
+                        line: ref_row.line,
+                    });
+                }
+            }
+        }
+    }
+    imported_by.sort_by(|a, b| {
+        a.from
+            .cmp(&b.from)
+            .then(a.to.cmp(&b.to))
+            .then(a.line.cmp(&b.line))
+    });
+    imported_by.dedup_by(|a, b| a.from == b.from && a.to == b.to && a.line == b.line);
 
-    // Every edge found here points *into* this file: another file mentions a
-    // symbol this one declares. That is the reverse direction of `imports`.
+    // `imports`: this file mentions a name declared in another file. The
+    // edge points from this file to the declaring file, at the mention line.
+    // A name declared in several files yields one edge per declaring file:
+    // the graph records mentions, not resolution, so it cannot pick one.
+    let mut imports = Vec::new();
+    let mentions = graph.refs_in_paths(&paths, MAX_REFS)?;
+    let mut mentioned: Vec<String> = Vec::new();
+    for row in &mentions {
+        if !mentioned.contains(&row.name) {
+            mentioned.push(row.name.clone());
+        }
+    }
+    if !mentioned.is_empty() {
+        let mut targets: HashMap<String, Vec<String>> = HashMap::new();
+        for definition in graph.definitions_for(&mentioned)? {
+            let files = targets.entry(definition.name).or_default();
+            if !files.contains(&definition.path) {
+                files.push(definition.path);
+            }
+        }
+        let mut seen: HashSet<(String, String, usize)> = HashSet::new();
+        for row in &mentions {
+            let Some(target_paths) = targets.get(&row.name) else {
+                continue;
+            };
+            for target in target_paths {
+                if path_set.contains(target.as_str()) {
+                    continue;
+                }
+                if seen.insert((row.path.clone(), target.clone(), row.line)) {
+                    imports.push(ImportEdge {
+                        from: row.path.clone(),
+                        to: target.clone(),
+                        kind: "reference".to_string(),
+                        line: row.line,
+                    });
+                }
+            }
+        }
+    }
+    imports.sort_by(|a, b| {
+        a.to.cmp(&b.to)
+            .then(a.from.cmp(&b.from))
+            .then(a.line.cmp(&b.line))
+    });
+
     Ok(DepsReport {
-        file: file.to_string(),
-        imports: Vec::new(),
-        imported_by: edges,
+        file: if paths.len() == 1 {
+            paths[0].clone()
+        } else {
+            wanted
+        },
+        imports,
+        imported_by,
     })
 }
 
@@ -4039,5 +4118,138 @@ mod tests {
             .unwrap_or_else(|| panic!("`target` alone is a mention: {:?}", report.references));
         assert!(!mention.call_shaped);
         assert_eq!(mention.kind, "reference");
+    }
+
+    /// Hotspot complexity is the declaration count of a *file*. It used to be
+    /// read through a name lookup keyed by file path, so it was always zero,
+    /// every file was skipped, and the report was empty on every repository.
+    #[test]
+    fn hotspots_rank_a_committed_file_by_churn_and_declarations() {
+        let (dir, ctx) = fixture();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "--", "src", "tests"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        // A second commit touching only `src/lib.rs` gives it churn 2.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn callee(value: u32) -> u32 {\n    value + 1\n}\n\npub fn caller() -> u32 {\n    callee(1)\n}\n\npub fn third() -> u32 {\n    callee(2)\n}\n",
+        )
+        .unwrap();
+        git(root, &["add", "--", "src/lib.rs"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=T",
+                "commit",
+                "-qm",
+                "grow lib",
+            ],
+        );
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        let report = hotspots(&ctx).unwrap();
+        assert!(
+            !report.hotspots.is_empty(),
+            "a committed, indexed file is a hotspot: {report:?}"
+        );
+        let top = &report.hotspots[0];
+        assert_eq!(top.file, "src/lib.rs");
+        assert_eq!(top.churn, 2, "two commits touched the file");
+        assert_eq!(top.complexity, 3, "three declarations live in it");
+        assert!(
+            top.symbols.contains(&"callee".to_string()),
+            "{:?}",
+            top.symbols
+        );
+        assert!(
+            (top.score - (6.0f64).sqrt()).abs() < 1e-9,
+            "score is sqrt(churn x complexity): {}",
+            top.score
+        );
+        assert!(
+            report
+                .hotspots
+                .iter()
+                .any(|hotspot| hotspot.file == "src/other.rs"),
+            "a file with one commit and one declaration still ranks: {:?}",
+            report.hotspots
+        );
+    }
+
+    /// `deps` is a file question in both directions. The file argument used
+    /// to be passed where a symbol name belongs, so no declaration was ever
+    /// found and both edge lists came back empty.
+    #[test]
+    fn deps_reports_imports_and_importers_for_a_file() {
+        let (_dir, ctx) = fixture();
+        index(&ctx, false, true, &mut |_| {}).unwrap();
+
+        // `src/other.rs` mentions `caller`, which `src/lib.rs` declares.
+        let other = deps(&ctx, "src/other.rs").unwrap();
+        assert_eq!(other.file, "src/other.rs");
+        assert!(
+            other
+                .imports
+                .iter()
+                .any(|edge| edge.from == "src/other.rs" && edge.to == "src/lib.rs"),
+            "other.rs imports lib.rs: {:?}",
+            other.imports
+        );
+        assert!(
+            other.imported_by.is_empty(),
+            "nothing mentions `other`: {:?}",
+            other.imported_by
+        );
+
+        let lib = deps(&ctx, "src/lib.rs").unwrap();
+        assert_eq!(lib.file, "src/lib.rs");
+        assert!(
+            lib.imported_by
+                .iter()
+                .any(|edge| edge.from == "src/other.rs" && edge.to == "src/lib.rs"),
+            "other.rs is imported by relation to lib.rs: {:?}",
+            lib.imported_by
+        );
+        assert!(
+            lib.imported_by
+                .iter()
+                .any(|edge| edge.from == "tests/it.rs" && edge.to == "src/lib.rs"),
+            "tests/it.rs mentions a lib.rs declaration: {:?}",
+            lib.imported_by
+        );
+        assert!(
+            lib.imports.is_empty(),
+            "lib.rs only mentions its own declarations: {:?}",
+            lib.imports
+        );
+        for edge in lib.imports.iter().chain(lib.imported_by.iter()) {
+            assert_ne!(edge.from, edge.to, "no self edges: {edge:?}");
+        }
+
+        // The argument forms `outline` accepts resolve to the stored path.
+        for given in ["./src/other.rs", "other.rs", "src\\other.rs"] {
+            let report = deps(&ctx, given).unwrap();
+            assert_eq!(report.file, "src/other.rs", "{given:?}");
+            assert!(
+                report.imports.iter().any(|edge| edge.to == "src/lib.rs"),
+                "{given:?} still finds the import: {:?}",
+                report.imports
+            );
+        }
     }
 }
