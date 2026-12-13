@@ -34,6 +34,39 @@ pub fn is_stale(base: f64, age_ms: i64, half_life_ms: i64, floor: f64) -> bool {
     decay_weight(base, age_ms, half_life_ms) < floor
 }
 
+/// One entry after decay, with its staleness against the caller's floor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecayedEntry {
+    pub id: String,
+    pub weight: f64,
+    pub stale: bool,
+}
+
+/// Decay a batch of `(id, base_weight, last_accessed_ms)` entries as of
+/// `now_ms`, preserving input order.
+///
+/// Age is `now_ms.saturating_sub(last_accessed_ms)`; a future
+/// `last_accessed_ms` yields a negative age, which [`decay_weight`] clamps
+/// to the base weight.
+pub fn decay_entries(
+    entries: &[(String, f64, i64)],
+    half_life_ms: i64,
+    floor: f64,
+    now_ms: i64,
+) -> Vec<DecayedEntry> {
+    entries
+        .iter()
+        .map(|(id, base_weight, last_accessed_ms)| {
+            let age_ms = now_ms.saturating_sub(*last_accessed_ms);
+            DecayedEntry {
+                id: id.clone(),
+                weight: decay_weight(*base_weight, age_ms, half_life_ms),
+                stale: is_stale(*base_weight, age_ms, half_life_ms, floor),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +108,78 @@ mod tests {
         assert!(is_stale(8.0, 2 * HALF_LIFE_MS, HALF_LIFE_MS, 4.0));
         // Zero age at the base weight is not stale against a lower floor.
         assert!(!is_stale(8.0, 0, HALF_LIFE_MS, 4.0));
+    }
+
+    #[test]
+    fn decay_entries_powers_of_two_preserve_order() {
+        let now_ms = 10_000;
+        let entries = vec![
+            ("zero".to_string(), 8.0, now_ms),
+            ("one".to_string(), 8.0, now_ms - HALF_LIFE_MS),
+            ("two".to_string(), 8.0, now_ms - 2 * HALF_LIFE_MS),
+            ("three".to_string(), 8.0, now_ms - 3 * HALF_LIFE_MS),
+        ];
+        let decayed = decay_entries(&entries, HALF_LIFE_MS, 0.0, now_ms);
+        assert_eq!(
+            decayed,
+            vec![
+                DecayedEntry {
+                    id: "zero".to_string(),
+                    weight: 8.0,
+                    stale: false,
+                },
+                DecayedEntry {
+                    id: "one".to_string(),
+                    weight: 4.0,
+                    stale: false,
+                },
+                DecayedEntry {
+                    id: "two".to_string(),
+                    weight: 2.0,
+                    stale: false,
+                },
+                DecayedEntry {
+                    id: "three".to_string(),
+                    weight: 1.0,
+                    stale: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn decay_entries_stale_flags_at_floor() {
+        let now_ms = 10_000;
+        // Floor 2.0: exactly two half-lives lands on the floor (not stale);
+        // three half-lives falls below it (stale).
+        let entries = vec![
+            ("at_floor".to_string(), 8.0, now_ms - 2 * HALF_LIFE_MS),
+            ("below_floor".to_string(), 8.0, now_ms - 3 * HALF_LIFE_MS),
+        ];
+        let decayed = decay_entries(&entries, HALF_LIFE_MS, 2.0, now_ms);
+        assert_eq!(decayed[0].weight, 2.0);
+        assert!(!decayed[0].stale);
+        assert_eq!(decayed[1].weight, 1.0);
+        assert!(decayed[1].stale);
+    }
+
+    #[test]
+    fn decay_entries_future_last_accessed_returns_base() {
+        let now_ms = 10_000;
+        let entries = vec![("future".to_string(), 8.0, now_ms + 5_000)];
+        let decayed = decay_entries(&entries, HALF_LIFE_MS, 4.0, now_ms);
+        assert_eq!(
+            decayed,
+            vec![DecayedEntry {
+                id: "future".to_string(),
+                weight: 8.0,
+                stale: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn decay_entries_empty_returns_empty() {
+        assert!(decay_entries(&[], HALF_LIFE_MS, 1.0, 10_000).is_empty());
     }
 }

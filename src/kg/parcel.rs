@@ -702,6 +702,34 @@ pub fn materialise_plan(plan: &ParcelPlan) -> Vec<MaterialiseOp> {
     ops
 }
 
+/// Render materialisation ops as plain text, one line per copy, per
+/// manifest edit, and per receipt write, in slice order.
+///
+/// Pure formatting: no re-ordering, grouping, or I/O, so the order
+/// `materialise_plan` produced is the order rendered. A copy renders as
+/// `copy <from> -> <to>`, each edit of a rewrite op as
+/// `rewrite <manifest>: <from> -> <to>` (a rewrite op with no edits
+/// renders nothing), and the receipt write as `write receipt`. Lines
+/// are joined by `\n` with no trailing newline; empty input yields an
+/// empty string.
+pub fn render_materialise_ops(ops: &[MaterialiseOp]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for op in ops {
+        match op {
+            MaterialiseOp::CopyFile { from, to } => {
+                lines.push(format!("copy {from} -> {to}"));
+            }
+            MaterialiseOp::RewriteManifest { path, edits } => {
+                for edit in edits {
+                    lines.push(format!("rewrite {path}: {} -> {}", edit.from, edit.to));
+                }
+            }
+            MaterialiseOp::WriteReceipt => lines.push("write receipt".to_string()),
+        }
+    }
+    lines.join("\n")
+}
+
 /// How a required file entered the closure, for a [`Missing`] report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1275,5 +1303,69 @@ mod tests {
         assert_eq!(materialise_plan(&plan), [MaterialiseOp::WriteReceipt]);
         assert!(verify_closure(&plan, &BTreeSet::new()).is_empty());
         assert_accounted(&plan);
+    }
+
+    #[test]
+    fn render_materialise_ops_of_fixture_plan_is_exact_text() {
+        let edges = vec![
+            e("a", "b", EdgeRule::Manifest, EdgeTargetKind::File).with_rewrite(rw(3, "../b", "b")),
+            e(
+                "a",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            )
+            .with_rewrite(rw(5, "../ext", "stubs/ext")),
+        ];
+
+        let plan = plan_parcel(&roots(&["a"]), &edges, &ParcelOptions::default());
+        let ops = materialise_plan(&plan);
+
+        assert_eq!(
+            render_materialise_ops(&ops),
+            "copy a -> a
+copy b -> b
+rewrite Cargo.toml: ../b -> b
+rewrite Cargo.toml: ../ext -> stubs/ext
+write receipt"
+        );
+    }
+
+    #[test]
+    fn render_materialise_ops_of_empty_slice_is_empty_string() {
+        assert_eq!(render_materialise_ops(&[]), "");
+    }
+
+    #[test]
+    fn render_materialise_ops_preserves_slice_order_with_receipt_last() {
+        // Deliberately unsorted: copies, edits, and destinations in an
+        // order a sorting render would change. Receipt stays last.
+        let ops = vec![
+            MaterialiseOp::CopyFile {
+                from: "zeta.rs".into(),
+                to: "parcel/zeta.rs".into(),
+            },
+            MaterialiseOp::RewriteManifest {
+                path: "ws/Cargo.toml".into(),
+                edits: vec![edit("../zeta", "zeta"), edit("../alpha", "alpha")],
+            },
+            MaterialiseOp::CopyFile {
+                from: "alpha.rs".into(),
+                to: "parcel/alpha.rs".into(),
+            },
+            MaterialiseOp::WriteReceipt,
+        ];
+
+        let rendered = render_materialise_ops(&ops);
+
+        assert_eq!(
+            rendered,
+            "copy zeta.rs -> parcel/zeta.rs
+rewrite ws/Cargo.toml: ../zeta -> zeta
+rewrite ws/Cargo.toml: ../alpha -> alpha
+copy alpha.rs -> parcel/alpha.rs
+write receipt"
+        );
+        assert_eq!(rendered.lines().last(), Some("write receipt"));
     }
 }
