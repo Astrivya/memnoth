@@ -453,6 +453,30 @@ pub fn failure_rate(observations: &[Observation]) -> u32 {
     100 - solved_rate(observations)
 }
 
+/// The inclusive `(minimum, maximum)` of the real `observation.solved` values.
+///
+/// This is the solved-count counterpart of [`attempted_range`]: the same
+/// extremes, but over each recorded `solved` rather than each recorded `total`.
+/// Pure and deterministic: only each real `observation.solved` is read — no I/O,
+/// clock, global state or floating-point arithmetic is touched, and nothing is
+/// invented (a row contributes its recorded `solved` verbatim, even when other
+/// fields are malformed, including a malformed `solved > total`). No addition is
+/// performed, so saturating arithmetic is unnecessary — both extremes are
+/// always real recorded values. An empty slice has no extremes and yields
+/// `(0, 0)` rather than a sentinel from an invented row.
+pub fn solved_spread(observations: &[Observation]) -> (usize, usize) {
+    let Some(first) = observations.first() else {
+        return (0, 0);
+    };
+    let mut min_solved = first.solved;
+    let mut max_solved = first.solved;
+    for observation in &observations[1..] {
+        min_solved = min_solved.min(observation.solved);
+        max_solved = max_solved.max(observation.solved);
+    }
+    (min_solved, max_solved)
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -1396,5 +1420,65 @@ mod failure_rate_tests {
         obs.ci_method = "";
         obs.ci = None;
         assert_eq!(failure_rate(&[obs]), 91);
+    }
+}
+
+#[cfg(test)]
+mod solved_spread_tests {
+    use super::*;
+
+    fn observation(solved: usize) -> Observation {
+        Observation {
+            solved,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_ranges_for_empty_single_mixed_and_max() {
+        // (solved counts, expected (min, max)) — the real extremes of `solved`.
+        let cases: [(&[usize], (usize, usize)); 7] = [
+            (&[], (0, 0)),                                         // empty slice
+            (&[47], (47, 47)),                                     // single observation
+            (&[47, 500, 1, 0], (0, 500)),                          // mixed solved counts
+            (&[500, 7, 3], (3, 500)),                              // min last, max first
+            (&[7, 7, 7], (7, 7)),                                  // repeated equal solved counts
+            (&[usize::MAX, 0], (0, usize::MAX)),                   // full range including max
+            (&[usize::MAX, usize::MAX], (usize::MAX, usize::MAX)), // repeated max
+        ];
+
+        for (solveds, expected) in cases {
+            let observations: Vec<Observation> = solveds.iter().copied().map(observation).collect();
+            assert_eq!(
+                solved_spread(&observations),
+                expected,
+                "solveds={solveds:?}"
+            );
+            // Deterministic: the same slice gives the same extremes.
+            assert_eq!(solved_spread(&observations), solved_spread(&observations));
+        }
+    }
+
+    #[test]
+    fn uses_only_the_real_solved_field_not_other_fields() {
+        // A row contributes its recorded `solved` verbatim; no other field,
+        // including a malformed solved > total, changes the range.
+        let mut obs = observation(47);
+        obs.total = 0;
+        obs.seed = None;
+        obs.dataset.clear();
+        assert_eq!(solved_spread(&[obs]), (47, 47));
+
+        let mut malformed = observation(usize::MAX);
+        malformed.total = 10; // solved > total is malformed but still recorded
+        assert_eq!(solved_spread(&[malformed]), (usize::MAX, usize::MAX));
     }
 }

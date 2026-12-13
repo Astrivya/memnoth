@@ -298,6 +298,22 @@ pub fn last_occurrence_index(names: &[String], name: &str) -> Option<usize> {
         .rposition(|candidate| !candidate.trim().is_empty() && candidate.as_str() == name)
 }
 
+/// Count exact, non-blank entries strictly after `index`. Pure — it only
+/// reads its input, with no store access, I/O, or clock. Only original
+/// positions greater than `index` are considered; the entry at `index` itself
+/// is never counted, and positions are the original ones in `names` (no
+/// compaction of blanks). An entry is counted exactly as stored, with no
+/// trimming or normalization applied to it; blank (empty or whitespace-only)
+/// entries are ignored. An out-of-range `index` (greater than or equal to
+/// `names.len()`) returns 0.
+pub fn count_after_index(names: &[String], index: usize) -> usize {
+    names
+        .iter()
+        .enumerate()
+        .filter(|(position, name)| *position > index && !name.trim().is_empty())
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +663,94 @@ mod tests {
                 expected,
                 "case: {label}"
             );
+        }
+    }
+
+    #[test]
+    fn count_after_index_table_driven() {
+        let cases: Vec<(&str, Vec<String>, usize, usize)> = vec![
+            ("empty", vec![], 0, 0),
+            (
+                "middle",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                1,
+                1,
+            ),
+            (
+                "first counts every later entry",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                0,
+                2,
+            ),
+            (
+                "last",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                2,
+                0,
+            ),
+            (
+                "out-of-range equal to len",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                3,
+                0,
+            ),
+            (
+                "out-of-range far",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                99,
+                0,
+            ),
+            (
+                "out-of-range usize max",
+                vec!["alpha".into()],
+                usize::MAX,
+                0,
+            ),
+            (
+                "blanks skipped",
+                vec![
+                    "alpha".into(),
+                    "".into(),
+                    "   ".into(),
+                    "beta".into(),
+                    "\t".into(),
+                    "gamma".into(),
+                ],
+                1,
+                2,
+            ),
+            (
+                "blank at index itself ignored",
+                vec!["alpha".into(), "".into(), "beta".into(), "gamma".into()],
+                1,
+                2,
+            ),
+            (
+                "exact no trim of retained entries",
+                vec![
+                    " alpha".into(),
+                    "alpha ".into(),
+                    " beta".into(),
+                    "gamma".into(),
+                ],
+                0,
+                3,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                    "日本語".into(),
+                ],
+                0,
+                3,
+            ),
+        ];
+        for (label, names, index, expected) in cases {
+            assert_eq!(count_after_index(&names, index), expected, "case: {label}");
         }
     }
 }
