@@ -148,6 +148,18 @@ pub fn native_sequence(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The `(index, label)` pairs for a sequence of declaration indices, composed
+/// from `native_label` — one pair per in-range index, out-of-range indices
+/// skipped, input order and duplicates preserved. This is the indexed view of
+/// the same live vector `native_index`, `native_label` and `native_sequence`
+/// read, so there is no second table to drift. No I/O, no clock.
+pub fn native_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
+    indices
+        .iter()
+        .filter_map(|index| native_label(*index).map(|label| (*index, label)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +727,75 @@ mod tests {
         for label in native_sequence(&indices) {
             assert!(NATIVE_TARGETS.contains(&label));
         }
+    }
+
+    #[test]
+    fn native_pairs_maps_indices_exactly() {
+        // (description, indices, expected (index, label) pairs) — one row per
+        // behavior. Every pair carries the exact input index that produced it.
+        let cases: [(&str, &[usize], Vec<(usize, &str)>); 5] = [
+            ("empty", &[], vec![]),
+            (
+                "valid",
+                &[0, 1, 2],
+                vec![(0, "mem_ingest"), (1, "mem_search"), (2, "mem_add_fact")],
+            ),
+            (
+                "mixed",
+                &[1, 99, 0],
+                vec![(1, "mem_search"), (0, "mem_ingest")],
+            ),
+            ("all-invalid", &[3, 4, 9, usize::MAX], vec![]),
+            (
+                "duplicates",
+                &[0, 0, 2, 2, 0],
+                vec![
+                    (0, "mem_ingest"),
+                    (0, "mem_ingest"),
+                    (2, "mem_add_fact"),
+                    (2, "mem_add_fact"),
+                    (0, "mem_ingest"),
+                ],
+            ),
+        ];
+        for (description, indices, expected) in cases {
+            assert_eq!(
+                native_pairs(indices),
+                expected,
+                "native_pairs failed for {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_pairs_agrees_with_native_label_and_native_sequence() {
+        // The composed helper must report exactly `(index, label)` for each
+        // in-range index native_label accepts, in order, with duplicates kept.
+        let indices = [2, 0, usize::MAX, 1, 2, 7, 0];
+        let expected: Vec<(usize, &str)> = indices
+            .iter()
+            .filter_map(|index| native_label(*index).map(|label| (*index, label)))
+            .collect();
+        assert_eq!(native_pairs(&indices), expected);
+        assert_eq!(native_pairs(&indices).len(), 5);
+        // Dropping the index from each pair reproduces native_sequence exactly.
+        let labels: Vec<&str> = native_pairs(&indices)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(labels, native_sequence(&indices));
+        // Every reported index is in range and points back through native_label.
+        for (index, label) in native_pairs(&indices) {
+            assert!(index < canonical_count(), "index {index} is out of range");
+            assert_eq!(native_label(index), Some(label));
+            assert!(NATIVE_TARGETS.contains(&label));
+        }
+        // The extremes stay consistent with the single-index view.
+        assert_eq!(native_pairs(&[usize::MAX]), vec![]);
+        assert_eq!(
+            native_pairs(&[canonical_count()]),
+            vec![],
+            "past-the-end index must be skipped"
+        );
     }
 }

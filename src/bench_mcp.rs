@@ -866,6 +866,27 @@ pub fn gate_pair_counts(indices: &[usize]) -> Vec<(usize, usize)> {
     counts
 }
 
+/// [`gate_pairs`] rendered as `<index>: <label>` lines, in order.
+///
+/// Pure: reads only the pairs returned by [`gate_pairs`], which derives every
+/// label from the real [`GATE_NAMES`] constant via [`gate_label`] — no I/O, no
+/// clock, no invented labels. One line per surviving pair, in input order;
+/// out-of-range indices are skipped and duplicates are kept exactly as in
+/// [`gate_pairs`]. When no pair survives (empty input or all indices out of
+/// range) the result is the single line `no gates`. Lines are separated by a
+/// single `\n` with no trailing newline.
+pub fn render_gate_pairs(indices: &[usize]) -> String {
+    let pairs = gate_pairs(indices);
+    if pairs.is_empty() {
+        return "no gates".to_string();
+    }
+    pairs
+        .iter()
+        .map(|(index, label)| format!("{index}: {label}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1583,6 +1604,59 @@ mod tests {
                 gate_sequence(&indices).len(),
                 "indices: {indices:?}"
             );
+        }
+    }
+
+    #[test]
+    fn render_gate_pairs_matches_exact_table() {
+        // Table-driven exact expectations: each input renders its surviving
+        // gate_pairs as "<index>: <label>" lines in input order. Out-of-range
+        // indices are skipped; duplicates are kept as separate lines. When no
+        // pair survives, the single line "no gates" is rendered.
+        let cases: Vec<(Vec<usize>, &'static str)> = vec![
+            // empty: no gates
+            (vec![], "no gates"),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                "0: handshake\n1: tools_list_stability\n2: call_latency\n3: read_only_denial\n4: config_parity",
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors keep order
+            (
+                vec![0, 5, 2, 99, 4],
+                "0: handshake\n2: call_latency\n4: config_parity",
+            ),
+            // all invalid: nothing survives, so "no gates"
+            (vec![5, 6, 7, usize::MAX], "no gates"),
+            // duplicates: each occurrence yields its own line, order preserved
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                "0: handshake\n0: handshake\n2: call_latency\n2: call_latency\n4: config_parity\n4: config_parity",
+            ),
+        ];
+
+        for (indices, expected) in cases {
+            let rendered = render_gate_pairs(&indices);
+            assert_eq!(rendered, expected, "indices: {indices:?}");
+            assert!(!rendered.contains('\r'), "carriage return: {indices:?}");
+
+            // Composition invariant: the rendered lines are exactly gate_pairs,
+            // one per line, and every label maps back to its real gate index.
+            let pairs = gate_pairs(&indices);
+            if pairs.is_empty() {
+                assert_eq!(rendered, "no gates", "indices: {indices:?}");
+            } else {
+                let lines: Vec<String> = pairs
+                    .iter()
+                    .map(|(index, label)| format!("{index}: {label}"))
+                    .collect();
+                assert_eq!(rendered, lines.join("\n"), "indices: {indices:?}");
+                for line in rendered.lines() {
+                    let (index, label) = line.split_once(": ").expect("formatted line");
+                    let index: usize = index.parse().expect("decimal index");
+                    assert_eq!(gate_label(index), Some(label), "invented label: {line}");
+                }
+            }
         }
     }
 }
