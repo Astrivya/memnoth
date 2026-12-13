@@ -10,6 +10,11 @@
 //! * a past question names two coordinates — the commit reference it is
 //!   anchored at and the symbol or name it asks about — and neither may be
 //!   blank;
+//! * a materialisation plan is picked cheapest-first from the retained
+//!   generations and fragments on offer — an exact cached generation for
+//!   the anchor, else fragment reuse only when every needed fragment is
+//!   retained for that anchor, else a cold parse — and its cost estimates
+//!   are pure counts of the fragments demanded, never measured time;
 //! * an answer always states which materialisation tier produced it
 //!   (cached generation, fragment reuse, or cold parse), always states the
 //!   precision its edges carried *at the anchor*, and lists its witnesses
@@ -31,7 +36,7 @@
 //! tier and a precision, and a continuity claim cannot be built without
 //! exactly one surviving successor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One past-commit question: the anchor it is asked at and its subject.
 ///
@@ -144,6 +149,242 @@ impl MaterialisationTier {
     /// Whether this tier may have parsed blobs to produce its generation.
     pub fn may_parse(self) -> bool {
         !self.is_cached()
+    }
+}
+
+/// One retained generation an anchor could be answered from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CachedGeneration {
+    /// The commit this generation was retained for, as named.
+    pub commit: String,
+    /// The retained generation's identifier, as named.
+    pub generation_id: String,
+}
+
+impl CachedGeneration {
+    /// Assemble a retained generation, trimming both parts. Returns
+    /// `None` when either part is blank: an unnamed commit or an unnamed
+    /// generation cannot be the answer to a named anchor.
+    pub fn new(commit: impl Into<String>, generation_id: impl Into<String>) -> Option<Self> {
+        let commit: String = commit.into();
+        let generation_id: String = generation_id.into();
+        let commit = commit.trim().to_owned();
+        let generation_id = generation_id.trim().to_owned();
+        if commit.is_empty() || generation_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            commit,
+            generation_id,
+        })
+    }
+
+    /// Whether this entry names a usable generation for `commit`.
+    ///
+    /// Recomputed from the fields as given, so a hand-built entry with a
+    /// blank generation id gets the same reading as a constructed one:
+    /// it names nothing and matches nothing.
+    fn matches(&self, commit: &str) -> bool {
+        self.commit.trim() == commit && !self.generation_id.trim().is_empty()
+    }
+}
+
+/// One retained fragment an anchor could be built from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FragmentRef {
+    /// The commit this fragment was retained for, as named.
+    pub commit: String,
+    /// The retained fragment's identifier, as named.
+    pub fragment_id: String,
+}
+
+impl FragmentRef {
+    /// Assemble a retained fragment, trimming both parts. Returns `None`
+    /// when either part is blank: an unnamed commit or an unnamed
+    /// fragment cannot cover a named need.
+    pub fn new(commit: impl Into<String>, fragment_id: impl Into<String>) -> Option<Self> {
+        let commit: String = commit.into();
+        let fragment_id: String = fragment_id.into();
+        let commit = commit.trim().to_owned();
+        let fragment_id = fragment_id.trim().to_owned();
+        if commit.is_empty() || fragment_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            commit,
+            fragment_id,
+        })
+    }
+
+    /// Whether this fragment covers a need at `commit`.
+    ///
+    /// Coverage is anchor-local: a fragment retained for another commit
+    /// under the same key may hold different content, so it is not cover
+    /// for this anchor however it is keyed. Recomputed from the fields as
+    /// given, so a hand-built blank fragment id covers nothing.
+    fn covers(&self, commit: &str) -> bool {
+        self.commit.trim() == commit && !self.fragment_id.trim().is_empty()
+    }
+}
+
+/// Estimated cost units for materialising one anchor at each tier.
+///
+/// Pure counts derived from the fragments demanded, never measured time:
+/// a cached generation costs nothing, reuse costs one unit per needed
+/// fragment assembled, and a cold parse costs more units per needed
+/// fragment parsed. For a non-empty need the estimates therefore always
+/// order cached, then reuse, then cold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct MaterialisationCostEstimate {
+    /// Units for the cached-generation tier.
+    pub cached_generation: u64,
+    /// Units for the fragment-reuse tier.
+    pub fragment_reuse: u64,
+    /// Units for the cold-parse tier.
+    pub cold_parse: u64,
+}
+
+/// Units charged per needed fragment when it is assembled by reuse.
+const FRAGMENT_REUSE_COST_PER_FRAGMENT: u64 = 1;
+/// Units charged per needed fragment when it is parsed cold.
+const COLD_PARSE_COST_PER_FRAGMENT: u64 = 4;
+
+impl MaterialisationCostEstimate {
+    /// The estimate recorded for one tier.
+    pub fn for_tier(self, tier: MaterialisationTier) -> u64 {
+        match tier {
+            MaterialisationTier::CachedGeneration => self.cached_generation,
+            MaterialisationTier::FragmentReuse => self.fragment_reuse,
+            MaterialisationTier::ColdParse => self.cold_parse,
+        }
+    }
+
+    /// Estimates for a demand of `needed_count` distinct fragments.
+    fn from_needed_count(needed_count: usize) -> Self {
+        let needed = needed_count as u64;
+        Self {
+            cached_generation: 0,
+            fragment_reuse: needed.saturating_mul(FRAGMENT_REUSE_COST_PER_FRAGMENT),
+            cold_parse: needed.saturating_mul(COLD_PARSE_COST_PER_FRAGMENT),
+        }
+    }
+}
+
+/// The cheapest honest way to materialise one [`PastQuery`]'s anchor.
+///
+/// `tier` is that way; `generation_id` names it when the tier is
+/// [`MaterialisationTier::CachedGeneration`] and is `None` otherwise.
+/// `cost_estimate` records every tier's estimate in cost units, and
+/// `estimated_cost_units` is the chosen tier's estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterialisationPlan {
+    /// The anchor's commit reference, as the query named it.
+    pub commit: String,
+    /// The tier chosen for this anchor.
+    pub tier: MaterialisationTier,
+    /// The retained generation to use, when the tier is cached.
+    pub generation_id: Option<String>,
+    /// Needed fragments the chosen tier reuses, sorted. Populated only
+    /// for fragment reuse; a cold parse reuses nothing by definition.
+    pub reused_fragments: Vec<String>,
+    /// Needed fragments with no retained cover for the anchor, sorted.
+    /// Populated only when that shortage forces a cold parse; a cached
+    /// generation supersedes the fragments, so the list stays empty
+    /// there even when fragments are absent.
+    pub missing_fragments: Vec<String>,
+    /// The chosen tier's estimated cost in units.
+    pub estimated_cost_units: u64,
+    /// Estimated cost in units at every tier, for the same demand.
+    pub cost_estimate: MaterialisationCostEstimate,
+}
+
+impl MaterialisationPlan {
+    /// Whether this plan answers from a retained generation.
+    pub fn is_cached(&self) -> bool {
+        self.tier == MaterialisationTier::CachedGeneration
+    }
+}
+
+/// Plan how to materialise `query`'s anchor, cheapest tier first.
+///
+/// `cached` is the retained generations on offer and `fragment_index`
+/// maps each needed-fragment key to the fragment retained under it. The
+/// fragments the anchor demands arrive as a parameter rather than a
+/// [`PastQuery`] field, so asking a question does not change its shape;
+/// they are trimmed and deduplicated here, and re-derived on every call
+/// rather than trusted.
+///
+/// Selection is strict precedence:
+///
+/// * a cached generation naming the anchor's commit wins outright, even
+///   when fragments are missing — when several retained generations name
+///   the commit, the smallest generation id wins, so the choice does not
+///   depend on the order they were offered in;
+/// * failing that, fragment reuse is chosen only when the demand is
+///   non-empty and every needed fragment is present in the index *and*
+///   retained for this anchor — a fragment retained for another commit
+///   is not cover, whatever key it sits under;
+/// * otherwise the anchor is parsed cold, and the needed fragments with
+///   no cover for the anchor are listed as missing.
+///
+/// The result is a pure function of its inputs: the same query, demand,
+/// cached generations and index always produce the same plan, whatever
+/// order the demand or the cached generations were offered in. Cost
+/// estimates are counts of the distinct fragments demanded (see
+/// [`MaterialisationCostEstimate`]), never measured time.
+pub fn plan_materialisation(
+    query: &PastQuery,
+    cached: &[CachedGeneration],
+    fragment_index: &BTreeMap<String, FragmentRef>,
+    needed_fragments: &[String],
+) -> MaterialisationPlan {
+    let needed: BTreeSet<String> = needed_fragments
+        .iter()
+        .map(|fragment| fragment.trim().to_owned())
+        .collect();
+    let cost_estimate = MaterialisationCostEstimate::from_needed_count(needed.len());
+
+    let cached_generation = cached
+        .iter()
+        .filter(|entry| entry.matches(&query.commit))
+        .map(|entry| entry.generation_id.trim())
+        .min()
+        .map(ToOwned::to_owned);
+
+    let (tier, generation_id, reused_fragments, missing_fragments) =
+        if let Some(generation_id) = cached_generation {
+            (
+                MaterialisationTier::CachedGeneration,
+                Some(generation_id),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let mut reused: Vec<String> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+            for fragment in &needed {
+                match fragment_index.get(fragment) {
+                    Some(retained) if retained.covers(&query.commit) => {
+                        reused.push(fragment.clone());
+                    }
+                    _ => missing.push(fragment.clone()),
+                }
+            }
+            if !needed.is_empty() && missing.is_empty() {
+                (MaterialisationTier::FragmentReuse, None, reused, Vec::new())
+            } else {
+                (MaterialisationTier::ColdParse, None, Vec::new(), missing)
+            }
+        };
+
+    MaterialisationPlan {
+        commit: query.commit.clone(),
+        estimated_cost_units: cost_estimate.for_tier(tier),
+        tier,
+        generation_id,
+        reused_fragments,
+        missing_fragments,
+        cost_estimate,
     }
 }
 
@@ -664,6 +905,32 @@ mod tests {
         }
     }
 
+    fn cached_generation(commit: &str, generation_id: &str) -> CachedGeneration {
+        CachedGeneration::new(commit, generation_id).expect("non-blank retained generation")
+    }
+
+    fn fragment_ref(commit: &str, fragment_id: &str) -> FragmentRef {
+        FragmentRef::new(commit, fragment_id).expect("non-blank retained fragment")
+    }
+
+    fn fragment_index(entries: &[(&str, &str, &str)]) -> BTreeMap<String, FragmentRef> {
+        entries
+            .iter()
+            .map(|(key, commit, fragment_id)| (key.to_string(), fragment_ref(commit, fragment_id)))
+            .collect()
+    }
+
+    fn needed(fragments: &[&str]) -> Vec<String> {
+        fragments
+            .iter()
+            .map(|fragment| fragment.to_string())
+            .collect()
+    }
+
+    fn query_at(commit: &str) -> PastQuery {
+        PastQuery::new(commit, "charge").expect("non-blank query")
+    }
+
     #[test]
     fn query_trims_and_refuses_blank_parts() {
         let query = PastQuery::new("  v1.2  ", "  charge  ").expect("non-blank parts");
@@ -1001,5 +1268,137 @@ mod tests {
             None
         );
         assert_eq!(classify_past_change("charge", None, None), None);
+    }
+
+    #[test]
+    fn plan_prefers_a_cached_generation_over_fragments() {
+        let query = query_at("c1");
+        let cached = vec![
+            cached_generation("c2", "g-other"),
+            cached_generation("c1", "g-2"),
+            cached_generation("c1", "g-1"),
+        ];
+        let index = fragment_index(&[("frag-a", "c1", "blob-a"), ("frag-b", "c1", "blob-b")]);
+
+        let plan = plan_materialisation(&query, &cached, &index, &needed(&["frag-a", "frag-b"]));
+        assert_eq!(plan.tier, MaterialisationTier::CachedGeneration);
+        assert!(plan.is_cached());
+        assert_eq!(plan.commit, "c1");
+        // Two retained generations name the anchor; the smallest id wins.
+        assert_eq!(plan.generation_id.as_deref(), Some("g-1"));
+        assert!(plan.reused_fragments.is_empty());
+        assert!(plan.missing_fragments.is_empty());
+        assert_eq!(plan.estimated_cost_units, 0);
+        assert_eq!(plan.cost_estimate.cached_generation, 0);
+        assert_eq!(plan.cost_estimate.fragment_reuse, 2);
+        assert_eq!(plan.cost_estimate.cold_parse, 8);
+        assert_eq!(
+            plan.cost_estimate.for_tier(plan.tier),
+            plan.estimated_cost_units
+        );
+
+        // A cached generation wins even when every needed fragment is gone.
+        let plan = plan_materialisation(&query, &cached, &BTreeMap::new(), &needed(&["frag-x"]));
+        assert_eq!(plan.tier, MaterialisationTier::CachedGeneration);
+        assert!(plan.missing_fragments.is_empty());
+        assert_eq!(plan.estimated_cost_units, 0);
+
+        assert_eq!(CachedGeneration::new(" ", "g-1"), None);
+        assert_eq!(CachedGeneration::new("c1", " "), None);
+        assert_eq!(FragmentRef::new(" ", "blob-a"), None);
+        assert_eq!(FragmentRef::new("c1", " "), None);
+    }
+
+    #[test]
+    fn plan_reuses_fragments_only_when_every_need_is_covered() {
+        let query = query_at("c1");
+        let cached = vec![cached_generation("c2", "g-other")];
+        let index = fragment_index(&[("frag-b", "c1", "blob-b"), ("frag-a", "c1", "blob-a")]);
+
+        // Demand is trimmed and deduplicated before it is covered or costed.
+        let plan = plan_materialisation(
+            &query,
+            &cached,
+            &index,
+            &needed(&["frag-b", " frag-a ", "frag-a"]),
+        );
+        assert_eq!(plan.tier, MaterialisationTier::FragmentReuse);
+        assert!(!plan.is_cached());
+        assert_eq!(plan.generation_id, None);
+        assert_eq!(plan.reused_fragments, ["frag-a", "frag-b"]);
+        assert!(plan.missing_fragments.is_empty());
+        assert_eq!(plan.estimated_cost_units, 2);
+        assert_eq!(
+            plan.cost_estimate.for_tier(MaterialisationTier::ColdParse),
+            8
+        );
+    }
+
+    #[test]
+    fn plan_parses_cold_when_a_needed_fragment_is_missing_or_for_another_commit() {
+        let query = query_at("c1");
+        let cached = vec![cached_generation("c2", "g-other")];
+        let index = fragment_index(&[("frag-a", "c1", "blob-a")]);
+
+        let plan = plan_materialisation(&query, &cached, &index, &needed(&["frag-a", "frag-b"]));
+        assert_eq!(plan.tier, MaterialisationTier::ColdParse);
+        assert_eq!(plan.generation_id, None);
+        assert!(plan.reused_fragments.is_empty());
+        assert_eq!(plan.missing_fragments, ["frag-b"]);
+        assert_eq!(plan.estimated_cost_units, 8);
+        assert_eq!(plan.estimated_cost_units, plan.cost_estimate.cold_parse);
+
+        // Present under the key but retained for another commit is not
+        // cover for this anchor, so it counts as missing.
+        let index = fragment_index(&[("frag-b", "c2", "blob-b")]);
+        let plan = plan_materialisation(&query, &cached, &index, &needed(&["frag-b"]));
+        assert_eq!(plan.tier, MaterialisationTier::ColdParse);
+        assert_eq!(plan.missing_fragments, ["frag-b"]);
+        assert_eq!(plan.estimated_cost_units, 4);
+
+        // No demand and no cache: nothing is reused, so the default tier
+        // stands rather than a vacuous reuse claim.
+        let plan = plan_materialisation(&query, &[], &BTreeMap::new(), &[]);
+        assert_eq!(plan.tier, MaterialisationTier::ColdParse);
+        assert!(plan.missing_fragments.is_empty());
+        assert_eq!(plan.estimated_cost_units, 0);
+    }
+
+    #[test]
+    fn plan_is_determined_by_its_inputs_not_their_order() {
+        let query = query_at("c1");
+        let cached = vec![
+            cached_generation("c1", "g-2"),
+            cached_generation("c2", "g-other"),
+            cached_generation("c1", "g-1"),
+        ];
+        let mut cached_reversed = cached.clone();
+        cached_reversed.reverse();
+        let index = fragment_index(&[("frag-a", "c1", "blob-a"), ("frag-b", "c1", "blob-b")]);
+        let index_reversed =
+            fragment_index(&[("frag-b", "c1", "blob-b"), ("frag-a", "c1", "blob-a")]);
+
+        let first = plan_materialisation(&query, &cached, &index, &needed(&["frag-a", "frag-b"]));
+        let again = plan_materialisation(&query, &cached, &index, &needed(&["frag-a", "frag-b"]));
+        let shuffled = plan_materialisation(
+            &query,
+            &cached_reversed,
+            &index_reversed,
+            &needed(&["frag-b", "frag-a", "frag-b"]),
+        );
+        assert_eq!(first, again);
+        assert_eq!(first, shuffled);
+
+        // The fragment-reuse plan is order-independent too.
+        let no_cache: Vec<CachedGeneration> = Vec::new();
+        let first = plan_materialisation(&query, &no_cache, &index, &needed(&["frag-a", "frag-b"]));
+        let shuffled = plan_materialisation(
+            &query,
+            &no_cache,
+            &index_reversed,
+            &needed(&["frag-b", "frag-a"]),
+        );
+        assert_eq!(first, shuffled);
+        assert_eq!(first.tier, MaterialisationTier::FragmentReuse);
     }
 }
