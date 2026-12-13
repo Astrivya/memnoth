@@ -39,11 +39,16 @@
 //!   `none`), the counted outcomes, and one line per futility suggestion.
 //!   It only describes the sweep; the suggestion lines remain values for
 //!   the caller and the human who owns the contract.
+//! * **Kind views.** [`proposals_by_kind`] selects the proposals of one
+//!   kind in input order and [`count_by_kind`] counts proposals per kind in
+//!   taxonomy order, omitting kinds with none. Both are read-only views
+//!   over the caller's list: they change no proposal, and nothing here
+//!   acts on a proposal on the caller's behalf.
 //!
-//! This slice is `std`-only and is not wired into the crate yet, so it can be
-//! exercised standalone (`rustc --test watchdog.rs`). The dedupe and evidence
-//! hashes are deterministic content hashes for identity within this layer;
-//! they are not audit seals.
+//! This module is `std`-only, so it can also be exercised standalone
+//! (`rustc --test watchdog.rs`). The dedupe and evidence hashes are
+//! deterministic content hashes for identity within this layer; they are
+//! not audit seals.
 
 use std::fmt;
 
@@ -922,6 +927,36 @@ pub fn expire_stale(
     stale
 }
 
+/// The proposals of one kind, borrowed from the caller's list in input
+/// order. No proposal is changed, decided or executed: this is a read-only
+/// view, and repeated ids keep their relative positions. An empty vector
+/// is returned when no packet carries `kind`.
+pub fn proposals_by_kind(proposals: &[WatchProposal], kind: ProposalKind) -> Vec<&WatchProposal> {
+    proposals
+        .iter()
+        .filter(|packet| packet.kind == kind)
+        .collect()
+}
+
+/// A per-kind count of the caller's proposals, in [`ProposalKind::ALL`]
+/// taxonomy order, omitting kinds with none.
+///
+/// Like [`proposals_by_kind`], this is a read-only view: it counts packets,
+/// changes no proposal, and acts on none. An empty list yields an empty
+/// vector.
+pub fn count_by_kind(proposals: &[WatchProposal]) -> Vec<(ProposalKind, usize)> {
+    ProposalKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let count = proposals
+                .iter()
+                .filter(|packet| packet.kind == kind)
+                .count();
+            (count > 0).then_some((kind, count))
+        })
+        .collect()
+}
+
 /// The per-kind futility suggestion for each kind whose decided history
 /// supports one, in taxonomy order. Only decided entries enter a kind's
 /// history, in list order; open entries neither count nor break a run,
@@ -1317,11 +1352,10 @@ mod tests {
         );
         // The suggestion is data only: every packet keeps its state.
         assert_eq!(open.len(), 4);
-        assert!(
-            open.iter()
-                .take(3)
-                .all(|p| p.state == ProposalState::Dismissed)
-        );
+        assert!(open
+            .iter()
+            .take(3)
+            .all(|p| p.state == ProposalState::Dismissed));
         assert_eq!(open[3].state, ProposalState::Accepted);
     }
 
@@ -1668,5 +1702,65 @@ mod tests {
              futility graph.drift: precision-below-floor percent=20 \
              floor_percent=30 decided=10 min_decisions=10"
         );
+    }
+
+    #[test]
+    fn proposals_by_kind_filters_each_kind_in_input_order() {
+        let proposals = vec![
+            proposal("p1", ProposalKind::GraphDrift, &["n:1"], "aaa", 100),
+            proposal("p2", ProposalKind::VaultRotate, &["decision:1"], "aaa", 100),
+            proposal("p3", ProposalKind::GraphDrift, &["n:2"], "bbb", 100),
+            proposal("p4", ProposalKind::CostAnomaly, &["acct:1"], "aaa", 100),
+            proposal("p5", ProposalKind::GraphDrift, &["n:3"], "ccc", 100),
+        ];
+        let ids = |kind| {
+            proposals_by_kind(&proposals, kind)
+                .into_iter()
+                .map(|packet| packet.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        // Repeated kinds keep their relative input positions.
+        assert_eq!(ids(ProposalKind::GraphDrift), vec!["p1", "p3", "p5"]);
+        assert_eq!(ids(ProposalKind::VaultRotate), vec!["p2"]);
+        assert_eq!(ids(ProposalKind::CostAnomaly), vec!["p4"]);
+        // Kinds with no packet yield an empty view.
+        assert!(ids(ProposalKind::GraphWork).is_empty());
+        assert!(ids(ProposalKind::ToolSunset).is_empty());
+        assert!(ids(ProposalKind::ToolFailure).is_empty());
+        assert!(ids(ProposalKind::SessionStuck).is_empty());
+        // The view borrows: the caller's list is unchanged.
+        assert_eq!(proposals.len(), 5);
+    }
+
+    #[test]
+    fn count_by_kind_uses_taxonomy_order_and_omits_zeros() {
+        let proposals = vec![
+            proposal("p1", ProposalKind::CostAnomaly, &["acct:1"], "aaa", 100),
+            proposal("p2", ProposalKind::GraphDrift, &["n:1"], "aaa", 100),
+            proposal("p3", ProposalKind::CostAnomaly, &["acct:2"], "bbb", 100),
+            proposal("p4", ProposalKind::VaultRotate, &["decision:1"], "aaa", 100),
+            proposal("p5", ProposalKind::GraphDrift, &["n:2"], "bbb", 100),
+            proposal("p6", ProposalKind::GraphDrift, &["n:3"], "ccc", 100),
+        ];
+        // Order follows ProposalKind::ALL (VaultRotate, GraphDrift,
+        // GraphWork, ToolSunset, ToolFailure, SessionStuck, CostAnomaly),
+        // not input order; zero-count kinds are omitted entirely.
+        assert_eq!(
+            count_by_kind(&proposals),
+            vec![
+                (ProposalKind::VaultRotate, 1),
+                (ProposalKind::GraphDrift, 3),
+                (ProposalKind::CostAnomaly, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn kind_views_on_empty_list_are_empty() {
+        let proposals: Vec<WatchProposal> = Vec::new();
+        for kind in ProposalKind::ALL {
+            assert!(proposals_by_kind(&proposals, kind).is_empty());
+        }
+        assert!(count_by_kind(&proposals).is_empty());
     }
 }
