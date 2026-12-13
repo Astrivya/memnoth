@@ -7247,9 +7247,21 @@ const READ_ONLY: Annotations = Annotations {
     open_world: false,
 };
 
+/// Mutating calls, including lookups that record an access counter before
+/// answering: those change vault state on every call, so they are neither
+/// read-only nor idempotent.
 const WRITE: Annotations = Annotations {
     read_only: false,
     destructive: false,
+    idempotent: false,
+    open_world: false,
+};
+
+/// Destructive writes: the call closes or replaces vault state, so a host
+/// gating on `destructiveHint` must confirm it before it runs.
+const DESTRUCTIVE: Annotations = Annotations {
+    read_only: false,
+    destructive: true,
     idempotent: false,
     open_world: false,
 };

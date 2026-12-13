@@ -299,9 +299,7 @@ fn annotations_classify_all_tools() {
             "kg_unresolved",
             "kg_why",
             "mem_duplicates",
-            "mem_find_facts",
             "mem_related",
-            "mem_search",
             "mem_stats",
             "web_fetch",
             "web_search",
@@ -311,6 +309,24 @@ fn annotations_classify_all_tools() {
         defs.iter().find(|d| d["name"] == "mem_ingest").unwrap()["annotations"]["openWorldHint"],
         json!(true)
     );
+    // The destructive quartet closes or replaces vault state, so a host
+    // gating on destructiveHint has to see it before the call runs.
+    for name in ["mem_forget", "mem_merge", "mem_supersede", "mem_ingest"] {
+        let a = &defs.iter().find(|d| d["name"] == name).unwrap()["annotations"];
+        assert_eq!(a["destructiveHint"], json!(true), "{name} is destructive");
+        assert_eq!(a["readOnlyHint"], json!(false), "{name} is not read-only");
+    }
+    // These lookups record an access counter per hit, so repeating one is
+    // not a no-op: neither hint may claim otherwise.
+    for name in ["mem_search", "mem_find_facts"] {
+        let a = &defs.iter().find(|d| d["name"] == name).unwrap()["annotations"];
+        assert_eq!(a["readOnlyHint"], json!(false), "{name} records access");
+        assert_eq!(
+            a["idempotentHint"],
+            json!(false),
+            "{name} is not idempotent"
+        );
+    }
     assert_eq!(
         defs.iter()
             .find(|d| d["name"] == "coord_heartbeat")

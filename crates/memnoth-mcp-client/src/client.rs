@@ -41,6 +41,15 @@ pub struct ToolInfo {
     /// The server's `annotations.readOnlyHint`: `Some(true)` read-only,
     /// `Some(false)` may mutate, `None` the server did not say.
     pub read_only_hint: Option<bool>,
+    /// The server's `annotations.destructiveHint`: `Some(true)` destructive,
+    /// `Some(false)` not destructive, `None` the server did not say.
+    pub destructive_hint: Option<bool>,
+    /// The server's `annotations.idempotentHint`: `Some(true)` idempotent,
+    /// `Some(false)` not idempotent, `None` the server did not say.
+    pub idempotent_hint: Option<bool>,
+    /// The server's `annotations.openWorldHint`: `Some(true)` reaches out to
+    /// an open world, `Some(false)` does not, `None` the server did not say.
+    pub open_world_hint: Option<bool>,
 }
 
 impl ToolInfo {
@@ -59,6 +68,15 @@ impl ToolInfo {
             },
             read_only_hint: value
                 .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool),
+            destructive_hint: value
+                .pointer("/annotations/destructiveHint")
+                .and_then(Value::as_bool),
+            idempotent_hint: value
+                .pointer("/annotations/idempotentHint")
+                .and_then(Value::as_bool),
+            open_world_hint: value
+                .pointer("/annotations/openWorldHint")
                 .and_then(Value::as_bool),
         })
     }

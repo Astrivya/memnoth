@@ -149,6 +149,43 @@ fn the_tool_list_follows_every_cursor() {
 }
 
 #[test]
+fn tool_hints_are_carried_from_annotations_and_absent_hints_are_none() {
+    let (mut client, _seen) = client(Box::new(|message| match message["method"].as_str() {
+        Some("server/discover") => Ok(handshake(message)),
+        Some("tools/list") => Ok(page(
+            message,
+            json!([
+                {
+                    "name": "destructive_tool",
+                    "description": "does a destructive thing",
+                    "inputSchema": { "type": "object", "properties": {} },
+                    "annotations": {
+                        "readOnlyHint": false,
+                        "destructiveHint": true,
+                        "idempotentHint": false,
+                        "openWorldHint": true
+                    }
+                },
+                tool("plain")
+            ]),
+            None,
+        )),
+        _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+    }));
+
+    let tools = client.tools().unwrap();
+    assert_eq!(tools[0].read_only_hint, Some(false));
+    assert_eq!(tools[0].destructive_hint, Some(true));
+    assert_eq!(tools[0].idempotent_hint, Some(false));
+    assert_eq!(tools[0].open_world_hint, Some(true));
+    // A server that did not say leaves every hint unset rather than guessed.
+    assert_eq!(tools[1].read_only_hint, None);
+    assert_eq!(tools[1].destructive_hint, None);
+    assert_eq!(tools[1].idempotent_hint, None);
+    assert_eq!(tools[1].open_world_hint, None);
+}
+
+#[test]
 fn the_list_is_cached_and_refresh_forces_a_reread() {
     let (mut client, seen) = client(Box::new(|message| {
         if message["method"] == "server/discover" {

@@ -8,10 +8,10 @@
 use serde_json::Value;
 
 use crate::{
-    Annotations, READ_ONLY, WRITE, coord_join_schema, coord_ok_schema, coord_task_create_schema,
-    kg_callees_schema, kg_changes_schema, kg_dead_schema, kg_def_schema, kg_explore_schema,
-    kg_impact_schema, kg_index_schema, kg_refs_schema, kg_search_schema, kg_status_schema,
-    kg_trace_schema, one_of, opt, opt_list, req, tool, typed_tool,
+    Annotations, DESTRUCTIVE, READ_ONLY, WRITE, coord_join_schema, coord_ok_schema,
+    coord_task_create_schema, kg_callees_schema, kg_changes_schema, kg_dead_schema, kg_def_schema,
+    kg_explore_schema, kg_impact_schema, kg_index_schema, kg_refs_schema, kg_search_schema,
+    kg_status_schema, kg_trace_schema, one_of, opt, opt_list, req, tool, typed_tool,
 };
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
@@ -42,7 +42,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     &["off", "mmr", "cross_encoder", "llm"],
                 ),
             ],
-            READ_ONLY,
+            WRITE,
         ),
         tool(
             "mem_find_facts",
@@ -59,7 +59,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "Maximum number of facts to return (default 20)",
                 ),
             ],
-            READ_ONLY,
+            WRITE,
         ),
         tool(
             "mem_add_fact",
@@ -105,7 +105,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "New confidence 0..1 for the successor",
                 ),
             ],
-            WRITE,
+            DESTRUCTIVE,
         ),
         tool(
             "mem_forget",
@@ -118,7 +118,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "Why it is no longer believed; journaled and surfaced by vault_contradictions",
                 ),
             ],
-            WRITE,
+            DESTRUCTIVE,
         ),
         tool(
             "mem_related",
@@ -185,7 +185,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "Why the merge is happening; journaled on the closed entity (default: 'merged duplicate')",
                 ),
             ],
-            WRITE,
+            DESTRUCTIVE,
         ),
         tool(
             "mem_ingest",
@@ -197,7 +197,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             )],
             Annotations {
                 read_only: false,
-                destructive: false,
+                destructive: true,
                 idempotent: false,
                 open_world: true,
             },
