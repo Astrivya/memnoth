@@ -212,6 +212,19 @@ pub fn parse_plugin_hooks(raw: &str) -> Vec<PluginHookSpec> {
     specs
 }
 
+/// Render plugin hook names as text: the first line is `hooks=<n>`, then one
+/// `<name>` line per hook in input order, with no re-sorting, de-duplication
+/// or trailing newline. An empty slice renders exactly `hooks=0`. Pure: no IO,
+/// no env, no dispatch — it only formats its input.
+pub fn render_plugin_hooks(hooks: &[String]) -> String {
+    let mut out = format!("hooks={}", hooks.len());
+    for name in hooks {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
 /// Specs from the current env that fire for `name` at `point`.
 pub fn matching_plugin_hooks(point: HookEvent, name: &str) -> Vec<PluginHookSpec> {
     load_plugin_hooks_from_env()
@@ -440,5 +453,24 @@ mod tests {
             Some(value) => unsafe { std::env::set_var("MEMNOTH_PLUGIN_HOOKS", value) },
             None => unsafe { std::env::remove_var("MEMNOTH_PLUGIN_HOOKS") },
         }
+    }
+
+    #[test]
+    fn render_plugin_hooks_is_exact_and_ordered() {
+        let hooks = vec![
+            "coord_claim".to_string(),
+            "mem search tool".to_string(),
+            "session.start".to_string(),
+        ];
+        assert_eq!(
+            render_plugin_hooks(&hooks),
+            "hooks=3\ncoord_claim\nmem search tool\nsession.start"
+        );
+    }
+
+    #[test]
+    fn render_plugin_hooks_empty_is_zero() {
+        assert_eq!(render_plugin_hooks(&[]), "hooks=0");
+        assert_eq!(render_plugin_hooks(&Vec::new()), "hooks=0");
     }
 }

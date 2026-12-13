@@ -592,7 +592,7 @@ fn schema_lint_typed_parity_and_hidden_kg_tools_untyped() {
     let hidden = crate::visible::hidden_kg_tools(Profile::Full);
     assert_eq!(
         hidden.len(),
-        8,
+        9,
         "the hidden code-graph family changed size: {hidden:?}"
     );
     let catalogue = tool_definitions();
@@ -805,9 +805,12 @@ fn schema_lint_enums_wellformed_and_rerank_parser_gap_pinned() {
 /// every unmetered category stays at zero micros.
 #[test]
 fn schema_lint_published_meter_definition_invariants() {
-    let meter = &manifest()["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
-        ["meter"];
-    assert!(meter.is_object(), "server.json publishes no meter definition");
+    let meter =
+        &manifest()["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]["meter"];
+    assert!(
+        meter.is_object(),
+        "server.json publishes no meter definition"
+    );
     assert_eq!(meter["unit"], json!("hosted call"));
     assert_eq!(meter["microsPerAdmittedCall"], json!(200));
     for key in [
