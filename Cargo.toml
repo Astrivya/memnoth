@@ -128,6 +128,7 @@ members = [
     "crates/memnoth-command-macros",
     "crates/memnoth-context",
     "crates/memnoth-coord",
+    "crates/memnoth-docs",
     "crates/memnoth-embedding",
     "crates/memnoth-embedding-wasm",
     "crates/memnoth-ext",

@@ -2652,6 +2652,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memnoth-docs"
+version = "0.2.8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "memnoth-embedding"
 version = "0.2.8"
 dependencies = [
