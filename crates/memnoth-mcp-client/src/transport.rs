@@ -14,6 +14,45 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+/// The notification a server sends (on a stream it holds open) when its tool
+/// list changed. The bare spelling without the primitive segment is accepted
+/// by the client too; see `tools_list_changed` in `client.rs`.
+pub const TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
+
+/// The notification a server sends while a token-bearing request runs.
+pub const PROGRESS_NOTIFICATION: &str = "notifications/progress";
+
+/// The request a client sends to hold a server-push stream open. A server
+/// answers it with an acknowledgement and then sends change notifications
+/// on the stream it holds; a server that does not implement it answers
+/// with a method-not-found error, which the client treats as "no push:
+/// stale-flag and TTL polling only".
+pub const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
+
+/// Whether a transport can carry a held `subscriptions/listen` stream.
+///
+/// Assessed per transport, because "can send one more request" and "can
+/// hold a stream open and keep reading it while idle" are different
+/// abilities, and only the second one is a listen stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenCapability {
+    /// The transport can open a listen stream and keep delivering its
+    /// frames into [`Transport::take_notifications`] while idle. The
+    /// client calls [`Transport::open_listen_stream`] once at connect.
+    HeldStream,
+    /// The transport cannot hold a stream open, but it can carry one
+    /// bounded `subscriptions/listen` request. The client sends that
+    /// request once at connect as a capability probe: an accepted probe
+    /// is reported as such, a refused one marks listen unsupported, and
+    /// either way freshness continues through the stale flag and TTL.
+    ProbeOnly,
+    /// The transport makes no listen attempt at all. Stdio is this in
+    /// the current slice: its reader thread already queues every
+    /// unsolicited frame for classification, and opening a subscription
+    /// over stdio is deferred rather than half-done.
+    Unavailable,
+}
+
 /// One request/response exchange.
 ///
 /// The stateless (2026-07-28) revision has no handshake, so most callers only
@@ -29,6 +68,35 @@ pub trait Transport: Send {
     /// need one; stdio and HTTP override it.
     fn notify(&mut self, _message: &Value, _timeout: Duration) -> Result<()> {
         Ok(())
+    }
+
+    /// Drain the id-less frames (notifications) this transport has received
+    /// but not yet handed to anyone, in arrival order.
+    ///
+    /// Frames arrive while a `round_trip` is waiting — and, on stdio, while
+    /// the connection sits idle. Shelving them here is what stops the client
+    /// from dropping `list_changed` and `progress` on the floor: the client
+    /// classifies what it drains. The default is an empty queue for
+    /// transports that never receive any.
+    fn take_notifications(&mut self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Whether this transport can carry a held listen stream, probe one,
+    /// or neither. See [`ListenCapability`]: the default is probe-only,
+    /// which is the honest answer for a transport with no incremental
+    /// stream reader.
+    fn listen_capability(&self) -> ListenCapability {
+        ListenCapability::ProbeOnly
+    }
+
+    /// Open a held `subscriptions/listen` stream with `message` and return
+    /// the acknowledgement reply. Only a [`ListenCapability::HeldStream`]
+    /// transport overrides this; the default refuses, so a client that
+    /// asked the wrong transport degrades to "unsupported" instead of
+    /// blocking on a stream nobody is reading.
+    fn open_listen_stream(&mut self, _message: &Value, _timeout: Duration) -> Result<Value> {
+        bail!("this transport cannot hold a subscriptions/listen stream open")
     }
 
     /// Use a protocol version negotiated by `initialize` on later requests.
@@ -118,6 +186,14 @@ pub struct StdioTransport {
     replies: Receiver<Result<Value, String>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
     stashed: HashMap<u64, Value>,
+    /// Id-less frames seen while waiting for a reply, awaiting classification
+    /// by the client. Drained after every round trip and on the list path, so
+    /// this stays short-lived in practice.
+    pending: VecDeque<Value>,
+    /// A non-JSON line drained while polling for notifications. Held so the
+    /// next round trip can refuse it exactly as it would have inline, rather
+    /// than the poll swallowing the framing error.
+    pending_error: Option<String>,
     label: String,
 }
 
@@ -202,6 +278,8 @@ impl StdioTransport {
             replies,
             stderr,
             stashed: HashMap::new(),
+            pending: VecDeque::new(),
+            pending_error: None,
             label: command.to_string(),
         })
     }
@@ -223,6 +301,9 @@ impl Transport for StdioTransport {
         if let Some(reply) = self.stashed.remove(&id) {
             return Ok(reply);
         }
+        if let Some(line) = self.pending_error.take() {
+            bail!("`{}` wrote a line that is not JSON-RPC: {line}", self.label);
+        }
         self.write_line(message)?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -237,8 +318,15 @@ impl Transport for StdioTransport {
                     Some(other) => {
                         self.stashed.insert(other, value);
                     }
-                    // A notification, which has no id and no reply.
-                    None => continue,
+                    // A notification, which has no id and no reply: shelve it
+                    // for the client to classify (`list_changed` marks the
+                    // cached tools stale; `progress` is counted there)
+                    // instead of dropping it on the floor, and keep waiting
+                    // for the reply this request is owed.
+                    None => {
+                        self.pending.push_back(value);
+                        continue;
+                    }
                 },
                 Ok(Err(line)) => {
                     bail!("`{}` wrote a line that is not JSON-RPC: {line}", self.label)
@@ -251,9 +339,44 @@ impl Transport for StdioTransport {
         }
     }
 
+    fn take_notifications(&mut self) -> Vec<Value> {
+        // Poll whatever the reader thread has already delivered: frames that
+        // arrived while the connection sat idle are classified exactly like
+        // the ones shelved mid-request. A reply to another request is
+        // stashed for its own round trip; a framing error is held for the
+        // next round trip to refuse (see `pending_error`).
+        loop {
+            match self.replies.try_recv() {
+                Ok(Ok(value)) => match value.get("id").and_then(Value::as_u64) {
+                    Some(other) => {
+                        self.stashed.insert(other, value);
+                    }
+                    None => self.pending.push_back(value),
+                },
+                Ok(Err(line)) => {
+                    if self.pending_error.is_none() {
+                        self.pending_error = Some(line);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        self.pending.drain(..).collect()
+    }
+
     fn notify(&mut self, message: &Value, _timeout: Duration) -> Result<()> {
         // A notification has no id: write it and do not wait for a reply.
         self.write_line(message)
+    }
+
+    fn listen_capability(&self) -> ListenCapability {
+        // Stdio behaviour is unchanged by the listen work: the reader
+        // thread above already queues every unsolicited frame (a tools
+        // change announcement included) into `pending` for the client to
+        // classify, so freshness on this transport already flows without
+        // a subscription. Asking the child process for a held
+        // subscription stream is deferred, not attempted half-way.
+        ListenCapability::Unavailable
     }
 
     fn describe(&self) -> String {
@@ -305,6 +428,9 @@ pub struct HttpTransport {
     token_env: Option<String>,
     /// Version negotiated by `initialize`, or the stateless revision by default.
     protocol_version: String,
+    /// Id-less frames carried beside a reply on its event stream, awaiting
+    /// classification by the client (see `StdioTransport::pending`).
+    pending: VecDeque<Value>,
 }
 
 impl HttpTransport {
@@ -324,6 +450,7 @@ impl HttpTransport {
             headers,
             token_env,
             protocol_version: crate::protocol::PROTOCOL_VERSION.to_string(),
+            pending: VecDeque::new(),
         })
     }
 
@@ -419,8 +546,16 @@ impl Transport for HttpTransport {
                 first_line_of(&body)
             );
         }
-        parse_http_body(&body, &content_type, id)
-            .with_context(|| format!("`{}` sent a reply this client cannot read", self.label))
+        let (reply, notifications) = parse_http_body_with_notifications(&body, &content_type, id)
+            .with_context(|| {
+            format!("`{}` sent a reply this client cannot read", self.label)
+        })?;
+        self.pending.extend(notifications);
+        Ok(reply)
+    }
+
+    fn take_notifications(&mut self) -> Vec<Value> {
+        self.pending.drain(..).collect()
     }
 
     fn notify(&mut self, message: &Value, timeout: Duration) -> Result<()> {
@@ -434,6 +569,17 @@ impl Transport for HttpTransport {
         self.protocol_version = version.to_string();
     }
 
+    fn listen_capability(&self) -> ListenCapability {
+        // This transport parses a request-scoped event stream when a
+        // reply arrives as one (see `parse_http_body_with_notifications`),
+        // but it has no incremental reader that could hold a listen
+        // stream open while the connection sits idle, and no shutdown
+        // path for such a reader. Holding one is deferred; until then a
+        // single bounded probe request is the whole listen attempt, and
+        // a refusal leaves the stale flag and TTL expiry in charge.
+        ListenCapability::ProbeOnly
+    }
+
     fn describe(&self) -> String {
         format!("http:{}", self.url)
     }
@@ -442,9 +588,19 @@ impl Transport for HttpTransport {
 /// Read a reply that may arrive as JSON or as a request-scoped SSE stream.
 ///
 /// Pure, so the two shapes are tested without a server. SSE frames are `data:` lines; the one whose
-/// `id` matches is the reply, and any other frame is a notification the caller does not need.
-pub fn parse_http_body(body: &str, content_type: &str, id: u64) -> Result<Value> {
+/// `id` matches is the reply. Id-less frames before it are notifications riding
+/// the request stream (`progress` for this call, a `list_changed` the server
+/// chose to announce here): they are returned beside the reply for the client
+/// to classify — never silently dropped. A frame with some other `id` is a
+/// reply to a request this stream does not belong to and stays skipped, as
+/// before, as are frames after the reply.
+pub fn parse_http_body_with_notifications(
+    body: &str,
+    content_type: &str,
+    id: u64,
+) -> Result<(Value, Vec<Value>)> {
     if content_type.contains("text/event-stream") {
+        let mut notifications = Vec::new();
         for line in body.lines() {
             let Some(payload) = line.trim().strip_prefix("data:") else {
                 continue;
@@ -458,12 +614,25 @@ pub fn parse_http_body(body: &str, content_type: &str, id: u64) -> Result<Value>
                 Err(_) => continue,
             };
             if value.get("id").and_then(Value::as_u64) == Some(id) {
-                return Ok(value);
+                return Ok((value, notifications));
+            }
+            if value.get("id").is_none() {
+                notifications.push(value);
             }
         }
         bail!("the event stream carried no reply for request {id}");
     }
-    serde_json::from_str(body).context("the reply body is not JSON")
+    Ok((
+        serde_json::from_str(body).context("the reply body is not JSON")?,
+        Vec::new(),
+    ))
+}
+
+/// The reply alone, for callers that do not classify notifications. Kept so
+/// existing call sites and tests keep their exact behaviour; the transport
+/// itself uses [`parse_http_body_with_notifications`].
+pub fn parse_http_body(body: &str, content_type: &str, id: u64) -> Result<Value> {
+    Ok(parse_http_body_with_notifications(body, content_type, id)?.0)
 }
 
 fn first_line_of(body: &str) -> String {
@@ -472,4 +641,35 @@ fn first_line_of(body: &str) -> String {
         None => "",
     };
     line.chars().take(200).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_transport_is_probe_only_for_listen_until_it_can_hold_a_stream() {
+        // No socket is opened: construction only builds the client. The
+        // assertion pins the assessed capability so a future held-stream
+        // reader has to change this test deliberately.
+        let mut transport =
+            HttpTransport::new("https://example.test/mcp", BTreeMap::new(), None).unwrap();
+        assert_eq!(
+            transport.listen_capability(),
+            ListenCapability::ProbeOnly,
+            "request-scoped event-stream parsing is not a held stream"
+        );
+        assert_eq!(SUBSCRIPTIONS_LISTEN, "subscriptions/listen");
+        let refused = transport
+            .open_listen_stream(
+                &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIPTIONS_LISTEN }),
+                Duration::from_millis(50),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("cannot hold"),
+            "a probe-only transport refuses to open a held stream: {refused}"
+        );
+    }
 }
