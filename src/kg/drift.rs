@@ -33,6 +33,7 @@
 //! retains actor, reason and timestamp on the alarm itself; it does not
 //! claim tamper evidence it has not built.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -564,6 +565,49 @@ pub fn dedupe(alarms: Vec<Alarm>) -> Vec<Alarm> {
         }
     }
     out
+}
+
+/// Collapse alarms sharing a detector and subject into one alarm each.
+///
+/// The winner for a `(kind, subject)` key is the alarm with the
+/// earliest `opened_at_ms`; on a tie the first such alarm in the
+/// input wins. The winner is retained exactly as supplied — lifecycle
+/// state and its ack, suppression and resolution records, sightings
+/// and last-seen time included — with one exception: its evidence is
+/// replaced by the deduped union of every duplicate's evidence,
+/// sorted by path then line, the canonical order [`Alarm::new`]
+/// produces. No other field is folded across duplicates.
+///
+/// Unlike [`dedupe`], which keeps the first occurrence in place with
+/// the newest sighting's evidence packet, this selects by open time
+/// and merges evidence, then sorts the output by `(kind, subject)` —
+/// detector order first, then subject — so the result is a
+/// deterministic function of the input.
+pub fn dedupe_alarms(alarms: Vec<Alarm>) -> Vec<Alarm> {
+    let mut by_key: BTreeMap<(AlarmKind, String), (Alarm, BTreeSet<EvidenceRef>)> = BTreeMap::new();
+    for incoming in alarms {
+        let key = (incoming.kind(), incoming.subject().to_string());
+        match by_key.entry(key) {
+            Entry::Vacant(slot) => {
+                let merged: BTreeSet<EvidenceRef> = incoming.evidence().iter().cloned().collect();
+                slot.insert((incoming, merged));
+            }
+            Entry::Occupied(mut slot) => {
+                let (winner, merged) = slot.get_mut();
+                merged.extend(incoming.evidence().iter().cloned());
+                if incoming.opened_at_ms() < winner.opened_at_ms() {
+                    *winner = incoming;
+                }
+            }
+        }
+    }
+    by_key
+        .into_values()
+        .map(|(mut winner, merged)| {
+            winner.evidence = merged.into_iter().collect();
+            winner
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1844,6 +1888,189 @@ mod tests {
         assert_eq!(merged[1].sightings(), 1);
 
         assert!(dedupe(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn dedupe_alarms_collapses_duplicates_and_merges_evidence() {
+        let first_input = Alarm::new(
+            AlarmKind::UndeclaredEdge,
+            "auth",
+            vec![reference("src/b.rs", 2), reference("src/a.rs", 1)],
+            200,
+        )
+        .expect("valid")
+        .ack(Ack::new("kim", "seen", 250).expect("valid ack"))
+        .expect("acks");
+        let earliest = Alarm::new(
+            AlarmKind::UndeclaredEdge,
+            "auth",
+            vec![reference("src/a.rs", 9), reference("src/b.rs", 2)],
+            100,
+        )
+        .expect("valid")
+        .suppress(Suppress::new("lee", "tracked", 150, 5_000).expect("valid suppression"))
+        .expect("suppresses");
+        let later = Alarm::new(
+            AlarmKind::UndeclaredEdge,
+            "auth",
+            vec![reference("src/c.rs", 3)],
+            300,
+        )
+        .expect("valid");
+
+        let merged = dedupe_alarms(vec![first_input, earliest, later]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].kind(), AlarmKind::UndeclaredEdge);
+        assert_eq!(merged[0].subject(), "auth");
+        assert_eq!(merged[0].opened_at_ms(), 100, "earliest open wins");
+        // The winner's lifecycle is preserved as-is: suppressed, not
+        // the first input's ack or the later duplicate's open state.
+        assert_eq!(merged[0].state(), AlarmState::Suppressed);
+        assert_eq!(merged[0].expires_at_ms(), Some(5_000));
+        assert_eq!(
+            merged[0].suppression().expect("suppression retained").actor,
+            "lee"
+        );
+        assert!(merged[0].acknowledgement().is_none());
+        assert_eq!(merged[0].sightings(), 1, "winner retained as-is");
+        assert_eq!(merged[0].last_seen_at_ms(), 100, "winner retained as-is");
+        // Evidence is the deduped union in canonical (path, line) order.
+        assert_eq!(
+            merged[0].evidence(),
+            [
+                reference("src/a.rs", 1),
+                reference("src/a.rs", 9),
+                reference("src/b.rs", 2),
+                reference("src/c.rs", 3),
+            ]
+            .as_slice()
+        );
+    }
+
+    #[test]
+    fn dedupe_alarms_keeps_first_input_on_opened_tie() {
+        let first = Alarm::new(
+            AlarmKind::ForbiddenEdge,
+            "auth",
+            vec![reference("src/first.rs", 1)],
+            100,
+        )
+        .expect("valid")
+        .ack(Ack::new("kim", "seen", 110).expect("valid ack"))
+        .expect("acks");
+        let second = Alarm::new(
+            AlarmKind::ForbiddenEdge,
+            "auth",
+            vec![reference("src/second.rs", 2)],
+            100,
+        )
+        .expect("valid");
+
+        let merged = dedupe_alarms(vec![first, second]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].opened_at_ms(), 100);
+        assert_eq!(
+            merged[0].state(),
+            AlarmState::Acked,
+            "tie keeps first input"
+        );
+        assert_eq!(
+            merged[0].acknowledgement().expect("ack retained").actor,
+            "kim"
+        );
+        assert_eq!(
+            merged[0].evidence(),
+            [reference("src/first.rs", 1), reference("src/second.rs", 2),].as_slice(),
+            "evidence still merges on a tie"
+        );
+    }
+
+    #[test]
+    fn dedupe_alarms_keeps_distinct_kinds_on_the_same_subject() {
+        let merged = dedupe_alarms(vec![
+            alarm(AlarmKind::ForbiddenEdge, "auth", 50),
+            alarm(AlarmKind::UndeclaredEdge, "auth", 100),
+            alarm(AlarmKind::MissingDeclared, "auth", 200),
+        ]);
+        assert_eq!(merged.len(), 3, "kind is part of the dedupe key");
+        assert!(
+            merged.iter().all(|alarm| alarm.subject() == "auth"),
+            "same subject throughout"
+        );
+        assert_eq!(
+            merged.iter().map(Alarm::kind).collect::<Vec<_>>(),
+            [
+                AlarmKind::UndeclaredEdge,
+                AlarmKind::MissingDeclared,
+                AlarmKind::ForbiddenEdge,
+            ]
+            .as_slice(),
+            "sorted by kind, not by open time"
+        );
+    }
+
+    #[test]
+    fn dedupe_alarms_output_is_sorted_deterministically() {
+        let fresh = || {
+            vec![
+                Alarm::new(
+                    AlarmKind::StaleIndex,
+                    "core",
+                    vec![reference("status/core.md", 1)],
+                    300,
+                )
+                .expect("valid"),
+                alarm(AlarmKind::UndeclaredEdge, "billing", 100),
+                Alarm::new(
+                    AlarmKind::UndeclaredEdge,
+                    "auth",
+                    vec![reference("src/auth.rs", 20)],
+                    200,
+                )
+                .expect("valid"),
+                alarm(AlarmKind::ForbiddenEdge, "auth", 100),
+                Alarm::new(
+                    AlarmKind::UndeclaredEdge,
+                    "auth",
+                    vec![reference("src/auth.rs", 10)],
+                    100,
+                )
+                .expect("valid"),
+                alarm(AlarmKind::MissingDeclared, "auth", 100),
+            ]
+        };
+
+        let forward = dedupe_alarms(fresh());
+        let expected_keys: Vec<(AlarmKind, String)> = [
+            (AlarmKind::UndeclaredEdge, "auth"),
+            (AlarmKind::UndeclaredEdge, "billing"),
+            (AlarmKind::MissingDeclared, "auth"),
+            (AlarmKind::StaleIndex, "core"),
+            (AlarmKind::ForbiddenEdge, "auth"),
+        ]
+        .iter()
+        .map(|(kind, subject)| (*kind, subject.to_string()))
+        .collect();
+        assert_eq!(
+            forward
+                .iter()
+                .map(|alarm| (alarm.kind(), alarm.subject().to_string()))
+                .collect::<Vec<_>>(),
+            expected_keys,
+            "sorted by (kind, subject)"
+        );
+        assert_eq!(forward[0].opened_at_ms(), 100, "earliest duplicate wins");
+        assert_eq!(
+            forward[0].evidence(),
+            [reference("src/auth.rs", 10), reference("src/auth.rs", 20),].as_slice()
+        );
+
+        // No open-time ties among duplicates, so reversing the input
+        // selects the same winners and yields identical output.
+        let mut reversed = fresh();
+        reversed.reverse();
+        assert_eq!(dedupe_alarms(reversed), forward);
+        assert!(dedupe_alarms(Vec::new()).is_empty());
     }
 
     #[test]
