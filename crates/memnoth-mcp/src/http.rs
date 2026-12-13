@@ -814,7 +814,7 @@ where
         None => None,
     };
     if let Some(header_method) = decoded_method.as_deref()
-        && header_method != &body_method
+        && header_method != body_method.as_str()
     {
         return respond(
                 writer,
@@ -960,8 +960,10 @@ where
             )
             .await;
         }
-        if matches!(body_method.as_str(), "tools/call" | "resources/read" | "prompts/get")
-            && decoded_name.is_none()
+        if matches!(
+            body_method.as_str(),
+            "tools/call" | "resources/read" | "prompts/get"
+        ) && decoded_name.is_none()
         {
             return respond(
                 writer,
@@ -1398,7 +1400,7 @@ fn base64_decode(input: &str) -> std::result::Result<Vec<u8>, String> {
     if bytes[..end].contains(&b'=') {
         return Err("misplaced base64 padding".to_string());
     }
-    if padding > 0 && bytes.len() % 4 != 0 {
+    if padding > 0 && !bytes.len().is_multiple_of(4) {
         return Err("padded base64 length is not a multiple of 4".to_string());
     }
     let data = &bytes[..end];
@@ -1422,14 +1424,17 @@ fn base64_decode(input: &str) -> std::result::Result<Vec<u8>, String> {
         }
     }
     let mut out = Vec::with_capacity(data.len() * 3 / 4 + 3);
-    let mut groups = data.chunks_exact(4);
-    for group in &mut groups {
-        let n = (val(group[0])? << 18) | (val(group[1])? << 12) | (val(group[2])? << 6) | val(group[3])?;
+    let (groups, remainder) = data.as_chunks::<4>();
+    for group in groups {
+        let n = (val(group[0])? << 18)
+            | (val(group[1])? << 12)
+            | (val(group[2])? << 6)
+            | val(group[3])?;
         out.push((n >> 16) as u8);
         out.push((n >> 8) as u8);
         out.push(n as u8);
     }
-    match groups.remainder() {
+    match remainder {
         [] => {}
         [a, b] => {
             let n = (val(*a)? << 18) | (val(*b)? << 12);
@@ -1627,11 +1632,7 @@ mod tests {
             none
         ));
         assert!(!origin_allowed(Some("null"), Some("localhost:7842"), none));
-        assert!(!origin_allowed(
-            Some("http://localhost:7842"),
-            None,
-            none
-        ));
+        assert!(!origin_allowed(Some("http://localhost:7842"), None, none));
         // The allowlist admits a named origin or a bare authority, still
         // scheme-checked when the entry carries a scheme.
         let allowed = parse_allowed_origins(" https://app.example:8443 , dev.internal:9000,");
@@ -1666,10 +1667,7 @@ mod tests {
             "memory://café"
         );
         // Unpadded payloads decode too.
-        assert_eq!(
-            decode_header_value("=?base64?Y2Fmw6k?=").unwrap(),
-            "café"
-        );
+        assert_eq!(decode_header_value("=?base64?Y2Fmw6k?=").unwrap(), "café");
         // Malformed sentinels are errors, never raw compares.
         assert!(decode_header_value("=?base64?bWVtX3NlYXJjaA===").is_err());
         assert!(decode_header_value("=?base64?!!!not-base64!!!?=").is_err());
@@ -2706,13 +2704,7 @@ mod tests {
         assert!(resp.contains("Forbidden Origin"), "{resp}");
         // A different loopback port is still a different origin unless the
         // operator allowlists it.
-        let resp = send(
-            addr,
-            "localhost:7842",
-            Some("http://localhost:3000"),
-            body,
-        )
-        .await;
+        let resp = send(addr, "localhost:7842", Some("http://localhost:3000"), body).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     }
 
