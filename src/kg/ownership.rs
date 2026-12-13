@@ -549,6 +549,17 @@ impl OwnerRank {
             OwnerRank::Eligible { .. } => None,
         }
     }
+
+    /// Stable text token for this rank: the 1-based rank for an
+    /// eligible row, or `abstain:<reason>` for an abstained row, where
+    /// `<reason>` is the [`AbstainReason::as_str`] code. This is a
+    /// debug-free label, suitable for plain-text rendering.
+    pub fn label(&self) -> String {
+        match self {
+            OwnerRank::Eligible { rank, .. } => rank.to_string(),
+            OwnerRank::Abstain(reason) => format!("abstain:{}", reason.as_str()),
+        }
+    }
 }
 
 /// One candidate with its [`OwnerRank`], as returned by
@@ -674,6 +685,29 @@ pub fn subjects_with_owners(ranked: &[RankedOwner]) -> Vec<String> {
     subjects.sort();
     subjects.dedup();
     subjects
+}
+
+/// Render ranked owners as plain text, one row per line, in input order.
+///
+/// Pure formatting over a [`ranked_candidates`] list: no scoring, no
+/// re-ordering, and no I/O. Each row is
+/// `<rank-or-abstain> <subject> <person_id>`, where an eligible row
+/// shows its 1-based rank and an abstained row shows
+/// `abstain:<reason>` via [`OwnerRank::label`]. Lines are joined by
+/// `\n` with no trailing newline; empty input yields an empty string.
+pub fn render_ranked_text(ranked: &[RankedOwner]) -> String {
+    ranked
+        .iter()
+        .map(|row| {
+            format!(
+                "{} {} {}",
+                row.rank.label(),
+                row.candidate.subject,
+                row.candidate.person_id
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Attestation lifecycle: an inferred candidate, an accepted proposal,
@@ -1580,5 +1614,58 @@ mod tests {
 
         assert!(subjects_with_owners(&[]).is_empty());
         assert_eq!(top_owner_for_subject(&[], "src/a.rs"), None);
+    }
+
+    #[test]
+    fn render_ranked_text_shows_rank_or_abstain_in_input_order() {
+        let basis = || basis(10, 3, 0, 0, Some(0), 0, IdentityStrength::Strong);
+        // Deliberately not in rank order: rendering preserves input order.
+        let ranked = vec![
+            RankedOwner {
+                candidate: candidate("src/b.rs", "person-b", basis()),
+                rank: OwnerRank::Eligible {
+                    rank: 2,
+                    score_micros: 175,
+                },
+            },
+            RankedOwner {
+                candidate: candidate("src/a.rs", "person-bot", basis()),
+                rank: OwnerRank::Abstain(AbstainReason::BotDominated),
+            },
+            RankedOwner {
+                candidate: candidate("src/a.rs", "person-a", basis()),
+                rank: OwnerRank::Eligible {
+                    rank: 1,
+                    score_micros: 1250,
+                },
+            },
+            RankedOwner {
+                candidate: candidate("src/c.rs", "person-zero", basis()),
+                rank: OwnerRank::Abstain(AbstainReason::InsufficientHistory),
+            },
+        ];
+        assert_eq!(
+            render_ranked_text(&ranked),
+            "2 src/b.rs person-b\nabstain:bot-dominated src/a.rs person-bot\n1 src/a.rs person-a\nabstain:insufficient-history src/c.rs person-zero"
+        );
+
+        // The label behind each leading token, pinned directly.
+        assert_eq!(
+            OwnerRank::Eligible {
+                rank: 3,
+                score_micros: 0
+            }
+            .label(),
+            "3"
+        );
+        assert_eq!(
+            OwnerRank::Abstain(AbstainReason::IdentityAmbiguous).label(),
+            "abstain:identity-ambiguous"
+        );
+    }
+
+    #[test]
+    fn render_ranked_text_from_empty_input_is_empty() {
+        assert_eq!(render_ranked_text(&[]), "");
     }
 }
