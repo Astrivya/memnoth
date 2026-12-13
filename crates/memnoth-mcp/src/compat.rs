@@ -244,6 +244,19 @@ pub fn alias_prefix_set() -> Vec<&'static str> {
     alias_prefixes()
 }
 
+/// The declaration index of an exact prefix in `alias_prefixes()` —
+/// `Some(index)` for a declared leading segment, `None` otherwise. Matching is
+/// exact and case-sensitive, and the index is the position in the live
+/// `alias_prefixes()` vector (composed from it, not re-derived from the alias
+/// table), so it cannot drift from the order that vector declares. Blank input,
+/// case variants and full alias keys (which contain `_`) are all `None`.
+/// No I/O, no clock.
+pub fn alias_prefix_index(prefix: &str) -> Option<usize> {
+    alias_prefixes()
+        .iter()
+        .position(|candidate| *candidate == prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,5 +1446,89 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(alias_prefix_set(), sorted);
+    }
+
+    #[test]
+    fn alias_prefix_index_pins_all_five_prefixes_in_order() {
+        // (exact leading segment, position in alias_prefixes()) — one row per
+        // distinct prefix, in the live vector's sorted order.
+        let cases: [(&str, usize); 5] = [
+            ("add", 0),
+            ("create", 1),
+            ("recall", 2),
+            ("retain", 3),
+            ("search", 4),
+        ];
+        let prefixes = alias_prefixes();
+        for (prefix, index) in cases {
+            assert_eq!(
+                alias_prefix_index(prefix),
+                Some(index),
+                "alias_prefix_index({prefix}) is wrong"
+            );
+            assert_eq!(
+                prefixes[index], prefix,
+                "alias_prefixes[{index}] disagrees with alias_prefix_index"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_prefix_index_rejects_unknown_blank_and_case_variants() {
+        // Every one of these must be None: no invented index, no fuzzy match.
+        let cases: [&str; 11] = [
+            "",           // blank
+            "   ",        // whitespace-only is not a prefix
+            "forget",     // unknown leading segment
+            "mem",        // native-target leading segment
+            "kg",         // unknown leading segment
+            "ADD",        // case variant
+            "Create",     // case variant
+            "RECALL",     // case variant
+            "ReTaIn",     // case variant
+            "SEARCH",     // case variant
+            "add_memory", // a full alias key, not a leading segment
+        ];
+        for prefix in cases {
+            assert_eq!(
+                alias_prefix_index(prefix),
+                None,
+                "alias_prefix_index({prefix:?}) must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_prefix_index_agrees_with_alias_prefixes_and_has_alias_prefix() {
+        let prefixes = alias_prefixes();
+        // Forward walk: prefix -> index -> the same prefix. Reverse walk:
+        // index -> prefix -> the same index. Both read the one live vector.
+        for (index, prefix) in prefixes.iter().enumerate() {
+            assert_eq!(
+                alias_prefix_index(prefix),
+                Some(index),
+                "alias_prefix_index({prefix}) disagrees with alias_prefixes"
+            );
+            let got = alias_prefix_index(prefix).expect("declared prefix must have an index");
+            assert_eq!(
+                prefixes[got], *prefix,
+                "index for {prefix} does not point back to it"
+            );
+            assert_eq!(
+                has_alias_prefix(prefix),
+                alias_prefix_index(prefix).is_some(),
+                "has_alias_prefix({prefix}) disagrees with alias_prefix_index"
+            );
+        }
+        // Strings the membership check rejects have no index either.
+        for prefix in ["", "ADD", "add_memory"] {
+            assert_eq!(alias_prefix_index(prefix), None);
+            assert!(!has_alias_prefix(prefix));
+        }
+        let indexed = prefixes
+            .iter()
+            .filter(|prefix| has_alias_prefix(prefix))
+            .count();
+        assert_eq!(indexed, alias_prefix_count());
     }
 }

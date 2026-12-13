@@ -469,6 +469,44 @@ pub fn label_sequence(counts: &LossPathCounts) -> [&'static str; 3] {
     share_labels(counts)
 }
 
+/// Headcounts of the three labels in a [`label_sequence`].
+///
+/// Pure: counts the three sequence entries by value, independent of their
+/// position. Invariant: `none + partial + full == 3`, the fixed length of the
+/// sequence. No I/O, no clock access and no re-derived arithmetic or
+/// classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelCounts {
+    /// Entries labelled `none` (a zero share).
+    pub none: usize,
+    /// Entries labelled `partial` (a share other than zero or a hundred).
+    pub partial: usize,
+    /// Entries labelled `full` (a share of a hundred).
+    pub full: usize,
+}
+
+/// Count the labels in [`label_sequence`] by value.
+///
+/// Pure: folds [`label_sequence`] — the one source of truth for the labels —
+/// matching each entry against the three names [`ratio_label`] can return,
+/// with no I/O, no clock access and no re-derived arithmetic or
+/// classification. Every case [`label_sequence`] handles, empty counts and
+/// `usize::MAX` fields included, is counted identically here; the counts
+/// always sum to three, and an unrecognised label (should the label set grow)
+/// is skipped rather than attributed to a bucket it does not belong to.
+pub fn label_counts(counts: &LossPathCounts) -> LabelCounts {
+    let mut result = LabelCounts::default();
+    for label in label_sequence(counts) {
+        match label {
+            "none" => result.none += 1,
+            "partial" => result.partial += 1,
+            "full" => result.full += 1,
+            _ => {}
+        }
+    }
+    result
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1824,6 +1862,86 @@ mod tests {
         for (name, counts, expected) in cases {
             assert_eq!(label_sequence(counts), *expected, "case: {name}");
             assert_eq!(label_sequence(counts), share_labels(counts), "case: {name}");
+        }
+    }
+
+    #[test]
+    fn label_counts_tallies_label_sequence_by_value() {
+        let cases: &[(&str, LossPathCounts, LabelCounts)] = &[
+            (
+                "empty",
+                LossPathCounts::default(),
+                LabelCounts {
+                    none: 3,
+                    partial: 0,
+                    full: 0,
+                },
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                LabelCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 0,
+                },
+            ),
+            (
+                "all-one-label-partial",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                LabelCounts {
+                    none: 0,
+                    partial: 3,
+                    full: 0,
+                },
+            ),
+            (
+                "one-full",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                LabelCounts {
+                    none: 2,
+                    partial: 0,
+                    full: 1,
+                },
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            let actual = label_counts(counts);
+            assert_eq!(actual, *expected, "case: {name}");
+            assert_eq!(
+                actual.none + actual.partial + actual.full,
+                3,
+                "case: {name}"
+            );
+            // Each bucket is cross-checked against the source sequence.
+            let labels = label_sequence(counts);
+            assert_eq!(
+                actual.none,
+                labels.iter().filter(|label| **label == "none").count(),
+                "case: {name}"
+            );
+            assert_eq!(
+                actual.partial,
+                labels.iter().filter(|label| **label == "partial").count(),
+                "case: {name}"
+            );
+            assert_eq!(
+                actual.full,
+                labels.iter().filter(|label| **label == "full").count(),
+                "case: {name}"
+            );
         }
     }
 }
