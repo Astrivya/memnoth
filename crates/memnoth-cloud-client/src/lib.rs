@@ -748,6 +748,14 @@ impl Default for CloudClient {
         Self::new().expect("default cloud client")
     }
 }
+
+/// The `Content-Range` value for one resumable chunk:
+/// `bytes <first>-<last>/<total>` (`/` before the total, never `-`).
+fn content_range_header(offset: u64, chunk_len: u64, total: u64) -> String {
+    let last = offset.saturating_add(chunk_len).saturating_sub(1);
+    format!("bytes {offset}-{last}/{total}")
+}
+
 impl CloudClient {
     /// Accept an invite using a code.
     pub fn accept_invite(&self, code: &str) -> CloudResult<AcceptInviteResponse> {
@@ -879,7 +887,6 @@ impl CloudClient {
             .base_url
             .join(&format!("sync/objects/{hash}"))
             .map_err(|e| CloudError::InvalidUrl(e.to_string()))?;
-        let end = offset.saturating_add(chunk.len() as u64);
         let mut headers = self.headers();
         headers.insert(
             CONTENT_TYPE,
@@ -887,7 +894,7 @@ impl CloudClient {
         );
         headers.insert(
             CONTENT_RANGE,
-            HeaderValue::from_str(&format!("bytes {offset}-{}-{total}", end.saturating_sub(1)))
+            HeaderValue::from_str(&content_range_header(offset, chunk.len() as u64, total))
                 .map_err(|e| CloudError::ConfigError(e.to_string()))?,
         );
         let response = self
@@ -1600,6 +1607,43 @@ mod tests {
         assert!(params.range.is_none());
         assert!(params.by.is_none());
         assert!(params.since.is_none());
+    }
+
+    #[test]
+    fn content_range_header_uses_slash_before_the_total() {
+        assert_eq!(
+            content_range_header(0, 4_194_304, 8_388_608),
+            "bytes 0-4194303/8388608"
+        );
+        assert_eq!(
+            content_range_header(4_194_304, 4_194_304, 8_388_608),
+            "bytes 4194304-8388607/8388608"
+        );
+        assert_eq!(content_range_header(5, 1, 6), "bytes 5-5/6");
+    }
+
+    #[test]
+    fn ranged_object_put_sends_slash_content_range_on_the_wire() {
+        let mut server = mockito::Server::new();
+        let hash = "a".repeat(64);
+        let mock = server
+            .mock("PUT", format!("/api/v1/sync/objects/{hash}").as_str())
+            .match_header("content-type", "application/octet-stream")
+            .match_header("content-range", "bytes 4-7/12")
+            .match_body(b"data".to_vec())
+            .with_status(202)
+            .with_body(format!(
+                r#"{{"content_hash":"{hash}","size_bytes":12,"complete":false,"offset":8}}"#
+            ))
+            .create();
+        let mut client = CloudClient::with_base_url(&server.url()).unwrap();
+        client.set_auth_token("test-token".into());
+
+        let ack = client.put_sync_object_range(&hash, b"data", 4, 12).unwrap();
+
+        assert_eq!(ack.offset, 8);
+        assert!(!ack.complete);
+        mock.assert();
     }
 
     #[test]
