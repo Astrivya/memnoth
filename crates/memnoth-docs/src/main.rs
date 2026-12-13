@@ -4,6 +4,9 @@
 //! default `content/docs` (see `memnoth_docs::docs_dir_from`). The transport
 //! is stdio unless `--http` (or `--bind`/`--port`, which imply it) selects
 //! the stateless HTTP endpoint instead; both loops live in the library.
+//! `--version` prints the version and exits, and `--selftest` runs the
+//! library's in-process checks and exits with their verdict, so a release
+//! smoke test can ask both questions without starting a server.
 
 use std::env;
 use std::io::{self, BufReader};
@@ -11,7 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use memnoth_docs::{
-    DOCS_DIR_ENV, DocsServer, HTTP_BIND_ENV, docs_dir_from, http_bind_from, serve, serve_http,
+    DOCS_DIR_ENV, DocsServer, Flag, HTTP_BIND_ENV, classify_flag, configured_docs_dir_from,
+    docs_dir_from, http_bind_from, run_selftest, serve, serve_http, version_string,
 };
 
 const USAGE: &str = "\
@@ -20,6 +24,8 @@ memnoth-docs — read-only MCP server over a directory of markdown files
 Usage:
     memnoth-docs [--dir <path>]                    stdio (default)
     memnoth-docs [--dir <path>] --http [<addr>]    HTTP
+    memnoth-docs --version                         print version, exit
+    memnoth-docs --selftest [--dir <path>]         run checks, exit
 
 Options:
     --dir <path>     Directory of markdown files to serve.
@@ -37,6 +43,14 @@ Options:
                      --http). Default 7843.
     --bind <addr>    Alias for the --http address (implies --http).
     -h, --help       Show this help.
+    --version        Print `memnoth-docs <version>` and exit.
+    --selftest       Run in-process checks and exit nonzero on any failure:
+                     initialize, tools/list and the docs_list, docs_search
+                     and docs_read tools (plus an escape rejection) over a
+                     hermetic temp fixture, with one additional check
+                     against the --dir/MEMNOTH_DOCS_DIR directory when one
+                     is configured. Prints one PASS/FAIL line per check.
+                     No serving, no network; wins over --http/stdio.
 
 Environment:
     MEMNOTH_DOCS_DIR        docs directory when --dir is not passed
@@ -55,8 +69,23 @@ fn main() -> ExitCode {
     let mut bind_arg: Option<String> = None;
     let mut port_arg: Option<u16> = None;
     let mut http = false;
+    let mut selftest = false;
     let mut args = env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
+        // Start flags first: --version answers at once (like --help), and
+        // --selftest is recorded whatever else was parsed around it, so an
+        // unknown argument after either still fails in the match below.
+        match classify_flag(&arg) {
+            Some(Flag::Version) => {
+                println!("{}", version_string());
+                return ExitCode::SUCCESS;
+            }
+            Some(Flag::SelfTest) => {
+                selftest = true;
+                continue;
+            }
+            None => {}
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -133,6 +162,26 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if selftest {
+        // No serving and no bind: the checks run in-process against a
+        // hermetic fixture, with the configured directory (when one was
+        // actually named, by --dir or the environment) checked alongside.
+        // --http loses to --selftest on purpose.
+        let env_dir = env::var(DOCS_DIR_ENV).ok();
+        let configured = configured_docs_dir_from(dir_arg.as_deref(), env_dir.as_deref());
+        let checks = run_selftest(configured.as_deref());
+        let mut passed = !checks.is_empty();
+        for check in &checks {
+            println!("{}", check.line());
+            passed &= check.passed;
+        }
+        return if passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let env_dir = env::var(DOCS_DIR_ENV).ok();

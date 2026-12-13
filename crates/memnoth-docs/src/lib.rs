@@ -19,18 +19,26 @@
 //! handler over a socket instead: one stateless HTTP request per
 //! connection, `POST /mcp` for JSON-RPC and `GET /healthz` for a liveness
 //! probe, with no authentication (see [`serve_http`] for the framing).
+//! [`run_selftest`] backs the binary's `--selftest` flag: the same handler
+//! exercised in-process over a hermetic temp fixture, with no transport.
 
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The server's machine name in `serverInfo`.
 pub const SERVER_NAME: &str = "memnoth-docs";
+
+/// The crate version, from the package manifest. This is the version
+/// `--version` prints and `serverInfo.version` advertises, stated once so
+/// the two cannot drift.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Protocol revisions this server can speak. `initialize` echoes the client's
 /// request when it is in this list and falls back to the first entry otherwise.
@@ -221,17 +229,53 @@ impl DocsServer {
     }
 }
 
+/// The `--version` line: `memnoth-docs <version>`, from [`VERSION`].
+pub fn version_string() -> String {
+    format!("{SERVER_NAME} {VERSION}")
+}
+
+/// A start flag: one that changes how the process begins rather than naming
+/// a server option. Kept in the library so the classification is testable
+/// without spawning the binary; the binary acts on it as soon as it appears
+/// (`--version`) or after parsing the rest (`--selftest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    /// Print [`version_string`] and exit successfully.
+    Version,
+    /// Run [`run_selftest`] and exit with its verdict instead of serving.
+    SelfTest,
+}
+
+/// Classify one command-line token as a start flag, if it is one. Anything
+/// else — including `-V`, `--help`, and near-misses like `--versio` — is
+/// `None` and falls through to the ordinary option parsing.
+pub fn classify_flag(arg: &str) -> Option<Flag> {
+    match arg {
+        "--version" => Some(Flag::Version),
+        "--selftest" => Some(Flag::SelfTest),
+        _ => None,
+    }
+}
+
+/// The explicitly configured docs directory, if any: the `--dir` argument
+/// wins, then the [`DOCS_DIR_ENV`] value. Empty strings count as unset.
+/// `None` means nothing was configured, which is distinct from "configured
+/// as the default" — [`run_selftest`] uses the distinction to decide
+/// whether an extra check against the configured directory is owed.
+pub fn configured_docs_dir_from(arg: Option<&str>, env_value: Option<&str>) -> Option<PathBuf> {
+    [arg, env_value]
+        .into_iter()
+        .filter_map(|candidate| candidate.map(str::trim).filter(|value| !value.is_empty()))
+        .next()
+        .map(PathBuf::from)
+}
+
 /// Pick the docs directory: the `--dir` argument wins, then the
 /// [`DOCS_DIR_ENV`] value, then [`DEFAULT_DOCS_DIR`]. Empty strings count as
 /// unset, which keeps an empty environment variable from pointing the server
 /// at the current directory by accident.
 pub fn docs_dir_from(arg: Option<&str>, env_value: Option<&str>) -> PathBuf {
-    for candidate in [arg, env_value] {
-        if let Some(value) = candidate.map(str::trim).filter(|value| !value.is_empty()) {
-            return PathBuf::from(value);
-        }
-    }
-    PathBuf::from(DEFAULT_DOCS_DIR)
+    configured_docs_dir_from(arg, env_value).unwrap_or_else(|| PathBuf::from(DEFAULT_DOCS_DIR))
 }
 
 /// Lexically confine `relative` to `root` (see [`DocsServer::resolve`]).
@@ -368,7 +412,7 @@ fn server_info() -> Value {
     json!({
         "name": SERVER_NAME,
         "title": "Memnoth Docs",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": VERSION,
     })
 }
 
@@ -779,6 +823,377 @@ fn write_response(
     stream.flush()
 }
 
+/// One `--selftest` check: what was exercised, whether it held, and the
+/// evidence either way. [`SelfTestCheck::line`] is the printed form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfTestCheck {
+    /// The check's name, as printed before the detail.
+    pub name: &'static str,
+    /// Whether the check passed.
+    pub passed: bool,
+    /// What the check found (on success) or why it failed.
+    pub detail: String,
+}
+
+impl SelfTestCheck {
+    /// The one-line verdict the binary prints: `PASS <name>: <detail>` or
+    /// `FAIL <name>: <detail>`.
+    pub fn line(&self) -> String {
+        let verdict = if self.passed { "PASS" } else { "FAIL" };
+        format!("{verdict} {}: {}", self.name, self.detail)
+    }
+}
+
+/// Run the in-process checks behind `--selftest` and report each one.
+///
+/// The deterministic checks (`initialize`, `tools/list`, and the
+/// `docs_list`/`docs_search`/`docs_read` tools, plus an escape rejection)
+/// always run through [`handle_message`] against a server over a hermetic
+/// fixture this call creates under [`std::env::temp_dir`] in a unique
+/// subdir and removes afterwards, so the verdict does not depend on what
+/// the machine happens to hold and no network is touched. When
+/// `configured_dir` names a directory (the `--dir`/`MEMNOTH_DOCS_DIR`
+/// value, when one was actually configured), one further check confirms a
+/// server over that directory answers `docs_list` without error; a
+/// configured path that is not a directory fails that check instead of
+/// being silently skipped.
+///
+/// A failure to create the fixture is reported as a single failed
+/// `fixture` check rather than panicking, so the caller can always print
+/// a verdict and exit nonzero.
+pub fn run_selftest(configured_dir: Option<&Path>) -> Vec<SelfTestCheck> {
+    let root = match create_selftest_root() {
+        Ok(root) => root,
+        Err(error) => {
+            return vec![SelfTestCheck {
+                name: "fixture",
+                passed: false,
+                detail: format!("cannot create a temp fixture directory: {error}"),
+            }];
+        }
+    };
+    if let Err(error) = create_selftest_fixture(&root) {
+        let _ = fs::remove_dir_all(&root);
+        return vec![SelfTestCheck {
+            name: "fixture",
+            passed: false,
+            detail: format!("cannot write the temp fixture: {error}"),
+        }];
+    }
+    let server = DocsServer::new(root.clone());
+    let mut checks = selftest_checks(&server);
+    let _ = fs::remove_dir_all(&root);
+    if let Some(dir) = configured_dir {
+        checks.push(configured_dir_check(dir));
+    }
+    checks
+}
+
+/// Run one check closure and fold its outcome into a [`SelfTestCheck`], so
+/// a failed expectation is data, not a panic that loses the other checks.
+fn selftest_check<F>(name: &'static str, run: F) -> SelfTestCheck
+where
+    F: FnOnce() -> std::result::Result<String, String>,
+{
+    match run() {
+        Ok(detail) => SelfTestCheck {
+            name,
+            passed: true,
+            detail,
+        },
+        Err(detail) => SelfTestCheck {
+            name,
+            passed: false,
+            detail,
+        },
+    }
+}
+
+/// The six deterministic checks against a server over the temp fixture.
+/// Every one goes through [`handle_message`], the same path both
+/// transports serve, so a pass here is a pass on the wire.
+fn selftest_checks(server: &DocsServer) -> Vec<SelfTestCheck> {
+    vec![
+        selftest_check("initialize", || {
+            let reply = expect_reply(
+                handle_message(
+                    server,
+                    &selftest_rpc(
+                        1,
+                        "initialize",
+                        json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "selftest", "version": VERSION},
+                        }),
+                    ),
+                ),
+                1,
+            )?;
+            let result = reply
+                .get("result")
+                .ok_or_else(|| "initialize reply has no result".to_string())?;
+            let protocol = result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "initialize reply has no protocolVersion".to_string())?;
+            if protocol != "2025-06-18" {
+                return Err(format!(
+                    "initialize negotiated {protocol}, expected 2025-06-18"
+                ));
+            }
+            let name = result
+                .pointer("/serverInfo/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let version = result
+                .pointer("/serverInfo/version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name != SERVER_NAME || version != VERSION {
+                return Err(format!(
+                    "serverInfo is {name} {version}, expected {SERVER_NAME} {VERSION}"
+                ));
+            }
+            Ok(format!(
+                "protocolVersion {protocol}, serverInfo {name} {version}"
+            ))
+        }),
+        selftest_check("tools/list", || {
+            let reply = expect_reply(
+                handle_message(server, &selftest_rpc(2, "tools/list", json!({}))),
+                2,
+            )?;
+            let tools = reply
+                .pointer("/result/tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "tools/list reply has no tools array".to_string())?;
+            let names: Vec<&str> = tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .collect();
+            if names != vec!["docs_list", "docs_search", "docs_read"] {
+                return Err(format!(
+                    "tools/list names {names:?}, expected [docs_list, docs_search, docs_read]"
+                ));
+            }
+            Ok(format!(
+                "advertises {} tools: {}",
+                names.len(),
+                names.join(", ")
+            ))
+        }),
+        selftest_check("docs_list", || {
+            let listed = selftest_tool_text(server, 3, "docs_list", json!({}))?;
+            let files: Vec<&str> = listed
+                .get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "docs_list reply has no files array".to_string())?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if files != vec!["guide.md", "sub/notes.md"] {
+                return Err(format!(
+                    "docs_list returned {files:?}, expected [guide.md, sub/notes.md]"
+                ));
+            }
+            Ok(format!("lists {} files: {}", files.len(), files.join(", ")))
+        }),
+        selftest_check("docs_search", || {
+            let searched = selftest_tool_text(
+                server,
+                4,
+                "docs_search",
+                json!({ "query": "selftestneedle" }),
+            )?;
+            let hits = searched
+                .get("hits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "docs_search reply has no hits array".to_string())?;
+            let top = hits
+                .first()
+                .ok_or_else(|| "docs_search returned no hits for selftestneedle".to_string())?;
+            let found = (
+                top.get("path").and_then(Value::as_str),
+                top.get("score").and_then(Value::as_u64),
+            );
+            if found != (Some("sub/notes.md"), Some(3)) {
+                return Err(format!(
+                    "docs_search top hit is {found:?}, expected sub/notes.md with score 3"
+                ));
+            }
+            Ok(format!("{} hits, top sub/notes.md score 3", hits.len()))
+        }),
+        selftest_check("docs_read", || {
+            let read = selftest_tool_text(server, 5, "docs_read", json!({ "path": "guide.md" }))?;
+            if read.get("path").and_then(Value::as_str) != Some("guide.md") {
+                return Err(format!(
+                    "docs_read path is {:?}, expected guide.md",
+                    read.get("path")
+                ));
+            }
+            let content = read
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "docs_read reply has no content".to_string())?;
+            if !content.contains("selftestneedle") {
+                return Err(format!(
+                    "guide.md content does not contain selftestneedle: {content:?}"
+                ));
+            }
+            Ok(format!("guide.md, {} bytes", content.len()))
+        }),
+        selftest_check("docs_read escape", || {
+            let reply = expect_reply(
+                handle_message(
+                    server,
+                    &selftest_rpc(
+                        6,
+                        "tools/call",
+                        json!({
+                            "name": "docs_read",
+                            "arguments": { "path": "../outside.md" },
+                        }),
+                    ),
+                ),
+                6,
+            )?;
+            if reply.pointer("/result/isError").and_then(Value::as_bool) == Some(true) {
+                Ok("docs_read ../outside.md rejected as a tool error".to_string())
+            } else {
+                Err(format!(
+                    "docs_read ../outside.md was not rejected: {}",
+                    reply.get("result").cloned().unwrap_or(Value::Null)
+                ))
+            }
+        }),
+    ]
+}
+
+/// The one extra check owed when a docs directory was configured: a server
+/// over that directory answers `docs_list` without error. Deliberately
+/// weaker than the fixture checks — a real tree's contents are the
+/// operator's, not the selftest's to assert on.
+fn configured_dir_check(dir: &Path) -> SelfTestCheck {
+    selftest_check("configured-dir", || {
+        if !dir.is_dir() {
+            return Err(format!(
+                "configured docs directory is not a directory: {}",
+                dir.display()
+            ));
+        }
+        let server = DocsServer::new(dir);
+        let listed = selftest_tool_text(&server, 41, "docs_list", json!({}))?;
+        let count = listed
+            .get("files")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .ok_or_else(|| "docs_list reply has no files array".to_string())?;
+        Ok(format!("{} lists {count} file(s)", dir.display()))
+    })
+}
+
+fn selftest_rpc(id: u64, method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+/// A reply that exists, carries no error, and answers the request sent.
+fn expect_reply(reply: Option<Value>, id: u64) -> std::result::Result<Value, String> {
+    let reply = reply.ok_or_else(|| format!("request {id} got no reply"))?;
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+        return Err(format!("request {id} failed: {error}"));
+    }
+    let expected_id = json!(id);
+    if reply.get("id") != Some(&expected_id) {
+        return Err(format!(
+            "request {id} replied with id {}",
+            reply.get("id").cloned().unwrap_or(Value::Null)
+        ));
+    }
+    Ok(reply)
+}
+
+/// One `tools/call` round trip, returning the tool's text content parsed
+/// as JSON: a tool-level error, a missing text block, and unparsable text
+/// are all check failures, not panics.
+fn selftest_tool_text(
+    server: &DocsServer,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> std::result::Result<Value, String> {
+    let reply = expect_reply(
+        handle_message(
+            server,
+            &selftest_rpc(
+                id,
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            ),
+        ),
+        id,
+    )?;
+    let result = reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("tools/call {name} reply has no result"))?;
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(format!("tools/call {name} reported an error: {text}"));
+    }
+    if text.is_empty() {
+        return Err(format!("tools/call {name} reply has no text content"));
+    }
+    serde_json::from_str(text)
+        .map_err(|error| format!("tools/call {name} text is not JSON: {error}"))
+}
+
+/// A unique empty directory under the system temp dir for the selftest
+/// fixture: process id plus a nanosecond timestamp, retried on the
+/// (near-impossible) collision. No new dependency for a tempdir: the
+/// fixture is two files the caller writes and removes itself.
+fn create_selftest_root() -> std::io::Result<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..100 {
+        let candidate = std::env::temp_dir().join(format!(
+            "memnoth-docs-selftest-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique selftest temp directory",
+    ))
+}
+
+/// The fixture the deterministic checks assert on: a guide holding the
+/// search token once and a note holding it three times, so ranking has a
+/// known winner. `sub/notes.md` sorts after `guide.md`, which is the
+/// `docs_list` order the check expects.
+fn create_selftest_fixture(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root.join("sub"))?;
+    fs::write(
+        root.join("guide.md"),
+        "# Guide\nThe selftestneedle token marks this guide.\n",
+    )?;
+    fs::write(
+        root.join("sub").join("notes.md"),
+        "# Notes\nselftestneedle selftestneedle selftestneedle, said the note.\n",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +1313,122 @@ mod tests {
             PathBuf::from(DEFAULT_DOCS_DIR)
         );
         assert_eq!(docs_dir_from(None, None), PathBuf::from(DEFAULT_DOCS_DIR));
+    }
+
+    #[test]
+    fn version_string_is_the_server_name_and_the_crate_version() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(version_string(), format!("{SERVER_NAME} {VERSION}"));
+        assert!(version_string().starts_with("memnoth-docs "));
+    }
+
+    #[test]
+    fn classify_flag_recognises_only_version_and_selftest() {
+        assert_eq!(classify_flag("--version"), Some(Flag::Version));
+        assert_eq!(classify_flag("--selftest"), Some(Flag::SelfTest));
+        for other in [
+            "-V",
+            "--help",
+            "-h",
+            "--versio",
+            "--selftests",
+            "version",
+            "",
+        ] {
+            assert_eq!(classify_flag(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn configured_docs_dir_is_none_unless_explicitly_named() {
+        assert_eq!(
+            configured_docs_dir_from(Some("arg-dir"), Some("env-dir")),
+            Some(PathBuf::from("arg-dir"))
+        );
+        assert_eq!(
+            configured_docs_dir_from(Some("  "), Some("env-dir")),
+            Some(PathBuf::from("env-dir"))
+        );
+        assert_eq!(configured_docs_dir_from(None, Some("")), None);
+        assert_eq!(configured_docs_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn selftest_passes_against_its_hermetic_fixture() {
+        let checks = run_selftest(None);
+        let lines: Vec<String> = checks.iter().map(SelfTestCheck::line).collect();
+        assert!(
+            checks.iter().all(|check| check.passed),
+            "{}",
+            lines.join("\n")
+        );
+        let names: Vec<&str> = checks.iter().map(|check| check.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "initialize",
+                "tools/list",
+                "docs_list",
+                "docs_search",
+                "docs_read",
+                "docs_read escape",
+            ]
+        );
+        // The printed form is one PASS line per check.
+        assert!(
+            lines.iter().all(|line| line.starts_with("PASS ")),
+            "{lines:?}"
+        );
+        let failed = SelfTestCheck {
+            name: "example",
+            passed: false,
+            detail: "nope".to_string(),
+        };
+        assert_eq!(failed.line(), "FAIL example: nope");
+    }
+
+    #[test]
+    fn selftest_accepts_an_existing_configured_dir() {
+        let fixture = fixture();
+        let checks = run_selftest(Some(&fixture.docs));
+        let lines: Vec<String> = checks.iter().map(SelfTestCheck::line).collect();
+        assert!(
+            checks.iter().all(|check| check.passed),
+            "{}",
+            lines.join("\n")
+        );
+        assert_eq!(
+            checks.last().map(|check| check.name),
+            Some("configured-dir")
+        );
+    }
+
+    #[test]
+    fn selftest_reports_a_missing_configured_dir_as_a_failure() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let missing = std::env::temp_dir().join(format!(
+            "memnoth-docs-selftest-missing-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+        let checks = run_selftest(Some(&missing));
+        // The fixture checks still pass; only the configured-dir check fails,
+        // which is what makes the binary exit nonzero.
+        assert!(
+            checks[..checks.len() - 1].iter().all(|check| check.passed),
+            "{checks:?}"
+        );
+        let last = checks.last().unwrap();
+        assert_eq!(last.name, "configured-dir");
+        assert!(!last.passed);
+        assert!(
+            last.line().starts_with("FAIL configured-dir: "),
+            "{}",
+            last.line()
+        );
     }
 
     fn rpc(id: u64, method: &str, params: Value) -> Value {
