@@ -25,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::protocol;
+use crate::recovery::RecoveryPolicy;
 use crate::transport::Transport;
 
 /// How many pages of `tools/list` this client will follow before deciding the server is looping.
@@ -316,7 +317,7 @@ pub enum ListenState {
 }
 
 /// The most a `subscriptions/listen` attempt at connect may wait for its
-/// acknowledgement, whatever the connection timeout is. A server that
+/// acknowledgement, whatever the connect timeout is. A server that
 /// holds the probe connection open as its stream cannot be read
 /// incrementally by a probe-only transport: waiting the full request
 /// timeout for it would only delay `connect`, so the attempt is bounded
@@ -371,7 +372,12 @@ pub struct Client {
     next_id: u64,
     info: ServerInfo,
     tools: Option<Vec<ToolInfo>>,
-    timeout: Duration,
+    /// Split deadlines for this connection: requests made while
+    /// connecting (discovery, the standard handshake and its verifying
+    /// list fetch) use `connect_timeout`; every later request uses
+    /// `call_timeout`. `idle_timeout` is stored and exposed here only —
+    /// no idle timer runs on it yet.
+    policy: RecoveryPolicy,
     /// The revision to declare on every request. Initially the stateless
     /// revision; replaced by the server's answer to `initialize` on a legacy
     /// connection.
@@ -423,13 +429,34 @@ pub struct Client {
 impl Client {
     /// Connect to a server: memnoth's stateless `server/discover` first, then
     /// the standard MCP lifecycle when that RPC is not available.
-    pub fn connect(transport: Box<dyn Transport>, timeout: Duration) -> Result<Self> {
+    ///
+    /// Deadlines come from a [`RecoveryPolicy`]: the connect-phase
+    /// requests use `connect_timeout` and later requests use
+    /// `call_timeout`. This constructor uses [`RecoveryPolicy::default`].
+    /// The `timeout` argument is retained so existing call sites keep
+    /// compiling; it no longer bounds requests. Use
+    /// [`Self::connect_with_policy`] to supply a policy whose
+    /// `connect_timeout` governs this initial handshake, or
+    /// [`Self::with_policy`] to replace the stored policy afterwards.
+    pub fn connect(transport: Box<dyn Transport>, _timeout: Duration) -> Result<Self> {
+        Self::connect_with_policy(transport, RecoveryPolicy::default())
+    }
+
+    /// Connect with an explicit [`RecoveryPolicy`], stored on the client
+    /// (see [`Self::policy`]). The initial handshake — discovery or the
+    /// standard lifecycle, the initialized notification, and the
+    /// verifying `tools/list` fetch — runs under `policy.connect_timeout`;
+    /// requests made after connect run under `policy.call_timeout`.
+    pub fn connect_with_policy(
+        transport: Box<dyn Transport>,
+        policy: RecoveryPolicy,
+    ) -> Result<Self> {
         let mut client = Self {
             transport,
             next_id: 1,
             info: ServerInfo::default(),
             tools: None,
-            timeout,
+            policy,
             protocol_version: protocol::PROTOCOL_VERSION.to_string(),
             tools_stale: false,
             tools_generation: 0,
@@ -445,7 +472,7 @@ impl Client {
         // The fast path is deliberately permissive about *why* it failed: a
         // missing method, a transport error or a version mismatch all mean the
         // same thing — try the standard handshake before declaring defeat.
-        if let Ok(reply) = client.request(protocol::discover(id), "server/discover")
+        if let Ok(reply) = client.request_connect(protocol::discover(id), "server/discover")
             && let Ok(result) = protocol::result_of(&reply)
         {
             let speaks_named = result
@@ -490,7 +517,7 @@ impl Client {
     /// before a client is handed back.
     fn connect_standard(&mut self) -> Result<()> {
         let id = self.next_id();
-        let reply = self.request(protocol::initialize(id), "initialize")?;
+        let reply = self.request_connect(protocol::initialize(id), "initialize")?;
         let result = protocol::result_of(&reply)?;
         let negotiated = result
             .get("protocolVersion")
@@ -512,12 +539,14 @@ impl Client {
         // Notifications are acknowledged by silence. `notify` is the only
         // correct path: `round_trip` would wait for a reply that never comes.
         let ready = protocol::initialized();
-        self.transport.notify(&ready, self.timeout)?;
+        self.transport.notify(&ready, self.policy.connect_timeout)?;
         // Verify the handshake with a real tools/list and keep its result: a
         // second identical call on the first `tools()` would be pure waste.
         // Stored through the same stamping as every later fetch, so the
-        // expiry that bounds the cache runs from this fetch too.
-        let (tools, list_ttl_ms) = self.fetch_tools()?;
+        // expiry that bounds the cache runs from this fetch too. This
+        // fetch verifies the handshake, so it runs under the connect
+        // deadline, not the per-call one.
+        let (tools, list_ttl_ms) = self.fetch_tools_with(self.policy.connect_timeout)?;
         self.store_tools(tools, list_ttl_ms);
         Ok(())
     }
@@ -568,7 +597,7 @@ impl Client {
             self.listen_state = ListenState::NotAdvertised;
             return;
         }
-        let probe_timeout = self.timeout.min(LISTEN_PROBE_TIMEOUT);
+        let probe_timeout = self.policy.connect_timeout.min(LISTEN_PROBE_TIMEOUT);
         let id = self.next_id();
         let message = subscriptions_listen_request(id, &self.protocol_version);
         self.listen_state = match self.transport.listen_capability() {
@@ -614,7 +643,14 @@ impl Client {
     }
 
     fn request(&mut self, message: Value, what: &str) -> Result<Value> {
-        let timeout = self.timeout;
+        let timeout = self.policy.call_timeout;
+        self.request_with_timeout(message, what, timeout)
+    }
+
+    /// A request made while connecting, bounded by the policy's
+    /// `connect_timeout` rather than the per-call deadline.
+    fn request_connect(&mut self, message: Value, what: &str) -> Result<Value> {
+        let timeout = self.policy.connect_timeout;
         self.request_with_timeout(message, what, timeout)
     }
 
@@ -712,6 +748,23 @@ impl Client {
         self.discover_ttl_ms
     }
 
+    /// The recovery policy stored on this client. `idle_timeout` is
+    /// exposed here only in this slice: it is stored, but no idle
+    /// check runs on it yet.
+    pub fn policy(&self) -> RecoveryPolicy {
+        self.policy
+    }
+
+    /// Replace the stored recovery policy. Requests made afterwards run
+    /// under the new `call_timeout`; the handshake that produced this
+    /// client already ran under the previous policy's `connect_timeout`,
+    /// so a custom connect deadline for the initial handshake belongs
+    /// on [`Self::connect_with_policy`].
+    pub fn with_policy(mut self, policy: RecoveryPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
     pub fn server(&self) -> &ServerInfo {
         &self.info
     }
@@ -767,12 +820,20 @@ impl Client {
         }
     }
 
+    /// Fetch the whole list after connect, under the per-call deadline.
+    fn fetch_tools(&mut self) -> Result<(Vec<ToolInfo>, Option<u64>)> {
+        let timeout = self.policy.call_timeout;
+        self.fetch_tools_with(timeout)
+    }
+
     /// Fetch the whole list, returning it with the earliest `ttlMs` any
     /// page carried. The page hint is captured here, where the pages
     /// pass through, because the pagination walk collects tools only;
     /// the caller resolves it against the discovery hint and stamps the
-    /// stored cache with the result.
-    fn fetch_tools(&mut self) -> Result<(Vec<ToolInfo>, Option<u64>)> {
+    /// stored cache with the result. Every page runs under `timeout`:
+    /// the connect deadline for the fetch that verifies the handshake,
+    /// the per-call deadline afterwards.
+    fn fetch_tools_with(&mut self, timeout: Duration) -> Result<(Vec<ToolInfo>, Option<u64>)> {
         let server = if self.info.name.is_empty() {
             self.address()
         } else {
@@ -781,9 +842,10 @@ impl Client {
         let mut list_ttl_ms: Option<u64> = None;
         let tools = follow_tool_pages(ToolListBudgets::default(), &server, |cursor| {
             let id = self.next_id();
-            let reply = self.request(
+            let reply = self.request_with_timeout(
                 protocol::tools_list_version(id, cursor, &self.protocol_version),
                 "tools/list",
+                timeout,
             )?;
             let result = protocol::result_of(&reply)?;
             if let Some(ttl_ms) = result.get("ttlMs").and_then(Value::as_u64) {
@@ -850,6 +912,9 @@ mod tests {
     /// optional held-stream opener) is whatever the test declares.
     struct Scripted {
         seen: SeenFrames,
+        /// The deadline handed to each round trip / notification, beside
+        /// the method it was handed for, in arrival order.
+        deadlines: Arc<Mutex<Vec<(String, Duration)>>>,
         pending: PendingFrames,
         handler: Handler,
         capability: ListenCapability,
@@ -861,6 +926,7 @@ mod tests {
         fn probe_only(handler: Handler) -> Self {
             Self {
                 seen: Arc::new(Mutex::new(Vec::new())),
+                deadlines: Arc::new(Mutex::new(Vec::new())),
                 pending: Arc::new(Mutex::new(VecDeque::new())),
                 handler,
                 capability: ListenCapability::ProbeOnly,
@@ -883,13 +949,21 @@ mod tests {
     }
 
     impl Transport for Scripted {
-        fn round_trip(&mut self, message: &Value, _timeout: Duration) -> Result<Value> {
+        fn round_trip(&mut self, message: &Value, timeout: Duration) -> Result<Value> {
             self.seen.lock().unwrap().push(message.clone());
+            self.deadlines.lock().unwrap().push((
+                message["method"].as_str().unwrap_or("").to_string(),
+                timeout,
+            ));
             (self.handler)(message)
         }
 
-        fn notify(&mut self, message: &Value, _timeout: Duration) -> Result<()> {
+        fn notify(&mut self, message: &Value, timeout: Duration) -> Result<()> {
             self.seen.lock().unwrap().push(message.clone());
+            self.deadlines.lock().unwrap().push((
+                message["method"].as_str().unwrap_or("").to_string(),
+                timeout,
+            ));
             Ok(())
         }
 
@@ -1202,5 +1276,91 @@ mod tests {
 
         assert_eq!(client.listen_state(), ListenState::Unsupported);
         assert_eq!(tool_names(&mut client), ["old"]);
+    }
+
+    /// The deadline the most recent recorded request for `method` ran under.
+    fn deadline_for(
+        deadlines: &Arc<Mutex<Vec<(String, Duration)>>>,
+        method: &str,
+    ) -> Option<Duration> {
+        deadlines
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(seen, _)| seen == method)
+            .map(|(_, timeout)| *timeout)
+    }
+
+    #[test]
+    fn policy_timeouts_are_applied_to_connect_and_call_requests() {
+        // Default policy through the compatibility constructor: the
+        // connect-phase discovery runs under the default connect
+        // deadline, and the idle bound is stored and exposed only.
+        let transport = Scripted::probe_only(renaming(None, None, false));
+        let deadlines = Arc::clone(&transport.deadlines);
+        let mut client = Client::connect(Box::new(transport), Duration::from_millis(500)).unwrap();
+        let default = RecoveryPolicy::default();
+        assert_eq!(client.policy(), default);
+        assert_eq!(client.policy().idle_timeout, Duration::from_secs(300));
+        assert_eq!(default.connect_timeout, Duration::from_secs(8));
+        assert_eq!(default.call_timeout, Duration::from_secs(120));
+        assert_eq!(
+            deadline_for(&deadlines, "server/discover"),
+            Some(default.connect_timeout),
+            "connect-phase discovery uses connect_timeout, not a single deadline"
+        );
+        assert_eq!(tool_names(&mut client), ["old"]);
+        assert_eq!(
+            deadline_for(&deadlines, "tools/list"),
+            Some(default.call_timeout),
+            "a list fetch after connect uses call_timeout"
+        );
+
+        // A custom policy supplied at connect: discovery under
+        // connect_timeout, the list fetch and the call under call_timeout.
+        let transport = Scripted::probe_only(renaming(None, None, false));
+        let deadlines = Arc::clone(&transport.deadlines);
+        let policy = RecoveryPolicy {
+            connect_timeout: Duration::from_secs(3),
+            idle_timeout: Duration::from_secs(44),
+            call_timeout: Duration::from_secs(17),
+            ..RecoveryPolicy::default()
+        };
+        let mut client = Client::connect_with_policy(Box::new(transport), policy).unwrap();
+        assert_eq!(client.policy(), policy);
+        assert_eq!(
+            client.policy().idle_timeout,
+            Duration::from_secs(44),
+            "idle_timeout is stored and exposed, not yet run"
+        );
+        assert_eq!(
+            deadline_for(&deadlines, "server/discover"),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(tool_names(&mut client), ["old"]);
+        assert_eq!(
+            deadline_for(&deadlines, "tools/list"),
+            Some(Duration::from_secs(17))
+        );
+        client.call("old", json!({})).unwrap();
+        assert_eq!(
+            deadline_for(&deadlines, "tools/call"),
+            Some(Duration::from_secs(17))
+        );
+
+        // The setter replaces the stored policy for later requests.
+        let policy = RecoveryPolicy {
+            call_timeout: Duration::from_secs(29),
+            ..policy
+        };
+        let mut client = client.with_policy(policy);
+        assert_eq!(client.policy(), policy);
+        client.call("old", json!({})).unwrap();
+        assert_eq!(
+            deadline_for(&deadlines, "tools/call"),
+            Some(Duration::from_secs(29)),
+            "with_policy governs requests made after it is applied"
+        );
     }
 }
