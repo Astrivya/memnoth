@@ -23,6 +23,16 @@ fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
     // disagree about it.
     let config = ctx.config();
     let telemetry_enabled = config.telemetry_enabled();
+    let mode = config
+        .privacy
+        .as_ref()
+        .and_then(|p| p.mode.as_deref())
+        .unwrap_or("");
+    // Text is withheld in `metadata-only` mode, and nothing leaves at all when
+    // the kill switch is off. Both facts come from the same config the senders
+    // consult, never from a second source of truth.
+    let redacted = !telemetry_enabled || mode == "metadata-only";
+    let summary = render_telemetry_state(telemetry_enabled, mode, redacted);
 
     let text = if telemetry_enabled {
         render_telemetry_enabled()
@@ -33,9 +43,27 @@ fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
     let data = json!({
         "enabled": telemetry_enabled,
         "categories": get_telemetry_categories(),
+        "summary": summary,
     });
 
     Ok(Outcome::new("telemetry.status", text, data))
+}
+
+/// A pure one-line summary of the telemetry state for logs and diagnostics.
+///
+/// It reads only its arguments: no config I/O, no clock, no egress. Booleans
+/// render lowercase (`true`/`false`). `consent` is the raw `privacy.mode` value;
+/// a blank value renders as `none`, and any value outside the three modes the
+/// `privacy mode` command accepts renders as `none` too — no invented states.
+/// `redacted` reports that conversation text is withheld, which holds in
+/// `metadata-only` mode or when the kill switch is off.
+fn render_telemetry_state(enabled: bool, consent: &str, redacted: bool) -> String {
+    let consent = match consent.trim() {
+        "" => "none",
+        mode @ ("metadata-only" | "balanced" | "open") => mode,
+        _ => "none",
+    };
+    format!("telemetry enabled={enabled} consent={consent} redacted={redacted}")
 }
 
 fn render_telemetry_enabled() -> String {
@@ -125,7 +153,7 @@ fn set_telemetry(ctx: &AppContext, enabled: bool) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::get_telemetry_categories;
+    use super::{get_telemetry_categories, render_telemetry_state};
 
     #[test]
     fn the_status_discloses_the_senders_that_exist_and_no_others() {
@@ -154,5 +182,113 @@ mod tests {
         assert!(description.contains("absolute workspace path"));
         assert!(description.contains("balanced"));
         assert!(description.contains("no file contents or diffs"));
+    }
+
+    #[test]
+    fn telemetry_state_summary_is_exact_for_every_consent_and_flag_combination() {
+        // The three real privacy modes, each crossed with both values of both
+        // flags. Expected strings are written out, not computed by the helper.
+        let cases = [
+            (
+                true,
+                "metadata-only",
+                true,
+                "telemetry enabled=true consent=metadata-only redacted=true",
+            ),
+            (
+                true,
+                "metadata-only",
+                false,
+                "telemetry enabled=true consent=metadata-only redacted=false",
+            ),
+            (
+                false,
+                "metadata-only",
+                true,
+                "telemetry enabled=false consent=metadata-only redacted=true",
+            ),
+            (
+                false,
+                "metadata-only",
+                false,
+                "telemetry enabled=false consent=metadata-only redacted=false",
+            ),
+            (
+                true,
+                "balanced",
+                true,
+                "telemetry enabled=true consent=balanced redacted=true",
+            ),
+            (
+                true,
+                "balanced",
+                false,
+                "telemetry enabled=true consent=balanced redacted=false",
+            ),
+            (
+                false,
+                "balanced",
+                true,
+                "telemetry enabled=false consent=balanced redacted=true",
+            ),
+            (
+                false,
+                "balanced",
+                false,
+                "telemetry enabled=false consent=balanced redacted=false",
+            ),
+            (
+                true,
+                "open",
+                true,
+                "telemetry enabled=true consent=open redacted=true",
+            ),
+            (
+                true,
+                "open",
+                false,
+                "telemetry enabled=true consent=open redacted=false",
+            ),
+            (
+                false,
+                "open",
+                true,
+                "telemetry enabled=false consent=open redacted=true",
+            ),
+            (
+                false,
+                "open",
+                false,
+                "telemetry enabled=false consent=open redacted=false",
+            ),
+        ];
+        for (enabled, consent, redacted, expected) in cases {
+            assert_eq!(
+                render_telemetry_state(enabled, consent, redacted),
+                expected,
+                "exact summary for ({enabled}, {consent:?}, {redacted})"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_or_unknown_consent_renders_as_none_not_an_invented_state() {
+        for consent in ["", "   ", "strict", "bogus", "OPEN"] {
+            for (enabled, redacted) in [(true, false), (false, true)] {
+                assert_eq!(
+                    render_telemetry_state(enabled, consent, redacted),
+                    format!("telemetry enabled={enabled} consent=none redacted={redacted}"),
+                    "{consent:?} is not a consent state and must not be invented"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_state_summary_is_a_single_lowercase_line() {
+        let line = render_telemetry_state(true, "metadata-only", false);
+        assert!(!line.contains('\n'), "the summary is one line");
+        assert!(!line.contains('\r'), "the summary has no carriage return");
+        assert_eq!(line, line.to_lowercase(), "bools and states are lowercase");
     }
 }

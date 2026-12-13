@@ -263,6 +263,22 @@ pub fn dataset_label(observation: &Observation) -> String {
     }
 }
 
+/// The run's seed echoed as a base-10 (decimal) string, or `unknown` if absent.
+///
+/// Pure and deterministic: the seed is read as-is from the field; no I/O, clock
+/// or global state is touched and nothing is invented. An absent seed reads as
+/// the `unknown` sentinel, matching [`Observation::validation_errors`], which
+/// treats `seed: None` as missing. Presence is decided by the `Option`, not the
+/// value: `Some(0)` is a real seed and reads as `0`, never `unknown`, and no
+/// zero is substituted for a missing seed. `unknown` is a sentinel for missing
+/// data, never a seed value.
+pub fn seed_label(observation: &Observation) -> String {
+    match observation.seed {
+        Some(seed) => seed.to_string(),
+        None => "unknown".to_owned(),
+    }
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -396,5 +412,64 @@ mod dataset_label_tests {
                 "no blank dataset may leak a newline: {label:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_label_tests {
+    use super::*;
+
+    fn observation(seed: Option<u64>) -> Observation {
+        Observation {
+            solved: 47,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed,
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_present_absent_zero_and_large_seeds() {
+        let cases = [
+            (Some(7u64), "7".to_owned()),
+            (None, "unknown".to_owned()),
+            // Zero is a present seed, not an absent one: it must read as "0".
+            (Some(0), "0".to_owned()),
+            (Some(u64::MAX), u64::MAX.to_string()),
+            (Some(4_294_967_296), "4294967296".to_owned()),
+        ];
+
+        for (seed, expected) in cases {
+            let label = seed_label(&observation(seed));
+            assert_eq!(label, expected);
+            assert!(
+                !label.contains('\n'),
+                "seed label must be a single line: {label:?}"
+            );
+            assert!(
+                label.is_ascii(),
+                "a seed label is plain base-10 digits or `unknown`: {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_fields_do_not_change_the_seed_label() {
+        let mut obs = observation(Some(123));
+        obs.dataset = "日本語ベンチ v2 (500q)".to_owned();
+        obs.provenance = "独立再現 — independently reproduced".to_owned();
+        let label = seed_label(&obs);
+        assert_eq!(label, "123");
+        assert!(
+            !label.contains('\n'),
+            "seed label must be a single line: {label:?}"
+        );
+        assert!(label.is_ascii(), "seed label must stay ASCII: {label:?}");
     }
 }

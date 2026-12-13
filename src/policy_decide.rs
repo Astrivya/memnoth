@@ -716,6 +716,27 @@ pub fn refusal_reasons(rows: &[(&str, &str, Option<&str>)]) -> Vec<&'static str>
     reasons
 }
 
+/// The tier labels at or above a minimum tier, in declaration order.
+///
+/// Each label in [`Tier::ALL`] is tested against the minimum through
+/// [`tier_allows`]: a tier qualifies when its ordinal is at least the
+/// minimum's (`T0` is `0` through `T3` as `3`, so `T3` is highest). Because
+/// [`Tier::ALL`] is in label order, the result keeps that order.
+///
+/// An unknown minimum qualifies no tier: every comparison through
+/// [`tier_allows`] fails closed, so the result is an empty vector rather than
+/// a guess or a partial list. A label outside `T0`..`T3` is never returned —
+/// every word comes from [`Tier::as_str`].
+///
+/// Pure: no I/O, no clock, no state, and no new vocabulary.
+pub fn allowed_tiers(minimum: &str) -> Vec<&'static str> {
+    Tier::ALL
+        .into_iter()
+        .filter(|tier| tier_allows(tier.as_str(), minimum) == Ok(true))
+        .map(|tier| tier.as_str())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,5 +1426,50 @@ mod tests {
         let first = refusal_reasons(&rows);
         assert_eq!(first, refusal_reasons(&rows));
         assert_eq!(first, ["unknown_outcome", "unknown_tier"]);
+    }
+
+    #[test]
+    fn allowed_tiers_lists_every_tier_at_or_above_each_real_minimum() {
+        // Ordinal is the label position in Tier::ALL (T0..T3), so T3 is the
+        // highest: a minimum of T0 admits all four, T3 admits only itself.
+        // Results stay in Tier::ALL declaration order, using existing labels.
+        let cases: [(&str, &[&str]); 4] = [
+            ("T0", &["T0", "T1", "T2", "T3"]),
+            ("T1", &["T1", "T2", "T3"]),
+            ("T2", &["T2", "T3"]),
+            ("T3", &["T3"]),
+        ];
+        for (minimum, expected) in cases {
+            assert_eq!(allowed_tiers(minimum), expected, "minimum={minimum}");
+        }
+    }
+
+    #[test]
+    fn allowed_tiers_is_empty_for_unknown_and_empty_minima() {
+        // Every label outside the typed vocabulary fails closed: no tier is
+        // admitted, so callers cannot mistake a guess for a valid floor.
+        for unknown in ["T4", "t0", "deny", "gated", "T", ""] {
+            assert!(allowed_tiers(unknown).is_empty(), "minimum={unknown:?}");
+        }
+    }
+
+    #[test]
+    fn allowed_tiers_agrees_with_tier_allows_and_is_pure() {
+        // Cross-check each returned label against the primitive it is built
+        // on: a tier is present exactly when tier_allows says it meets the
+        // minimum, and a second call returns the same bytes.
+        for minimum in ["T0", "T1", "T2", "T3", "T4", ""] {
+            let allowed = allowed_tiers(minimum);
+            for tier in Tier::ALL {
+                let meets = tier_allows(tier.as_str(), minimum) == Ok(true);
+                assert_eq!(
+                    allowed.contains(&tier.as_str()),
+                    meets,
+                    "tier={} minimum={minimum}",
+                    tier.as_str()
+                );
+            }
+            assert_eq!(allowed, allowed_tiers(minimum), "minimum={minimum}");
+        }
     }
 }
