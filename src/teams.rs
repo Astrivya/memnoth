@@ -764,6 +764,25 @@ pub fn active_share(counts: &StateCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// A one-line share summary of a [`StateCounts`] tally, in blocked/ready/
+/// active/empty order.
+///
+/// Pure: no I/O, no clock, no state. All four percentages come from one call
+/// each to the four share helpers — [`blocked_share`], [`ready_share`],
+/// [`active_share`], [`empty_share`] — the four sources of truth, so the line
+/// cannot disagree with any of them and adds no arithmetic of its own. Safe
+/// for every tally, `usize::MAX` fields included, because each delegate scales
+/// through `u128`, clamps to 100, and defines an empty tally as zero.
+pub fn share_summary(counts: &StateCounts) -> String {
+    format!(
+        "blocked={}% ready={}% active={}% empty={}%",
+        blocked_share(counts),
+        ready_share(counts),
+        active_share(counts),
+        empty_share(counts)
+    )
+}
+
 /// A one-line summary of a table of team headcounts.
 ///
 /// Pure: no I/O, no clock, no state. The five numbers come from one
@@ -1896,6 +1915,116 @@ mod tests {
                 ((counts.active as u128) * 100 / (total as u128)).min(100) as u32
             };
             assert_eq!(active_share(&counts), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn share_summary_is_exact_for_empty_mixed_each_state_and_usize_max() {
+        // (counts, expected line) — blocked/ready/active/empty order. Each
+        // percentage comes from its one share helper, so every row renders
+        // exactly those four truncated-and-clamped values.
+        let cases: [(StateCounts, &str); 8] = [
+            (
+                StateCounts::default(),
+                "blocked=0% ready=0% active=0% empty=0%",
+            ), // empty tally: no divide-by-zero
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 5,
+                    ready: 0,
+                    active: 0,
+                },
+                "blocked=100% ready=0% active=0% empty=0%",
+            ), // all blocked
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 5,
+                    active: 0,
+                },
+                "blocked=0% ready=100% active=0% empty=0%",
+            ), // all ready
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 5,
+                },
+                "blocked=0% ready=0% active=100% empty=0%",
+            ), // all active
+            (
+                StateCounts {
+                    empty: 5,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                "blocked=0% ready=0% active=0% empty=100%",
+            ), // all empty
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                "blocked=33% ready=22% active=22% empty=22%",
+            ), // mixed: 3/9=33, 2/9=22, truncation not rounding
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                "blocked=100% ready=100% active=100% empty=100%",
+            ), // usize::MAX fields: u128 avoids overflow, total saturates
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+                "blocked=0% ready=0% active=0% empty=100%",
+            ), // one of a saturated max: u128 avoids overflow, truncates to 0
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(share_summary(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn share_summary_composes_the_four_share_helpers() {
+        // The summary adds no arithmetic: for every tally it must print exactly
+        // the four values from the share helpers, on one line with no newline.
+        let cases: [&[(usize, usize)]; 4] = [
+            &[],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+            &[
+                (0, usize::MAX),
+                (usize::MAX, 0),
+                (usize::MAX, 1),
+                (usize::MAX, usize::MAX),
+            ],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let expected = format!(
+                "blocked={}% ready={}% active={}% empty={}%",
+                blocked_share(&counts),
+                ready_share(&counts),
+                active_share(&counts),
+                empty_share(&counts)
+            );
+            let text = share_summary(&counts);
+            assert_eq!(text, expected, "rows={rows:?}");
+            assert_eq!(text.lines().count(), 1, "exactly one line: {text}");
+            assert!(!text.contains('\n'), "{text}");
         }
     }
 

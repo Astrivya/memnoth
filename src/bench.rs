@@ -520,6 +520,12 @@ pub fn bench_pass_count(cases: usize, passed: usize) -> usize {
     passed.min(cases)
 }
 
+/// Number of failed cases, derived from the clamped pass count. Pure: no I/O
+/// and no clock access.
+pub fn bench_fail_count(cases: usize, passed: usize) -> usize {
+    cases.saturating_sub(bench_pass_count(cases, passed))
+}
+
 /// Percentile-bootstrap CI on the mean of `scores`.
 fn bootstrap_ci(scores: &[f64], ci_level: f64, n_bootstrap: usize, seed: u64) -> (f64, f64) {
     let n = scores.len();
@@ -740,6 +746,31 @@ mod tests {
         for &(cases, passed, expected) in table {
             assert_eq!(
                 bench_pass_count(cases, passed),
+                expected,
+                "cases={cases} passed={passed}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_fail_count_exact_table() {
+        // (cases, passed, expected) — empty, mixed, over-count, usize::MAX.
+        let table: &[(usize, usize, usize)] = &[
+            (0, 0, 0),                       // empty, zero passed
+            (0, 5, 0),                       // empty, over-count
+            (10, 7, 3),                      // mixed
+            (3, 0, 3),                       // mixed, none passed
+            (256, 255, 1),                   // mixed, near-full
+            (10, 10, 0),                     // exact, all passed
+            (5, 9, 0),                       // over-count clamps to zero failures
+            (1, usize::MAX, 0),              // over-count clamps to zero failures
+            (usize::MAX, usize::MAX, 0),     // max boundary, equal
+            (usize::MAX, 0, usize::MAX),     // max cases, zero passed
+            (usize::MAX - 1, usize::MAX, 0), // over-count at the max boundary
+        ];
+        for &(cases, passed, expected) in table {
+            assert_eq!(
+                bench_fail_count(cases, passed),
                 expected,
                 "cases={cases} passed={passed}"
             );
