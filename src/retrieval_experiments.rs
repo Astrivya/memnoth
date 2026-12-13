@@ -940,6 +940,22 @@ pub fn render_arm_coverage(indices: &[usize]) -> String {
     format!("coverage={}%", arm_coverage(indices))
 }
 
+/// Coarse label for [`arm_coverage`]: `none` at 0%, `full` at 100%, and
+/// `partial` for every value in between (1..99%).
+///
+/// Pure and deterministic: the only input is `indices`, the only source is
+/// [`arm_coverage`] (the module's own declared coverage), and the three labels
+/// are fixed strings — no I/O, no clock, no model, no new math and no invented
+/// metric. Because [`arm_coverage`] is an integer percentage clamped to 0..=100,
+/// these three cases are exhaustive and mutually exclusive.
+pub fn coverage_label(indices: &[usize]) -> &'static str {
+    match arm_coverage(indices) {
+        0 => "none",
+        100 => "full",
+        _ => "partial",
+    }
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2168,5 +2184,64 @@ mod tests {
                 "{name}: composition"
             );
         }
+    }
+
+    #[test]
+    fn coverage_label_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: the label is a three-way bucketing of arm_coverage():
+        // "none" at 0%, "full" at 100%, "partial" for 1..99%. The percentage
+        // comes only from arm_coverage(), the module's own declared source, so
+        // there is no I/O, clock, new math or invented metric.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let cases: Vec<(&str, Vec<usize>, &'static str)> = vec![
+            ("empty", Vec::new(), "none"),
+            ("all", all.clone(), "full"),
+            ("partial", vec![0, 2], "partial"),
+            ("duplicates", vec![1, 1, 3, 3, 1], "partial"),
+            ("invalid-only", vec![4, 5, 99, usize::MAX], "none"),
+        ];
+        for (name, indices, expected) in cases {
+            let label = coverage_label(&indices);
+            assert_eq!(label, expected, "{name}");
+            // The label must be one of the three declared buckets, and it must
+            // agree exactly with the coverage that produced it.
+            assert!(
+                matches!(label, "none" | "partial" | "full"),
+                "{name}: invented label {label}"
+            );
+            let pct = arm_coverage(&indices);
+            assert!(pct <= 100, "{name}: coverage clamped");
+            let from_source = match pct {
+                0 => "none",
+                100 => "full",
+                _ => "partial",
+            };
+            assert_eq!(label, from_source, "{name}: composition");
+        }
+
+        // Walking every distinct coverage value in arm_coverage's real range
+        // pins the boundaries: only 0% is "none", only 100% is "full", and
+        // every value in 1..99 is "partial". No coverage math is re-derived.
+        let total = precision_labels().len();
+        let mut none_count = 0usize;
+        let mut full_count = 0usize;
+        for count in 0..=total {
+            let label = coverage_label(&all[..count]);
+            let pct = arm_coverage(&all[..count]);
+            match label {
+                "none" => {
+                    assert_eq!(pct, 0, "none only at 0%");
+                    none_count += 1;
+                }
+                "full" => {
+                    assert_eq!(pct, 100, "full only at 100%");
+                    full_count += 1;
+                }
+                "partial" => assert!((1..100).contains(&pct), "partial only at 1..99%"),
+                other => panic!("invented label {other}"),
+            }
+        }
+        assert_eq!(none_count, 1, "exactly one 0% point");
+        assert_eq!(full_count, 1, "exactly one 100% point");
     }
 }
