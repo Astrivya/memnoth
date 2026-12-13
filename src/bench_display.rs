@@ -500,6 +500,21 @@ pub fn solved_spread_rate(observations: &[Observation]) -> u32 {
     (spread * 100 / attempted).min(100) as u32
 }
 
+/// The solved-count spread rate rendered as a whole-number percentage label.
+///
+/// Pure and deterministic: this is exactly
+/// `format!("solved-spread-rate={}%", solved_spread_rate(observations))` — a
+/// presentation of the very percentage [`solved_spread_rate`] reports, so the
+/// label can never disagree with that figure. No I/O, clock, global state or
+/// new arithmetic is touched: the percent is widened to `u128`, truncated,
+/// zeroed on a zero denominator and clamped to `0..=100` inside
+/// [`solved_spread_rate`]; this helper only formats it. The label is a single
+/// line with no trailing newline: an empty slice reads as
+/// `solved-spread-rate=0%`, never an invented figure.
+pub fn render_solved_spread_rate(observations: &[Observation]) -> String {
+    format!("solved-spread-rate={}%", solved_spread_rate(observations))
+}
+
 /// The `(total solved, maximum solved count)` pair across every observation.
 ///
 /// Pure and deterministic: this is exactly
@@ -1669,6 +1684,89 @@ mod solved_spread_rate_tests {
             row.metric.clear();
         }
         assert_eq!(solved_spread_rate(&obs), 8); // (47 - 3) / 500 = 8
+    }
+}
+
+#[cfg(test)]
+mod render_solved_spread_rate_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_empty_single_mixed_clamp_and_overflow() {
+        // (rows of (solved, total), expected label) — the exact rendering of
+        // the percent `solved_spread_rate` reports for each slice.
+        let cases: [(&[(usize, usize)], &str); 7] = [
+            (&[], "solved-spread-rate=0%"), // empty slice: no denominator -> 0
+            (&[(47, 500)], "solved-spread-rate=0%"), // single: zero spread
+            (&[(0, 0)], "solved-spread-rate=0%"), // zero largest attempted -> 0
+            (&[(47, 500), (3, 10)], "solved-spread-rate=8%"), // spread 44 / 500 = 8
+            (&[(1, 3), (0, 3)], "solved-spread-rate=33%"), // spread 1 / 3 = 33
+            (&[(usize::MAX, 10), (0, 10)], "solved-spread-rate=100%"), // impossible spread clamps
+            (
+                &[(usize::MAX, usize::MAX), (0, 1)],
+                "solved-spread-rate=100%",
+            ), // overflow: MAX*100 in u128, exact 100
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let label = render_solved_spread_rate(&observations);
+            assert_eq!(label, expected, "rows={rows:?}");
+            assert!(
+                !label.contains('\n'),
+                "label must be a single line: {label:?}"
+            );
+            // Deterministic: the same slice gives the same label.
+            assert_eq!(
+                render_solved_spread_rate(&observations),
+                render_solved_spread_rate(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn is_exactly_the_rendered_solved_spread_rate() {
+        // No new math: the label is exactly the percent that
+        // `solved_spread_rate` reports, so the two can never disagree.
+        let cases: [&[(usize, usize)]; 8] = [
+            &[],
+            &[(47, 500)],
+            &[(0, 0)],
+            &[(47, 500), (3, 10)],
+            &[(1, 3), (0, 3)],
+            &[(0, 500), (500, 500)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected = format!("solved-spread-rate={}%", solved_spread_rate(&observations));
+            let label = render_solved_spread_rate(&observations);
+            assert_eq!(label, expected, "rows={rows:?}");
+            assert!(label.is_ascii(), "label must stay ASCII: {label:?}");
+        }
     }
 }
 
