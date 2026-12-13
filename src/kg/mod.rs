@@ -23,11 +23,13 @@
 //! and `doctor` call `status`.
 
 mod extract;
+pub mod query_ir;
 mod render;
 pub mod semdiff;
 mod store;
 mod viz;
 
+pub use query_ir::{QueryIrError, QueryOp, SymbolKind, SymbolQuery, SymbolSubject};
 pub use semdiff::{
     ChangedField, ChangedSymbol, GraphSnapshot, ImpactDelta, ImpactRef, RefSnapshot,
     SemanticDiffCounts, SemanticDiffReceipt, SkipReason, SkippedSymbol, SymbolIdentity,
