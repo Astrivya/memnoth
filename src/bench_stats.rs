@@ -596,6 +596,45 @@ pub fn verdict_label_set(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The allowed subset of a verdict-label set.
+///
+/// Defined purely by composition over [`verdict_label_set`]: that helper first
+/// yields the in-range positions' labels, deduplicated and in declaration order
+/// ([`Verdict::Win`]'s `"win"` first, then [`Verdict::NoWin`]'s `"no-win"`), and
+/// this helper keeps only those labels that also appear in `allowed`. Matching
+/// is exact and case-sensitive, so a blank label, a case variant such as
+/// `"WIN"`, or any unknown string in `allowed` simply never matches. Duplicate
+/// entries in `allowed` have no extra effect, and an out-of-range index in
+/// `indices` contributes nothing via [`verdict_label_set`]. Because the source
+/// is already in declaration order and filtering is stable, the result stays
+/// in declaration order regardless of the order of `indices` or `allowed`.
+/// The result is a fresh `Vec`: the strings are `'static`, but the container is
+/// owned by the caller and may be mutated freely without affecting any other
+/// call. Pure and deterministic: no clock, randomness, floats or I/O.
+pub fn verdict_subset(indices: &[usize], allowed: &[&str]) -> Vec<&'static str> {
+    verdict_label_set(indices)
+        .into_iter()
+        .filter(|label| allowed.contains(label))
+        .collect()
+}
+
+/// Number of labels in the allowed subset of a verdict-label set.
+///
+/// Defined purely by composition as `verdict_subset(indices, allowed).len()`:
+/// the exact length of the vector [`verdict_subset`] produces for the same
+/// inputs, returned verbatim as a `usize`. It therefore inherits that helper's
+/// semantics in full — out-of-range indices (including [`usize::MAX`]) and
+/// unknown or case-mismatched `allowed` entries contribute nothing, duplicate
+/// indices and duplicate `allowed` entries are collapsed by
+/// [`verdict_label_set`], and only labels present in `allowed` are counted.
+/// Because there are exactly two verdict labels, the result is always within
+/// `0..=2`. There is no arithmetic beyond the length read, no saturation, no
+/// floating point, clock, randomness or I/O, so the count is exact and can
+/// never disagree with [`verdict_subset`]. Pure and deterministic.
+pub fn verdict_subset_count(indices: &[usize], allowed: &[&str]) -> usize {
+    verdict_subset(indices, allowed).len()
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -1336,5 +1375,204 @@ mod tests {
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "labels are not in declaration order: {set:?}"
         );
+    }
+
+    #[test]
+    fn verdict_subset_table_driven() {
+        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+            ("empty indices", &[], &["win", "no-win"], vec![]),
+            ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
+            ("both empty", &[], &[], vec![]),
+            ("single win", &[0], &["win"], vec!["win"]),
+            ("single no-win", &[1], &["no-win"], vec!["no-win"]),
+            (
+                "both allowed are in declaration order",
+                &[1, 0],
+                &["win", "no-win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "allowed order does not change declaration order",
+                &[0, 1],
+                &["no-win", "win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "mixed: invalid indices skipped and unknown allowed ignored",
+                &[1, 2, 0, 99, 1, usize::MAX, 0],
+                &["win", "no-win", "draw"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "duplicate indices collapse and duplicate allowed has no effect",
+                &[0, 0, 1, 1, 0],
+                &["win", "win", "no-win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "unknown allowed labels yield nothing",
+                &[0, 1],
+                &["draw", "loss", "WIN"],
+                vec![],
+            ),
+            (
+                "case-sensitive: WIN does not match win",
+                &[0],
+                &["WIN"],
+                vec![],
+            ),
+            (
+                "case-sensitive: No-Win does not match no-win",
+                &[1],
+                &["No-Win"],
+                vec![],
+            ),
+            (
+                "only one of two present labels passes the filter",
+                &[0, 1],
+                &["no-win"],
+                vec!["no-win"],
+            ),
+        ];
+
+        for (name, indices, allowed, expected) in cases {
+            assert_eq!(
+                verdict_subset(indices, allowed),
+                *expected,
+                "case '{name}' (indices {indices:?}, allowed {allowed:?}) produced a different subset"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_subset_agrees_with_verdict_label_set() {
+        // Composition: the subset is exactly the allowed labels drawn from the
+        // set helper, in that helper's declaration order, so it cannot drift.
+        let cases: &[(&[usize], &[&str])] = &[
+            (&[], &["win", "no-win"]),
+            (&[0, 1], &["win"]),
+            (&[1, 0], &["no-win"]),
+            (&[0, 1, 2, usize::MAX], &["win", "no-win", "draw"]),
+            (&[0, 0, 1, 1], &["win", "win"]),
+        ];
+        for (indices, allowed) in cases {
+            let expected: Vec<&'static str> = verdict_label_set(indices)
+                .into_iter()
+                .filter(|label| allowed.contains(label))
+                .collect();
+            assert_eq!(
+                verdict_subset(indices, allowed),
+                expected,
+                "indices {indices:?} with allowed {allowed:?} disagreed with verdict_label_set"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_subset_returns_a_fresh_vector_each_call() {
+        let indices = [0, 1];
+        let allowed = ["win", "no-win"];
+        let calls: Vec<Vec<&'static str>> =
+            (0..4).map(|_| verdict_subset(&indices, &allowed)).collect();
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(*call, vec!["win", "no-win"], "call {index} differed");
+            for (other, peer) in calls.iter().enumerate() {
+                if index != other {
+                    assert_ne!(
+                        call.as_ptr(),
+                        peer.as_ptr(),
+                        "calls {index} and {other} share backing storage"
+                    );
+                }
+            }
+        }
+        // A mutation is confined to the vector it is applied to.
+        let mut mutated = calls[0].clone();
+        mutated[0] = "changed";
+        mutated.push("extra");
+        assert_eq!(
+            verdict_subset(&indices, &allowed),
+            vec!["win", "no-win"],
+            "mutation leaked into a later call"
+        );
+    }
+
+    #[test]
+    fn verdict_subset_count_table_driven() {
+        let cases: &[(&str, &[usize], &[&str], usize)] = &[
+            ("empty indices", &[], &["win", "no-win"], 0),
+            ("empty allowed keeps nothing", &[0, 1], &[], 0),
+            ("both empty", &[], &[], 0),
+            ("single win", &[0], &["win"], 1),
+            ("single no-win", &[1], &["no-win"], 1),
+            ("both allowed", &[1, 0], &["win", "no-win"], 2),
+            (
+                "allowed order does not change the count",
+                &[0, 1],
+                &["no-win", "win"],
+                2,
+            ),
+            (
+                "mixed: invalid indices skipped and unknown allowed ignored",
+                &[1, 2, 0, 99, 1, usize::MAX, 0],
+                &["win", "no-win", "draw"],
+                2,
+            ),
+            (
+                "duplicates collapse to a count of two",
+                &[0, 0, 1, 1, 0],
+                &["win", "win", "no-win"],
+                2,
+            ),
+            (
+                "duplicate allowed has no effect",
+                &[0, 0, 0],
+                &["win", "win"],
+                1,
+            ),
+            (
+                "unknown allowed labels yield a count of zero",
+                &[0, 1],
+                &["draw", "loss", "WIN"],
+                0,
+            ),
+            ("case-sensitive: WIN does not match win", &[0], &["WIN"], 0),
+            (
+                "case-sensitive: No-Win does not match no-win",
+                &[1],
+                &["No-Win"],
+                0,
+            ),
+            (
+                "only one of two present labels passes the filter",
+                &[0, 1],
+                &["no-win"],
+                1,
+            ),
+            (
+                "all-invalid indices yield a count of zero",
+                &[2, 99, usize::MAX],
+                &["win", "no-win"],
+                0,
+            ),
+        ];
+
+        for (name, indices, allowed, expected) in cases {
+            let count = verdict_subset_count(indices, allowed);
+            assert_eq!(
+                count, *expected,
+                "case '{name}' (indices {indices:?}, allowed {allowed:?}) produced a different count"
+            );
+            // Exact composition: the count is the length of verdict_subset's
+            // result, so it can never drift from that helper.
+            assert_eq!(
+                count,
+                verdict_subset(indices, allowed).len(),
+                "case '{name}' was not the length of verdict_subset"
+            );
+            // There are exactly two verdict labels, so a count above two is
+            // impossible for any input.
+            assert!(count <= 2, "case '{name}' counted more than two labels");
+        }
     }
 }

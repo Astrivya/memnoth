@@ -127,6 +127,15 @@ pub fn audit_failure_label(records: usize, failures: usize) -> &'static str {
     }
 }
 
+/// Render a one-line, human-readable audit failure label from the pass counts.
+///
+/// Pure: no I/O and no clock and no new arithmetic. Composes
+/// `audit_failure_label` into the `audit: <label>` shape, so all classification
+/// stays in that one helper and the two can never disagree.
+pub fn render_audit_failure_label(records: usize, failures: usize) -> String {
+    format!("audit: {}", audit_failure_label(records, failures))
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -549,6 +558,37 @@ mod tests {
                 audit_failure_label(records, failures),
                 expected,
                 "records={records} failures={failures}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_audit_failure_label_matches_exact_boundary_table() {
+        // (records, failures, expected rendered label). Cases straddle every
+        // pass/warn/fail boundary, including empty trails, the single-record
+        // all-fail case, stray failures and overflow-sized counts.
+        let cases: &[(usize, usize, &str)] = &[
+            (0, 0, "audit: pass"),                   // empty trail
+            (0, 9, "audit: pass"),                   // empty trail ignores stray failures
+            (1, 0, "audit: pass"),                   // single success
+            (usize::MAX, 0, "audit: pass"),          // huge record count, no failures
+            (12, 3, "audit: warn"),                  // failures below records
+            (3, 1, "audit: warn"),                   // mixed
+            (11, 10, "audit: warn"),                 // one short of all-fail
+            (usize::MAX, 1, "audit: warn"),          // huge count, one failure
+            (1, 1, "audit: fail"),                   // all fail, single record
+            (7, 7, "audit: fail"),                   // all fail
+            (4, 9, "audit: fail"),                   // failures beyond records
+            (usize::MAX, usize::MAX, "audit: fail"), // both overflow-sized
+        ];
+        for &(records, failures, expected) in cases {
+            let rendered = render_audit_failure_label(records, failures);
+            assert_eq!(rendered, expected, "records={records} failures={failures}");
+            assert_eq!(rendered.lines().count(), 1, "label must be one line");
+            assert_eq!(
+                rendered,
+                format!("audit: {}", audit_failure_label(records, failures)),
+                "renderer must compose audit_failure_label"
             );
         }
     }
