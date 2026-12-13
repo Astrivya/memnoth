@@ -92,3 +92,99 @@ pub fn may_query_org_brain(
 ) -> bool {
     query_scope_for(caller_org, owner_org, consent_active, federated).allows_query()
 }
+
+/// A receipt recording one gate decision: who queried whose brain, under
+/// what scope, whether it was allowed, and when (`at_ms` is supplied by the
+/// caller; this module keeps no clock of its own).
+///
+/// `digest` is the lowercase hex SHA-256 of the canonical preimage
+/// `caller|owner|scope|allowed|at_ms`, built from the trimmed organisation
+/// ids, [`QueryScope::as_str`], and `allowed` rendered as `true`/`false`.
+/// Identical decisions at identical times therefore digest identically, and
+/// any change to a field changes the digest.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueryReceipt {
+    pub caller_org: String,
+    pub owner_org: String,
+    pub scope: QueryScope,
+    pub allowed: bool,
+    pub at_ms: i64,
+    pub digest: String,
+}
+
+/// Build the [`QueryReceipt`] for a caller querying an owner organisation's
+/// brain at `at_ms`.
+///
+/// `scope` and `allowed` come solely from [`query_scope_for`] — there is no
+/// second decision path — with `allowed = scope != QueryScope::Denied`. The
+/// stored ids are the trimmed inputs, matching how the gate compares them.
+pub fn receipt_for(
+    caller_org: &str,
+    owner_org: &str,
+    consent_active: bool,
+    federated: bool,
+    at_ms: i64,
+) -> QueryReceipt {
+    let scope = query_scope_for(caller_org, owner_org, consent_active, federated);
+    let allowed = scope != QueryScope::Denied;
+    let caller_org = caller_org.trim().to_string();
+    let owner_org = owner_org.trim().to_string();
+    let canonical = format!("{caller_org}|{owner_org}|{scope}|{allowed}|{at_ms}");
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+    QueryReceipt {
+        caller_org,
+        owner_org,
+        scope,
+        allowed,
+        at_ms,
+        digest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QueryScope, receipt_for};
+
+    #[test]
+    fn same_org_receipt_is_allowed_own_org() {
+        let receipt = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        assert_eq!(receipt.caller_org, "org-a");
+        assert_eq!(receipt.owner_org, "org-a");
+        assert_eq!(receipt.scope, QueryScope::OwnOrg);
+        assert!(receipt.allowed);
+        assert_eq!(receipt.at_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn denied_receipt_has_denied_scope() {
+        let receipt = receipt_for("org-a", "org-b", true, false, 1_700_000_000_000);
+        assert_eq!(receipt.scope, QueryScope::Denied);
+        assert!(!receipt.allowed);
+    }
+
+    #[test]
+    fn digest_matches_canonical_preimage() {
+        let receipt = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        // SHA-256 hex of "org-a|org-a|own_org|true|1700000000000".
+        assert_eq!(
+            receipt.digest,
+            "9c24e526710fb1aacbcfd98a22adcf2be26fc1ef6bba37bdfc2d1996b43d598b"
+        );
+    }
+
+    #[test]
+    fn digest_is_stable_across_calls() {
+        let first = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        let second = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        assert_eq!(first, second);
+        assert_eq!(first.digest, second.digest);
+    }
+
+    #[test]
+    fn digest_differs_when_at_ms_differs() {
+        let first = receipt_for("org-a", "org-a", true, false, 1_700_000_000_000);
+        let second = receipt_for("org-a", "org-a", true, false, 1_700_000_000_001);
+        assert_ne!(first.digest, second.digest);
+    }
+}
