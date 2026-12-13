@@ -509,6 +509,14 @@ pub fn list_spaces(home: &Path, owner_team: &str) -> Result<Vec<ProjectSpace>> {
 
 /* ---------------------------------- views ---------------------------------- */
 
+/// A one-line summary of a team's size, for callers that only have the counts.
+///
+/// Pure: it reads no state, formats the two numbers verbatim, and emits exactly
+/// one line with no trailing newline.
+pub fn render_team_summary(members: usize, pending: usize) -> String {
+    format!("team members={members} pending={pending}")
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -693,6 +701,27 @@ mod tests {
             created_by_email: Some("owner@example.com".into()),
             created_at: "2026-03-01T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn team_summary_is_exactly_one_line_with_both_counts() {
+        assert_eq!(render_team_summary(3, 1), "team members=3 pending=1");
+    }
+
+    #[test]
+    fn team_summary_handles_zero_and_multidigit_counts_exactly() {
+        assert_eq!(render_team_summary(0, 0), "team members=0 pending=0");
+        assert_eq!(render_team_summary(12, 0), "team members=12 pending=0");
+        assert_eq!(render_team_summary(0, 7), "team members=0 pending=7");
+        assert_eq!(
+            render_team_summary(1234, 5678),
+            "team members=1234 pending=5678"
+        );
+        // No trailing newline, no leading/trailing whitespace.
+        let text = render_team_summary(9, 4);
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains('\n'));
+        assert_eq!(text.trim(), text);
     }
 
     #[test]

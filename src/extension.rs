@@ -258,6 +258,28 @@ pub fn duplicate_extension_count(names: &[String]) -> usize {
     duplicates
 }
 
+/// Return the indices of the first occurrence of each exact non-blank name,
+/// in input order. Pure — it only reads its input, with no store access, I/O,
+/// or clock. Comparison is case-sensitive and uses the exact string, with no
+/// trimming or normalization: two entries match only when exactly equal.
+/// Blank (empty or whitespace-only) entries are ignored entirely — they are
+/// neither given an index nor added to the set of seen names. A name that
+/// reappears later is skipped; only its earliest index is returned, and that
+/// index is the original position in `names` (not a compacted position).
+pub fn first_occurrence_indices(names: &[String]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut indices = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if seen.insert(name.as_str()) {
+            indices.push(index);
+        }
+    }
+    indices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,6 +453,72 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(duplicate_extension_count(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn first_occurrence_indices_table_driven() {
+        let cases: Vec<(&str, Vec<String>, Vec<usize>)> = vec![
+            ("empty", vec![], vec![]),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                vec![0, 1, 2],
+            ),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                vec![0, 2],
+            ),
+            (
+                "repeated many",
+                vec!["alpha".into(), "alpha".into(), "alpha".into()],
+                vec![0],
+            ),
+            (
+                "blanks",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                vec![0],
+            ),
+            (
+                "blanks ignored between duplicates",
+                vec!["alpha".into(), "".into(), "   ".into(), "alpha".into()],
+                vec![0],
+            ),
+            (
+                "indices are original positions",
+                vec!["".into(), "alpha".into(), "beta".into(), "alpha".into()],
+                vec![1, 2],
+            ),
+            (
+                "case-sensitive",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alpha".into(),
+                ],
+                vec![0, 1, 2],
+            ),
+            (
+                "exact no trim",
+                vec![" alpha".into(), "alpha ".into(), " alpha".into()],
+                vec![0, 1],
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                    "日本語".into(),
+                ],
+                vec![0, 3],
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(first_occurrence_indices(&names), expected, "case: {label}");
         }
     }
 }
