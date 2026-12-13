@@ -722,6 +722,123 @@ fn strongest_variant(entries: &[GlossaryTerm]) -> GlossaryTerm {
     variant
 }
 
+/// One observed use of a term, before derivation decides what it is worth:
+/// the term and definition as seen in a source, the scope that source applies
+/// to, the tier of its evidence, and where the evidence was seen.
+///
+/// `evidence_ref` and `author` record provenance for the caller: routing a
+/// derived term to an owner, and naming who may not verify it, both need
+/// them. [`GlossaryTerm`] has no fields for them, so derivation does not
+/// carry them onto the term; the caller keeps the observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermObservation {
+    term: String,
+    definition: String,
+    scope: GlossaryScope,
+    tier: EvidenceTier,
+    evidence_ref: String,
+    author: String,
+}
+
+impl TermObservation {
+    /// An observation as supplied by an extractor. Text fields are trimmed.
+    /// Validation — non-empty term and definition, an identifier for scoped
+    /// scopes — happens in [`derive_terms`], which drops observations that
+    /// cannot form a [`GlossaryTerm`].
+    pub fn new(
+        term: impl Into<String>,
+        definition: impl Into<String>,
+        scope: GlossaryScope,
+        tier: EvidenceTier,
+        evidence_ref: impl Into<String>,
+        author: impl Into<String>,
+    ) -> Self {
+        TermObservation {
+            term: term.into().trim().to_string(),
+            definition: definition.into().trim().to_string(),
+            scope,
+            tier,
+            evidence_ref: evidence_ref.into().trim().to_string(),
+            author: author.into().trim().to_string(),
+        }
+    }
+
+    /// The term as observed.
+    pub fn term(&self) -> &str {
+        &self.term
+    }
+
+    /// The definition as observed.
+    pub fn definition(&self) -> &str {
+        &self.definition
+    }
+
+    /// The scope the observation applies in.
+    pub fn scope(&self) -> &GlossaryScope {
+        &self.scope
+    }
+
+    /// The evidence tier of the observation.
+    pub const fn tier(&self) -> EvidenceTier {
+        self.tier
+    }
+
+    /// Where the evidence was seen, e.g. a file and line reference.
+    pub fn evidence_ref(&self) -> &str {
+        &self.evidence_ref
+    }
+
+    /// Who authored the evidence.
+    pub fn author(&self) -> &str {
+        &self.author
+    }
+}
+
+/// Derives glossary term drafts from observations, by way of
+/// [`merge_derived`].
+///
+/// Semantics, inherited from the merge:
+///
+/// - Observations are grouped by normalized term, then scope, then
+///   normalized definition. Within one such group the strongest-tier
+///   observation supplies the variant: its tier and its display text win,
+///   and duplicate observations of the same meaning collapse to one variant.
+/// - Tier decides duplicates, never meaning contests: every distinct
+///   definition is kept as its own candidate, so a weaker-tier definition
+///   that conflicts with a stronger one is contested, not dropped.
+/// - More than one distinct definition claiming a normalized term marks
+///   every variant of that term [`TermState::Contested`] (in one scope or
+///   across scopes) and records a contested [`Collision`].
+/// - Scopes are never merged: the same term in several scopes stays several
+///   scoped variants, each carrying only its own scope's strongest tier.
+/// - Output terms are [`GlossaryTerm::new`] drafts: state [`TermState::Draft`]
+///   unless contested above, owner empty (unrouted — derivation names no
+///   home for the term), and no scheduled expiry. `evidence_ref` and
+///   `author` are not stored on the term; see [`TermObservation`].
+/// - Observations that cannot form a term (empty term or definition after
+///   trimming, or a team/project/service scope without an identifier)
+///   produce no candidate and are dropped.
+///
+/// Ordering is the merge's deterministic order (normalized term, then scope
+/// key, then definition), so a derivation pass is re-runnable and diffable.
+pub fn derive_terms(observations: &[TermObservation]) -> MergeOutcome {
+    let candidates = observations
+        .iter()
+        .filter_map(|observation| {
+            GlossaryTerm::new(
+                observation.term.clone(),
+                observation.definition.clone(),
+                observation.scope.clone(),
+                observation.tier,
+                "",
+                None,
+            )
+            .ok()
+        })
+        .collect();
+    merge_derived(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +864,17 @@ mod tests {
             author: author.to_string(),
             new_expiry: None,
         })
+    }
+
+    fn observation(
+        term: &str,
+        definition: &str,
+        scope: GlossaryScope,
+        tier: EvidenceTier,
+        evidence_ref: &str,
+        author: &str,
+    ) -> TermObservation {
+        TermObservation::new(term, definition, scope, tier, evidence_ref, author)
     }
 
     #[test]
@@ -1121,6 +1249,213 @@ mod tests {
         );
         assert_eq!(outcome.terms[1].state(), TermState::Deprecated);
         assert!(outcome.collisions.is_empty());
+    }
+
+    #[test]
+    fn derive_agreeing_observations_yield_one_unrouted_draft_at_the_strongest_tier() {
+        let weak = observation(
+            "Atlas",
+            "The settlement ledger.",
+            GlossaryScope::team("payments"),
+            EvidenceTier::C,
+            "src/payments/atlas.rs:12",
+            "j.okafor",
+        );
+        assert_eq!(weak.evidence_ref(), "src/payments/atlas.rs:12");
+        assert_eq!(weak.author(), "j.okafor");
+        let strong = observation(
+            "atlas",
+            "the settlement ledger",
+            GlossaryScope::team("Payments"),
+            EvidenceTier::A,
+            "docs/atlas.md:3",
+            "m.rhea",
+        );
+        let outcome = derive_terms(&[weak, strong]);
+        assert_eq!(outcome.terms.len(), 1, "one meaning, one draft");
+        let term = &outcome.terms[0];
+        assert_eq!(term.normalized_term(), "atlas");
+        assert_eq!(term.tier(), EvidenceTier::A, "strongest tier wins");
+        assert_eq!(term.definition(), "the settlement ledger");
+        assert_eq!(term.state(), TermState::Draft);
+        assert_eq!(term.owner(), "", "derived terms are unrouted");
+        assert!(outcome.collisions.is_empty());
+    }
+
+    #[test]
+    fn derive_conflicting_definitions_in_one_scope_yield_contested_candidates() {
+        let outcome = derive_terms(&[
+            observation(
+                "Harbor",
+                "The log shipper.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::A,
+                "src/infra/logship.rs:4",
+                "m.rhea",
+            ),
+            observation(
+                "Harbor",
+                "The staging environment.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::C,
+                "src/infra/staging.rs:9",
+                "m.rhea",
+            ),
+        ]);
+        assert_eq!(
+            outcome.terms.len(),
+            2,
+            "neither definition is dropped for its weaker tier"
+        );
+        assert!(
+            outcome
+                .terms
+                .iter()
+                .all(|term| term.state() == TermState::Contested),
+            "conflicting candidates are contested, none wins: {:?}",
+            outcome.terms
+        );
+        assert!(outcome.terms.iter().all(|term| term.owner().is_empty()));
+        for tier in [EvidenceTier::A, EvidenceTier::C] {
+            assert!(
+                outcome.terms.iter().any(|term| term.tier() == tier),
+                "tier {tier:?} variant preserved"
+            );
+        }
+        assert_eq!(outcome.collisions.len(), 1);
+        assert!(outcome.collisions[0].contested());
+        assert_eq!(outcome.collisions[0].scopes().len(), 1);
+        assert_eq!(outcome.collisions[0].definitions().len(), 2);
+    }
+
+    #[test]
+    fn derive_multi_scope_variants_are_preserved() {
+        let outcome = derive_terms(&[
+            observation(
+                "ATL",
+                "The payments settlement ledger.",
+                GlossaryScope::team("payments"),
+                EvidenceTier::A,
+                "src/payments/atlas.rs:12",
+                "j.okafor",
+            ),
+            observation(
+                "ATL",
+                "The log shipper.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::B,
+                "src/infra/logship.rs:4",
+                "m.rhea",
+            ),
+        ]);
+        assert_eq!(outcome.terms.len(), 2, "scoped variants are never merged");
+        let keys: Vec<String> = outcome
+            .terms
+            .iter()
+            .map(|term| term.scope().key())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "team:infra:internal".to_string(),
+                "team:payments:internal".to_string()
+            ],
+            "deterministic scope-key order, both scopes present"
+        );
+        for term in &outcome.terms {
+            match term.scope().id() {
+                "payments" => assert_eq!(term.tier(), EvidenceTier::A),
+                "infra" => assert_eq!(term.tier(), EvidenceTier::B),
+                other => panic!("unexpected scope {other}"),
+            }
+        }
+        assert!(outcome.terms.iter().all(|term| term.owner().is_empty()));
+        assert!(
+            outcome
+                .terms
+                .iter()
+                .all(|term| term.state() == TermState::Contested),
+            "differing scoped definitions contest, as in merge_derived"
+        );
+        assert_eq!(outcome.collisions.len(), 1);
+        assert!(outcome.collisions[0].contested());
+        assert_eq!(outcome.collisions[0].scopes().len(), 2);
+    }
+
+    #[test]
+    fn derive_tier_c_draft_cannot_become_verified() {
+        let outcome = derive_terms(&[observation(
+            "Harbor",
+            "The log shipper.",
+            GlossaryScope::team("infra"),
+            EvidenceTier::C,
+            "src/infra/logship.rs:4",
+            "m.rhea",
+        )]);
+        assert_eq!(outcome.terms.len(), 1);
+        let draft = &outcome.terms[0];
+        assert_eq!(draft.tier(), EvidenceTier::C);
+        assert_eq!(draft.state(), TermState::Draft);
+        assert!(
+            !draft.tier().verification_queue_eligible(),
+            "tier C stays below the verification queue"
+        );
+        // Derivation leaves the term unrouted, so there is no owner whose
+        // attestation could verify it.
+        assert_eq!(
+            verify_by(draft, "infra-core", "m.rhea"),
+            Err(TransitionError::MissingOwner)
+        );
+        assert_eq!(
+            draft.state(),
+            TermState::Draft,
+            "a refused transition mutates nothing"
+        );
+    }
+
+    #[test]
+    fn derive_drops_observations_that_cannot_form_a_term() {
+        assert!(derive_terms(&[]).terms.is_empty());
+        let outcome = derive_terms(&[
+            observation(
+                "  ",
+                "A definition.",
+                GlossaryScope::organization(),
+                EvidenceTier::A,
+                "x.rs:1",
+                "a.author",
+            ),
+            observation(
+                "Atlas",
+                " ",
+                GlossaryScope::organization(),
+                EvidenceTier::A,
+                "x.rs:1",
+                "a.author",
+            ),
+            observation(
+                "Atlas",
+                "The settlement ledger.",
+                GlossaryScope::team(" "),
+                EvidenceTier::A,
+                "x.rs:1",
+                "a.author",
+            ),
+            observation(
+                "Atlas",
+                "The settlement ledger.",
+                GlossaryScope::organization(),
+                EvidenceTier::A,
+                "x.rs:1",
+                "a.author",
+            ),
+        ]);
+        assert_eq!(
+            outcome.terms.len(),
+            1,
+            "only the well-formed observation derives"
+        );
+        assert_eq!(outcome.terms[0].state(), TermState::Draft);
     }
 
     #[test]
