@@ -25,14 +25,21 @@
 
 pub mod client;
 pub mod config;
+pub mod costs;
 pub mod health;
 pub mod protocol;
+pub mod recovery;
 pub mod transport;
 
 pub use client::{CallOutcome, Client, ServerInfo, ToolInfo};
 pub use config::{ServerConfig, load_config, remove_server, save_config, set_enabled};
+pub use costs::{
+    BudgetStatus, ESTIMATOR_ID, ProfileCosts, ToolCost, check_budget, estimate_tokens_div4,
+    profile_costs,
+};
 pub use health::{Check, Health};
 pub use protocol::PROTOCOL_VERSION;
+pub use recovery::RecoveryPolicy;
 pub use transport::{HttpTransport, StdioTransport, Transport};
 
 #[cfg(test)]
