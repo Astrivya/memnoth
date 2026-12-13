@@ -618,6 +618,24 @@ pub fn verdict_subset(indices: &[usize], allowed: &[&str]) -> Vec<&'static str> 
         .collect()
 }
 
+/// Verdict labels for an indices/allowed pair, returned as a fresh vector.
+///
+/// Defined purely by composition as `verdict_subset(indices, allowed)`: this
+/// helper delegates every decision to [`verdict_subset`] and adds no logic of
+/// its own, so it can never disagree with that helper or with the verdict
+/// vocabulary. It inherits [`verdict_subset`]'s semantics in full — out-of-range
+/// indices (including [`usize::MAX`]) and unknown or case-mismatched `allowed`
+/// entries contribute nothing, duplicate indices and duplicate `allowed`
+/// entries are collapsed by [`verdict_label_set`], and only labels present in
+/// `allowed` are returned, in declaration order ([`Verdict::Win`]'s `"win"`
+/// first, then [`Verdict::NoWin`]'s `"no-win"`). The result is a fresh `Vec`:
+/// the strings are `'static`, but the container is owned by the caller and may
+/// be mutated freely without affecting any other call. Pure and deterministic:
+/// no clock, randomness, floats or I/O.
+pub fn verdict_subset_labels(indices: &[usize], allowed: &[&str]) -> Vec<&'static str> {
+    verdict_subset(indices, allowed)
+}
+
 /// Number of labels in the allowed subset of a verdict-label set.
 ///
 /// Defined purely by composition as `verdict_subset(indices, allowed).len()`:
@@ -1492,6 +1510,130 @@ mod tests {
         mutated.push("extra");
         assert_eq!(
             verdict_subset(&indices, &allowed),
+            vec!["win", "no-win"],
+            "mutation leaked into a later call"
+        );
+    }
+
+    #[test]
+    fn verdict_subset_labels_table_driven() {
+        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+            ("empty indices", &[], &["win", "no-win"], vec![]),
+            ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
+            ("both empty", &[], &[], vec![]),
+            ("single win", &[0], &["win"], vec!["win"]),
+            ("single no-win", &[1], &["no-win"], vec!["no-win"]),
+            (
+                "both allowed in declaration order",
+                &[1, 0],
+                &["win", "no-win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "allowed order does not change declaration order",
+                &[0, 1],
+                &["no-win", "win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "mixed: invalid indices skipped and unknown allowed ignored",
+                &[1, 2, 0, 99, 1, usize::MAX, 0],
+                &["win", "no-win", "draw"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "duplicate indices collapse and duplicate allowed has no effect",
+                &[0, 0, 1, 1, 0],
+                &["win", "win", "no-win"],
+                vec!["win", "no-win"],
+            ),
+            (
+                "unknown allowed labels yield nothing",
+                &[0, 1],
+                &["draw", "loss", "WIN"],
+                vec![],
+            ),
+            (
+                "case-sensitive: WIN does not match win",
+                &[0],
+                &["WIN"],
+                vec![],
+            ),
+            (
+                "case-sensitive: No-Win does not match no-win",
+                &[1],
+                &["No-Win"],
+                vec![],
+            ),
+            (
+                "only one of two present labels passes the filter",
+                &[0, 1],
+                &["no-win"],
+                vec!["no-win"],
+            ),
+            (
+                "all-invalid indices yield nothing",
+                &[2, 99, usize::MAX],
+                &["win", "no-win"],
+                vec![],
+            ),
+        ];
+
+        for (name, indices, allowed, expected) in cases {
+            assert_eq!(
+                verdict_subset_labels(indices, allowed),
+                *expected,
+                "case '{name}' (indices {indices:?}, allowed {allowed:?}) produced a different subset"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_subset_labels_agrees_with_verdict_subset() {
+        // Composition: this helper is exactly verdict_subset's result, so it
+        // can never drift from the helper it delegates to.
+        let cases: &[(&[usize], &[&str])] = &[
+            (&[], &["win", "no-win"]),
+            (&[0, 1], &["win"]),
+            (&[1, 0], &["no-win"]),
+            (&[0, 1, 2, usize::MAX], &["win", "no-win", "draw"]),
+            (&[0, 0, 1, 1], &["win", "win"]),
+            (&[1, 2, 0, 99, 1, usize::MAX, 0], &["win", "no-win", "draw"]),
+        ];
+        for (indices, allowed) in cases {
+            assert_eq!(
+                verdict_subset_labels(indices, allowed),
+                verdict_subset(indices, allowed),
+                "indices {indices:?} with allowed {allowed:?} disagreed with verdict_subset"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_subset_labels_returns_a_fresh_vector_each_call() {
+        let indices = [0, 1];
+        let allowed = ["win", "no-win"];
+        let calls: Vec<Vec<&'static str>> = (0..4)
+            .map(|_| verdict_subset_labels(&indices, &allowed))
+            .collect();
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(*call, vec!["win", "no-win"], "call {index} differed");
+            for (other, peer) in calls.iter().enumerate() {
+                if index != other {
+                    assert_ne!(
+                        call.as_ptr(),
+                        peer.as_ptr(),
+                        "calls {index} and {other} share backing storage"
+                    );
+                }
+            }
+        }
+        // A mutation is confined to the vector it is applied to.
+        let mut mutated = calls[0].clone();
+        mutated[0] = "changed";
+        mutated.push("extra");
+        assert_eq!(
+            verdict_subset_labels(&indices, &allowed),
             vec!["win", "no-win"],
             "mutation leaked into a later call"
         );

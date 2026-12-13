@@ -80,6 +80,20 @@ pub fn render_automation_label(jobs: usize, running: usize) -> String {
     format!("automation: {}", automation_label(jobs, running))
 }
 
+/// Render a compact single-line automation summary.
+///
+/// Pure: a composition of [`automation_label`] only — the result depends on
+/// `jobs` and `running` alone, with no I/O, no clock and no new arithmetic.
+/// The output is `jobs=<j> running=<r> state=<label>` (for example
+/// `jobs=3 running=1 state=busy`). The coarse state label is exactly the one
+/// [`automation_label`] returns, so the two helpers cannot disagree.
+pub fn automation_summary(jobs: usize, running: usize) -> String {
+    format!(
+        "jobs={jobs} running={running} state={}",
+        automation_label(jobs, running)
+    )
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -633,8 +647,8 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::{
-        automation_label, idle_share, render_automation_label, render_automation_state,
-        running_share,
+        automation_label, automation_summary, idle_share, render_automation_label,
+        render_automation_state, running_share,
     };
 
     #[test]
@@ -818,6 +832,42 @@ mod tests {
             assert_eq!(
                 rendered,
                 format!("automation: {}", automation_label(jobs, running))
+            );
+        }
+    }
+
+    #[test]
+    fn automation_summary_exact_cases() {
+        // (jobs, running, expected line) — exact idle/busy/full boundaries.
+        let cases: &[(usize, usize, &str)] = &[
+            // idle: nothing running, regardless of the job count
+            (0, 0, "jobs=0 running=0 state=idle"),
+            (1, 0, "jobs=1 running=0 state=idle"),
+            // idle: no jobs at all, even with a nonzero running count
+            (0, 1, "jobs=0 running=1 state=idle"),
+            // busy: strictly between zero and the job count
+            (2, 1, "jobs=2 running=1 state=busy"),
+            (3, 2, "jobs=3 running=2 state=busy"),
+            (1000, 999, "jobs=1000 running=999 state=busy"),
+            // full: every job running, exact boundary
+            (1, 1, "jobs=1 running=1 state=full"),
+            (3, 3, "jobs=3 running=3 state=full"),
+            // full: over-count clamps to full
+            (1, 2, "jobs=1 running=2 state=full"),
+            (3, 5, "jobs=3 running=5 state=full"),
+        ];
+        for &(jobs, running, expected) in cases {
+            let rendered = automation_summary(jobs, running);
+            assert_eq!(rendered, expected, "automation_summary({jobs}, {running})");
+            assert!(!rendered.contains('\n'));
+            assert!(!rendered.contains('\r'));
+            // The summary is a pure composition of the label helper.
+            assert_eq!(
+                rendered,
+                format!(
+                    "jobs={jobs} running={running} state={}",
+                    automation_label(jobs, running)
+                )
             );
         }
     }

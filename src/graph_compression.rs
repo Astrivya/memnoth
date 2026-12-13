@@ -35,7 +35,7 @@
 //! by the caller (`<store path> + ".compact"` by convention, see
 //! [`sidecar_path`]). The original `graph.db` bytes are never modified.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use memnoth_codegraph::Store as ExistingStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -391,6 +391,18 @@ pub fn render_bucket_counts(counts: &BucketCounts) -> String {
         "buckets none={} partial={} full={}",
         counts.none, counts.partial, counts.full
     )
+}
+
+/// Render the `full`-bucket percentage of a [`BucketCounts`] as one stable,
+/// single-line report.
+///
+/// Pure: it composes [`bucket_ratio`] with a single `format!` and performs no
+/// comparison or arithmetic of its own, performs no I/O, and reads no clock.
+/// The layout is `bucket-ratio=<pct>%`, where `<pct>` is the whole percent
+/// returned by [`bucket_ratio`] — always in `0..=100`. An all-zero
+/// [`BucketCounts`] renders `bucket-ratio=0%`.
+pub fn render_bucket_ratio(counts: &BucketCounts) -> String {
+    format!("bucket-ratio={}%", bucket_ratio(counts))
 }
 
 /// Runtime feature flag and strictness knobs for the compact experiment.
@@ -1745,6 +1757,47 @@ mod tests {
         ];
         for (counts, expected) in cases {
             assert_eq!(render_bucket_counts(&counts), expected);
+        }
+    }
+
+    #[test]
+    fn render_bucket_ratio_formats_all_cases() {
+        let cases: [(BucketCounts, &str); 4] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                "bucket-ratio=0%",
+            ), // empty: zero total renders zero
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                "bucket-ratio=50%",
+            ), // mixed: 3 of 6
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 3,
+                },
+                "bucket-ratio=100%",
+            ), // all-full
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: u64::MAX as usize,
+                },
+                "bucket-ratio=100%",
+            ), // u128 intermediate: usize::MAX * 100 cannot overflow
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(render_bucket_ratio(&counts), expected);
         }
     }
 }
