@@ -101,6 +101,21 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         description: "How much reasoning the transcript shows: auto, always or never",
         value_type: "string",
     },
+    ConfigKey {
+        key: "update.channel",
+        description: "Default release channel for `mn update`: stable, beta or nightly",
+        value_type: "string",
+    },
+    ConfigKey {
+        key: "update.pin_version",
+        description: "Version the update policy names (stored and shown; not enforced yet)",
+        value_type: "string (version)",
+    },
+    ConfigKey {
+        key: "update.auto_apply",
+        description: "Apply updates automatically (stored only in this build; never applied automatically yet)",
+        value_type: "boolean",
+    },
 ];
 
 /// Validate that a key is known.
@@ -143,6 +158,32 @@ fn get_effective_value(config: &Config, key: &str) -> (Value, &'static str) {
                 },
             )
         }
+        "update.channel" => {
+            let stored = config
+                .update
+                .as_ref()
+                .and_then(|update| update.channel.clone());
+            (
+                json!(stored.clone().unwrap_or_else(|| "stable".to_string())),
+                if stored.is_some() {
+                    "config"
+                } else {
+                    "default"
+                },
+            )
+        }
+        "update.pin_version" => config
+            .update
+            .as_ref()
+            .and_then(|update| update.pin_version.as_ref())
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(Value::Null), "default")),
+        "update.auto_apply" => config
+            .update
+            .as_ref()
+            .and_then(|update| update.auto_apply)
+            .map(|value| (json!(value), "config"))
+            .unwrap_or((json!(false), "default")),
         "mcp_url" => (
             json!(
                 config
@@ -316,6 +357,14 @@ fn get_config_file_value(config: &Config, key: &str) -> Option<Value> {
             .map(|values| json!(values)),
         "provider.input_per_mtok" => config.provider.as_ref()?.input_per_mtok.map(|v| json!(v)),
         "provider.output_per_mtok" => config.provider.as_ref()?.output_per_mtok.map(|v| json!(v)),
+        "update.channel" => config.update.as_ref()?.channel.clone().map(|v| json!(v)),
+        "update.pin_version" => config
+            .update
+            .as_ref()?
+            .pin_version
+            .clone()
+            .map(|v| json!(v)),
+        "update.auto_apply" => config.update.as_ref()?.auto_apply.map(|v| json!(v)),
         _ => None,
     }
 }
@@ -448,35 +497,37 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
     let key_info = validate_key(&args.key)?;
 
     // Parse the value based on the expected type
-    let mut parsed_value: Value =
-        if key_info.key == "ui.onboarded" || key_info.key == "provider.allow_local_network" {
-            json!(matches!(
-                args.value.to_ascii_lowercase().as_str(),
-                "true" | "yes" | "1" | "on"
-            ))
-        } else if key_info.key == "provider.reasoning_efforts" {
-            json!(
-                args.value
-                    .split(',')
-                    .map(|value| value.trim().to_ascii_lowercase())
-                    .filter(|value| !value.is_empty())
-                    .collect::<Vec<_>>()
-            )
-        } else if key_info.key.contains("max_tokens") || key_info.key == "provider.context_window" {
-            json!(
-                args.value
-                    .parse::<u32>()
-                    .context("max_tokens must be an integer")?
-            )
-        } else if key_info.key.contains("per_mtok") {
-            json!(
-                args.value
-                    .parse::<f64>()
-                    .context("per_mtok values must be a number")?
-            )
-        } else {
-            json!(args.value)
-        };
+    let mut parsed_value: Value = if key_info.key == "ui.onboarded"
+        || key_info.key == "provider.allow_local_network"
+        || key_info.key == "update.auto_apply"
+    {
+        json!(matches!(
+            args.value.to_ascii_lowercase().as_str(),
+            "true" | "yes" | "1" | "on"
+        ))
+    } else if key_info.key == "provider.reasoning_efforts" {
+        json!(
+            args.value
+                .split(',')
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+        )
+    } else if key_info.key.contains("max_tokens") || key_info.key == "provider.context_window" {
+        json!(
+            args.value
+                .parse::<u32>()
+                .context("max_tokens must be an integer")?
+        )
+    } else if key_info.key.contains("per_mtok") {
+        json!(
+            args.value
+                .parse::<f64>()
+                .context("per_mtok values must be a number")?
+        )
+    } else {
+        json!(args.value)
+    };
 
     // Load current config
     let mut config = Config::load(&ctx.config_path)?;
@@ -612,6 +663,35 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
             let view = crate::tui::app::ThinkingView::parse(&args.value)
                 .map_err(|message| anyhow::anyhow!(message))?;
             config.ui.get_or_insert_default().thinking = Some(view.as_str().to_string());
+        }
+        "update.channel" => {
+            let channel = memnoth_update::Channel::parse(&args.value).map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid update.channel '{}'; must be one of: stable, beta, nightly",
+                    args.value
+                )
+            })?;
+            parsed_value = json!(channel.dist_subdir());
+            config.update.get_or_insert_default().channel = Some(channel.dist_subdir().to_string());
+        }
+        "update.pin_version" => {
+            let bare = args.value.trim().trim_start_matches('v');
+            if bare.is_empty() || memnoth_update::check_version_policy(bare, bare, false).is_err() {
+                bail!(
+                    "invalid update.pin_version '{}'; must be a version such as 0.2.0",
+                    args.value
+                );
+            }
+            parsed_value = json!(bare);
+            config.update.get_or_insert_default().pin_version = Some(bare.to_string());
+        }
+        "update.auto_apply" => {
+            let value = match args.value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" | "on" => true,
+                "false" | "no" | "0" | "off" => false,
+                _ => bail!("update.auto_apply must be true or false"),
+            };
+            config.update.get_or_insert_default().auto_apply = Some(value);
         }
         _ => bail!("unknown configuration key: {}", args.key),
     }
@@ -899,5 +979,81 @@ mod tests {
             Some(json!(2000))
         );
         assert_eq!(get_config_file_value(&config, "unknown"), None);
+    }
+
+    #[test]
+    fn update_policy_keys_show_defaults_and_round_trip_through_set() {
+        let default = Config::default();
+        let (value, source) = get_effective_value(&default, "update.channel");
+        assert_eq!(value, "stable");
+        assert_eq!(source, "default");
+        let (value, source) = get_effective_value(&default, "update.auto_apply");
+        assert_eq!(value, false);
+        assert_eq!(source, "default");
+        let (value, source) = get_effective_value(&default, "update.pin_version");
+        assert_eq!(value, Value::Null);
+        assert_eq!(source, "default");
+        assert_eq!(get_config_file_value(&default, "update.channel"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        for (key, value) in [
+            ("update.channel", "beta"),
+            ("update.pin_version", "v0.2.0"),
+            ("update.auto_apply", "true"),
+        ] {
+            set(
+                &ctx,
+                &crate::cli::ConfigSetArgs {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    json: false,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{key}={value} must be accepted: {error:#}"));
+        }
+        let saved: Config =
+            toml::from_str(&std::fs::read_to_string(&ctx.config_path).unwrap()).unwrap();
+        let policy = saved.update.as_ref().expect("the policy was persisted");
+        assert_eq!(policy.channel.as_deref(), Some("beta"));
+        assert_eq!(policy.pin_version.as_deref(), Some("0.2.0"));
+        assert!(policy.auto_apply_enabled());
+
+        let (value, source) = get_effective_value(&saved, "update.channel");
+        assert_eq!(value, "beta");
+        assert_eq!(source, "config");
+        assert_eq!(
+            get_config_file_value(&saved, "update.auto_apply"),
+            Some(json!(true))
+        );
+    }
+
+    #[test]
+    fn update_policy_set_refuses_values_it_cannot_interpret() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        for (key, value) in [
+            ("update.channel", "canary"),
+            ("update.pin_version", "not-a-version"),
+            ("update.auto_apply", "maybe"),
+        ] {
+            let error = set(
+                &ctx,
+                &crate::cli::ConfigSetArgs {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    json: false,
+                },
+            )
+            .expect_err("an uninterpretable policy value must be refused at set time");
+            assert!(
+                format!("{error:#}").contains(key),
+                "{key} must be named: {error:#}"
+            );
+        }
+        assert!(
+            !ctx.config_path.exists(),
+            "a refused value must not be written"
+        );
     }
 }

@@ -16,6 +16,7 @@ use memnoth_update::{
     Channel, Manifest, UpdateCheckResult, UpdateConfig, check_for_update, detect_managed_install,
     fetch_manifest, fetch_manifest_at, running_from_npm_package,
 };
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,30 @@ fn config_for(channel: Channel) -> UpdateConfig {
         minisign_pubkey: memnoth_update::compiled_in_pubkey(),
         ..Default::default()
     }
+}
+
+/// The channel one `mn update` run uses: the flag, else the persisted
+/// `[update]` policy, else `stable`. The policy is validated here as well as
+/// at config load, because a context built without loading a file (a session,
+/// a test) must not carry an uninterpretable channel into the updater.
+fn resolve_update_channel(
+    explicit: Option<&str>,
+    policy: &crate::context::UpdatePolicy,
+) -> Result<Channel, ErrorOutcome> {
+    policy
+        .validate()
+        .map_err(|error| ErrorOutcome::usage(error.to_string()))?;
+    if let Some(name) = explicit {
+        return Channel::parse(name).map_err(|error| ErrorOutcome::usage(error.to_string()));
+    }
+    if let Some(name) = &policy.channel {
+        return Channel::parse(name).map_err(|_| {
+            ErrorOutcome::usage(format!(
+                "invalid [update] channel '{name}'; must be one of: stable, beta, nightly"
+            ))
+        });
+    }
+    Ok(Channel::Stable)
 }
 
 /// Execute update verb.
@@ -106,11 +131,16 @@ fn run_update(
     ctx: &crate::context::AppContext,
     args: &UpdateArgs,
 ) -> Result<Outcome, ErrorOutcome> {
-    let channel = match args.channel.as_deref() {
-        Some(name) => Channel::parse(name).map_err(|e| ErrorOutcome::usage(e.to_string()))?,
-        None => Channel::Stable,
-    };
+    let policy = ctx.config.update.clone().unwrap_or_default();
+    let channel = resolve_update_channel(args.channel.as_deref(), &policy)?;
     let config = config_for(channel);
+
+    if args.list {
+        return list_versions(&config);
+    }
+    if args.history {
+        return show_update_history(&ctx.home);
+    }
 
     if args.rollback {
         let running = env::current_exe().map_err(|error| {
@@ -154,13 +184,18 @@ fn run_update(
     }
 
     if let Some(version) = args.version.as_deref() {
-        return install_specific_version(&config, version, args);
+        return install_specific_version(&config, version, args, &update_history_path(&ctx.home));
     }
 
     match check_for_update(&config) {
-        Ok(result) if result.update_available => {
-            apply(&config, &result.manifest, "latest", false, args)
-        }
+        Ok(result) if result.update_available => apply(
+            &config,
+            &result.manifest,
+            "latest",
+            false,
+            args,
+            &update_history_path(&ctx.home),
+        ),
         Ok(result) => Ok(Outcome::text(status_for(&config, &result))),
         Err(e) => Err(failure(e)),
     }
@@ -311,6 +346,182 @@ pub fn rollback_to_version(
     memnoth_update::apply_update_to(current_exe, config, &manifest, true, &dir, no_verify)?;
 
     Ok(())
+}
+
+/// One successful update, as recorded by [`append_update_history`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdateHistoryEntry {
+    version: String,
+    channel: String,
+    applied_at: String,
+}
+
+/// Where recorded updates live: one JSON object per line beside the config,
+/// appended to, never rewritten.
+fn update_history_path(home: &Path) -> PathBuf {
+    home.join("update-history.jsonl")
+}
+
+fn append_update_history(path: &Path, entry: &UpdateHistoryEntry) -> Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{}", serde_json::to_string(entry)?)?;
+    Ok(())
+}
+
+fn load_update_history(path: &Path) -> Result<Vec<UpdateHistoryEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for (index, line) in fs::read_to_string(path)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: UpdateHistoryEntry = serde_json::from_str(line).map_err(|error| {
+            anyhow!(
+                "{} line {} is not a recorded update: {error}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn record_update_history(path: &Path, version: &str, channel: &str) -> Result<()> {
+    append_update_history(
+        path,
+        &UpdateHistoryEntry {
+            version: version.trim_start_matches('v').to_string(),
+            channel: channel.to_string(),
+            applied_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        },
+    )
+}
+
+/// The history `--history` shows: the append-only file when it has entries,
+/// otherwise the single `installed_version` the updater's cache already kept
+/// in `update.json` from before this file existed. That fallback entry has no
+/// channel or time to claim, so both stay empty rather than invented.
+fn load_history_for_home(home: &Path) -> Result<Vec<UpdateHistoryEntry>> {
+    let entries = load_update_history(&update_history_path(home))?;
+    if !entries.is_empty() {
+        return Ok(entries);
+    }
+    #[derive(Deserialize)]
+    struct Cached {
+        installed_version: Option<String>,
+    }
+    if let Ok(text) = fs::read_to_string(home.join("update.json"))
+        && let Ok(cached) = serde_json::from_str::<Cached>(&text)
+        && let Some(version) = cached
+            .installed_version
+            .filter(|version| !version.trim().is_empty())
+    {
+        return Ok(vec![UpdateHistoryEntry {
+            version,
+            channel: String::new(),
+            applied_at: String::new(),
+        }]);
+    }
+    Ok(Vec::new())
+}
+
+fn format_update_history(
+    entries: &[UpdateHistoryEntry],
+    history_path: &Path,
+) -> (String, serde_json::Value) {
+    let data = serde_json::json!({
+        "history_path": history_path.display().to_string(),
+        "entries": entries,
+    });
+    if entries.is_empty() {
+        return (
+            format!(
+                "No updates have been recorded on this machine yet.\nHistory file: {}",
+                history_path.display()
+            ),
+            data,
+        );
+    }
+    let mut lines = vec!["Updates recorded on this machine:".to_string()];
+    for entry in entries {
+        let when = if entry.applied_at.is_empty() {
+            "unknown time"
+        } else {
+            entry.applied_at.as_str()
+        };
+        if entry.channel.is_empty() {
+            lines.push(format!("  {when}  {}", entry.version));
+        } else {
+            lines.push(format!(
+                "  {when}  {}  (channel: {})",
+                entry.version, entry.channel
+            ));
+        }
+    }
+    (lines.join("\n"), data)
+}
+
+fn show_update_history(home: &Path) -> Result<Outcome, ErrorOutcome> {
+    let entries = load_history_for_home(home).map_err(failure)?;
+    let (text, data) = format_update_history(&entries, &update_history_path(home));
+    Ok(Outcome::new("update.history", text, data))
+}
+
+/// `mn update --list`: what this release host advertises, from the same
+/// manifest `--check` reads — the latest build plus its `previous_versions`.
+fn list_versions(config: &UpdateConfig) -> Result<Outcome, ErrorOutcome> {
+    let manifest = fetch_manifest(config, config.channel).map_err(failure)?;
+    let (text, data) = format_version_list(&config.current_version, &manifest);
+    Ok(Outcome::new("update.list", text, data))
+}
+
+fn format_version_list(current: &str, manifest: &Manifest) -> (String, serde_json::Value) {
+    let channel = manifest.channel.dist_subdir();
+    let mut versions = vec![manifest.version.trim_start_matches('v').to_string()];
+    versions.extend(
+        manifest
+            .previous_versions
+            .iter()
+            .map(|entry| entry.version.trim_start_matches('v').to_string()),
+    );
+    let data = serde_json::json!({
+        "current_version": current,
+        "latest_version": manifest.version,
+        "channel": channel,
+        "versions": versions,
+        "previous_versions": manifest
+            .previous_versions
+            .iter()
+            .map(|entry| serde_json::json!({"version": entry.version, "url": entry.url}))
+            .collect::<Vec<_>>(),
+    });
+
+    let mut lines = vec![
+        format!("Available versions (channel: {channel}):"),
+        format!("  current  {current}"),
+        format!("  latest   {}", manifest.version),
+    ];
+    if manifest.previous_versions.is_empty() {
+        lines.push(String::new());
+        lines.push("Previous versions: none are advertised by this release host.".to_string());
+    } else {
+        lines.push(String::new());
+        lines.push("Previous versions:".to_string());
+        for entry in &manifest.previous_versions {
+            lines.push(format!("  {} → {}", entry.version, entry.url));
+        }
+    }
+    (lines.join("\n"), data)
 }
 
 /// Execute install verb.
@@ -862,24 +1073,42 @@ fn check_update(
                  mcp             {} → {}  (bundled server)",
                 config.current_version, manifest.version, mcp_now, manifest.version
             );
+            let policy = ctx.config.update.clone().unwrap_or_default();
+            let policy_line = format!(
+                "Update policy: channel {}, pin {}, auto-apply {} (stored only; \
+                 this build never applies an update by itself)",
+                config.channel.dist_subdir(),
+                policy.pin_version.as_deref().unwrap_or("(none)"),
+                if policy.auto_apply_enabled() {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
             Ok(Outcome::new(
                 "update.check",
                 format!(
                     "Update available: {} → {} (channel: {})\nPublished: {}\n\n{}{}\n\n\
-                     {}\n\nRun `memnoth update` to install it.",
+                     {}\n\n{}\n\nRun `memnoth update` to install it.",
                     config.current_version,
                     manifest.version,
                     manifest.channel.dist_subdir(),
                     manifest.published_at.format("%Y-%m-%d %H:%M UTC"),
                     manifest.notes.as_deref().unwrap_or("No release notes"),
                     previous,
-                    components
+                    components,
+                    policy_line
                 ),
                 serde_json::json!({
                     "current_version": config.current_version,
                     "latest_version": manifest.version,
                     "channel": manifest.channel.dist_subdir(),
                     "components": ["cli", "kg", "vault", "mcp"],
+                    "update_policy": {
+                        "channel": config.channel.dist_subdir(),
+                        "pin_version": policy.pin_version,
+                        "auto_apply": policy.auto_apply_enabled(),
+                    },
                 }),
             ))
         }
@@ -898,6 +1127,7 @@ fn install_specific_version(
     config: &UpdateConfig,
     version: &str,
     args: &UpdateArgs,
+    history_path: &Path,
 ) -> Result<Outcome, ErrorOutcome> {
     let bare = version.trim().trim_start_matches('v').to_string();
     let mut last_error = None;
@@ -910,7 +1140,7 @@ fn install_specific_version(
                         manifest.version
                     )));
                 }
-                return apply(config, &manifest, &dir, true, args);
+                return apply(config, &manifest, &dir, true, args, history_path);
             }
             Err(error) => last_error = Some(error),
         }
@@ -930,6 +1160,7 @@ fn apply(
     artifact_dir: &str,
     explicit: bool,
     args: &UpdateArgs,
+    history_path: &Path,
 ) -> Result<Outcome, ErrorOutcome> {
     if let Some(manager) = detect_managed_install()
         && !args.no_verify
@@ -956,6 +1187,13 @@ fn apply(
     // A cache failure is not an update failure: the binaries are already in
     // place. The only cost is that the next launch may repeat the notice.
     let _ = memnoth_update::record_installed_version(&applied.version);
+    // Same bargain as the cache above: the binaries are already in place, so
+    // a history write that fails must not turn a landed update into an error.
+    let _ = record_update_history(
+        history_path,
+        &applied.version,
+        manifest.channel.dist_subdir(),
+    );
     // The swap already refreshes the sibling alias; do it once more from the
     // canonical running path so a symlinked `mn` invocation cannot leave its
     // copy-alias (`mn.exe` on Windows) on the previous build. Best-effort:
@@ -1456,8 +1694,170 @@ mod tests {
             version: Some("0.1.0-beta.1".to_string()),
             no_verify: false,
             rollback: false,
+            list: false,
+            history: false,
         };
         assert_eq!(args.version.as_deref(), Some("0.1.0-beta.1"));
         assert_eq!("v0.1.0-beta.1".trim_start_matches('v'), "0.1.0-beta.1");
+    }
+
+    #[test]
+    fn the_persisted_channel_is_the_default_and_the_flag_wins() {
+        let policy = crate::context::UpdatePolicy {
+            channel: Some("beta".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_update_channel(None, &policy).unwrap(),
+            Channel::Beta
+        );
+        assert_eq!(
+            resolve_update_channel(Some("nightly"), &policy).unwrap(),
+            Channel::Nightly,
+            "an explicit --channel outranks the stored policy"
+        );
+        assert_eq!(
+            resolve_update_channel(None, &crate::context::UpdatePolicy::default()).unwrap(),
+            Channel::Stable
+        );
+
+        let invalid = crate::context::UpdatePolicy {
+            channel: Some("canary".to_string()),
+            ..Default::default()
+        };
+        let error = resolve_update_channel(None, &invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("stable, beta, nightly"),
+            "{error}"
+        );
+        assert!(resolve_update_channel(Some("canary"), &policy).is_err());
+    }
+
+    #[test]
+    fn recorded_updates_round_trip_through_the_history_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A nested path: appending must create the directory, not assume it.
+        let path = dir.path().join("state").join("update-history.jsonl");
+        let first = UpdateHistoryEntry {
+            version: "0.2.8".to_string(),
+            channel: "stable".to_string(),
+            applied_at: "2026-12-13T10:00:00Z".to_string(),
+        };
+        let second = UpdateHistoryEntry {
+            version: "0.2.9".to_string(),
+            channel: "beta".to_string(),
+            applied_at: "2026-12-13T11:00:00Z".to_string(),
+        };
+        append_update_history(&path, &first).unwrap();
+        append_update_history(&path, &second).unwrap();
+
+        assert_eq!(load_update_history(&path).unwrap(), vec![first, second]);
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 2, "one JSON object per recorded update");
+
+        let (text, data) = format_update_history(&load_update_history(&path).unwrap(), &path);
+        assert!(text.contains("0.2.8"), "{text}");
+        assert!(text.contains("channel: beta"), "{text}");
+        assert_eq!(data["entries"][1]["version"], "0.2.9");
+    }
+
+    #[test]
+    fn history_falls_back_to_the_installed_version_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        // Before the history file existed, the cache in update.json was the
+        // only record. It names one version and no time or channel.
+        fs::write(
+            dir.path().join("update.json"),
+            r#"{"installed_version":"0.2.7"}"#,
+        )
+        .unwrap();
+        let entries = load_history_for_home(dir.path()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].version, "0.2.7");
+        assert!(entries[0].channel.is_empty());
+        assert!(entries[0].applied_at.is_empty());
+
+        let (text, _) = format_update_history(&entries, &update_history_path(dir.path()));
+        assert!(text.contains("unknown time"), "{text}");
+        assert!(text.contains("0.2.7"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_history_says_so_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = load_history_for_home(dir.path()).unwrap();
+        assert!(entries.is_empty());
+        let (text, data) = format_update_history(&entries, &update_history_path(dir.path()));
+        assert!(text.contains("No updates have been recorded"), "{text}");
+        assert_eq!(data["entries"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_version_list_names_the_latest_and_every_advertised_previous() {
+        let json = r#"{
+  "version": "0.2.9",
+  "channel": "stable",
+  "targets": [],
+  "checksums": {"sha256": ""},
+  "signatures": {"minisign": null, "cosign": null},
+  "previous_versions": [
+    {"version": "0.2.8", "url": "https://example.invalid/v0.2.8/manifest.json"},
+    {"version": "0.2.7", "url": "https://example.invalid/v0.2.7/manifest.json"}
+  ],
+  "published_at": "2026-12-13T10:00:00Z",
+  "notes": null
+}"#;
+        let manifest: Manifest = serde_json::from_str(json).unwrap();
+        let (text, data) = format_version_list("0.2.8", &manifest);
+        assert!(text.contains("current  0.2.8"), "{text}");
+        assert!(text.contains("latest   0.2.9"), "{text}");
+        assert!(text.contains("0.2.7"), "{text}");
+        assert!(text.contains("channel: stable"), "{text}");
+        assert_eq!(data["latest_version"], "0.2.9");
+        assert_eq!(
+            data["versions"],
+            serde_json::json!(["0.2.9", "0.2.8", "0.2.7"])
+        );
+        assert_eq!(data["previous_versions"][0]["version"], "0.2.8");
+    }
+
+    #[test]
+    fn the_version_list_says_when_no_previous_versions_are_advertised() {
+        let manifest: Manifest = serde_json::from_str(FIXTURE_V0_2_4).unwrap();
+        let (text, data) = format_version_list("0.2.4", &manifest);
+        assert!(
+            text.contains("none are advertised by this release host"),
+            "{text}"
+        );
+        assert_eq!(data["previous_versions"], serde_json::json!([]));
+        assert_eq!(data["versions"], serde_json::json!(["0.2.4"]));
+    }
+
+    #[test]
+    fn list_and_history_parse_and_refuse_each_other() {
+        use clap::Parser;
+
+        let parsed = |argv: &[&str]| crate::cli::Cli::try_parse_from(argv).map(|cli| cli.verb);
+        match parsed(&["memnoth", "update", "--list"]).unwrap() {
+            Some(crate::cli::Verb::Update(args)) => assert!(args.list && !args.history),
+            other => panic!("--list must parse as the update verb: {other:?}"),
+        }
+        match parsed(&["memnoth", "update", "--history"]).unwrap() {
+            Some(crate::cli::Verb::Update(args)) => assert!(args.history && !args.list),
+            other => panic!("--history must parse as the update verb: {other:?}"),
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from(["memnoth", "update", "--list", "--check"]).is_err(),
+            "--list installs nothing and cannot also be a check-that-applies"
+        );
+        assert!(
+            crate::cli::Cli::try_parse_from(["memnoth", "update", "--history", "--rollback"])
+                .is_err(),
+            "--history is read-only and cannot also roll back"
+        );
     }
 }

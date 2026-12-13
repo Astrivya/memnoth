@@ -193,6 +193,10 @@ pub struct Config {
     /// person's decision rather than a code path's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsConfig>,
+    /// `[update]`: persisted self-update policy. Parsed, validated and shown
+    /// (`mn config …`); `auto_apply` is stored only and changes nothing yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdatePolicy>,
     /// Vault namespace, when `mn org namespace set` selects a shared vault.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -278,6 +282,47 @@ pub struct OnboardingRecord {
     pub skipped: Vec<String>,
 }
 
+/// `[update]` — persisted self-update policy.
+///
+/// `channel` is the default when `mn update --channel` is not given.
+/// `pin_version` and `auto_apply` are parsed and shown but not enforced yet:
+/// this slice stores the policy, it does not act on it automatically.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePolicy {
+    /// `stable`, `beta` or `nightly`. None is `stable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// A version such as `0.2.0` (an optional leading `v` is accepted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_version: Option<String>,
+    /// Whether updates may apply themselves. None is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_apply: Option<bool>,
+}
+
+impl UpdatePolicy {
+    /// Whether `auto_apply` was switched on. The default is off.
+    pub fn auto_apply_enabled(&self) -> bool {
+        self.auto_apply.unwrap_or(false)
+    }
+
+    /// Refuse a channel or pin this build cannot interpret, naming the fix.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(channel) = &self.channel
+            && memnoth_update::Channel::parse(channel).is_err()
+        {
+            bail!("invalid [update] channel '{channel}'; must be one of: stable, beta, nightly");
+        }
+        if let Some(pin) = &self.pin_version {
+            let bare = pin.trim().trim_start_matches('v');
+            if bare.is_empty() || memnoth_update::check_version_policy(bare, bare, false).is_err() {
+                bail!("invalid [update] pin_version '{pin}'; must be a version such as 0.2.0");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Sync configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncConfig {
@@ -323,8 +368,16 @@ impl Config {
     /// point `mcp add` somewhere the user did not choose.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("{} is not valid config TOML", path.display())),
+            Ok(text) => {
+                let config: Self = toml::from_str(&text)
+                    .with_context(|| format!("{} is not valid config TOML", path.display()))?;
+                if let Some(update) = &config.update {
+                    update.validate().with_context(|| {
+                        format!("{} has an invalid [update] policy", path.display())
+                    })?;
+                }
+                Ok(config)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
         }
@@ -1080,6 +1133,61 @@ mod tests {
             ..Default::default()
         };
         assert!(explicit_on.telemetry_enabled());
+    }
+
+    #[test]
+    fn an_update_policy_parses_validates_and_defaults_to_no_auto_apply() {
+        let parsed: Config = toml::from_str(
+            "[update]\nchannel = \"beta\"\npin_version = \"v0.2.0\"\nauto_apply = true\n",
+        )
+        .unwrap();
+        let policy = parsed.update.expect("the [update] block parses");
+        policy.validate().unwrap();
+        assert_eq!(policy.channel.as_deref(), Some("beta"));
+        assert!(policy.pin_version.as_deref() == Some("v0.2.0"));
+        assert!(policy.auto_apply_enabled());
+
+        assert!(
+            !UpdatePolicy::default().auto_apply_enabled(),
+            "auto-apply is off unless the file says otherwise"
+        );
+        UpdatePolicy::default().validate().unwrap();
+
+        let bad_channel = UpdatePolicy {
+            channel: Some("canary".to_string()),
+            ..Default::default()
+        };
+        let error = bad_channel.validate().unwrap_err().to_string();
+        assert!(error.contains("stable, beta, nightly"), "{error}");
+
+        let bad_pin = UpdatePolicy {
+            pin_version: Some("not-a-version".to_string()),
+            ..Default::default()
+        };
+        let error = bad_pin.validate().unwrap_err().to_string();
+        assert!(error.contains("pin_version"), "{error}");
+    }
+
+    #[test]
+    fn config_load_refuses_an_invalid_update_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[update]\nchannel = \"canary\"\n").unwrap();
+        let error = Config::load(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid [update] policy"),
+            "{error:#}"
+        );
+
+        std::fs::write(
+            &path,
+            "[update]\nchannel = \"nightly\"\npin_version = \"0.2.0\"\nauto_apply = false\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let policy = loaded.update.expect("a valid policy loads");
+        assert_eq!(policy.channel.as_deref(), Some("nightly"));
+        assert!(!policy.auto_apply_enabled());
     }
 
     /// The resolver is the one place the "which server" question is answered,
