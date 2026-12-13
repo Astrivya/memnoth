@@ -21,6 +21,7 @@ use memnoth_cloud_client::{
     AcceptInviteResponse, Team, TeamDetail, TeamMember, TeamProject, TeamsResponse,
 };
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 /// The org's recent activity, for the session's team section.
 ///
@@ -248,6 +249,138 @@ pub fn remove_member(
             "can_manage": detail.can_manage,
         }),
     ))
+}
+
+/* ----------------------------- project spaces ----------------------------- */
+
+/// One local project space: a named grouping of projects owned by one team.
+///
+/// Slice 1 is the local type and its pure rules only — nothing here is
+/// persisted, synced, or shown yet. A space *references* its projects by id
+/// in `project_refs`; it never copies a project's vault or graph. The full
+/// hosted design (manifest versions, pins, policy) lands in later slices.
+///
+/// `owner_team` is the owning team's name, not its id: local team vaults are
+/// keyed by name (`<home>/teams/<name>/vault.db`), and a space's vault nests
+/// under its owner's directory so the two never collide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSpace {
+    /// Caller-assigned identity of the space. Opaque to this module beyond
+    /// being one non-empty component: uniqueness is the caller's store's job.
+    pub id: String,
+    /// Display name; also the space's directory segment (see `vault_path`).
+    pub name: String,
+    /// The owning team's name — its segment under `<home>/teams/`.
+    pub owner_team: String,
+    /// Member project refs, in the order they were added, without duplicates.
+    pub project_refs: Vec<String>,
+}
+
+impl ProjectSpace {
+    /// A new, empty space. Id, name, and owner team are trimmed and checked
+    /// by [`ProjectSpace::validate`]; projects join afterwards with
+    /// [`ProjectSpace::add_project`].
+    pub fn new(id: &str, name: &str, owner_team: &str) -> Result<Self> {
+        let space = Self {
+            id: id.trim().to_string(),
+            name: name.trim().to_string(),
+            owner_team: owner_team.trim().to_string(),
+            project_refs: Vec::new(),
+        };
+        space.validate()?;
+        Ok(space)
+    }
+
+    /// The space's invariants, checked without changing it.
+    ///
+    /// Id, name, and owner team follow the team-name rule used by `create`
+    /// and `rename` above — trimmed and non-empty — and must each be a single
+    /// path component (no separators, `.`/`..`, or control characters),
+    /// because a name becomes a directory segment under `<home>/teams/`, the
+    /// same restriction the local team-vault registration applies to a team
+    /// name. Project refs must be non-empty once trimmed and free of
+    /// duplicates.
+    pub fn validate(&self) -> Result<()> {
+        space_component(&self.id, "an id")?;
+        space_component(&self.name, "a name")?;
+        space_component(&self.owner_team, "an owner team")?;
+        let mut seen: Vec<&str> = Vec::new();
+        for project_ref in &self.project_refs {
+            let project_ref = project_ref.trim();
+            anyhow::ensure!(
+                !project_ref.is_empty(),
+                "a project space cannot hold an empty project ref"
+            );
+            anyhow::ensure!(
+                !seen.contains(&project_ref),
+                "duplicate project ref `{project_ref}`"
+            );
+            seen.push(project_ref);
+        }
+        Ok(())
+    }
+
+    /// Add a project ref. Adding one already present changes nothing and
+    /// reports `Ok(false)`; a new ref reports `Ok(true)`.
+    pub fn add_project(&mut self, project_ref: &str) -> Result<bool> {
+        let project_ref = project_ref.trim();
+        anyhow::ensure!(!project_ref.is_empty(), "a project ref is required");
+        if self.has_project(project_ref) {
+            return Ok(false);
+        }
+        self.project_refs.push(project_ref.to_string());
+        Ok(true)
+    }
+
+    /// Remove a project ref. Removing one that is not a member changes
+    /// nothing and reports `false`, so the call is safe to repeat.
+    pub fn remove_project(&mut self, project_ref: &str) -> bool {
+        let project_ref = project_ref.trim();
+        let before = self.project_refs.len();
+        self.project_refs.retain(|held| held.trim() != project_ref);
+        self.project_refs.len() != before
+    }
+
+    /// Whether the ref is already a member, ignoring surrounding whitespace.
+    pub fn has_project(&self, project_ref: &str) -> bool {
+        let project_ref = project_ref.trim();
+        self.project_refs
+            .iter()
+            .any(|held| held.trim() == project_ref)
+    }
+
+    /// The space-local vault for this space on this machine:
+    /// `<home>/teams/<owner_team>/spaces/<name>/vault.db`.
+    ///
+    /// It nests under the owner team's directory, beside — never instead of —
+    /// the team's own `vault.db`, whose path is unchanged. Derived from the
+    /// current names, so it is a pure function of `home` and the validated
+    /// space; nothing creates the directory here.
+    pub fn vault_path(&self, home: &Path) -> Result<PathBuf> {
+        self.validate()?;
+        Ok(home
+            .join("teams")
+            .join(self.owner_team.trim())
+            .join("spaces")
+            .join(self.name.trim())
+            .join("vault.db"))
+    }
+}
+
+/// One validated segment of a project space: trimmed, non-empty, and a
+/// single path component. `what` completes the sentence "needs …".
+fn space_component<'a>(value: &'a str, what: &str) -> Result<&'a str> {
+    let value = value.trim();
+    anyhow::ensure!(!value.is_empty(), "a project space needs {what}");
+    anyhow::ensure!(
+        value != "." && value != ".." && !value.contains(['/', '\\']),
+        "{what} must be a single name, not a path: `{value}`"
+    );
+    anyhow::ensure!(
+        !value.chars().any(char::is_control) && !Path::new(value).is_absolute(),
+        "{what} must be a single name, not a path: `{value}`"
+    );
+    Ok(value)
 }
 
 /* ---------------------------------- views ---------------------------------- */
@@ -537,5 +670,122 @@ mod tests {
         assert!(text.contains("can change the team"), "{text}");
         // The org role is not the team's permission: the server's answer decides.
         assert!(!text.contains("cannot change the team"), "{text}");
+    }
+
+    fn a_space(name: &str) -> ProjectSpace {
+        ProjectSpace::new("space-1", name, "platform").expect("valid space")
+    }
+
+    #[test]
+    fn a_new_space_trims_its_names_and_starts_empty() {
+        let space =
+            ProjectSpace::new(" space-1 ", " payments ", " platform ").expect("valid space");
+        assert_eq!(space.id, "space-1");
+        assert_eq!(space.name, "payments");
+        assert_eq!(space.owner_team, "platform");
+        assert!(space.project_refs.is_empty());
+        space.validate().expect("a fresh space is valid");
+    }
+
+    #[test]
+    fn a_space_rejects_an_empty_id_name_or_owner_team() {
+        let cases = [
+            ("", "payments", "platform"),
+            ("space-1", "  ", "platform"),
+            ("space-1", "payments", ""),
+        ];
+        for (id, name, owner_team) in cases {
+            assert!(
+                ProjectSpace::new(id, name, owner_team).is_err(),
+                "{id} / {name} / {owner_team}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_space_name_must_be_one_path_component() {
+        for name in ["a/b", "a\\b", "..", ".", "../payments"] {
+            assert!(
+                ProjectSpace::new("space-1", name, "platform").is_err(),
+                "{name}"
+            );
+        }
+        // The owner team is a directory segment too.
+        assert!(ProjectSpace::new("space-1", "payments", "../platform").is_err());
+    }
+
+    #[test]
+    fn adding_a_project_is_idempotent() {
+        let mut space = a_space("payments");
+        assert!(space.add_project("proj-1").expect("add"));
+        assert!(!space.add_project("proj-1").expect("re-add"));
+        assert!(!space.add_project(" proj-1 ").expect("re-add trimmed"));
+        assert_eq!(space.project_refs, vec!["proj-1".to_string()]);
+        assert!(space.has_project("proj-1"));
+        assert!(space.add_project("proj-2").expect("add second"));
+        assert_eq!(space.project_refs.len(), 2);
+        assert!(space.add_project("").is_err());
+        assert!(space.add_project("  ").is_err());
+        assert_eq!(space.project_refs.len(), 2, "a refused add changes nothing");
+    }
+
+    #[test]
+    fn removing_a_project_is_idempotent() {
+        let mut space = a_space("payments");
+        space.add_project("proj-1").expect("add");
+        space.add_project("proj-2").expect("add");
+        assert!(space.remove_project("proj-1"));
+        assert!(!space.remove_project("proj-1"), "already gone");
+        assert!(!space.remove_project(" proj-1 "));
+        assert!(!space.remove_project("proj-absent"));
+        assert_eq!(space.project_refs, vec!["proj-2".to_string()]);
+        assert!(!space.has_project("proj-1"));
+    }
+
+    #[test]
+    fn validate_catches_duplicate_or_empty_project_refs() {
+        let mut space = a_space("payments");
+        space.project_refs = vec!["proj-1".into(), " proj-1 ".into()];
+        assert!(space.validate().is_err(), "duplicates, trimmed or not");
+        space.project_refs = vec!["  ".into()];
+        assert!(space.validate().is_err(), "empty once trimmed");
+    }
+
+    #[test]
+    fn the_space_vault_nests_under_its_owner_teams_vault_dir() {
+        let home = std::path::Path::new("/home/dev/.memnoth");
+        let space = a_space("payments");
+        let path = space.vault_path(home).expect("valid space");
+        assert_eq!(
+            path,
+            home.join("teams")
+                .join("platform")
+                .join("spaces")
+                .join("payments")
+                .join("vault.db")
+        );
+        // Beside the team's own vault, not instead of it: the team path is
+        // the existing one, unchanged.
+        let team_vault = home.join("teams").join("platform").join("vault.db");
+        assert_ne!(path, team_vault);
+        assert_eq!(
+            path.parent().expect("parent"),
+            team_vault
+                .parent()
+                .expect("parent")
+                .join("spaces")
+                .join("payments")
+        );
+    }
+
+    #[test]
+    fn a_space_with_an_escaping_name_has_no_vault_path() {
+        let mut space = a_space("payments");
+        space.name = "../escape".into();
+        assert!(
+            space
+                .vault_path(std::path::Path::new("/home/dev/.memnoth"))
+                .is_err()
+        );
     }
 }
