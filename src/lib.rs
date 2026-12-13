@@ -1,10 +1,10 @@
-//! `memnoth` — one binary for the whole local product.
+//! `memnoth` â€” one binary for the whole local product.
 //!
 //! | Surface | What it is |
 //! |---|---|
 //! | [`tui`] | the session: transcript, vault context and graph state in one screen |
-//! | [`vault`] | the temporal vault — facts with the date they became true, corrections kept |
-//! | [`kg`] | the code graph — symbols, references, impact |
+//! | [`vault`] | the temporal vault â€” facts with the date they became true, corrections kept |
+//! | [`kg`] | the code graph â€” symbols, references, impact |
 //! | [`mcp`] | the MCP server and the clients registered against it |
 //! | [`provider`] | the model a turn runs against, with the two stores as tools |
 //! | [`doctor`] | which of the above is actually wired on this machine |
@@ -15,7 +15,7 @@
 //!   it for its slash commands, so `memnoth kg status` and `/kg status` cannot
 //!   drift.
 //! * **One answer, two renderings.** Every verb returns an [`output::Outcome`]
-//!   with text for a person and JSON for a program — the same JSON shape the
+//!   with text for a person and JSON for a program â€” the same JSON shape the
 //!   MCP tool returns, which is the documented promise.
 //!
 //! The binary never fabricates an answer. When a component is absent from this
@@ -229,8 +229,8 @@ pub fn run() -> ExitCode {
         // "trust passed" for the `.env` gate below.
         trust_passed = true;
     }
-    // After the trust decision, never before — and only when it passed. A verb
-    // that needs no trust (`doctor`, `auth`, `version`, …) never reads the
+    // After the trust decision, never before â€” and only when it passed. A verb
+    // that needs no trust (`doctor`, `auth`, `version`, â€¦) never reads the
     // working folder's `.env`: `doctor` in a cloned folder must report the
     // real home, not the `MEMNOTH_HOME` that folder's `.env` names. The
     // denylist in `env_file` is the second wall for trusted folders.
@@ -351,8 +351,8 @@ fn needs_harness(verb: Option<&Verb>) -> bool {
 
 /// Whether this invocation reads the project before it can answer.
 ///
-/// The rest — `doctor`, `trust`, `auth`, `version`, `completion`, `update`,
-/// `config` — reads only `~/.memnoth` and may run in any folder.
+/// The rest â€” `doctor`, `trust`, `auth`, `version`, `completion`, `update`,
+/// `config` â€” reads only `~/.memnoth` and may run in any folder.
 fn needs_trust(verb: Option<&Verb>) -> bool {
     match verb {
         None => true,
@@ -514,3 +514,87 @@ mod startup_tests {
         }
     }
 }
+
+// Feature tranche modules (audited, receipt-tested)
+// Feature tranche modules (crate root for public API + test imports)
+pub mod audit_export;
+pub mod auto_wiki;
+pub mod bench_display_verb;
+pub mod benchmark_arena;
+pub mod bitemporal_proof;
+pub mod calibration_verb;
+pub mod consent_receipts;
+pub mod context_access_audit;
+pub mod context_compile_verb;
+pub mod context_verify_verb;
+pub mod counterfactual_verb;
+pub mod cross_host_namespace;
+pub mod delegation_provenance;
+pub mod deletion_certificate;
+pub mod env_file_verb;
+pub mod evidence_links_verb;
+pub mod evidence_room;
+pub mod exit_ramp_import;
+pub mod expert_routing_verb;
+pub mod forget_proof;
+pub mod freshness;
+pub mod glossary_verb;
+pub mod guest_sharing;
+pub mod harness_compat_matrix_verb;
+pub mod host_recipes;
+pub mod incognito;
+pub mod incognito_report;
+pub mod incremental_index_wire;
+pub mod local_mcp_scan;
+pub mod no_token_tax;
+pub mod onboarding_proved;
+pub mod org_hierarchy;
+pub mod pack_passport;
+pub mod prefetch_verb;
+pub mod proof_tours;
+pub mod registry_listings;
+pub mod retrieval_experiments_verb;
+pub mod review_inbox;
+pub mod server_budgets;
+pub mod symbol_conformance_verb;
+pub mod sync_conflicts_verb;
+pub mod team_context_search;
+pub mod team_mcp_registry;
+pub mod team_pack_verb;
+pub mod team_rules;
+pub mod usage_analytics;
+pub mod verified_expiry;
+pub mod watchdog_verb;
+pub mod zero_charge;
+
+// Wave-6 feature tranche (receipt-tested modules)
+pub mod ambient_consent;
+pub mod antibiotics;
+pub mod apprenticeship;
+pub mod branch_tournaments;
+pub mod breaking_oracle;
+pub mod capability_auctions;
+pub mod change_simulation;
+pub mod consolidation_scheduler;
+pub mod dead_resurrection;
+pub mod deprecation_radar;
+pub mod dreaming;
+pub mod drift_alarms;
+pub mod fleet_kernel;
+pub mod incident_commander;
+pub mod market_maker;
+pub mod mcp_firewall;
+pub mod overnight_shifts;
+pub mod ownership_inference;
+pub mod parcel_shipping;
+pub mod provenance_chain;
+pub mod rehearsals;
+pub mod review_jury;
+pub mod self_healing_graph;
+pub mod temporal_distill;
+pub mod tool_chaos;
+pub mod tool_genome;
+pub mod tool_negotiation;
+pub mod tool_repair;
+pub mod tool_roaming;
+pub mod world_models;
