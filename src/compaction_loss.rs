@@ -387,6 +387,28 @@ pub fn selection_share(counts: &LossPathCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// Triggers outside the two named compaction paths as an integer percentage
+/// of every trigger.
+///
+/// Pure: reads only the [`LossPathCounts`] fields, composing the numerator
+/// through [`loss_total`] — with no I/O and no clock access. The numerator is
+/// `counts.total - loss_total`: records whose trigger is neither selection
+/// nor manual (e.g. [`CompactionTrigger::Auto`]). Unlike [`manual_share`] and
+/// [`selection_share`], the denominator is [`LossPathCounts::total`] — the
+/// whole set of triggers being divided. Both the subtraction and the product
+/// are computed in `u128`, so a `usize::MAX` count cannot overflow, and the
+/// subtraction saturates if the named paths ever exceed `total`. The result
+/// is `0` when `total` is `0`, and is clamped to `100`.
+pub fn other_share(counts: &LossPathCounts) -> u32 {
+    if counts.total == 0 {
+        return 0;
+    }
+    let named = loss_total(counts) as u128;
+    let other = (counts.total as u128).saturating_sub(named);
+    let percent = (other * 100) / (counts.total as u128);
+    percent.min(100) as u32
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1387,6 +1409,98 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(selection_share(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn other_share_is_integer_percent_of_triggers_outside_the_named_paths() {
+        let large = usize::MAX / 100 + 1;
+        let cases: &[(&str, LossPathCounts, u32)] = &[
+            ("empty", LossPathCounts::default(), 0),
+            (
+                "selection-only",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                0,
+            ),
+            (
+                "manual-only",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                0,
+            ),
+            (
+                "mixed-without-other",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                0,
+            ),
+            (
+                "mixed-with-other",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                25,
+            ),
+            (
+                "all-other",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 0,
+                    total: 3,
+                },
+                100,
+            ),
+            (
+                "truncates-to-integer",
+                LossPathCounts {
+                    selection: 1,
+                    manual: 1,
+                    total: 3,
+                },
+                33,
+            ),
+            (
+                "large-values-half",
+                LossPathCounts {
+                    selection: large,
+                    manual: 0,
+                    total: large.saturating_mul(2),
+                },
+                50,
+            ),
+            (
+                "u128-overflow",
+                LossPathCounts {
+                    selection: usize::MAX,
+                    manual: usize::MAX,
+                    total: usize::MAX,
+                },
+                0,
+            ),
+            (
+                "named-exceeds-total-saturates",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 1,
+                    total: 2,
+                },
+                0,
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(other_share(counts), *expected, "case: {name}");
         }
     }
 }

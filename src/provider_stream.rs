@@ -110,6 +110,21 @@ pub fn max_bytes(rows: &[(usize, usize)]) -> usize {
         .unwrap_or(0)
 }
 
+/// Difference between the largest and smallest byte count across stream
+/// rows, where each row is `(chunks, bytes)`. Pure: it reads only each row's
+/// byte half and ignores every chunk value, so the same slice always yields
+/// the same spread without touching the wire or the clock. The subtraction
+/// saturates, so an extreme pair cannot wrap back down. An empty slice has no
+/// bytes, so it is defined to be zero.
+pub fn byte_spread(rows: &[(usize, usize)]) -> usize {
+    let min = rows
+        .iter()
+        .map(|&(_chunks, bytes)| bytes)
+        .min()
+        .unwrap_or(0);
+    max_bytes(rows).saturating_sub(min)
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1097,6 +1112,28 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(max_bytes(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn byte_spread_is_exact_for_empty_mixed_duplicates_and_limits() {
+        // (rows of (chunks, bytes), expected largest-byte minus smallest-byte)
+        // — only the byte half of each row contributes; the chunk half is
+        // ignored. The subtraction saturates. An empty slice has no bytes, so
+        // it is defined to be zero.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                     // empty: defined as zero
+            (&[(3, 10)], 0),                              // single row: 10 - 10 = 0
+            (&[(3, 10), (2, 20), (0, 5)], 15),            // mixed: 20 - 5 = 15, chunks ignored
+            (&[(100, 1), (4, 7), (2, 0)], 7),             // biggest chunk has one byte: 7 - 0
+            (&[(0, 5), (9, 5), (1, 5)], 0), // duplicates: identical bytes, spread zero
+            (&[(0, 0), (0, 0)], 0),         // all zero bytes
+            (&[(0, usize::MAX), (1, 0)], usize::MAX), // largest minus smallest
+            (&[(0, usize::MAX), (0, usize::MAX)], 0), // repeated max, spread zero
+            (&[(0, usize::MAX), (0, usize::MAX - 5)], 5), // near-limit small spread
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(byte_spread(rows), *expected, "rows={rows:?}");
         }
     }
 
