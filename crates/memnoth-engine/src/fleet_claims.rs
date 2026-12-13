@@ -9,12 +9,12 @@
 //!
 //! Everything here is data and predicates: no I/O, no storage, and no
 //! clock reads. Callers pass the current time (`now_ms`) to
-//! [`Claim::expire`], [`Claim::is_active`], [`active_claims`], and
-//! [`render_claims_text`], so the same inputs always produce the same
-//! result.
+//! [`Claim::expire`], [`Claim::is_active`], [`active_claims`],
+//! [`render_claims_text`], and [`render_claims_report_text`], so the
+//! same inputs always produce the same result.
 //!
 //! Lifecycle: a claim starts [`ClaimState::Active`] via
-//! [`Claim::claim`]. Only its holder may [`release`](Claim::release)
+//! [`Claim::take`]. Only its holder may [`release`](Claim::release)
 //! it, moving it to [`ClaimState::Released`]; a release attempt by any
 //! other holder is refused and the claim is left unchanged.
 //! [`Claim::expire`] moves an active claim to [`ClaimState::Expired`]
@@ -99,7 +99,7 @@ impl Claim {
     /// The claim is not checked against any clock here; whether it is
     /// active at a given instant is decided by [`Claim::is_active`]
     /// and [`active_claims`] from the caller's `now_ms`.
-    pub fn claim(
+    pub fn take(
         id: impl Into<String>,
         holder: impl Into<String>,
         subject: impl Into<String>,
@@ -114,14 +114,14 @@ impl Claim {
         }
     }
 
-    /// Build a claim directly; see [`Claim::claim`].
+    /// Build a claim directly; see [`Claim::take`].
     pub fn new(
         id: impl Into<String>,
         holder: impl Into<String>,
         subject: impl Into<String>,
         expires_at_ms: i64,
     ) -> Self {
-        Claim::claim(id, holder, subject, expires_at_ms)
+        Claim::take(id, holder, subject, expires_at_ms)
     }
 
     /// True while the claim holds its subject at `now_ms`: the state
@@ -217,6 +217,31 @@ pub fn render_claims_text(claims: &[Claim], now_ms: i64) -> String {
         .join("\n")
 }
 
+/// Render a claims report: a summary header followed by the per-claim
+/// lines from [`render_claims_text`].
+///
+/// The first line is `claims total=<n> active=<a>`, where `total` is
+/// the number of claims and `active` is the number that satisfy
+/// [`Claim::is_active`] at `now_ms` — the same boundary as
+/// [`active_claims`] and [`render_claims_text`]. The remaining lines
+/// are exactly [`render_claims_text`] in input order, so an empty
+/// slice renders as just `claims total=0 active=0` (no placeholder).
+/// Pure: identical inputs render identically.
+pub fn render_claims_report_text(claims: &[Claim], now_ms: i64) -> String {
+    let header = format!(
+        "claims total={} active={}",
+        claims.len(),
+        claims
+            .iter()
+            .filter(|claim| claim.is_active(now_ms))
+            .count()
+    );
+    if claims.is_empty() {
+        return header;
+    }
+    format!("{}\n{}", header, render_claims_text(claims, now_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,15 +250,15 @@ mod tests {
 
     #[test]
     fn renders_exact_mixed_states_in_input_order() {
-        let mut released = Claim::claim("c2", "sess-b", "path:/b", 5_000);
+        let mut released = Claim::take("c2", "sess-b", "path:/b", 5_000);
         assert!(released.release("sess-b").is_ok());
-        let mut expired = Claim::claim("c3", "sess-c", "path:/c", 500);
+        let mut expired = Claim::take("c3", "sess-c", "path:/c", 500);
         assert!(expired.expire(NOW));
         let claims = vec![
-            Claim::claim("c1", "sess-a", "task-1", 2_000),
+            Claim::take("c1", "sess-a", "task-1", 2_000),
             released,
             expired,
-            Claim::claim("c4", "sess-d", "task-4", NOW),
+            Claim::take("c4", "sess-d", "task-4", NOW),
         ];
         assert_eq!(
             render_claims_text(&claims, NOW),
@@ -248,8 +273,8 @@ mod tests {
 
     #[test]
     fn boundary_expiry_label_uses_active_semantics_without_mutating() {
-        let at_boundary = Claim::claim("b", "holder", "subject", NOW);
-        let before_boundary = Claim::claim("a", "holder", "subject", NOW + 1);
+        let at_boundary = Claim::take("b", "holder", "subject", NOW);
+        let before_boundary = Claim::take("a", "holder", "subject", NOW + 1);
         let claims = [at_boundary, before_boundary];
         assert_eq!(
             render_claims_text(&claims, NOW),
@@ -265,5 +290,39 @@ mod tests {
     #[test]
     fn empty_claims_render_placeholder() {
         assert_eq!(render_claims_text(&[], NOW), "no claims");
+    }
+
+    #[test]
+    fn report_renders_exact_mixed_states_with_counts() {
+        let mut released = Claim::take("r1", "sess-b", "path:/b", 5_000);
+        assert!(released.release("sess-b").is_ok());
+        let mut expired = Claim::take("e1", "sess-c", "path:/c", 500);
+        assert!(expired.expire(NOW));
+        let claims = vec![
+            Claim::take("a1", "sess-a", "task-1", 2_000),
+            Claim::take("a2", "sess-d", "task-2", 5_000),
+            released,
+            expired,
+            Claim::take("b1", "sess-e", "task-5", NOW),
+        ];
+        assert_eq!(
+            render_claims_report_text(&claims, NOW),
+            concat!(
+                "claims total=5 active=2\n",
+                "a1 holder=sess-a subject=task-1 state=active\n",
+                "a2 holder=sess-d subject=task-2 state=active\n",
+                "r1 holder=sess-b subject=path:/b state=released\n",
+                "e1 holder=sess-c subject=path:/c state=expired\n",
+                "b1 holder=sess-e subject=task-5 state=expired"
+            )
+        );
+    }
+
+    #[test]
+    fn report_renders_exact_empty_header() {
+        assert_eq!(
+            render_claims_report_text(&[], NOW),
+            "claims total=0 active=0"
+        );
     }
 }

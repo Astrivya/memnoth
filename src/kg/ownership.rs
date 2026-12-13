@@ -197,6 +197,41 @@ impl OwnerCandidate {
     }
 }
 
+/// A compact snapshot of the attestation-relevant evidence behind a
+/// candidate.
+///
+/// Pure projection of [`Basis`] onto the four counts a human weighs when
+/// reviewing a proposal: touching commits, authored tests, recorded
+/// decisions, and imported approvals. Absent review evidence is reported
+/// as zero; no weighting, recency, or identity signal is carried here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EvidenceSummary {
+    /// Distinct touching commits.
+    pub touches: u64,
+    /// Tests authored for the subject.
+    pub tests_authored: u64,
+    /// Typed decisions proposed or accepted on the subject.
+    pub vault_decisions: u64,
+    /// Imported approvals, or zero when no review source was imported.
+    pub review_approvals: u64,
+}
+
+/// Summarise the attestation-relevant evidence counts of a candidate.
+///
+/// Pure projection of [`OwnerCandidate::basis`]: no scoring, no clock, no
+/// I/O. Each count is read straight from the basis field of the same
+/// name; an absent `review_approvals` (`None`) is reported as zero,
+/// because absent evidence is never a negative count of approvals.
+pub fn evidence_summary(candidate: &OwnerCandidate) -> EvidenceSummary {
+    let basis = &candidate.basis;
+    EvidenceSummary {
+        touches: basis.touches,
+        tests_authored: basis.tests_authored,
+        vault_decisions: basis.vault_decisions,
+        review_approvals: basis.review_approvals.unwrap_or(0),
+    }
+}
+
 /// Kind of touch a [`TouchRecord`] records, mirroring the per-signal
 /// counters on [`Basis`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1316,6 +1351,108 @@ mod tests {
     #[test]
     fn generate_candidates_from_empty_input_is_empty() {
         assert!(generate_candidates(&[]).is_empty());
+    }
+
+    #[test]
+    fn evidence_summary_projects_counts_from_a_generated_candidate() {
+        const DAY_MS: i64 = 86_400_000;
+        let touches = vec![
+            touch_record(
+                "a1",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Author,
+                10 * DAY_MS,
+                Some(40),
+            ),
+            touch_record(
+                "a2",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Author,
+                11 * DAY_MS,
+                Some(60),
+            ),
+            touch_record(
+                "a3",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Test,
+                12 * DAY_MS,
+                None,
+            ),
+            touch_record(
+                "a4",
+                "person-a",
+                "src/a.rs",
+                TouchKind::VaultDecision,
+                13 * DAY_MS,
+                None,
+            ),
+            touch_record(
+                "a5",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Review,
+                14 * DAY_MS,
+                None,
+            ),
+            touch_record(
+                "a6",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Review,
+                15 * DAY_MS,
+                None,
+            ),
+        ];
+
+        let candidates = generate_candidates(&touches);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            evidence_summary(&candidates[0]),
+            EvidenceSummary {
+                touches: 2,
+                tests_authored: 1,
+                vault_decisions: 1,
+                review_approvals: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn evidence_summary_of_a_zero_or_absent_candidate_is_all_zero() {
+        let zero = candidate(
+            "src/a.rs",
+            "person-zero",
+            basis(0, 0, 0, 0, None, 0, IdentityStrength::Strong),
+        );
+        assert_eq!(
+            evidence_summary(&zero),
+            EvidenceSummary {
+                touches: 0,
+                tests_authored: 0,
+                vault_decisions: 0,
+                review_approvals: 0,
+            }
+        );
+
+        // Other signals present but no review source imported: the
+        // absent `review_approvals` (`None`) still projects to zero.
+        let no_review = candidate(
+            "src/b.rs",
+            "person-b",
+            basis(10, 3, 1, 2, Some(0), 0, IdentityStrength::Strong),
+        );
+        assert_eq!(
+            evidence_summary(&no_review),
+            EvidenceSummary {
+                touches: 3,
+                tests_authored: 1,
+                vault_decisions: 2,
+                review_approvals: 0,
+            }
+        );
     }
 
     #[test]
