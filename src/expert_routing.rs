@@ -10,6 +10,9 @@
 //!   routing-weight inputs of the affected `(person, subject)` pairs.
 //! * [`load_demotion`] shrinks a weight for new load-sensitive offers when
 //!   the candidate already carries open accepted offers.
+//! * [`RoutingInbox`] (slice 2) holds the offers, dedupes an open
+//!   `(subject, candidate)` pair, applies a response through
+//!   [`learn_outcome`], and snapshots the accumulated pair weights.
 //!
 //! Everything is pure and integer-based: no clocks, no files, no network,
 //! no ranking of people. The weight constants below are the published
@@ -215,6 +218,8 @@ pub enum RoutingError {
     EmptyRedirectTarget,
     /// A redirect named the candidate themselves.
     RedirectToCandidate,
+    /// No offer in the inbox carries the given id.
+    OfferNotFound,
 }
 
 impl std::fmt::Display for RoutingError {
@@ -223,6 +228,7 @@ impl std::fmt::Display for RoutingError {
             Self::NotOffered => write!(f, "offer is no longer open"),
             Self::EmptyRedirectTarget => write!(f, "redirect target must not be empty"),
             Self::RedirectToCandidate => write!(f, "an offer cannot redirect to its candidate"),
+            Self::OfferNotFound => write!(f, "unknown offer id"),
         }
     }
 }
@@ -393,6 +399,214 @@ pub fn load_demotion(kind: RouteKind, open_accepted_offers: u32) -> i32 {
 /// instead of overflowing; the result is an ordering input within a band.
 pub fn load_adjusted_weight(kind: RouteKind, weight: i32, open_accepted_offers: u32) -> i32 {
     weight.saturating_sub(load_demotion(kind, open_accepted_offers))
+}
+
+use std::collections::BTreeMap;
+
+/// The candidate's answer to an offer in a [`RoutingInbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutingResponse {
+    /// Accept the offer.
+    Accept,
+    /// Decline it, with a closed reason and an optional note.
+    Decline {
+        reason: DeclineReason,
+        note: Option<String>,
+    },
+    /// Redirect it to `to`, with the closed reason and an optional note.
+    Redirect {
+        to: String,
+        reason: DeclineReason,
+        note: Option<String>,
+    },
+}
+
+impl RoutingResponse {
+    /// A decline with no note.
+    pub fn decline(reason: DeclineReason) -> Self {
+        Self::Decline { reason, note: None }
+    }
+
+    /// A redirect with no note.
+    pub fn redirect(to: impl Into<String>, reason: DeclineReason) -> Self {
+        Self::Redirect {
+            to: to.into(),
+            reason,
+            note: None,
+        }
+    }
+}
+
+/// A point-in-time copy of every `(person, subject)` pair's accumulated
+/// [`RoutingWeightInputs`], ordered by candidate then subject.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoutingWeightsSnapshot {
+    pairs: Vec<RoutingWeightInputs>,
+}
+
+impl RoutingWeightsSnapshot {
+    /// Every known pair's inputs, in snapshot order.
+    pub fn pairs(&self) -> &[RoutingWeightInputs] {
+        &self.pairs
+    }
+
+    /// The inputs for one pair, or `None` when no outcome has touched it.
+    pub fn inputs_for(&self, candidate: &str, subject: &str) -> Option<&RoutingWeightInputs> {
+        self.pairs
+            .iter()
+            .find(|pair| pair.candidate == candidate && pair.subject == subject)
+    }
+
+    /// The pair's effective weight, or zero when no outcome has touched it.
+    pub fn effective_weight(&self, candidate: &str, subject: &str) -> i32 {
+        self.inputs_for(candidate, subject)
+            .map_or(0, RoutingWeightInputs::effective_weight)
+    }
+}
+
+/// The inbox slice 2 adds over the pure offer core: it owns the offers and
+/// the accumulated pair weights, dedupes open offers, and turns a
+/// candidate's response into weight movement via [`learn_outcome`].
+///
+/// Pure and deterministic: ids are sequential (`offer-1`, `offer-2`, …),
+/// there is no clock and no randomness, and the same sequence of calls
+/// always yields the same offers and snapshots. Offers carry no expiry
+/// field in this slice, so "open" means exactly [`OfferState::Offered`]:
+/// decided offers are excluded from [`RoutingInbox::open_for`] and no
+/// longer block a fresh offer for the same pair.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoutingInbox {
+    offers: Vec<RouteOffer>,
+    weights: BTreeMap<(String, String), RoutingWeightInputs>,
+    next_id: u64,
+}
+
+impl RoutingInbox {
+    /// An empty inbox: no offers, no weights.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Offer `subject` to `candidate`, deduped against open offers.
+    ///
+    /// If an open ([`OfferState::Offered`]) offer for the same
+    /// `(subject, candidate)` pair already exists, that existing offer is
+    /// returned unchanged — its kind and evidence win, and no new id is
+    /// spent. A decided offer does not block a fresh one. The kind of a
+    /// newly created offer is [`RouteKind::Question`]; use
+    /// [`RoutingInbox::offer_with_kind`] for other kinds.
+    pub fn offer(
+        &mut self,
+        subject: impl Into<String>,
+        candidate: impl Into<String>,
+        evidence_refs: Vec<String>,
+    ) -> &RouteOffer {
+        self.offer_with_kind(subject, candidate, evidence_refs, RouteKind::Question)
+    }
+
+    /// [`RoutingInbox::offer`] with an explicit [`RouteKind`] for a newly
+    /// created offer. Dedupe still keys on `(subject, candidate)` alone:
+    /// an open offer for the pair is returned as-is whatever kind the
+    /// repeat call asked for.
+    pub fn offer_with_kind(
+        &mut self,
+        subject: impl Into<String>,
+        candidate: impl Into<String>,
+        evidence_refs: Vec<String>,
+        kind: RouteKind,
+    ) -> &RouteOffer {
+        let subject = subject.into();
+        let candidate = candidate.into();
+        if let Some(index) = self.offers.iter().position(|existing| {
+            existing.subject == subject && existing.candidate == candidate && existing.is_open()
+        }) {
+            return &self.offers[index];
+        }
+        self.next_id = self.next_id.saturating_add(1);
+        let offer = RouteOffer::new(
+            format!("offer-{}", self.next_id),
+            subject,
+            candidate,
+            evidence_refs,
+            kind,
+        );
+        self.offers.push(offer);
+        self.offers.last().expect("just pushed")
+    }
+
+    /// Every offer the inbox holds, in creation order.
+    pub fn offers(&self) -> &[RouteOffer] {
+        &self.offers
+    }
+
+    /// The offer with this id, whether open or decided.
+    pub fn get(&self, offer_id: &str) -> Option<&RouteOffer> {
+        self.offers.iter().find(|offer| offer.id == offer_id)
+    }
+
+    /// The candidate's open offers, in creation order. Decided offers
+    /// are excluded; there is no expiry field to exclude by.
+    pub fn open_for(&self, person: &str) -> Vec<&RouteOffer> {
+        self.offers
+            .iter()
+            .filter(|offer| offer.candidate == person && offer.is_open())
+            .collect()
+    }
+
+    /// A snapshot of every pair's accumulated weights so far.
+    pub fn weights_snapshot(&self) -> RoutingWeightsSnapshot {
+        RoutingWeightsSnapshot {
+            pairs: self.weights.values().cloned().collect(),
+        }
+    }
+
+    /// Record the candidate's response to an open offer, fold its
+    /// [`learn_outcome`] adjustments into the accumulated weights, and
+    /// return the updated weights snapshot.
+    ///
+    /// Only an [`OfferState::Offered`] offer takes a response: responding
+    /// to a decided offer fails with [`RoutingError::NotOffered`], an
+    /// unknown id with [`RoutingError::OfferNotFound`], and a refused
+    /// response changes neither the offer nor the weights. A response
+    /// whose reason carries no pair demotion still closes the offer; it
+    /// just leaves the snapshot's weights where they were.
+    pub fn respond(
+        &mut self,
+        offer_id: &str,
+        response: RoutingResponse,
+    ) -> Result<RoutingWeightsSnapshot, RoutingError> {
+        let offer = self
+            .offers
+            .iter_mut()
+            .find(|offer| offer.id == offer_id)
+            .ok_or(RoutingError::OfferNotFound)?;
+        match response {
+            RoutingResponse::Accept => offer.accept()?,
+            RoutingResponse::Decline { reason, note } => offer.decline(reason, note)?,
+            RoutingResponse::Redirect { to, reason, note } => offer.redirect(to, reason, note)?,
+        }
+        let adjustments = match learn_outcome(offer) {
+            Ok(adjustments) => adjustments,
+            Err(error) => {
+                // Unreachable through the transitions above, which
+                // validate first; restore the open state so a refusal
+                // can never leave a decided offer with no weight moved.
+                offer.state = OfferState::Offered;
+                return Err(error);
+            }
+        };
+        for adjustment in &adjustments {
+            let key = (adjustment.candidate.clone(), adjustment.subject.clone());
+            let inputs = self.weights.entry(key).or_insert_with(|| {
+                RoutingWeightInputs::new(adjustment.candidate.clone(), adjustment.subject.clone())
+            });
+            let updated = inputs
+                .with_adjustment(adjustment)
+                .expect("an adjustment names its own pair");
+            *inputs = updated;
+        }
+        Ok(self.weights_snapshot())
+    }
 }
 
 #[cfg(test)]
@@ -566,5 +780,213 @@ mod tests {
             load_adjusted_weight(RouteKind::Question, i32::MIN, 99),
             i32::MIN
         );
+    }
+
+    fn inbox_offer() -> (RoutingInbox, String) {
+        let mut inbox = RoutingInbox::new();
+        let id = inbox
+            .offer("retry-backoff", "a.okafor", vec!["commit:abc".to_string()])
+            .id
+            .clone();
+        (inbox, id)
+    }
+
+    #[test]
+    fn offer_dedupes_an_open_subject_candidate_pair() {
+        let mut inbox = RoutingInbox::new();
+        let first = inbox
+            .offer("retry-backoff", "a.okafor", vec!["commit:abc".to_string()])
+            .id
+            .clone();
+        // Same pair while still open: the existing offer comes back,
+        // whatever evidence or kind the repeat call carries.
+        let again = inbox
+            .offer_with_kind(
+                "retry-backoff",
+                "a.okafor",
+                vec!["commit:xyz".to_string()],
+                RouteKind::Review,
+            )
+            .id
+            .clone();
+        assert_eq!(again, first);
+        assert_eq!(inbox.offers().len(), 1);
+        assert_eq!(
+            inbox.get(&first).expect("offer kept").evidence_refs.len(),
+            1
+        );
+        // A different candidate or a different subject is a new offer,
+        // and the dedupe hit above spent no id.
+        let other_person = inbox.offer("retry-backoff", "m.rivera", vec![]).id.clone();
+        assert_ne!(other_person, first);
+        let other_subject = inbox.offer("webhooks", "a.okafor", vec![]).id.clone();
+        assert_eq!(other_subject, "offer-3");
+        // Once decided, the pair no longer dedupes: a fresh offer is made.
+        inbox
+            .respond(&first, RoutingResponse::Accept)
+            .expect("accept lands");
+        let fresh = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        assert_ne!(fresh, first);
+        assert_eq!(inbox.offers().len(), 4);
+    }
+
+    #[test]
+    fn accept_through_the_inbox_updates_the_pair_weights() {
+        let (mut inbox, id) = inbox_offer();
+        let snapshot = inbox
+            .respond(&id, RoutingResponse::Accept)
+            .expect("accept lands");
+        let inputs = snapshot
+            .inputs_for("a.okafor", "retry-backoff")
+            .expect("acceptance created the pair");
+        assert_eq!(inputs.accepted_weight, ACCEPTED_WEIGHT);
+        assert_eq!(inputs.effective_weight(), ACCEPTED_WEIGHT);
+        assert_eq!(
+            snapshot.effective_weight("a.okafor", "retry-backoff"),
+            ACCEPTED_WEIGHT
+        );
+        assert_eq!(snapshot.effective_weight("m.rivera", "retry-backoff"), 0);
+        assert!(inbox.open_for("a.okafor").is_empty());
+        assert_eq!(
+            inbox.get(&id).expect("offer kept").state,
+            OfferState::Accepted
+        );
+        // A second acceptance on the same pair accumulates, not replaces.
+        let second = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        let snapshot = inbox
+            .respond(&second, RoutingResponse::Accept)
+            .expect("second accept lands");
+        assert_eq!(
+            snapshot.effective_weight("a.okafor", "retry-backoff"),
+            ACCEPTED_WEIGHT * 2
+        );
+    }
+
+    #[test]
+    fn redirect_through_the_inbox_credits_the_target_pair() {
+        let (mut inbox, id) = inbox_offer();
+        let snapshot = inbox
+            .respond(
+                &id,
+                RoutingResponse::redirect("m.rivera", DeclineReason::NoLongerOwnsThis),
+            )
+            .expect("redirect lands");
+        let target = snapshot
+            .inputs_for("m.rivera", "retry-backoff")
+            .expect("redirect created the target pair");
+        assert_eq!(target.redirect_weight, REDIRECT_CREDIT_WEIGHT);
+        assert_eq!(target.effective_weight(), REDIRECT_CREDIT_WEIGHT);
+        let candidate = snapshot
+            .inputs_for("a.okafor", "retry-backoff")
+            .expect("redirect demoted the candidate pair");
+        assert_eq!(candidate.decline_weight, DECLINE_NO_LONGER_OWNS_WEIGHT);
+        assert_eq!(candidate.effective_weight(), DECLINE_NO_LONGER_OWNS_WEIGHT);
+        assert!(matches!(
+            inbox.get(&id).expect("offer kept").state,
+            OfferState::Redirected { .. }
+        ));
+    }
+
+    #[test]
+    fn decline_through_the_inbox_demotes_only_by_its_reason() {
+        let (mut inbox, id) = inbox_offer();
+        let snapshot = inbox
+            .respond(
+                &id,
+                RoutingResponse::Decline {
+                    reason: DeclineReason::NeverKnewThis,
+                    note: Some("not my area".to_string()),
+                },
+            )
+            .expect("decline lands");
+        assert_eq!(
+            snapshot.effective_weight("a.okafor", "retry-backoff"),
+            DECLINE_NEVER_KNEW_WEIGHT
+        );
+        // A blameless decline still closes the offer and moves nothing.
+        let (mut inbox, id) = inbox_offer();
+        let snapshot = inbox
+            .respond(&id, RoutingResponse::decline(DeclineReason::AtCapacity))
+            .expect("blameless decline lands");
+        assert!(snapshot.pairs().is_empty());
+        assert!(inbox.open_for("a.okafor").is_empty());
+    }
+
+    #[test]
+    fn only_an_open_offer_takes_a_response() {
+        let (mut inbox, id) = inbox_offer();
+        let snapshot = inbox
+            .respond(&id, RoutingResponse::Accept)
+            .expect("first response lands");
+        assert_eq!(
+            inbox.respond(&id, RoutingResponse::decline(DeclineReason::AtCapacity)),
+            Err(RoutingError::NotOffered)
+        );
+        // The refused second response moved no weight and kept the first answer.
+        assert_eq!(inbox.weights_snapshot(), snapshot);
+        assert_eq!(
+            inbox.get(&id).expect("offer kept").state,
+            OfferState::Accepted
+        );
+    }
+
+    #[test]
+    fn responding_to_an_unknown_offer_refuses_and_moves_nothing() {
+        let (mut inbox, id) = inbox_offer();
+        assert_eq!(
+            inbox.respond("offer-99", RoutingResponse::Accept),
+            Err(RoutingError::OfferNotFound)
+        );
+        assert!(inbox.weights_snapshot().pairs().is_empty());
+        assert_eq!(inbox.open_for("a.okafor").len(), 1);
+        assert_eq!(
+            inbox.get(&id).expect("offer kept").state,
+            OfferState::Offered
+        );
+    }
+
+    #[test]
+    fn a_refused_redirect_keeps_the_offer_open_and_weights_untouched() {
+        let (mut inbox, id) = inbox_offer();
+        assert_eq!(
+            inbox.respond(
+                &id,
+                RoutingResponse::redirect("  ", DeclineReason::NoLongerOwnsThis),
+            ),
+            Err(RoutingError::EmptyRedirectTarget)
+        );
+        assert_eq!(
+            inbox.respond(
+                &id,
+                RoutingResponse::redirect("a.okafor", DeclineReason::NoLongerOwnsThis),
+            ),
+            Err(RoutingError::RedirectToCandidate)
+        );
+        assert!(inbox.get(&id).expect("offer kept").is_open());
+        assert!(inbox.weights_snapshot().pairs().is_empty());
+    }
+
+    #[test]
+    fn open_for_lists_only_that_persons_open_offers() {
+        let mut inbox = RoutingInbox::new();
+        let first = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        let second = inbox.offer("webhooks", "a.okafor", vec![]).id.clone();
+        let theirs = inbox.offer("retry-backoff", "m.rivera", vec![]).id.clone();
+        inbox
+            .respond(&first, RoutingResponse::Accept)
+            .expect("accept lands");
+        let open: Vec<&str> = inbox
+            .open_for("a.okafor")
+            .iter()
+            .map(|offer| offer.id.as_str())
+            .collect();
+        assert_eq!(open, vec![second.as_str()]);
+        let open_for_other: Vec<&str> = inbox
+            .open_for("m.rivera")
+            .iter()
+            .map(|offer| offer.id.as_str())
+            .collect();
+        assert_eq!(open_for_other, vec![theirs.as_str()]);
+        assert!(inbox.open_for("nobody").is_empty());
     }
 }
