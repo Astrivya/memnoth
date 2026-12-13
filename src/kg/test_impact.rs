@@ -1,11 +1,16 @@
 //! Pure core of test-impact prediction: the prediction record, the
-//! full-suite fallback verdict, and the shadow-audit accounting.
+//! full-suite fallback verdict, the transitive-closure predictor, and the
+//! shadow-audit accounting.
 //!
-//! This slice owns no graph traversal, no runner and no execution. It fixes
+//! This slice owns a pure breadth-first traversal over a caller-supplied
+//! adjacency map — no graph building, no runner and no execution. It fixes
 //! the shapes later slices fill in: what a prediction carries, when it must
 //! fall back to the full suite (fail-closed, with the reason named), and
 //! how a shadow full-suite run is scored against a stored prediction so a
 //! per-repo miss rate can accumulate from receipts alone.
+//!
+//! No target-count cap is specified for this module, so [`predict`]
+//! imposes none: every known test reached by the closure is reported.
 //!
 //! Invariants:
 //!
@@ -17,7 +22,7 @@
 //! * All functions are pure: no clocks, no I/O, no iteration-order
 //!   dependence (set joins go through sorted, deduplicated keys).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 /// Predictor schema version stamped on every prediction and audit record.
@@ -201,7 +206,13 @@ pub struct PredictedTarget {
     /// How the file was matched to the change.
     pub matched_on: MatchedOn,
     /// Witness hops from the changed symbol to this target, as labels.
+    /// Produced by [`predict`], this is the full root-to-target path
+    /// inclusive: `[changed, ..., this file]`.
     pub via: Vec<String>,
+    /// Hops from the nearest changed file to this target: `0` when the
+    /// changed file is itself this target, `1` for a direct neighbour,
+    /// and greater than `1` for a transitive (indirect) reach.
+    pub depth: usize,
     /// Confidence in `0.0..=1.0`; multiplies down the witness chain.
     pub confidence: f64,
     /// Resolved or merely suggested by the weakest hop.
@@ -222,6 +233,7 @@ impl PredictedTarget {
             target: None,
             matched_on: MatchedOn::Dependent,
             via: Vec::new(),
+            depth: 0,
             confidence: 1.0,
             class: PredictionClass::Exact,
             tier: PredictionTier::TreeSitter,
@@ -235,6 +247,18 @@ impl PredictedTarget {
             target: Some(target.into()),
             ..Self::file_level(file)
         }
+    }
+
+    /// Whether this target is a direct neighbour of a changed file
+    /// (depth exactly 1).
+    pub fn is_direct(&self) -> bool {
+        self.depth == 1
+    }
+
+    /// Whether this target was reached only transitively, through at
+    /// least one intermediate file (depth greater than 1).
+    pub fn is_transitive(&self) -> bool {
+        self.depth > 1
     }
 
     /// The opaque join key used to compare predictions against shadow-run
@@ -576,6 +600,111 @@ pub fn rolling_miss_rate(records: &[AuditRecord]) -> Option<f64> {
     aggregate_miss_rate(records)
 }
 
+/// The evidence tier a `precision` label names: `lexical` (and its
+/// name-mention spellings) is the weak tier, `lsp` the strongest, and
+/// `tree-sitter` spellings — like any other non-lexical label — the
+/// resolved syntax-tree tier. Matching ignores case and surrounding space.
+fn tier_for_precision(precision: &str) -> PredictionTier {
+    match precision.trim().to_ascii_lowercase().as_str() {
+        "lexical" | "name_mention" | "name-mention" | "name mention" => PredictionTier::Lexical,
+        "lsp" => PredictionTier::Lsp,
+        _ => PredictionTier::TreeSitter,
+    }
+}
+
+/// Predict the known tests affected by `changed_files`.
+///
+/// The transitive closure is walked breadth-first over `adjacency`, where
+/// `adjacency[file]` lists the files downstream of (depending on) `file`,
+/// so the walk moves from each changed file towards its consumers. The
+/// closure — seeds included, so a changed test file predicts itself at
+/// depth 0 — is intersected with `known_tests`. Targets come out sorted
+/// by file; each carries its shortest-path `depth` (`1` direct, greater
+/// transitive) and the full root-to-target `via` witness path. Among
+/// equal-shortest witnesses the first found by the sorted walk wins, so
+/// the result never depends on input order. No cap is applied: this
+/// module specifies no target limit.
+///
+/// Fallbacks are fail-closed and named:
+///
+/// * `precision` naming the lexical tier always falls back
+///   ([`FallbackReason::Lexical`]) with the targets still shown.
+/// * A non-empty change whose closure reaches no known test falls back
+///   ([`FallbackReason::Unmappable`]): nothing narrow can be trusted.
+/// * An empty change is an empty prediction with no fallback — nothing
+///   changed, so there is nothing to find.
+pub fn predict(
+    changed_files: &[String],
+    adjacency: &BTreeMap<String, Vec<String>>,
+    known_tests: &BTreeSet<String>,
+    precision: &str,
+) -> ImpactPrediction {
+    let seeds: BTreeSet<&str> = changed_files.iter().map(String::as_str).collect();
+    if seeds.is_empty() {
+        return ImpactPrediction::empty();
+    }
+    let tier = tier_for_precision(precision);
+    let lexical = tier == PredictionTier::Lexical;
+
+    // Breadth-first closure: shortest depth and witness per reached file.
+    let mut visited: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
+    for seed in seeds {
+        let via = vec![seed.to_string()];
+        visited.insert(seed.to_string(), (0, via.clone()));
+        queue.push_back((seed.to_string(), 0, via));
+    }
+    while let Some((file, depth, via)) = queue.pop_front() {
+        let Some(neighbours) = adjacency.get(&file) else {
+            continue;
+        };
+        let neighbours: BTreeSet<&str> = neighbours.iter().map(String::as_str).collect();
+        for neighbour in neighbours {
+            if visited.contains_key(neighbour) {
+                continue;
+            }
+            let mut neighbour_via = via.clone();
+            neighbour_via.push(neighbour.to_string());
+            visited.insert(neighbour.to_string(), (depth + 1, neighbour_via.clone()));
+            queue.push_back((neighbour.to_string(), depth + 1, neighbour_via));
+        }
+    }
+
+    // Intersect with the known tests. `visited` is a `BTreeMap`, so the
+    // targets are already sorted by file.
+    let targets: Vec<PredictedTarget> = visited
+        .iter()
+        .filter(|(file, _)| known_tests.contains(*file))
+        .map(|(file, (depth, via))| PredictedTarget {
+            file: file.clone(),
+            target: None,
+            matched_on: if lexical {
+                MatchedOn::NameMention
+            } else {
+                MatchedOn::Dependent
+            },
+            via: via.clone(),
+            depth: *depth,
+            confidence: 1.0,
+            class: if lexical {
+                PredictionClass::Likely
+            } else {
+                PredictionClass::Exact
+            },
+            tier,
+            verdict: TargetVerdict::BehaviourRisk,
+        })
+        .collect();
+
+    if lexical {
+        ImpactPrediction::with_fallback(targets, FallbackReason::Lexical)
+    } else if targets.is_empty() {
+        ImpactPrediction::with_fallback(targets, FallbackReason::Unmappable)
+    } else {
+        ImpactPrediction::new(targets)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +714,22 @@ mod tests {
             tier,
             ..PredictedTarget::file_level(file)
         }
+    }
+
+    fn adjacency(edges: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        edges
+            .iter()
+            .map(|(from, tos)| {
+                (
+                    (*from).to_string(),
+                    tos.iter().map(|to| (*to).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn known(files: &[&str]) -> BTreeSet<String> {
+        files.iter().map(|file| (*file).to_string()).collect()
     }
 
     #[test]
@@ -836,5 +981,145 @@ mod tests {
             record.validate(),
             Err(ImpactPredictionError::InconsistentCounts { .. })
         ));
+    }
+
+    #[test]
+    fn predict_finds_direct_and_transitive_tests_sorted_with_witnesses() {
+        // Neighbour order is deliberately unsorted and the change is
+        // listed twice: neither may leak into the result.
+        let graph = adjacency(&[
+            ("src/a.rs", &["tests/test_b.rs", "src/b.rs"]),
+            ("src/b.rs", &["tests/test_a.rs", "src/a.rs"]),
+        ]);
+        let tests = known(&["tests/test_a.rs", "tests/test_b.rs", "tests/unrelated.rs"]);
+        let changed = vec!["src/a.rs".to_string(), "src/a.rs".to_string()];
+
+        let prediction = predict(&changed, &graph, &tests, "tree-sitter");
+
+        assert!(!prediction.fallback_full_suite);
+        assert_eq!(prediction.fallback_reason, None);
+        assert!(prediction.validate().is_ok());
+        // Sorted by file, not by discovery order.
+        let found: Vec<&str> = prediction
+            .targets
+            .iter()
+            .map(|target| target.file.as_str())
+            .collect();
+        assert_eq!(found, ["tests/test_a.rs", "tests/test_b.rs"]);
+
+        let transitive = &prediction.targets[0];
+        assert_eq!(transitive.depth, 2);
+        assert!(!transitive.is_direct());
+        assert!(transitive.is_transitive());
+        assert_eq!(transitive.via, ["src/a.rs", "src/b.rs", "tests/test_a.rs"]);
+
+        let direct = &prediction.targets[1];
+        assert_eq!(direct.depth, 1);
+        assert!(direct.is_direct());
+        assert!(!direct.is_transitive());
+        assert_eq!(direct.via, ["src/a.rs", "tests/test_b.rs"]);
+
+        for target in &prediction.targets {
+            assert_eq!(target.tier, PredictionTier::TreeSitter);
+            assert_eq!(target.class, PredictionClass::Exact);
+            assert_eq!(target.matched_on, MatchedOn::Dependent);
+            assert_eq!(target.verdict, TargetVerdict::BehaviourRisk);
+            assert_eq!(target.target, None);
+        }
+    }
+
+    #[test]
+    fn predict_at_lexical_precision_falls_back_but_keeps_its_targets() {
+        let graph = adjacency(&[
+            ("src/a.rs", &["src/b.rs"]),
+            ("src/b.rs", &["tests/test_a.rs"]),
+        ]);
+        let tests = known(&["tests/test_a.rs"]);
+        let changed = vec!["src/a.rs".to_string()];
+
+        for precision in ["lexical", "Lexical", "name_mention"] {
+            let prediction = predict(&changed, &graph, &tests, precision);
+            assert!(prediction.fallback_full_suite, "{precision}");
+            assert_eq!(prediction.fallback_reason, Some(FallbackReason::Lexical));
+            assert_eq!(prediction.len(), 1, "{precision}");
+            assert!(prediction.validate().is_ok(), "{precision}");
+            let target = &prediction.targets[0];
+            assert_eq!(target.tier, PredictionTier::Lexical, "{precision}");
+            assert_eq!(target.class, PredictionClass::Likely, "{precision}");
+            assert_eq!(target.matched_on, MatchedOn::NameMention, "{precision}");
+            assert_eq!(target.depth, 2, "{precision}");
+        }
+
+        // Lexical precedence holds even when nothing is reached.
+        let prediction = predict(&changed, &adjacency(&[]), &tests, "lexical");
+        assert!(prediction.fallback_full_suite);
+        assert_eq!(prediction.fallback_reason, Some(FallbackReason::Lexical));
+        assert!(prediction.is_empty());
+    }
+
+    #[test]
+    fn predict_with_changes_but_no_reachable_test_is_unmappable() {
+        let tests = known(&["tests/test_a.rs"]);
+        let changed = vec!["src/lonely.rs".to_string()];
+
+        // No outgoing edges at all.
+        let prediction = predict(&changed, &adjacency(&[]), &tests, "tree-sitter");
+        assert!(prediction.fallback_full_suite);
+        assert_eq!(prediction.fallback_reason, Some(FallbackReason::Unmappable));
+        assert!(prediction.is_empty());
+        assert!(prediction.validate().is_ok());
+
+        // Edges exist, but none of them reaches a known test.
+        let graph = adjacency(&[("src/lonely.rs", &["src/other.rs"])]);
+        let prediction = predict(&changed, &graph, &tests, "lsp");
+        assert!(prediction.fallback_full_suite);
+        assert_eq!(prediction.fallback_reason, Some(FallbackReason::Unmappable));
+        assert!(prediction.is_empty());
+    }
+
+    #[test]
+    fn predict_with_no_changes_is_empty_without_fallback() {
+        let graph = adjacency(&[("src/a.rs", &["tests/test_a.rs"])]);
+        let tests = known(&["tests/test_a.rs"]);
+
+        for precision in ["tree-sitter", "lexical"] {
+            let prediction = predict(&[], &graph, &tests, precision);
+            assert!(prediction.is_empty(), "{precision}");
+            assert!(!prediction.fallback_full_suite, "{precision}");
+            assert_eq!(prediction.fallback_reason, None, "{precision}");
+            assert!(prediction.validate().is_ok(), "{precision}");
+        }
+    }
+
+    #[test]
+    fn predict_terminates_on_cycles_and_a_changed_test_predicts_itself() {
+        // The cycle back to the seed neither loops nor shortens the path.
+        let graph = adjacency(&[
+            ("src/a.rs", &["src/b.rs"]),
+            ("src/b.rs", &["src/a.rs", "tests/test_a.rs"]),
+        ]);
+        let tests = known(&["tests/test_a.rs"]);
+        let prediction = predict(&["src/a.rs".to_string()], &graph, &tests, "lsp");
+        assert_eq!(prediction.len(), 1);
+        assert_eq!(prediction.targets[0].tier, PredictionTier::Lsp);
+        assert_eq!(prediction.targets[0].depth, 2);
+        assert_eq!(
+            prediction.targets[0].via,
+            ["src/a.rs", "src/b.rs", "tests/test_a.rs"]
+        );
+
+        // A changed test file is its own depth-0 target.
+        let prediction = predict(
+            &["tests/test_a.rs".to_string()],
+            &graph,
+            &tests,
+            "tree-sitter",
+        );
+        assert_eq!(prediction.len(), 1);
+        assert_eq!(prediction.targets[0].depth, 0);
+        assert!(!prediction.targets[0].is_direct());
+        assert!(!prediction.targets[0].is_transitive());
+        assert_eq!(prediction.targets[0].via, ["tests/test_a.rs"]);
+        assert!(!prediction.fallback_full_suite);
     }
 }
