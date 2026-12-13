@@ -96,6 +96,24 @@ async fn hs256_extracts_scopes_array() {
 }
 
 #[tokio::test]
+async fn hs256_token_team_ids_reach_auth_context() {
+    let v = verifier();
+    let mut c = claims_base();
+    c["team_ids"] = json!(["team-a", "team-b"]);
+    let token = sign(c, SECRET, None);
+    let ctx = v.verify(Some(&bearer(&token))).await.unwrap();
+    assert_eq!(
+        ctx.teams(),
+        ["team-a".to_string(), "team-b".to_string()].as_slice()
+    );
+
+    // A token minted without the claim carries no teams.
+    let token = sign(claims_base(), SECRET, None);
+    let ctx = v.verify(Some(&bearer(&token))).await.unwrap();
+    assert!(ctx.teams().is_empty());
+}
+
+#[tokio::test]
 async fn hs256_rejects_expired() {
     let v = verifier();
     let mut c = claims_base();

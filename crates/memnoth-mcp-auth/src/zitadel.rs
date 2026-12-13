@@ -66,6 +66,11 @@ pub struct ZitadelClaims {
     /// Owning organization id.
     #[serde(default, rename = "urn:zitadel:iam:user:resourceowner")]
     resource_owner: Option<String>,
+    /// Team ids the token holder belongs to. Additive claim: tokens
+    /// minted without it parse as empty, and it is omitted from
+    /// serialization when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    team_ids: Vec<String>,
 }
 
 impl ZitadelClaims {
@@ -118,6 +123,10 @@ impl Rs256Claims for ZitadelClaims {
         }
         out
     }
+
+    fn teams(&self) -> &[String] {
+        &self.team_ids
+    }
 }
 
 /// The ZITADEL RS256 verifier. Construct with
@@ -149,6 +158,7 @@ mod tests {
                 .collect(),
             ),
             resource_owner: Some("389241132254560268".into()),
+            team_ids: Vec::new(),
         }
     }
 
@@ -173,8 +183,25 @@ mod tests {
             azp: None,
             project_roles: None,
             resource_owner: None,
+            team_ids: Vec::new(),
         };
         assert!(c.normalized_scopes().is_empty());
+    }
+
+    /// `team_ids` is additive: present values round-trip, and a token
+    /// payload without the field parses with an empty team list.
+    #[test]
+    fn zitadel_claims_team_ids_round_trip_and_default_empty() {
+        let mut c = claims_with_roles();
+        c.team_ids = vec!["team-a".into()];
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"team_ids\":[\"team-a\"]"), "{json}");
+        let back: ZitadelClaims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.teams(), ["team-a".to_string()].as_slice());
+
+        let old = r#"{"sub":"u","jti":"t","exp":4102444800}"#;
+        let parsed: ZitadelClaims = serde_json::from_str(old).unwrap();
+        assert!(parsed.teams().is_empty());
     }
 
     #[test]

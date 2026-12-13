@@ -53,6 +53,10 @@ pub struct AuthContext {
     pub token_id: Option<String>,
     /// Scopes encoded in the token (empty for `static_bearer`).
     pub scopes: Vec<String>,
+    /// Team ids carried in the token's `team_ids` claim. Empty when the
+    /// token carries none (e.g. tokens minted before the claim existed,
+    /// and always for `static_bearer`).
+    pub team_ids: Vec<String>,
     /// When the token expires. `None` for `static_bearer`.
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -62,6 +66,11 @@ impl AuthContext {
     /// audit logging and per-user rate limits).
     pub fn is_per_user(&self) -> bool {
         self.user_id.is_some()
+    }
+
+    /// The team ids carried by the token, if any.
+    pub fn teams(&self) -> &[String] {
+        &self.team_ids
     }
 }
 

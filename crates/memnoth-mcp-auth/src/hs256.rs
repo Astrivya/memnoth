@@ -22,7 +22,7 @@
 //! 3. Maps each `jsonwebtoken::errors::ErrorKind` to the corresponding
 //!    `AuthFailureReason` so the metric labels are stable.
 //! 4. Returns an `AuthContext` with the user_id, token_id (jti),
-//!    scopes, and exp.
+//!    scopes, team_ids, and exp.
 
 use std::sync::Arc;
 
@@ -73,6 +73,12 @@ struct Claims {
     /// Some issuers send scopes as an array. We accept that too.
     #[serde(default)]
     scopes: Option<Vec<String>>,
+    /// Team ids the token holder belongs to. Additive claim: tokens
+    /// minted without it parse as empty, and it is omitted from
+    /// serialization when empty so pre-existing token payloads are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    team_ids: Vec<String>,
 }
 
 impl Claims {
@@ -96,6 +102,11 @@ impl Claims {
             }
         }
         out
+    }
+
+    /// The team ids carried by the token (empty when absent).
+    fn teams(&self) -> &[String] {
+        &self.team_ids
     }
 }
 
@@ -220,6 +231,7 @@ impl Authenticator for Hs256UserJwtVerifier {
         // (Rust will not let us partially-move a field and then borrow
         // the same struct afterwards).
         let scopes = claims.normalized_scopes();
+        let team_ids = claims.teams().to_vec();
         let user_id = claims.sub;
         let token_id = claims.jti;
         Ok(AuthContext {
@@ -227,6 +239,7 @@ impl Authenticator for Hs256UserJwtVerifier {
             user_id: Some(user_id),
             token_id: Some(token_id),
             scopes,
+            team_ids,
             expires_at,
         })
     }
@@ -266,6 +279,7 @@ mod tests {
             nbf: None,
             scope: Some("mcp:read mcp:write".into()),
             scopes: Some(vec!["mcp:write".into(), "mcp:admin".into()]),
+            team_ids: Vec::new(),
         };
         let s = c.normalized_scopes();
         assert_eq!(s, vec!["mcp:read", "mcp:write", "mcp:admin"]);
@@ -282,8 +296,67 @@ mod tests {
             nbf: None,
             scope: None,
             scopes: None,
+            team_ids: Vec::new(),
         };
         assert!(c.normalized_scopes().is_empty());
+    }
+
+    /// `team_ids` survives a serde round trip when present.
+    #[test]
+    fn team_ids_round_trip_when_present() {
+        let c = Claims {
+            sub: "u".into(),
+            jti: "j".into(),
+            exp: 0,
+            iat: None,
+            nbf: None,
+            scope: None,
+            scopes: None,
+            team_ids: vec!["team-a".into(), "team-b".into()],
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            json.contains("\"team_ids\":[\"team-a\",\"team-b\"]"),
+            "{json}"
+        );
+        let back: Claims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.teams().to_vec(), vec!["team-a", "team-b"]);
+    }
+
+    /// `team_ids` is omitted from serialization when empty, so tokens
+    /// minted without teams keep their pre-existing payload shape.
+    #[test]
+    fn team_ids_round_trip_omitted_when_empty() {
+        let c = Claims {
+            sub: "u".into(),
+            jti: "j".into(),
+            exp: 0,
+            iat: None,
+            nbf: None,
+            scope: None,
+            scopes: None,
+            team_ids: Vec::new(),
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("team_ids"), "{json}");
+        let back: Claims = serde_json::from_str(&json).unwrap();
+        assert!(back.teams().is_empty());
+    }
+
+    /// An old token payload with no `team_ids` field still parses,
+    /// with the claim defaulting to empty.
+    #[test]
+    fn old_token_json_without_team_ids_still_parses() {
+        let json = r#"{
+            "sub": "usr_old",
+            "jti": "tok_old",
+            "exp": 4102444800,
+            "scope": "mcp:read"
+        }"#;
+        let c: Claims = serde_json::from_str(json).unwrap();
+        assert_eq!(c.sub, "usr_old");
+        assert_eq!(c.jti, "tok_old");
+        assert!(c.teams().is_empty());
     }
 
     /// The 60s leeway is a u64 constant — surface it for runtime

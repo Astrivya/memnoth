@@ -108,6 +108,7 @@ impl Authenticator for StaticBearerVerifier {
             user_id: None,
             token_id: None,
             scopes: Vec::new(),
+            team_ids: Vec::new(),
             expires_at: None,
         })
     }

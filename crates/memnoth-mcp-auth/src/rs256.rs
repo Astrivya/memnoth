@@ -53,6 +53,12 @@ pub trait Rs256Claims: DeserializeOwned + Send + Sync {
     /// Normalized scope strings derived from provider-specific claims
     /// (org membership, project roles, ...). Empty when not applicable.
     fn normalized_scopes(&self) -> Vec<String>;
+
+    /// Team ids carried by the token (`team_ids` claim). Empty when the
+    /// provider does not issue the claim or the token predates it.
+    fn teams(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// RS256 JWT verifier against a remote JWKS. `Clone` is cheap (cache +
@@ -206,6 +212,7 @@ impl<C: Rs256Claims> Authenticator for Rs256JwtVerifier<C> {
         let claims = token_data.claims;
         let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(claims.expires_at(), 0);
         let scopes = claims.normalized_scopes();
+        let team_ids = claims.teams().to_vec();
         let user_id = claims.user_id();
         let token_id = claims.token_id();
         Ok(AuthContext {
@@ -213,6 +220,7 @@ impl<C: Rs256Claims> Authenticator for Rs256JwtVerifier<C> {
             user_id: Some(user_id),
             token_id,
             scopes,
+            team_ids,
             expires_at,
         })
     }
