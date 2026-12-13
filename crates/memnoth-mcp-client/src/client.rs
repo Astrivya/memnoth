@@ -71,6 +71,45 @@ impl Default for ToolListBudgets {
     }
 }
 
+/// The conservative retry preset: fewer retries, longer waits.
+///
+/// Built on [`RecoveryPolicy::default`] so the connect, idle and call
+/// deadlines — and the `backoff_cap` — keep their default values, and
+/// only the retry fields move: `max_retries` drops from the default 5
+/// to 2 and `backoff_base` rises from the default 1s to 4s (still
+/// below the unchanged 30s cap, so every wait stays within the
+/// existing cap). Fewer, slower retries suit a call whose failure is
+/// likely to persist or whose repetitions are expensive: the loop
+/// stops after two retries — the budget-stop behaviour
+/// `retry_decision` already encodes for any policy — rather than
+/// spending the default budget.
+pub fn conservative_policy() -> RecoveryPolicy {
+    RecoveryPolicy {
+        max_retries: 2,
+        backoff_base: Duration::from_secs(4),
+        ..RecoveryPolicy::default()
+    }
+}
+
+/// The aggressive retry preset: more retries, shorter waits.
+///
+/// Built on [`RecoveryPolicy::default`] so the connect, idle and call
+/// deadlines — and the `backoff_cap` — keep their default values, and
+/// only the retry fields move: `max_retries` rises from the default 5
+/// to 10 and `backoff_base` drops from the default 1s to 250ms (still
+/// below the unchanged 30s cap). More, quicker retries suit a cheap
+/// read against a failure likely to clear in moments; the same
+/// budget-stop behaviour in `retry_decision` still bounds the loop,
+/// now after ten retries instead of five, and every wait stays
+/// within the existing cap.
+pub fn aggressive_policy() -> RecoveryPolicy {
+    RecoveryPolicy {
+        max_retries: 10,
+        backoff_base: Duration::from_millis(250),
+        ..RecoveryPolicy::default()
+    }
+}
+
 /// What the server said about itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfo {
@@ -1887,6 +1926,72 @@ mod tests {
             "first attempt plus the two retries the budget allows"
         );
         assert_eq!(delays.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retry_presets_move_only_the_retry_fields_from_the_default() {
+        let default = RecoveryPolicy::default();
+        let conservative = conservative_policy();
+        let aggressive = aggressive_policy();
+
+        // Both presets keep the default deadlines and cap, and neither
+        // base reaches past that cap.
+        for preset in [conservative, aggressive] {
+            assert_eq!(preset.connect_timeout, default.connect_timeout);
+            assert_eq!(preset.idle_timeout, default.idle_timeout);
+            assert_eq!(preset.call_timeout, default.call_timeout);
+            assert_eq!(preset.backoff_cap, default.backoff_cap);
+            assert!(
+                preset.backoff_base <= preset.backoff_cap,
+                "the base wait stays within the existing cap: {preset:?}"
+            );
+        }
+
+        // Conservative: fewer retries than the default, longer base.
+        assert_eq!(conservative.max_retries, 2);
+        assert_eq!(conservative.backoff_base, Duration::from_secs(4));
+        assert!(conservative.max_retries < default.max_retries);
+        assert!(conservative.backoff_base > default.backoff_base);
+
+        // Aggressive: more retries than the default, shorter base.
+        assert_eq!(aggressive.max_retries, 10);
+        assert_eq!(aggressive.backoff_base, Duration::from_millis(250));
+        assert!(aggressive.max_retries > default.max_retries);
+        assert!(aggressive.backoff_base < default.backoff_base);
+    }
+
+    #[test]
+    fn a_conservative_preset_stops_after_its_retry_budget() {
+        let (mut client, seen, _pending) = connect_fast(
+            Scripted::probe_only(failing_calls(usize::MAX)),
+            conservative_policy(),
+        );
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let error = client.call_read_only("reader", json!({})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out on attempt 3"),
+            "the preset's two retries are spent before the last failure surfaces: {error:#}"
+        );
+        assert_eq!(
+            method_count(&seen, "tools/call"),
+            3,
+            "first attempt plus the two retries the conservative preset allows"
+        );
+        let delays = delays.lock().unwrap().clone();
+        assert_eq!(delays.len(), 2);
+        // Base 4s plus at most 25% deterministic jitter, doubling per
+        // retry: these bounds hold whatever the seed computes.
+        assert!(
+            (Duration::from_secs(4)..=Duration::from_secs(5)).contains(&delays[0]),
+            "first wait is the preset base plus jitter: {:?}",
+            delays[0]
+        );
+        assert!(
+            (Duration::from_secs(8)..=Duration::from_secs(10)).contains(&delays[1]),
+            "second wait doubles the preset base plus jitter: {:?}",
+            delays[1]
+        );
     }
 
     #[test]

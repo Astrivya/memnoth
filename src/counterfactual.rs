@@ -1075,6 +1075,62 @@ pub fn render_conflicts_text(conflicts: &[BranchConflict]) -> String {
         .join("\n")
 }
 
+/// Per-kind counts over a conflict slice.
+///
+/// `total` counts every conflict, so always
+/// `total == same_id_different_content + blocked_vs_edited`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSummary {
+    /// Total conflicts considered.
+    pub total: usize,
+    /// Conflicts of kind [`BranchConflictKind::SameIdDifferentContent`].
+    pub same_id_different_content: usize,
+    /// Conflicts of kind [`BranchConflictKind::BlockedVsEdited`].
+    pub blocked_vs_edited: usize,
+}
+
+impl ConflictSummary {
+    /// True when there are no conflicts.
+    pub fn is_clean(&self) -> bool {
+        self.total == 0
+    }
+}
+
+/// Count conflicts by kind. Pure: inputs are borrowed and never mutated,
+/// and equal inputs always yield an equal summary.
+pub fn summarize_conflicts(conflicts: &[BranchConflict]) -> ConflictSummary {
+    let mut summary = ConflictSummary {
+        total: conflicts.len(),
+        same_id_different_content: 0,
+        blocked_vs_edited: 0,
+    };
+    for conflict in conflicts {
+        match conflict.kind {
+            BranchConflictKind::SameIdDifferentContent => {
+                summary.same_id_different_content += 1;
+            }
+            BranchConflictKind::BlockedVsEdited => {
+                summary.blocked_vs_edited += 1;
+            }
+        }
+    }
+    summary
+}
+
+/// Render a [`ConflictSummary`] as a single line:
+///
+/// ```text
+/// conflicts=<t> same_id=<a> blocked_vs_edited=<b>
+/// ```
+///
+/// Pure: no I/O, no clock, and no trailing newline.
+pub fn render_conflict_summary(summary: &ConflictSummary) -> String {
+    format!(
+        "conflicts={} same_id={} blocked_vs_edited={}",
+        summary.total, summary.same_id_different_content, summary.blocked_vs_edited
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2122,5 +2178,75 @@ mod tests {
             ContentHash::from_text("2").to_hex(),
         );
         assert_eq!(render_conflicts_text(&conflicts), expected);
+    }
+
+    #[test]
+    fn summarize_conflicts_mixed_counts_are_exact() {
+        let conflicts = vec![
+            BranchConflict {
+                id: "svc.port".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("9090")),
+                b_hash: Some(ContentHash::from_text("7070")),
+            },
+            BranchConflict {
+                id: "svc.host".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("2")),
+                b_hash: Some(ContentHash::from_text("3")),
+            },
+            BranchConflict {
+                id: "a".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: None,
+                b_hash: Some(ContentHash::from_text("9")),
+            },
+        ];
+        let summary = summarize_conflicts(&conflicts);
+        assert_eq!(
+            summary,
+            ConflictSummary {
+                total: 3,
+                same_id_different_content: 2,
+                blocked_vs_edited: 1,
+            }
+        );
+        assert_eq!(
+            summary.total,
+            summary.same_id_different_content + summary.blocked_vs_edited
+        );
+        assert!(!summary.is_clean());
+    }
+
+    #[test]
+    fn summarize_conflicts_empty_is_clean() {
+        let summary = summarize_conflicts(&[]);
+        assert_eq!(
+            summary,
+            ConflictSummary {
+                total: 0,
+                same_id_different_content: 0,
+                blocked_vs_edited: 0,
+            }
+        );
+        assert!(summary.is_clean());
+    }
+
+    #[test]
+    fn render_conflict_summary_is_exact_single_line() {
+        let summary = ConflictSummary {
+            total: 3,
+            same_id_different_content: 2,
+            blocked_vs_edited: 1,
+        };
+        assert_eq!(
+            render_conflict_summary(&summary),
+            "conflicts=3 same_id=2 blocked_vs_edited=1"
+        );
+        let empty = summarize_conflicts(&[]);
+        assert_eq!(
+            render_conflict_summary(&empty),
+            "conflicts=0 same_id=0 blocked_vs_edited=0"
+        );
     }
 }
