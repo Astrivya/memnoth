@@ -1,6 +1,6 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
-//! an in-memory grant store, a prompt budget, and the pure grant/budget
-//! decision checks over them (HA-38 slices 1-5).
+//! an in-memory grant store, a prompt budget, the pure grant/budget
+//! decision checks over them, and the combined consume (HA-38 slices 1-6).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -70,6 +70,9 @@
 //! no grant, then tool mismatch, then revoked, then expired — see the
 //! function docs. [`check_budget`] does the same for [`PromptBudget`]: a
 //! pure check against [`PromptBudget::remaining`] that spends nothing.
+//! [`try_consume`] combines the two: it spends from the budget only when
+//! a grant allows the call and the budget covers the cost, and a denial
+//! on either side spends nothing.
 
 /// The consent level of one concrete call, as a grant sees it.
 ///
@@ -697,6 +700,106 @@ pub fn check_budget(budget: &PromptBudget, cost: u32) -> BudgetDecision {
     } else {
         BudgetDecision::Denied { cost, remaining }
     }
+}
+
+/// Proof that [`try_consume`] spent from a budget under a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumeReceipt {
+    /// The id of the grant that allowed the call.
+    pub grant_id: String,
+    /// [`PromptBudget::remaining`] once the cost has been spent.
+    pub remaining_after: u32,
+}
+
+/// Why [`try_consume`] spent nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConsumeDenial {
+    /// No grant covered the call. Carries the [`DenyReason`] from the
+    /// [`GrantDecision::Denied`] verdict, so an allowed grant can never
+    /// appear inside a denial.
+    Grant(DenyReason),
+    /// The grant allowed the call, but the budget does not cover the
+    /// cost. `remaining` is [`PromptBudget::remaining`] before the call,
+    /// unchanged, because nothing was spent.
+    Budget {
+        /// The cost that was checked.
+        cost: u32,
+        /// [`PromptBudget::remaining`], unchanged.
+        remaining: u32,
+    },
+}
+
+/// Spend `cost` from `budget`, but only when a grant in `store` allows a
+/// call to `tool` in action class `action_class` at `now_ms` and the
+/// budget covers the cost. All-or-nothing: on success exactly `cost` is
+/// spent and the receipt names the covering grant; on any denial nothing
+/// is spent. See [`check_grant`] and [`check_budget`] for the two halves.
+///
+/// The grant is checked first: a [`GrantDecision::Denied`] verdict maps
+/// to [`ConsumeDenial::Grant`] with its [`DenyReason`], and the budget is
+/// left untouched even when the budget would also have denied the cost.
+/// Only an allowed grant reaches the budget check, whose denial maps to
+/// [`ConsumeDenial::Budget`] with the checked cost and the remaining
+/// budget before the call.
+///
+/// Spending reuses [`PromptBudget::consume`], which spends one prompt per
+/// call, so an allowed `cost` is spent by that many calls. The budget
+/// check guarantees each of them succeeds (`cost` fits in the remaining
+/// budget of this owned `&mut PromptBudget`, and nothing mutates it
+/// between the check and the spends here). If a spend nevertheless
+/// failed, the partial spends are rolled back and a
+/// [`ConsumeDenial::Budget`] is returned instead of panicking or keeping
+/// a partial spend: fail-closed, with the budget as it was before the
+/// call.
+///
+/// A `cost` of zero spends nothing and succeeds under an allowed grant
+/// even in an exhausted budget, because zero always fits a budget (see
+/// [`check_budget`]); the receipt's `remaining_after` is then the
+/// unchanged remaining budget.
+pub fn try_consume(
+    budget: &mut PromptBudget,
+    store: &GrantStore,
+    tool: &str,
+    action_class: &str,
+    cost: u32,
+    now_ms: i64,
+) -> Result<ConsumeReceipt, ConsumeDenial> {
+    let grant_id = match check_grant(store, tool, action_class, now_ms) {
+        GrantDecision::Allowed { grant_id } => grant_id,
+        GrantDecision::Denied { reason } => return Err(ConsumeDenial::Grant(reason)),
+    };
+    match check_budget(budget, cost) {
+        BudgetDecision::Allowed { .. } => {}
+        BudgetDecision::Denied {
+            cost: denied_cost,
+            remaining,
+        } => {
+            return Err(ConsumeDenial::Budget {
+                cost: denied_cost,
+                remaining,
+            });
+        }
+    }
+
+    let mut spent: u32 = 0;
+    while spent < cost {
+        if budget.consume() {
+            spent += 1;
+        } else {
+            // Unreachable after the checks above with this owned budget;
+            // roll the partial spend back rather than keep it.
+            budget.used -= spent;
+            return Err(ConsumeDenial::Budget {
+                cost,
+                remaining: budget.remaining(),
+            });
+        }
+    }
+
+    Ok(ConsumeReceipt {
+        grant_id,
+        remaining_after: budget.remaining(),
+    })
 }
 
 #[cfg(test)]
@@ -1753,5 +1856,163 @@ mod tests {
             },
             "remaining saturates at zero past the limit"
         );
+    }
+
+    #[test]
+    fn try_consume_happy_path_spends_once_and_receipt_names_the_grant() {
+        let store = live_store();
+        let mut budget = PromptBudget::new(3);
+
+        let receipt = try_consume(&mut budget, &store, "run_command", "T2", 1, 2_000)
+            .expect("live grant and room in the budget");
+        assert_eq!(
+            receipt,
+            ConsumeReceipt {
+                grant_id: "g-live".to_string(),
+                remaining_after: 2,
+            }
+        );
+        assert_eq!(budget.used, 1, "a cost of one spends exactly once");
+        assert_eq!(budget.remaining(), 2);
+
+        // A larger allowed cost spends one consume() per unit.
+        let receipt = try_consume(&mut budget, &store, "run_command", "T1", 2, 2_000)
+            .expect("live grant and exactly enough budget left");
+        assert_eq!(
+            receipt,
+            ConsumeReceipt {
+                grant_id: "g-live".to_string(),
+                remaining_after: 0,
+            }
+        );
+        assert_eq!(budget.used, 3);
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[test]
+    fn try_consume_grant_denied_spends_nothing() {
+        let mut revoked_store = live_store();
+        assert!(revoked_store.revoke("g-live", 1_200));
+        let mut expired_store = GrantStore::new();
+        expired_store
+            .add_grant(store_grant(
+                "g-expired",
+                "run_command",
+                GrantScope::Pattern,
+                Some(1_500),
+            ))
+            .expect("valid grant");
+
+        for (label, store, tool, class, reason) in [
+            (
+                "empty store",
+                GrantStore::new(),
+                "run_command",
+                "T2",
+                DenyReason::NoGrant,
+            ),
+            (
+                "tool mismatch",
+                live_store(),
+                "web_fetch",
+                "T2",
+                DenyReason::ToolMismatch,
+            ),
+            (
+                "class not covered",
+                live_store(),
+                "run_command",
+                "T3",
+                DenyReason::ClassNotCovered,
+            ),
+            (
+                "revoked",
+                revoked_store,
+                "run_command",
+                "T2",
+                DenyReason::Revoked,
+            ),
+            (
+                "expired",
+                expired_store,
+                "run_command",
+                "T2",
+                DenyReason::Expired,
+            ),
+        ] {
+            // The cost fits the budget, so the grant is the only denial.
+            let mut budget = PromptBudget { used: 1, limit: 3 };
+            assert_eq!(
+                try_consume(&mut budget, &store, tool, class, 2, 2_000),
+                Err(ConsumeDenial::Grant(reason)),
+                "{label}"
+            );
+            assert_eq!(budget.used, 1, "{label}: a grant denial spends nothing");
+            assert_eq!(budget.remaining(), 2, "{label}");
+        }
+    }
+
+    #[test]
+    fn try_consume_budget_denied_spends_nothing() {
+        let store = live_store();
+
+        let mut budget = PromptBudget { used: 1, limit: 3 };
+        assert_eq!(
+            try_consume(&mut budget, &store, "run_command", "T2", 3, 2_000),
+            Err(ConsumeDenial::Budget {
+                cost: 3,
+                remaining: 2
+            })
+        );
+        assert_eq!(budget.used, 1, "a budget denial spends nothing");
+        assert_eq!(budget.remaining(), 2);
+
+        let mut exhausted = PromptBudget::new(0);
+        assert_eq!(
+            try_consume(&mut exhausted, &store, "run_command", "T2", 1, 2_000),
+            Err(ConsumeDenial::Budget {
+                cost: 1,
+                remaining: 0
+            })
+        );
+        assert_eq!(exhausted.used, 0);
+
+        let mut overdrawn = PromptBudget { used: 5, limit: 2 };
+        assert_eq!(
+            try_consume(&mut overdrawn, &store, "run_command", "T2", 1, 2_000),
+            Err(ConsumeDenial::Budget {
+                cost: 1,
+                remaining: 0
+            }),
+            "remaining saturates at zero past the limit"
+        );
+        assert_eq!(overdrawn.used, 5);
+    }
+
+    #[test]
+    fn try_consume_zero_cost_with_a_grant_spends_nothing() {
+        let store = live_store();
+
+        let mut exhausted = PromptBudget { used: 2, limit: 2 };
+        assert_eq!(
+            try_consume(&mut exhausted, &store, "run_command", "T2", 0, 2_000),
+            Ok(ConsumeReceipt {
+                grant_id: "g-live".to_string(),
+                remaining_after: 0,
+            }),
+            "a zero cost fits even an exhausted budget"
+        );
+        assert_eq!(exhausted.used, 2, "a zero cost spends zero");
+
+        let mut fresh = PromptBudget::new(3);
+        assert_eq!(
+            try_consume(&mut fresh, &store, "run_command", "T2", 0, 2_000),
+            Ok(ConsumeReceipt {
+                grant_id: "g-live".to_string(),
+                remaining_after: 3,
+            })
+        );
+        assert_eq!(fresh.used, 0);
+        assert_eq!(fresh.remaining(), 3);
     }
 }
