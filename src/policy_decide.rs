@@ -737,6 +737,21 @@ pub fn allowed_tiers(minimum: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The minimum tier label that admits exactly a tier and every tier above it.
+///
+/// The smallest minimum whose [`allowed_tiers`] list begins with a given tier
+/// is that tier itself, so this is the identity on the four known labels: the
+/// input is parsed through [`Tier::from_label`] and rendered back through
+/// [`Tier::as_str`], the same two methods the other helpers use. No new label
+/// is invented here and the result is always one of `T0`..`T3`. A label
+/// outside the vocabulary yields `None`, so a caller cannot turn a guess into
+/// a floor.
+///
+/// Pure: no I/O, no clock, no state, no new vocabulary.
+pub fn minimum_for_tier(tier: &str) -> Option<&'static str> {
+    Tier::from_label(tier).ok().map(Tier::as_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1470,6 +1485,63 @@ mod tests {
                 );
             }
             assert_eq!(allowed, allowed_tiers(minimum), "minimum={minimum}");
+        }
+    }
+
+    #[test]
+    fn minimum_for_tier_returns_the_same_label_for_each_real_tier() {
+        // The minimum that admits a tier and every tier above it is the tier
+        // itself: the identity on T0..T3, via from_label/as_str.
+        let cases: [(&str, Option<&str>); 4] = [
+            ("T0", Some("T0")),
+            ("T1", Some("T1")),
+            ("T2", Some("T2")),
+            ("T3", Some("T3")),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(minimum_for_tier(tier), expected, "tier={tier}");
+            assert_eq!(
+                minimum_for_tier(tier),
+                Some(Tier::from_label(tier).unwrap().as_str()),
+                "tier={tier}"
+            );
+        }
+        for tier in Tier::ALL {
+            assert_eq!(minimum_for_tier(tier.as_str()), Some(tier.as_str()));
+        }
+    }
+
+    #[test]
+    fn minimum_for_tier_is_none_for_unknown_empty_and_case_variants() {
+        // Anything outside the exact four labels fails closed: no floor is
+        // manufactured from an empty string, a different case, or an invented
+        // tier/outcome word.
+        for unknown in [
+            "T4", "T9", "t0", "t1", "t2", "t3", "T", "", "deny", "gated", "allow", "ask",
+        ] {
+            assert_eq!(minimum_for_tier(unknown), None, "tier={unknown:?}");
+        }
+    }
+
+    #[test]
+    fn minimum_for_tier_is_the_minimum_that_admits_exactly_that_tier_and_above() {
+        // Feeding the returned minimum to allowed_tiers admits exactly the
+        // input tier and every tier above it, in Tier::ALL declaration order.
+        for tier in Tier::ALL {
+            let label = tier.as_str();
+            let minimum = minimum_for_tier(label).expect("known tier");
+            let admitted = allowed_tiers(minimum);
+            assert_eq!(admitted.first(), Some(&label), "tier={label}");
+            for candidate in Tier::ALL {
+                let expected = tier_allows(candidate.as_str(), label) == Ok(true);
+                assert_eq!(
+                    admitted.contains(&candidate.as_str()),
+                    expected,
+                    "tier={label} candidate={}",
+                    candidate.as_str()
+                );
+            }
+            assert_eq!(Some(minimum), minimum_for_tier(label), "pure: tier={label}");
         }
     }
 }

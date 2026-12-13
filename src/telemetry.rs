@@ -49,6 +49,13 @@ fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
     Ok(Outcome::new("telemetry.status", text, data))
 }
 
+/// The three real privacy mode labels, in declaration order. This is the one
+/// vocabulary the state summary and any mode-listing UI share; no other labels
+/// exist. Pure: it reads nothing — no config I/O, no clock, no egress.
+fn telemetry_modes() -> Vec<&'static str> {
+    vec!["metadata-only", "balanced", "open"]
+}
+
 /// A pure one-line summary of the telemetry state for logs and diagnostics.
 ///
 /// It reads only its arguments: no config I/O, no clock, no egress. Booleans
@@ -58,9 +65,10 @@ fn telemetry_status(ctx: &AppContext) -> Result<Outcome> {
 /// `redacted` reports that conversation text is withheld, which holds in
 /// `metadata-only` mode or when the kill switch is off.
 fn render_telemetry_state(enabled: bool, consent: &str, redacted: bool) -> String {
+    let modes = telemetry_modes();
     let consent = match consent.trim() {
         "" => "none",
-        mode @ ("metadata-only" | "balanced" | "open") => mode,
+        mode if modes.iter().any(|m| *m == mode) => mode,
         _ => "none",
     };
     format!("telemetry enabled={enabled} consent={consent} redacted={redacted}")
@@ -153,7 +161,7 @@ fn set_telemetry(ctx: &AppContext, enabled: bool) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_telemetry_categories, render_telemetry_state};
+    use super::{get_telemetry_categories, render_telemetry_state, telemetry_modes};
 
     #[test]
     fn the_status_discloses_the_senders_that_exist_and_no_others() {
@@ -290,5 +298,31 @@ mod tests {
         assert!(!line.contains('\n'), "the summary is one line");
         assert!(!line.contains('\r'), "the summary has no carriage return");
         assert_eq!(line, line.to_lowercase(), "bools and states are lowercase");
+    }
+
+    #[test]
+    fn telemetry_modes_are_exactly_the_three_real_labels_in_declaration_order() {
+        let modes = telemetry_modes();
+        assert_eq!(modes.len(), 3, "only the three real privacy modes exist");
+        assert_eq!(modes, ["metadata-only", "balanced", "open"]);
+        for invented in ["strict", "paranoid", "off", "none", "OPEN"] {
+            assert!(
+                !modes.contains(&invented),
+                "{invented} is not a privacy mode and must not be advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn every_telemetry_mode_agrees_with_the_state_summary() {
+        // Each label the helper advertises must be one the summary accepts as a
+        // real consent (not `none`), and must appear verbatim in the line.
+        for mode in telemetry_modes() {
+            assert_eq!(
+                render_telemetry_state(true, mode, false),
+                format!("telemetry enabled=true consent={mode} redacted=false"),
+                "{mode:?} is a mode but the summary did not accept it"
+            );
+        }
     }
 }

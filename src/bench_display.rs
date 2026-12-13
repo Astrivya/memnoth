@@ -279,6 +279,21 @@ pub fn seed_label(observation: &Observation) -> String {
     }
 }
 
+/// The named interval method for an observation, echoed verbatim from the field.
+///
+/// Pure and deterministic: the method is read as-is, never invented,
+/// normalised or trimmed. A missing (empty or whitespace-only) method reads
+/// as `unknown` rather than an empty label or a guessed method — matching
+/// [`Observation::validation_errors`], which treats a trimmed-empty `ci_method`
+/// as absent. `unknown` is a sentinel for missing data, never a method name.
+pub fn ci_method_label(observation: &Observation) -> String {
+    if observation.ci_method.trim().is_empty() {
+        "unknown".to_owned()
+    } else {
+        observation.ci_method.to_owned()
+    }
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -410,6 +425,48 @@ mod dataset_label_tests {
             assert!(
                 !label.contains('\n'),
                 "no blank dataset may leak a newline: {label:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ci_method_label_tests {
+    use super::*;
+
+    fn observation(ci_method: &'static str) -> Observation {
+        Observation {
+            solved: 47,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method,
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_normal_blank_whitespace_and_unicode() {
+        let cases = [
+            ("bootstrap percentile, 95%", "bootstrap percentile, 95%"),
+            ("", "unknown"),
+            ("   \t  \n", "unknown"),
+            // Non-empty padding must survive verbatim — nothing is trimmed.
+            ("  Wilson 95%  ", "  Wilson 95%  "),
+            ("ブートストラップ法 v2 (95%)", "ブートストラップ法 v2 (95%)"),
+            ("\u{3000}", "unknown"),
+        ];
+
+        for (ci_method, expected) in cases {
+            let label = ci_method_label(&observation(ci_method));
+            assert_eq!(label, expected);
+            assert!(
+                !label.contains('\n'),
+                "no blank method may leak a newline: {label:?}"
             );
         }
     }
