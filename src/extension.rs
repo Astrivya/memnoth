@@ -280,6 +280,24 @@ pub fn first_occurrence_indices(names: &[String]) -> Vec<usize> {
     indices
 }
 
+/// Return the original position in `names` of the last exact, non-blank match
+/// for `name`, or `None` when there is no match. Pure — it only reads its
+/// input, with no store access, I/O, or clock. Comparison is case-sensitive
+/// and uses the exact string, with no trimming or normalization on either
+/// side: an entry matches only when exactly equal to `name`. A blank `name`
+/// (empty or whitespace-only) returns `None` immediately. Blank entries in
+/// `names` are ignored and can never match a non-blank `name`. When a match
+/// exists the index is the highest original position in `names`, not a
+/// compacted position.
+pub fn last_occurrence_index(names: &[String], name: &str) -> Option<usize> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    names
+        .iter()
+        .rposition(|candidate| !candidate.trim().is_empty() && candidate.as_str() == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +537,116 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(first_occurrence_indices(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn last_occurrence_index_table_driven() {
+        let cases: Vec<(&str, Vec<String>, &str, Option<usize>)> = vec![
+            ("empty", vec![], "alpha", None),
+            ("single match", vec!["alpha".into()], "alpha", Some(0)),
+            ("single no match", vec!["alpha".into()], "beta", None),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                "alpha",
+                Some(1),
+            ),
+            (
+                "repeated many",
+                vec!["alpha".into(), "alpha".into(), "alpha".into()],
+                "alpha",
+                Some(2),
+            ),
+            ("blank name", vec!["alpha".into(), "beta".into()], "", None),
+            (
+                "whitespace-only name",
+                vec!["alpha".into(), "beta".into()],
+                "   ",
+                None,
+            ),
+            (
+                "blanks ignored",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                "alpha",
+                Some(0),
+            ),
+            (
+                "blanks ignored indexes are original positions",
+                vec!["".into(), "alpha".into(), "\t".into(), "alpha".into()],
+                "alpha",
+                Some(3),
+            ),
+            (
+                "case-sensitive alpha",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alpha".into(),
+                ],
+                "alpha",
+                Some(3),
+            ),
+            (
+                "case-sensitive Alpha",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alpha".into(),
+                ],
+                "Alpha",
+                Some(1),
+            ),
+            (
+                "case-sensitive no match",
+                vec!["alpha".into(), "Alpha".into(), "ALPHA".into()],
+                "aLpHa",
+                None,
+            ),
+            (
+                "exact no trim match",
+                vec![" alpha".into(), "alpha ".into(), " alpha".into()],
+                " alpha",
+                Some(2),
+            ),
+            (
+                "exact no trim no match",
+                vec![" alpha".into(), "alpha ".into(), " alpha".into()],
+                "alpha",
+                None,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                    "日本語".into(),
+                ],
+                "日本語",
+                Some(4),
+            ),
+            (
+                "unicode cafe",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                ],
+                "café",
+                Some(1),
+            ),
+        ];
+        for (label, names, name, expected) in cases {
+            assert_eq!(
+                last_occurrence_index(&names, name),
+                expected,
+                "case: {label}"
+            );
         }
     }
 }

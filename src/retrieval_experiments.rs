@@ -825,6 +825,18 @@ pub fn arm_index(label: &str) -> Option<usize> {
         .position(|&candidate| candidate == label)
 }
 
+/// The precision label at a declaration index, when one exists.
+///
+/// Pure and deterministic: this is exactly the composition
+/// `precision_labels().get(index).copied()` — the label comes only from
+/// [`precision_labels`], the module's own declared source at that position, so
+/// no label is invented, normalized or reordered, and there is no I/O, clock,
+/// model or metric. An out-of-range index yields `None`. Each returned label
+/// agrees with [`arm_index`]: `arm_label(i).and_then(arm_index) == Some(i)`.
+pub fn arm_label(index: usize) -> Option<&'static str> {
+    precision_labels().get(index).copied()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1715,5 +1727,64 @@ mod tests {
             .collect();
         indices.sort_unstable();
         assert_eq!(indices, (0..labels.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn arm_label_is_exact_for_all_real_indices_and_out_of_range() {
+        // Table-driven: each real declaration index maps to exactly that arm's
+        // label, and every index past the end — including usize::MAX — is None.
+        // The label comes only from precision_labels().get(index).copied().
+        let cases: Vec<(usize, Option<&'static str>)> = vec![
+            (0, Some("bm25")),
+            (1, Some("rrf")),
+            (2, Some("weighted-calibrated-fusion")),
+            (3, Some("graph")),
+            (4, None),
+            (5, None),
+            (usize::MAX, None),
+        ];
+        for &(index, expected) in &cases {
+            assert_eq!(arm_label(index), expected, "index {index}");
+        }
+        // Cross-check the table against the declared source so it cannot drift:
+        // every declared position resolves to its own label, and the first
+        // index past the end has no label.
+        let labels = precision_labels();
+        for (index, &label) in labels.iter().enumerate() {
+            assert_eq!(arm_label(index), Some(label), "declared index {index}");
+        }
+        assert_eq!(arm_label(labels.len()), None, "first out-of-range index");
+    }
+
+    #[test]
+    fn arm_label_agrees_with_arm_index() {
+        // arm_label and arm_index are inverse views of the same declared source:
+        // a real label round-trips label -> index -> label, and its declaration
+        // index round-trips index -> label -> index.
+        let labels = precision_labels();
+        for (index, &label) in labels.iter().enumerate() {
+            assert_eq!(
+                arm_index(label).and_then(arm_label),
+                Some(label),
+                "label {label}"
+            );
+            assert_eq!(
+                arm_label(index).and_then(arm_index),
+                Some(index),
+                "index {index}"
+            );
+        }
+        // A non-label has no index to label, and an out-of-range index has no
+        // label to index; both directions stay None.
+        for label in ["unknown", "", " ", "BM25", "Graph", "bm25 "] {
+            assert_eq!(
+                arm_index(label).and_then(arm_label),
+                None,
+                "label {label:?}"
+            );
+        }
+        for index in [labels.len(), labels.len() + 1, usize::MAX] {
+            assert_eq!(arm_label(index).and_then(arm_index), None, "index {index}");
+        }
     }
 }
