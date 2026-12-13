@@ -1255,6 +1255,23 @@ pub fn matching_targets<'a>(targets: &'a [String], expected: &str) -> Vec<&'a st
         .collect()
 }
 
+/// Every connect target that does not equal `expected` under [`connect_target_eq`].
+///
+/// This is the exact complement of [`matching_targets`]: each entry is tested
+/// with the same blank-safe, byte-exact comparison as the equality helper and
+/// is returned as the borrowed entry itself (padding and all), not its
+/// normalised label, in the original slice order. Duplicates are preserved
+/// rather than collapsed, and an empty slice yields an empty vec. Pure: no I/O,
+/// no clock, no context — the only inputs are the borrowed slice and the
+/// expected target.
+pub fn unmatched_targets<'a>(targets: &'a [String], expected: &str) -> Vec<&'a str> {
+    targets
+        .iter()
+        .filter(|target| !connect_target_eq(target.as_str(), expected))
+        .map(String::as_str)
+        .collect()
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2255,6 +2272,110 @@ mod tests {
                 matching_targets(&owned, expected),
                 expected_entries,
                 "matching_targets({targets:?}, {expected:?}) must return every match"
+            );
+        }
+    }
+
+    #[test]
+    fn unmatched_targets_exact_cases() {
+        // (targets, expected, want) — `want` is a literal `Vec<&str>`, never
+        // derived from the helper, so a drift in `connect_target_eq` or in the
+        // "every non-match, original order, duplicates preserved" rule cannot
+        // hide here. Returned entries are the raw strings from the slice, not
+        // their normalised labels.
+        let cases: &[(&[&str], &str, Vec<&str>)] = &[
+            // empty slice: no non-matches for any expectation, blank or real
+            (&[], "provider-a", vec![]),
+            (&[], "", vec![]),
+            // mixed: every non-match is returned in slice order
+            (
+                &["provider-b", "provider-a", "provider-c"],
+                "provider-a",
+                vec!["provider-b", "provider-c"],
+            ),
+            (
+                &["provider-a", "provider-b"],
+                "gateway.example",
+                vec!["provider-a", "provider-b"],
+            ),
+            // duplicates: every non-match is kept, in original order
+            (
+                &["provider-a", "provider-b", "provider-a"],
+                "provider-a",
+                vec!["provider-b"],
+            ),
+            (
+                &["provider-b", "provider-a", "provider-b"],
+                "provider-a",
+                vec!["provider-b", "provider-b"],
+            ),
+            // blanks: empty, spaces and mixed whitespace normalise to `none`,
+            // so they match a blank expectation and are excluded here
+            (&["", "   ", "\t\n", "none"], "", vec![]),
+            (&["", " ", "provider-a"], "none", vec!["provider-a"]),
+            (&["none", "provider-a"], "   ", vec!["provider-a"]),
+            // a blank entry is a non-match for a real target, returned raw
+            (&["none", "provider-a", ""], "provider-a", vec!["none", ""]),
+            // padded: trimmed on both sides before comparison; a non-match is
+            // returned verbatim, padding included
+            (
+                &["  provider-a  ", "provider-b", "\tprovider-a\t"],
+                "provider-a",
+                vec!["provider-b"],
+            ),
+            (
+                &["  provider-b  ", "provider-a", "\tprovider-c\t"],
+                "provider-a",
+                vec!["  provider-b  ", "\tprovider-c\t"],
+            ),
+            // unicode: whitespace padding trimmed, content byte-exact
+            (
+                &["\u{3000}provider\u{3000}", "provider", "\u{3000}"],
+                "provider",
+                vec!["\u{3000}"],
+            ),
+            (&["网关", "网关2", "网关"], "网关", vec!["网关2"]),
+            (&["café", "Café"], "café", vec!["Café"]),
+            // no Unicode normalisation: decomposed stays distinct from composed
+            (&["cafe\u{301}", "café"], "café", vec!["cafe\u{301}"]),
+            // case: byte-exact, no folding
+            (
+                &["Provider-A", "PROVIDER-A", "provider-a"],
+                "provider-a",
+                vec!["Provider-A", "PROVIDER-A"],
+            ),
+        ];
+        for &(targets, expected, ref want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                unmatched_targets(&owned, expected),
+                want.as_slice(),
+                "unmatched_targets({targets:?}, {expected:?})"
+            );
+            // Exact composition: the entries at every index where the equality
+            // helper fails, with no second spelling of "every non-match".
+            let expected_entries: Vec<&str> = targets
+                .iter()
+                .copied()
+                .filter(|target| !connect_target_eq(target, expected))
+                .collect();
+            assert_eq!(
+                unmatched_targets(&owned, expected),
+                expected_entries,
+                "unmatched_targets({targets:?}, {expected:?}) must return every non-match"
+            );
+            // Partition property: matching and unmatched lists together are
+            // exactly the input slice, as a multiset (order is preserved in each).
+            let mut split: Vec<&str> = matching_targets(&owned, expected)
+                .into_iter()
+                .chain(unmatched_targets(&owned, expected))
+                .collect();
+            split.sort_unstable();
+            let mut all: Vec<&str> = targets.iter().copied().collect();
+            all.sort_unstable();
+            assert_eq!(
+                split, all,
+                "matching_targets + unmatched_targets must partition the slice"
             );
         }
     }

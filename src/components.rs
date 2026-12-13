@@ -169,6 +169,20 @@ pub fn has_component(name: &str) -> bool {
     !sorted_component_names(&[name.to_string()]).is_empty()
 }
 
+/// Whether two raw component names denote the same normalized label.
+///
+/// Pure composition: the answer is exactly `component_label(a) == component_label(b)`,
+/// one label comparison with no second normalization rule, no filtering, and no
+/// lookup. No I/O and no clock. Because [`component_label`] trims Unicode
+/// whitespace and gives a blank name the fixed `"none"` sentinel, padding is
+/// ignored and two blank names (or a blank name and a literal `"none"`) compare
+/// equal; surviving labels are compared byte-for-byte, so the comparison is
+/// case-sensitive. Unlike [`has_component`], nothing is excluded: this is
+/// equality of labels, not membership.
+pub fn component_eq(a: &str, b: &str) -> bool {
+    component_label(a) == component_label(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +470,50 @@ mod tests {
                 component_label(input) != "none",
                 "case: {label}"
             );
+        }
+    }
+
+    #[test]
+    fn component_eq_is_exact_label_equality_table_driven() {
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("real equal", "cli", "cli", true),
+            ("real different", "cli", "mcp", false),
+            ("real different names", "kg", "vault", false),
+            ("padded both", "  cli  ", "\tcli\t", true),
+            ("padded left", "  mcp ", "mcp", true),
+            ("padded right", "vault", "\u{3000}vault\u{3000}", true),
+            ("padded different", "  cli  ", "mcp", false),
+            ("blank both empty", "", "", true),
+            ("blank different whitespace", "   ", " \t\n\r ", true),
+            ("blank vs real", "   ", "cli", false),
+            ("literal none equal", "none", "none", true),
+            ("literal none padded", "  none  ", "none", true),
+            ("blank equals literal none", "", "none", true),
+            ("literal none vs real", "none", "cli", false),
+            ("unicode equal", "cl\u{ef}", "cl\u{ef}", true),
+            (
+                "unicode padded equal",
+                "\u{3000}\u{41c}\u{421}\u{41f}\u{3000}",
+                "\u{41c}\u{421}\u{41f}",
+                true,
+            ),
+            ("unicode different", "cli", "cl\u{ef}", false),
+            (
+                "unicode vs literal none",
+                "\u{41c}\u{421}\u{41f}",
+                "none",
+                false,
+            ),
+            ("case sensitive", "CLI", "cli", false),
+        ];
+        for (label, a, b, expected) in cases {
+            assert_eq!(component_eq(a, b), *expected, "case: {label}");
+            assert_eq!(
+                component_eq(a, b),
+                component_label(a) == component_label(b),
+                "case: {label}"
+            );
+            assert_eq!(component_eq(a, b), component_eq(b, a), "case: {label}");
         }
     }
 }
