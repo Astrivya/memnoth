@@ -17,7 +17,7 @@
 //!   silently routing `forget_everything` to `mem_search`.
 #![allow(dead_code)] // M3 surface: the alias table is consumed through resolve().
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 /// Native tools this module is allowed to route to. `alias_targets_exist`
 /// fences the table below against a rename: a target that leaves this list must
@@ -86,6 +86,12 @@ pub fn alias_pairs() -> Vec<(&'static str, &'static str)> {
 /// iterate or hand out the labels without borrowing the static slice.
 pub fn native_targets() -> Vec<&'static str> {
     NATIVE_TARGETS.to_vec()
+}
+
+/// The number of compat aliases, derived from the real table in `aliases()` —
+/// no I/O, no clock, and no count that is not already implied by the table.
+pub fn alias_count() -> usize {
+    aliases().len()
 }
 
 #[cfg(test)]
@@ -286,5 +292,33 @@ mod tests {
         );
         assert_eq!(native_targets().len(), 3);
         assert!(summary.contains("targets=3"));
+    }
+
+    #[test]
+    fn alias_count_pins_the_current_count() {
+        // Exact pin: a silent edit to the alias table fails here.
+        assert_eq!(alias_count(), 6);
+    }
+
+    #[test]
+    fn alias_count_agrees_with_every_live_count_source() {
+        // (source label, count derived independently from that source)
+        let cases: [(&str, usize); 3] = [
+            ("aliases()", aliases().len()),
+            ("alias_pairs()", alias_pairs().len()),
+            (
+                "render_alias_summary()",
+                render_alias_summary()
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("aliases="))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .expect("summary must carry an aliases=<n> field"),
+            ),
+        ];
+        for (label, count) in cases {
+            assert_eq!(alias_count(), count, "alias_count disagrees with {label}");
+        }
+        // The summary must also report the exact pinned number.
+        assert!(render_alias_summary().contains("aliases=6"));
     }
 }

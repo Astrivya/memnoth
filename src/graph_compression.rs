@@ -147,6 +147,17 @@ pub fn render_compression_verdict(summary: &CompressionSummary) -> String {
     )
 }
 
+/// Sum the `saved` bytes of several [`CompressionSummary`] values.
+///
+/// Pure: it reads only each summary's `saved` field, performs no I/O and no
+/// clock read, and uses saturating addition so the total never overflows. An
+/// empty slice sums to zero.
+pub fn total_saved(summaries: &[CompressionSummary]) -> u64 {
+    summaries
+        .iter()
+        .fold(0u64, |total, summary| total.saturating_add(summary.saved))
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -844,6 +855,29 @@ mod tests {
         let summary = compression_summary(0, 0);
         assert_eq!(summary.saved, 0);
         assert_eq!(summary.ratio_percent, 0);
+    }
+
+    #[test]
+    fn total_saved_sums_all_cases() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let overflow = [saved_max, saved_150];
+
+        let cases: [(&[CompressionSummary], u64); 4] = [
+            (&empty, 0),
+            (&single, 150),
+            (&mixed, 230),
+            (&overflow, u64::MAX),
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(total_saved(summaries), expected);
+        }
     }
 
     #[test]
