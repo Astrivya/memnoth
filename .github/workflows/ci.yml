@@ -101,6 +101,11 @@ jobs:
       # counts belong to the standalone server package, not to the CLI binary.
       - name: Standalone MCP package surface
         run: python3 scripts/check_surface.py
+      # check_tools_json.py guards the generated Docker tools manifest
+      # (crates/memnoth-mcp/docker/tools.json) against server.json's memory
+      # profile count/includes and the memory profile table, statically.
+      - name: Docker tools manifest
+        run: python3 scripts/check_tools_json.py
       # The smoke script SKIPS the MCP surfaces when no memnoth-mcp binary
       # exists, which read green in CI for as long as nobody built one here.
       # Build it, point MEMNOTH_MCP_BIN at it, and pass --strict so a missing
