@@ -1,0 +1,991 @@
+//! Counterfactual branch core: hypothetical belief overlays on the trunk.
+//!
+//! A branch is a copy-on-write overlay forked from the trunk ledger at an
+//! exact sequence ([`ForkPoint`]). Branch writes append only to the overlay
+//! ([`BranchOverlayEntry`]) as hypothetical ops; the trunk is never mutated
+//! by anything in this module. Promotion ([`plan_promotion`]) never copies
+//! rows: each overlay entry becomes a replay op that a later, impure slice
+//! appends to the trunk ledger with `derivation = CounterfactualPromoted`
+//! and the fork assumptions carried verbatim.
+//!
+//! This slice is pure and in-memory only. It owns no ledger, performs no
+//! I/O, and does not decide visibility against vault rows: [`diff_facts`]
+//! compares two fact lists by id and content hash, deterministically, and
+//! accounts for every input row as either offered or skipped with a reason.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+
+/// Errors raised by the pure counterfactual core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CounterfactualError {
+    /// A branch id was empty or all whitespace.
+    EmptyBranchId,
+    /// A fact id was empty or all whitespace.
+    EmptyFactId,
+    /// An assumption text was empty or all whitespace.
+    EmptyAssumption,
+    /// An overlay entry carried no reason.
+    EmptyReason,
+    /// A hex string was not a 64-character SHA-256 digest.
+    InvalidHash(String),
+    /// Branch-local sequences must increase strictly.
+    NonMonotonicBranchSeq { last: u64, got: u64 },
+    /// The branch is no longer open for writes.
+    BranchNotOpen(BranchStatus),
+}
+
+impl fmt::Display for CounterfactualError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBranchId => write!(f, "branch id must not be empty"),
+            Self::EmptyFactId => write!(f, "fact id must not be empty"),
+            Self::EmptyAssumption => write!(f, "assumption must not be empty"),
+            Self::EmptyReason => write!(f, "overlay entry reason must not be empty"),
+            Self::InvalidHash(msg) => write!(f, "invalid content hash: {msg}"),
+            Self::NonMonotonicBranchSeq { last, got } => {
+                write!(f, "branch seq {got} does not follow {last}")
+            }
+            Self::BranchNotOpen(status) => write!(f, "branch is {status:?}, not open"),
+        }
+    }
+}
+
+impl std::error::Error for CounterfactualError {}
+
+/// A SHA-256 content hash, serialised as lowercase hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContentHash([u8; 32]);
+
+impl ContentHash {
+    /// Hash raw bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        let digest = Sha256::digest(bytes);
+        Self(digest.into())
+    }
+
+    /// Hash text content.
+    pub fn from_text(text: &str) -> Self {
+        Self::from_bytes(text.as_bytes())
+    }
+
+    /// Parse a 64-character hex digest (either case).
+    pub fn from_hex(hex: &str) -> Result<Self, CounterfactualError> {
+        let invalid = |msg: &str| CounterfactualError::InvalidHash(msg.to_string());
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return Err(invalid("expected 64 hex characters"));
+        }
+        let nibble = |b: u8| -> Result<u8, CounterfactualError> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(invalid("non-hex character")),
+            }
+        };
+        let mut out = [0u8; 32];
+        for (i, pair) in bytes.chunks(2).enumerate() {
+            out[i] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+        }
+        Ok(Self(out))
+    }
+
+    /// The raw digest bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hex encoding.
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+}
+
+impl Serialize for ContentHash {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentHash {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        ContentHash::from_hex(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Stable identity of a branch overlay.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BranchId(String);
+
+impl BranchId {
+    /// Build from a name, rejecting blank ids and trimming the rest.
+    pub fn new(name: impl Into<String>) -> Result<Self, CounterfactualError> {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CounterfactualError::EmptyBranchId);
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    /// The branch id text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BranchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Where a version's claim came from. Trust never upgrades on promotion:
+/// a replayed op keeps [`Derivation::CounterfactualPromoted`] forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Derivation {
+    Asserted,
+    Imported,
+    Inferred,
+    CounterfactualPromoted,
+}
+
+/// Lifecycle of a branch overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchStatus {
+    Open,
+    Promoted,
+    Discarded,
+}
+
+/// The fork anchor: a trunk ledger sequence plus the assumption set as
+/// written at fork time, stored as content hashes of the assumption texts.
+///
+/// Ledger seq, never a wall date, anchors the fork: wall clocks are a
+/// display translation only. Callers validate that the seq exists against
+/// the ledger head before forking; this pure core records the anchor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkPoint {
+    pub ledger_seq: u64,
+    pub assumption_hashes: Vec<ContentHash>,
+}
+
+impl ForkPoint {
+    /// Hash assumption texts in the order given. Blank texts are refused.
+    pub fn new(ledger_seq: u64, assumptions: &[&str]) -> Result<Self, CounterfactualError> {
+        let mut assumption_hashes = Vec::with_capacity(assumptions.len());
+        for text in assumptions {
+            if text.trim().is_empty() {
+                return Err(CounterfactualError::EmptyAssumption);
+            }
+            assumption_hashes.push(ContentHash::from_text(text));
+        }
+        Ok(Self {
+            ledger_seq,
+            assumption_hashes,
+        })
+    }
+
+    /// Build directly from precomputed assumption hashes.
+    pub fn from_hashes(ledger_seq: u64, assumption_hashes: Vec<ContentHash>) -> Self {
+        Self {
+            ledger_seq,
+            assumption_hashes,
+        }
+    }
+}
+
+/// A fact as the diff sees it: a stable id and its content hash.
+/// The id is the caller-chosen identity key (a lineage id for versions
+/// of one fact); the hash stands in for the version content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactRef {
+    pub id: String,
+    pub content_hash: ContentHash,
+}
+
+impl FactRef {
+    /// Build from an id and hash, rejecting blank ids.
+    pub fn new(
+        id: impl Into<String>,
+        content_hash: ContentHash,
+    ) -> Result<Self, CounterfactualError> {
+        let id = id.into();
+        let trimmed = id.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CounterfactualError::EmptyFactId);
+        }
+        Ok(Self {
+            id: trimmed,
+            content_hash,
+        })
+    }
+
+    /// Build from an id and raw content, hashing the content.
+    pub fn from_content(
+        id: impl Into<String>,
+        content: &[u8],
+    ) -> Result<Self, CounterfactualError> {
+        Self::new(id, ContentHash::from_bytes(content))
+    }
+}
+
+/// One hypothetical op inside a branch overlay. These mirror the trunk
+/// write ops so promotion can replay them one-for-one; while unpromoted
+/// they exist only in the overlay and cannot affect trunk answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayOp {
+    /// Assert a new fact inside the branch.
+    Assert { fact: FactRef },
+    /// Retroactive correction: close `target_id` in-branch and assert
+    /// `replacement`. `valid_from` is an opaque valid-time label carried
+    /// verbatim; this core never parses it.
+    Correct {
+        target_id: String,
+        replacement: FactRef,
+        valid_from: Option<String>,
+    },
+    /// Close `target_id` in-branch from now on (world-side close).
+    WorldClose { target_id: String },
+    /// Mark `target_id` never-true inside the branch.
+    Revoke { target_id: String },
+}
+
+impl OverlayOp {
+    /// The fact this op is about: the asserted fact, or the target closed
+    /// or corrected by the op.
+    pub fn subject_id(&self) -> &str {
+        match self {
+            Self::Assert { fact } => &fact.id,
+            Self::Correct { target_id, .. } => target_id,
+            Self::WorldClose { target_id } => target_id,
+            Self::Revoke { target_id } => target_id,
+        }
+    }
+
+    /// The new fact this op asserts, if any.
+    pub fn new_fact(&self) -> Option<&FactRef> {
+        match self {
+            Self::Assert { fact } => Some(fact),
+            Self::Correct { replacement, .. } => Some(replacement),
+            Self::WorldClose { .. } | Self::Revoke { .. } => None,
+        }
+    }
+}
+
+/// One overlay entry: a hypothetical op at a branch-local sequence.
+///
+/// `branch_seq` is a per-branch counter, not a trunk ledger sequence, so
+/// branch ordering never re-sorts trunk history. Every entry carries a
+/// reason: a hypothetical change with no stated reason is not recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchOverlayEntry {
+    pub branch_seq: u64,
+    pub op: OverlayOp,
+    pub reason: String,
+}
+
+impl BranchOverlayEntry {
+    /// Build an entry, rejecting a blank reason.
+    pub fn new(
+        branch_seq: u64,
+        op: OverlayOp,
+        reason: impl Into<String>,
+    ) -> Result<Self, CounterfactualError> {
+        let reason = reason.into();
+        let trimmed = reason.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CounterfactualError::EmptyReason);
+        }
+        Ok(Self {
+            branch_seq,
+            op,
+            reason: trimmed,
+        })
+    }
+}
+
+/// An in-memory branch: fork anchor, lifecycle status, and the ordered
+/// hypothetical entries written against it. Holds no trunk state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchOverlay {
+    pub branch_id: BranchId,
+    pub fork: ForkPoint,
+    pub status: BranchStatus,
+    pub entries: Vec<BranchOverlayEntry>,
+}
+
+impl BranchOverlay {
+    /// A fresh, open, empty branch at `fork`.
+    pub fn new(branch_id: BranchId, fork: ForkPoint) -> Self {
+        Self {
+            branch_id,
+            fork,
+            status: BranchStatus::Open,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Whether the overlay holds no hypothetical ops.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of overlay entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Append a hypothetical op. Sequences must increase strictly and the
+    /// branch must still be open; nothing here touches trunk state.
+    pub fn apply(&mut self, entry: BranchOverlayEntry) -> Result<(), CounterfactualError> {
+        if self.status != BranchStatus::Open {
+            return Err(CounterfactualError::BranchNotOpen(self.status));
+        }
+        if let Some(last) = self.entries.last()
+            && entry.branch_seq <= last.branch_seq
+        {
+            return Err(CounterfactualError::NonMonotonicBranchSeq {
+                last: last.branch_seq,
+                got: entry.branch_seq,
+            });
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Mark the branch promoted. Only an open branch can transition.
+    pub fn mark_promoted(&mut self) -> Result<(), CounterfactualError> {
+        self.transition(BranchStatus::Promoted)
+    }
+
+    /// Mark the branch discarded. Entries stay as the audit record of
+    /// what was hypothesised; the branch accepts no further writes.
+    pub fn mark_discarded(&mut self) -> Result<(), CounterfactualError> {
+        self.transition(BranchStatus::Discarded)
+    }
+
+    fn transition(&mut self, to: BranchStatus) -> Result<(), CounterfactualError> {
+        if self.status != BranchStatus::Open {
+            return Err(CounterfactualError::BranchNotOpen(self.status));
+        }
+        self.status = to;
+        Ok(())
+    }
+
+    /// Plan how this overlay would replay onto trunk.
+    pub fn plan_promotion(&self, trunk_closed: &BTreeSet<String>) -> PromotePlan {
+        plan_promotion(&self.branch_id, &self.fork, &self.entries, trunk_closed)
+    }
+}
+
+/// Which side of a diff a row came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactSide {
+    Trunk,
+    Branch,
+}
+
+/// Why a row was not offered to a diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The same id already appeared on this side; the first row wins and
+    /// later rows are accounted here instead of being silently dropped.
+    DuplicateId,
+}
+
+/// A row skipped by [`diff_facts`], with its reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedFact {
+    pub side: FactSide,
+    pub id: String,
+    pub reason: SkipReason,
+}
+
+/// The same fact id on both sides with different content hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactChange {
+    pub id: String,
+    pub trunk_hash: ContentHash,
+    pub branch_hash: ContentHash,
+}
+
+/// Trunk-vs-branch fact diff over in-memory lists.
+///
+/// Categories are id-level and sorted by id for a deterministic receipt.
+/// Accounting is row-level: `total` counts every input row on both sides,
+/// `offered` counts the representative rows (first occurrence per id per
+/// side) that entered the diff, and every remaining row appears in
+/// `skipped` with a reason, so `offered + skipped == total` always.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactDiff {
+    /// Ids present only in the branch list.
+    pub added_in_branch: Vec<FactRef>,
+    /// Ids present only in the trunk list.
+    pub removed_in_branch: Vec<FactRef>,
+    /// Ids on both sides whose content hash changed.
+    pub changed: Vec<FactChange>,
+    /// Ids on both sides with identical content hash.
+    pub unchanged: Vec<FactRef>,
+    /// Rows not offered to the diff, each with a reason.
+    pub skipped: Vec<SkippedFact>,
+    /// Total input rows: `trunk.len() + branch.len()`.
+    pub total: usize,
+    /// Rows offered: distinct ids per side, first occurrence only.
+    pub offered: usize,
+}
+
+impl FactDiff {
+    /// `(total, offered, skipped)` — offered + skipped == total.
+    pub fn accounting(&self) -> (usize, usize, usize) {
+        (self.total, self.offered, self.skipped.len())
+    }
+
+    /// True when no id was added, removed, or changed. Duplicate rows
+    /// land in `skipped` and do not by themselves make a diff non-empty:
+    /// an empty branch over identical trunk facts diffs clean.
+    pub fn has_no_differences(&self) -> bool {
+        self.added_in_branch.is_empty()
+            && self.removed_in_branch.is_empty()
+            && self.changed.is_empty()
+    }
+}
+
+/// Index one side by id. First occurrence wins; later duplicates are
+/// recorded as skipped so no input row vanishes unaccounted.
+fn index_side(
+    facts: &[FactRef],
+    side: FactSide,
+    skipped: &mut Vec<SkippedFact>,
+) -> BTreeMap<String, FactRef> {
+    let mut by_id: BTreeMap<String, FactRef> = BTreeMap::new();
+    for fact in facts {
+        if by_id.contains_key(&fact.id) {
+            skipped.push(SkippedFact {
+                side,
+                id: fact.id.clone(),
+                reason: SkipReason::DuplicateId,
+            });
+        } else {
+            by_id.insert(fact.id.clone(), fact.clone());
+        }
+    }
+    by_id
+}
+
+/// Pure trunk-vs-branch diff over in-memory fact lists. Inputs are borrowed
+/// and never mutated; equal inputs always yield an equal diff.
+pub fn diff_facts(trunk: &[FactRef], branch: &[FactRef]) -> FactDiff {
+    let mut skipped: Vec<SkippedFact> = Vec::new();
+    let trunk_by_id = index_side(trunk, FactSide::Trunk, &mut skipped);
+    let branch_by_id = index_side(branch, FactSide::Branch, &mut skipped);
+    let offered = trunk_by_id.len() + branch_by_id.len();
+
+    let mut added_in_branch = Vec::new();
+    let mut removed_in_branch = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged = Vec::new();
+
+    for (id, branch_fact) in &branch_by_id {
+        match trunk_by_id.get(id) {
+            None => added_in_branch.push(branch_fact.clone()),
+            Some(trunk_fact) if trunk_fact.content_hash == branch_fact.content_hash => {
+                unchanged.push(branch_fact.clone());
+            }
+            Some(trunk_fact) => changed.push(FactChange {
+                id: id.clone(),
+                trunk_hash: trunk_fact.content_hash,
+                branch_hash: branch_fact.content_hash,
+            }),
+        }
+    }
+    for (id, trunk_fact) in &trunk_by_id {
+        if !branch_by_id.contains_key(id) {
+            removed_in_branch.push(trunk_fact.clone());
+        }
+    }
+
+    FactDiff {
+        added_in_branch,
+        removed_in_branch,
+        changed,
+        unchanged,
+        skipped,
+        total: trunk.len() + branch.len(),
+        offered,
+    }
+}
+
+/// Why an overlay entry was not offered for promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromoteSkipReason {
+    /// Trunk has since closed the op's target; promotion halts for this
+    /// op instead of overwriting newer trunk state.
+    TargetAlreadyClosedOnTrunk,
+    /// An earlier entry already claimed this branch-local sequence.
+    DuplicateBranchSeq,
+}
+
+/// An overlay entry held back from promotion, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPromote {
+    pub branch_seq: u64,
+    pub subject_id: String,
+    pub reason: PromoteSkipReason,
+}
+
+/// One branch op as it would replay onto trunk: same op, fresh derivation,
+/// fork assumptions carried verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedOp {
+    pub branch_seq: u64,
+    pub op: OverlayOp,
+    pub derivation: Derivation,
+    pub assumption_hashes: Vec<ContentHash>,
+}
+
+/// The exact op list a promotion would replay, previewed before any
+/// trunk write. Accounting mirrors [`FactDiff`]:
+/// `offered + skipped == total`, one count per overlay entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotePlan {
+    pub branch_id: BranchId,
+    pub fork: ForkPoint,
+    pub ops: Vec<PromotedOp>,
+    pub skipped: Vec<SkippedPromote>,
+    /// Total overlay entries considered.
+    pub total: usize,
+    /// Entries offered for replay (`ops.len()`).
+    pub offered: usize,
+}
+
+impl PromotePlan {
+    /// `(total, offered, skipped)` — offered + skipped == total.
+    pub fn accounting(&self) -> (usize, usize, usize) {
+        (self.total, self.offered, self.skipped.len())
+    }
+
+    /// True when every entry would replay with no conflicts.
+    pub fn is_clean(&self) -> bool {
+        self.skipped.is_empty()
+    }
+}
+
+/// Build a promotion plan without writing anything. Entries replay in
+/// branch-seq order. An op whose target trunk has already closed is held
+/// back with [`PromoteSkipReason::TargetAlreadyClosedOnTrunk`] — the same
+/// halt a real promotion must honour rather than overwrite. Pure asserts
+/// of new facts never conflict with closed targets.
+pub fn plan_promotion(
+    branch_id: &BranchId,
+    fork: &ForkPoint,
+    entries: &[BranchOverlayEntry],
+    trunk_closed: &BTreeSet<String>,
+) -> PromotePlan {
+    let mut ordered: Vec<&BranchOverlayEntry> = entries.iter().collect();
+    ordered.sort_by_key(|entry| entry.branch_seq);
+
+    let mut ops: Vec<PromotedOp> = Vec::new();
+    let mut skipped: Vec<SkippedPromote> = Vec::new();
+    let mut seen_seqs: BTreeSet<u64> = BTreeSet::new();
+
+    for entry in ordered {
+        if !seen_seqs.insert(entry.branch_seq) {
+            skipped.push(SkippedPromote {
+                branch_seq: entry.branch_seq,
+                subject_id: entry.op.subject_id().to_string(),
+                reason: PromoteSkipReason::DuplicateBranchSeq,
+            });
+            continue;
+        }
+        let conflicts = match &entry.op {
+            OverlayOp::Assert { .. } => false,
+            OverlayOp::Correct { target_id, .. } => trunk_closed.contains(target_id),
+            OverlayOp::WorldClose { target_id } => trunk_closed.contains(target_id),
+            OverlayOp::Revoke { target_id } => trunk_closed.contains(target_id),
+        };
+        if conflicts {
+            skipped.push(SkippedPromote {
+                branch_seq: entry.branch_seq,
+                subject_id: entry.op.subject_id().to_string(),
+                reason: PromoteSkipReason::TargetAlreadyClosedOnTrunk,
+            });
+            continue;
+        }
+        ops.push(PromotedOp {
+            branch_seq: entry.branch_seq,
+            op: entry.op.clone(),
+            derivation: Derivation::CounterfactualPromoted,
+            assumption_hashes: fork.assumption_hashes.clone(),
+        });
+    }
+
+    let offered = ops.len();
+    PromotePlan {
+        branch_id: branch_id.clone(),
+        fork: fork.clone(),
+        ops,
+        skipped,
+        total: entries.len(),
+        offered,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(id: &str, content: &str) -> FactRef {
+        FactRef::from_content(id, content.as_bytes()).expect("non-empty id")
+    }
+
+    fn entry(seq: u64, op: OverlayOp) -> BranchOverlayEntry {
+        BranchOverlayEntry::new(seq, op, "hypothesis").expect("non-empty reason")
+    }
+
+    #[test]
+    fn branch_id_rejects_blank_and_trims() {
+        assert_eq!(
+            BranchId::new("   "),
+            Err(CounterfactualError::EmptyBranchId)
+        );
+        let id = BranchId::new(" port-fixed ").expect("trimmed id");
+        assert_eq!(id.as_str(), "port-fixed");
+        assert_eq!(id.to_string(), "port-fixed");
+    }
+
+    #[test]
+    fn content_hash_matches_known_vector_and_roundtrips_hex() {
+        // SHA-256("abc") is a fixed public test vector.
+        let hash = ContentHash::from_text("abc");
+        assert_eq!(
+            hash.to_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(ContentHash::from_hex(&hash.to_hex()), Ok(hash));
+        assert_eq!(
+            ContentHash::from_hex(&hash.to_hex().to_uppercase()),
+            Ok(hash)
+        );
+        assert!(matches!(
+            ContentHash::from_hex("abc"),
+            Err(CounterfactualError::InvalidHash(_))
+        ));
+        assert!(matches!(
+            ContentHash::from_hex(&"zz".repeat(32)),
+            Err(CounterfactualError::InvalidHash(_))
+        ));
+    }
+
+    #[test]
+    fn fork_point_hashes_assumptions_in_given_order() {
+        let fork =
+            ForkPoint::new(88, &["correction known at deploy time", "second"]).expect("fork");
+        assert_eq!(fork.ledger_seq, 88);
+        assert_eq!(
+            fork.assumption_hashes,
+            vec![
+                ContentHash::from_text("correction known at deploy time"),
+                ContentHash::from_text("second"),
+            ]
+        );
+        let reversed =
+            ForkPoint::new(88, &["second", "correction known at deploy time"]).expect("fork");
+        assert_ne!(fork.assumption_hashes, reversed.assumption_hashes);
+        assert_eq!(
+            ForkPoint::new(88, &["ok", "  "]),
+            Err(CounterfactualError::EmptyAssumption)
+        );
+    }
+
+    #[test]
+    fn fact_ref_rejects_blank_id_and_hashes_content() {
+        assert_eq!(
+            FactRef::new(" ", ContentHash::from_text("x")),
+            Err(CounterfactualError::EmptyFactId)
+        );
+        let f = fact("svc.port", "9090");
+        assert_eq!(f.content_hash, ContentHash::from_text("9090"));
+    }
+
+    #[test]
+    fn empty_branch_over_identical_facts_diffs_clean() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let branch = trunk.clone();
+        let diff = diff_facts(&trunk, &branch);
+        assert!(diff.has_no_differences());
+        assert_eq!(diff.unchanged.len(), 2);
+        assert_eq!(diff.accounting(), (4, 4, 0));
+        let (total, offered, skipped) = diff.accounting();
+        assert_eq!(offered + skipped, total);
+    }
+
+    #[test]
+    fn diff_classifies_added_removed_changed_unchanged_sorted_by_id() {
+        let trunk = vec![
+            fact("svc.port", "8080"),
+            fact("gone", "x"),
+            fact("same", "keep"),
+        ];
+        let branch = vec![
+            fact("svc.port", "9090"),
+            fact("new", "y"),
+            fact("same", "keep"),
+        ];
+        let diff = diff_facts(&trunk, &branch);
+
+        assert_eq!(diff.added_in_branch, vec![fact("new", "y")]);
+        assert_eq!(diff.removed_in_branch, vec![fact("gone", "x")]);
+        assert_eq!(
+            diff.changed,
+            vec![FactChange {
+                id: "svc.port".to_string(),
+                trunk_hash: ContentHash::from_text("8080"),
+                branch_hash: ContentHash::from_text("9090"),
+            }]
+        );
+        assert_eq!(diff.unchanged, vec![fact("same", "keep")]);
+        assert!(!diff.has_no_differences());
+        assert_eq!(diff.accounting(), (6, 6, 0));
+    }
+
+    #[test]
+    fn diff_skips_duplicate_ids_first_wins_and_accounts_every_row() {
+        let trunk = vec![fact("a", "1"), fact("a", "2"), fact("b", "3")];
+        let branch = vec![fact("a", "1"), fact("b", "3"), fact("b", "9")];
+        let diff = diff_facts(&trunk, &branch);
+
+        // First occurrence per side wins, so both ids are unchanged even
+        // though later duplicate rows disagree.
+        assert!(diff.has_no_differences());
+        assert_eq!(diff.unchanged.len(), 2);
+        assert_eq!(
+            diff.skipped,
+            vec![
+                SkippedFact {
+                    side: FactSide::Trunk,
+                    id: "a".to_string(),
+                    reason: SkipReason::DuplicateId,
+                },
+                SkippedFact {
+                    side: FactSide::Branch,
+                    id: "b".to_string(),
+                    reason: SkipReason::DuplicateId,
+                },
+            ]
+        );
+        let (total, offered, skipped) = diff.accounting();
+        assert_eq!((total, offered, skipped), (6, 4, 2));
+        assert_eq!(offered + skipped, total, "every row offered or explained");
+    }
+
+    #[test]
+    fn diff_does_not_mutate_inputs_and_is_deterministic() {
+        let trunk = vec![fact("b", "2"), fact("a", "1")];
+        let branch = vec![fact("a", "9"), fact("b", "2")];
+        let trunk_before = trunk.clone();
+        let branch_before = branch.clone();
+        let first = diff_facts(&trunk, &branch);
+        let second = diff_facts(&trunk, &branch);
+        assert_eq!(first, second);
+        assert_eq!(trunk, trunk_before);
+        assert_eq!(branch, branch_before);
+        // Output order follows id, not input order.
+        assert_eq!(first.changed[0].id, "a");
+        assert_eq!(first.unchanged[0].id, "b");
+    }
+
+    #[test]
+    fn overlay_entry_rejects_blank_reason() {
+        let op = OverlayOp::Revoke {
+            target_id: "svc.port".to_string(),
+        };
+        assert_eq!(
+            BranchOverlayEntry::new(1, op, "  "),
+            Err(CounterfactualError::EmptyReason)
+        );
+    }
+
+    #[test]
+    fn overlay_apply_requires_increasing_branch_seq_and_open_status() {
+        let fork = ForkPoint::new(88, &["correction known"]).expect("fork");
+        let mut overlay = BranchOverlay::new(BranchId::new("port-fixed").expect("branch id"), fork);
+        assert!(overlay.is_empty());
+
+        overlay
+            .apply(entry(
+                7,
+                OverlayOp::Correct {
+                    target_id: "svc.port".to_string(),
+                    replacement: fact("svc.port", "9090"),
+                    valid_from: Some("2026-09-10".to_string()),
+                },
+            ))
+            .expect("first entry applies");
+        assert_eq!(overlay.len(), 1);
+
+        let replayed = entry(
+            7,
+            OverlayOp::Revoke {
+                target_id: "svc.port".to_string(),
+            },
+        );
+        assert_eq!(
+            overlay.apply(replayed),
+            Err(CounterfactualError::NonMonotonicBranchSeq { last: 7, got: 7 })
+        );
+
+        overlay.mark_discarded().expect("discard open branch");
+        let late = entry(
+            8,
+            OverlayOp::Assert {
+                fact: fact("late", "x"),
+            },
+        );
+        assert_eq!(
+            overlay.apply(late),
+            Err(CounterfactualError::BranchNotOpen(BranchStatus::Discarded))
+        );
+        assert_eq!(overlay.len(), 1, "rejected writes were not appended");
+    }
+
+    #[test]
+    fn promote_plan_replays_in_branch_seq_order_with_derivation_and_assumptions() {
+        let fork = ForkPoint::new(88, &["correction known at deploy time"]).expect("fork");
+        let mut overlay = BranchOverlay::new(
+            BranchId::new("port-fixed").expect("branch id"),
+            fork.clone(),
+        );
+        overlay
+            .apply(entry(
+                1,
+                OverlayOp::Assert {
+                    fact: fact("svc.region", "eu"),
+                },
+            ))
+            .expect("apply");
+        overlay
+            .apply(entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "svc.port".to_string(),
+                    replacement: fact("svc.port", "9090"),
+                    valid_from: Some("2026-09-10".to_string()),
+                },
+            ))
+            .expect("apply");
+
+        // Feed the plan a shuffled slice: replay must follow branch_seq,
+        // not slice order.
+        let mut shuffled = overlay.entries.clone();
+        shuffled.reverse();
+        let plan = plan_promotion(
+            &overlay.branch_id,
+            &overlay.fork,
+            &shuffled,
+            &BTreeSet::new(),
+        );
+        assert!(plan.is_clean());
+        assert_eq!(plan.accounting(), (2, 2, 0));
+        assert_eq!(plan.ops[0].branch_seq, 1);
+        assert_eq!(plan.ops[1].branch_seq, 2);
+        for op in &plan.ops {
+            assert_eq!(op.derivation, Derivation::CounterfactualPromoted);
+            assert_eq!(op.assumption_hashes, fork.assumption_hashes);
+        }
+        assert_eq!(plan.ops[1].op.subject_id(), "svc.port");
+        assert_eq!(plan.ops[1].op.new_fact(), Some(&fact("svc.port", "9090")));
+        assert_eq!(plan.fork, fork);
+    }
+
+    #[test]
+    fn promote_plan_skips_closed_targets_and_duplicate_seqs() {
+        let fork = ForkPoint::from_hashes(88, vec![ContentHash::from_text("a")]);
+        let branch_id = BranchId::new("port-fixed").expect("branch id");
+        let entries = vec![
+            entry(
+                1,
+                OverlayOp::Correct {
+                    target_id: "svc.port".to_string(),
+                    replacement: fact("svc.port", "9090"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Assert {
+                    fact: fact("svc.region", "eu"),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Revoke {
+                    target_id: "svc.region".to_string(),
+                },
+            ),
+            entry(
+                3,
+                OverlayOp::WorldClose {
+                    target_id: "svc.host".to_string(),
+                },
+            ),
+        ];
+        let mut closed = BTreeSet::new();
+        closed.insert("svc.port".to_string());
+
+        let plan = plan_promotion(&branch_id, &fork, &entries, &closed);
+        // The correction halts (target closed on trunk since the fork),
+        // the duplicate seq is held back, the rest replay.
+        assert!(!plan.is_clean());
+        assert_eq!(plan.accounting(), (4, 2, 2));
+        let (total, offered, skipped) = plan.accounting();
+        assert_eq!(offered + skipped, total, "every entry offered or explained");
+        assert_eq!(plan.ops.len(), 2);
+        assert_eq!(
+            plan.skipped[0].reason,
+            PromoteSkipReason::TargetAlreadyClosedOnTrunk
+        );
+        assert_eq!(plan.skipped[0].subject_id, "svc.port");
+        assert_eq!(
+            plan.skipped[1].reason,
+            PromoteSkipReason::DuplicateBranchSeq
+        );
+        assert_eq!(plan.skipped[1].branch_seq, 2);
+    }
+
+    #[test]
+    fn promote_plan_of_empty_overlay_is_clean_and_empty() {
+        let fork = ForkPoint::from_hashes(1, Vec::new());
+        let overlay = BranchOverlay::new(BranchId::new("empty").expect("branch id"), fork);
+        let plan = overlay.plan_promotion(&BTreeSet::new());
+        assert!(plan.is_clean(), "empty branch promotes to nothing");
+        assert_eq!(plan.accounting(), (0, 0, 0));
+    }
+
+    #[test]
+    fn status_transitions_require_open_branch() {
+        let fork = ForkPoint::from_hashes(1, Vec::new());
+        let mut overlay = BranchOverlay::new(BranchId::new("b").expect("branch id"), fork);
+        overlay.mark_promoted().expect("first transition");
+        assert_eq!(
+            overlay.mark_discarded(),
+            Err(CounterfactualError::BranchNotOpen(BranchStatus::Promoted))
+        );
+    }
+}
