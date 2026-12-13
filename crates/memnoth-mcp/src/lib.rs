@@ -100,6 +100,8 @@ mod eval;
 // rather than discovered by failing them.
 /// Append-only local tool-call ledger read by `/stats` and session reports.
 pub mod activity;
+/// Append-only hash-chained record of tool calls (`mn-call/1`).
+pub mod call_receipt;
 /// M3 compat aliases: rival tool names → native tools, full profile only.
 mod compat;
 mod gauntlet;
@@ -1299,6 +1301,17 @@ pub(crate) fn handle_message_for_profile(
                 .map(|result| result["isError"].as_bool() != Some(true))
                 .unwrap_or(false);
             activity::record(&tool_name, started, ok);
+            if let Ok(result) = &outcome {
+                call_receipt::emit_best_effort(
+                    vault,
+                    principal,
+                    &tool_name,
+                    params.get("arguments"),
+                    result,
+                    ok,
+                    started,
+                );
+            }
             outcome
         }
         "prompts/list" => Ok(cacheable(

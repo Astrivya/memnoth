@@ -355,6 +355,10 @@ struct HttpRequest {
     /// revision (SEP-2243), validated against the body in `handle_post`.
     mcp_method: Option<String>,
     mcp_name: Option<String>,
+    /// `Origin`: browser callers send it, non-browser clients do not. A
+    /// present value that is neither the `Host` origin nor allowlisted is
+    /// refused before dispatch (see `origin_allowed`).
+    origin: Option<String>,
     /// `X-Memnoth-Csrf`, required only when the operator opts in with
     /// `MEMNOTH_MCP_REQUIRE_CSRF=1`. Bearer-only MCP clients are unaffected by
     /// the default; browser-driven callers can be forced to prove same-origin.
@@ -542,6 +546,30 @@ async fn handle_connection(
         return respond(reader, 403, "Forbidden", &[], b"missing Host header").await;
     }
 
+    // A browser page on another origin must not be able to drive this
+    // endpoint (DNS rebinding / cross-origin POSTs to loopback). Non-browser
+    // clients send no `Origin` and are unaffected; a present `Origin` must
+    // name this `Host` or be listed in `MEMNOTH_MCP_ALLOWED_ORIGINS`.
+    if !origin_allowed(
+        request.origin.as_deref(),
+        request.host.as_deref(),
+        &allowed_origins_from_env(),
+    ) {
+        let origin = request.origin.as_deref().unwrap_or_default();
+        let id = serde_json::from_slice::<Value>(&request.body)
+            .ok()
+            .and_then(|body| body.get("id").cloned());
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": {
+                "code": -32600,
+                "message": format!("Forbidden Origin: {origin} is not the Host origin and is not allowlisted"),
+            },
+        });
+        return respond(reader, 403, "Forbidden", &[], body.to_string().as_bytes()).await;
+    }
+
     // Tenant scope (opt-in, `MEMNOTH_MCP_TENANTS`): a verified principal gets
     // its own vault *and* its own coordination room. Owned locally so the
     // borrow is for this request only, and opened per request so tenants never
@@ -677,7 +705,12 @@ where
     let message: Value = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
         Err(_) => {
-            return respond(writer, 400, "Bad Request", &[], b"body is not valid JSON").await;
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {"code": -32700, "message": "Parse error: body is not valid JSON"},
+            });
+            return respond(writer, 400, "Bad Request", &[], body.to_string().as_bytes()).await;
         }
     };
     let body_method = message
@@ -739,8 +772,8 @@ where
     {
         return respond(
                 writer,
-                200,
-                "OK",
+                400,
+                "Bad Request",
                 &[],
                 header_mismatch(
                     message.get("id"),
@@ -755,16 +788,38 @@ where
     // The routing headers must agree with the body. This is the whole reason
     // `Mcp-Method`/`Mcp-Name` are useful — an intermediary can route without
     // parsing the body — and it is only safe if the server refuses a request
-    // whose headers point somewhere other than the body. Absent headers stay
-    // permitted (a host that has not adopted them still interoperates);
-    // disagreeing ones are always an error.
-    if let Some(header_method) = request.mcp_method.as_deref()
-        && header_method != body_method
+    // whose headers point somewhere other than the body. Values that are not
+    // header-safe travel as `=?base64?…?=` sentinels and are decoded before
+    // comparing; a malformed sentinel is a mismatch, not a raw compare.
+    // Disagreeing (or undecodable) headers are always an error; missing ones
+    // are refused for requests below, after the version checks.
+    let decoded_method = match request.mcp_method.as_deref() {
+        Some(raw) => match decode_header_value(raw) {
+            Ok(value) => Some(value),
+            Err(detail) => {
+                return respond(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &[],
+                    header_mismatch(
+                        message.get("id"),
+                        format!("invalid Mcp-Method header: {detail}"),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            }
+        },
+        None => None,
+    };
+    if let Some(header_method) = decoded_method.as_deref()
+        && header_method != &body_method
     {
         return respond(
                 writer,
-                200,
-                "OK",
+                400,
+                "Bad Request",
                 &[],
                 header_mismatch(
                     message.get("id"),
@@ -774,17 +829,45 @@ where
             )
             .await;
     }
-    if let Some(header_name) = request.mcp_name.as_deref() {
+    let decoded_name = match request.mcp_name.as_deref() {
+        Some(raw) => match decode_header_value(raw) {
+            Ok(value) => Some(value),
+            Err(detail) => {
+                return respond(
+                    writer,
+                    400,
+                    "Bad Request",
+                    &[],
+                    header_mismatch(
+                        message.get("id"),
+                        format!("invalid Mcp-Name header: {detail}"),
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            }
+        },
+        None => None,
+    };
+    if let Some(header_name) = decoded_name.as_deref() {
+        // `resources/read` names its target by `uri`; the other routed
+        // methods name theirs by `name`.
         let body_name = message
             .get("params")
-            .and_then(|params| params.get("name"))
+            .and_then(|params| {
+                if body_method == "resources/read" {
+                    params.get("uri")
+                } else {
+                    params.get("name")
+                }
+            })
             .and_then(Value::as_str)
             .unwrap_or_default();
         if header_name != body_name {
             return respond(
                 writer,
-                200,
-                "OK",
+                400,
+                "Bad Request",
                 &[],
                 header_mismatch(
                     message.get("id"),
@@ -808,8 +891,8 @@ where
     {
         return respond(
             writer,
-            200,
-            "OK",
+            400,
+            "Bad Request",
             &[],
             serde_json::json!({
                 "jsonrpc": "2.0",
@@ -834,9 +917,67 @@ where
             400,
             "Bad Request",
             &[],
-            b"missing MCP-Protocol-Version: declare the stateless 2026-07-28 revision (header or _meta); server/discover is the only request exempt",
+            header_mismatch(
+                message.get("id"),
+                "missing MCP-Protocol-Version: declare the stateless 2026-07-28 revision (header or _meta); server/discover is the only request exempt".to_string(),
+            )
+            .as_bytes(),
         )
         .await;
+    }
+    // Unknown methods are a transport-level 404 carrying the JSON-RPC
+    // `-32601` body, so a status-driven client can tell "no such method"
+    // from "the call ran and failed". Notifications (no `id`) keep the
+    // 202 path below. This runs before the missing-routing-header refusal
+    // so an unknown method is never masked as a header problem.
+    let is_request = message.get("id").is_some();
+    if is_request && !is_known_http_method(&body_method) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": message.get("id").cloned().unwrap_or(Value::Null),
+            "error": {"code": -32601, "message": format!("method not found: {body_method}")},
+        });
+        return respond(writer, 404, "Not Found", &[], body.to_string().as_bytes()).await;
+    }
+    // A version-declaring request must carry the routing headers an
+    // intermediary routes on: `Mcp-Method` on every request, `Mcp-Name` on
+    // the methods that name a target. `server/discover` is the probe that
+    // teaches the revision, so it stays exempt, as do notifications.
+    if is_request && body_method != "server/discover" {
+        if decoded_method.is_none() {
+            return respond(
+                writer,
+                400,
+                "Bad Request",
+                &[],
+                header_mismatch(
+                    message.get("id"),
+                    format!(
+                        "missing Mcp-Method header: this request method ({body_method}) must be mirrored in Mcp-Method"
+                    ),
+                )
+                .as_bytes(),
+            )
+            .await;
+        }
+        if matches!(body_method.as_str(), "tools/call" | "resources/read" | "prompts/get")
+            && decoded_name.is_none()
+        {
+            return respond(
+                writer,
+                400,
+                "Bad Request",
+                &[],
+                header_mismatch(
+                    message.get("id"),
+                    format!(
+                        "missing Mcp-Name header: this request method ({body_method}) must mirror its target name in Mcp-Name"
+                    ),
+                )
+                .as_bytes(),
+            )
+            .await;
+        }
     }
     if body_method == "tools/call" {
         report_authenticated_call(request, principal, scopes);
@@ -852,6 +993,18 @@ where
         Some(reply) => reply,
         None => return respond(writer, 202, "Accepted", &[], b"").await,
     };
+
+    // Safety net for the unknown-method pre-check: if the dispatcher ever
+    // reports `-32601` for a method this transport let through, it still
+    // travels as a 404, never as a 200 that looks like transport success.
+    let unknown_method = reply
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+        == Some(-32601);
+    if unknown_method {
+        return respond(writer, 404, "Not Found", &[], reply.to_string().as_bytes()).await;
+    }
 
     respond(writer, 200, "OK", &[], reply.to_string().as_bytes()).await
 }
@@ -958,6 +1111,109 @@ fn csrf_ok(required: bool, header: Option<&str>) -> bool {
     !required || header == Some("1")
 }
 
+/// Split the `MEMNOTH_MCP_ALLOWED_ORIGINS` comma list. Entries are full
+/// origins (`https://app.example`) or bare authorities (`app.example:8443`).
+fn parse_allowed_origins(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.trim_end_matches('/').to_string())
+        .collect()
+}
+
+fn allowed_origins_from_env() -> Vec<String> {
+    match std::env::var("MEMNOTH_MCP_ALLOWED_ORIGINS") {
+        Ok(value) => parse_allowed_origins(&value),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The authority of an origin or `Host` value, lowercased, with any
+/// userinfo and a default port removed. `None` when there is no authority
+/// (for example the opaque origin `null`, which never matches).
+fn normalized_authority(value: &str, scheme: Option<&str>) -> Option<String> {
+    let authority = match value.split_once("://") {
+        Some((_, rest)) => rest.split('/').next().unwrap_or_default(),
+        None => value.split('/').next().unwrap_or_default(),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or_default().trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let mut authority = authority.to_ascii_lowercase();
+    if let Some(stripped) = authority.strip_suffix('.') {
+        authority = stripped.to_string();
+    }
+    let default_ports: &[&str] = match scheme {
+        Some("http") => &[":80"],
+        Some("https") => &[":443"],
+        // A bare `Host` carries no scheme; either default port is noise.
+        _ => &[":80", ":443"],
+    };
+    for default_port in default_ports {
+        if let Some(stripped) = authority.strip_suffix(default_port) {
+            // Only strip a default port when something precedes it.
+            if !stripped.is_empty() {
+                authority = stripped.to_string();
+            }
+        }
+    }
+    Some(authority)
+}
+
+/// Whether a request's `Origin` may drive this endpoint.
+///
+/// Absent `Origin` means a non-browser client and is always allowed. A
+/// present `Origin` must either be listed in `allowed` (full origin or
+/// bare authority) or its authority must equal the `Host` authority, which
+/// is the same-origin case (`http://localhost:7842` against
+/// `Host: localhost:7842`). Anything else — cross-origin pages, opaque
+/// `null` origins, unparseable values, a missing `Host` — is refused.
+fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[String]) -> bool {
+    let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
+        return true;
+    };
+    let origin = origin.trim_end_matches('/');
+    let (scheme, _) = origin
+        .split_once("://")
+        .map(|(scheme, rest)| (scheme.to_ascii_lowercase(), rest))
+        .unwrap_or_default();
+    let scheme = if scheme.is_empty() {
+        None
+    } else {
+        Some(scheme.as_str())
+    };
+    let Some(authority) = normalized_authority(origin, scheme) else {
+        return false;
+    };
+    for entry in allowed {
+        let entry = entry.trim().trim_end_matches('/');
+        if entry.is_empty() {
+            continue;
+        }
+        let (entry_scheme, _) = entry
+            .split_once("://")
+            .map(|(scheme, rest)| (scheme.to_ascii_lowercase(), rest))
+            .unwrap_or_default();
+        let entry_scheme = if entry_scheme.is_empty() {
+            None
+        } else {
+            Some(entry_scheme.as_str())
+        };
+        if let Some(entry_authority) = normalized_authority(entry, entry_scheme)
+            && entry_authority == authority
+            && (entry_scheme.is_none() || entry_scheme == scheme)
+        {
+            return true;
+        }
+    }
+    match host.and_then(|host| normalized_authority(host.trim(), None)) {
+        Some(host_authority) => host_authority == authority,
+        None => false,
+    }
+}
+
 /// The scope that would allow this call, when the presented token lacks it.
 ///
 /// `None` means there is nothing to refuse: an unknown tool (the dispatcher
@@ -1032,6 +1288,7 @@ where
     let mut protocol_version = None;
     let mut mcp_method = None;
     let mut mcp_name = None;
+    let mut origin = None;
     let mut csrf = None;
     let mut content_length = 0usize;
     for line in lines {
@@ -1046,6 +1303,7 @@ where
             "mcp-protocol-version" => protocol_version = Some(value.to_string()),
             "mcp-method" => mcp_method = Some(value.to_string()),
             "mcp-name" => mcp_name = Some(value.to_string()),
+            "origin" => origin = Some(value.to_string()),
             "x-memnoth-csrf" => csrf = Some(value.to_string()),
             "content-length" => {
                 content_length = value.parse().unwrap_or(usize::MAX);
@@ -1075,17 +1333,124 @@ where
         protocol_version,
         mcp_method,
         mcp_name,
+        origin,
         csrf,
         body,
     }))
 }
 
+/// Methods the dispatcher (`handle_message_for_profile`) implements.
+/// Mirrors its match arms; the `-32601` mapping in `handle_post` is the
+/// safety net if this list and the dispatcher ever drift apart.
+fn is_known_http_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ping"
+            | "server/discover"
+            | "tools/list"
+            | "tools/call"
+            | "prompts/list"
+            | "prompts/get"
+            | "completion/complete"
+            | "resources/list"
+            | "resources/templates/list"
+            | "resources/read"
+            | "tasks/get"
+            | "tasks/update"
+            | "tasks/cancel"
+    )
+}
+
+/// Decode a routing-header value. Values that are not header-safe travel
+/// as `=?base64?…?=` sentinels; everything else is used verbatim. A
+/// malformed or undecodable sentinel is an error the caller reports as a
+/// header mismatch — never a raw comparison that quietly disagrees.
+fn decode_header_value(value: &str) -> std::result::Result<String, String> {
+    let value = value.trim();
+    if value.len() < 11 || !value.to_ascii_lowercase().starts_with("=?base64?") {
+        return Ok(value.to_string());
+    }
+    if !value.ends_with("?=") {
+        return Err("malformed =?base64?…?= sentinel (missing closing ?=)".to_string());
+    }
+    let payload = &value[9..value.len() - 2];
+    let bytes = base64_decode(payload)?;
+    String::from_utf8(bytes).map_err(|_| "sentinel payload is not valid UTF-8".to_string())
+}
+
+/// Standard-alphabet Base64, padding optional on input (conforming senders
+/// pad; a short final group without padding is unambiguous). Implemented
+/// here because this crate carries no Base64 dependency for one header.
+fn base64_decode(input: &str) -> std::result::Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("empty base64 payload".to_string());
+    }
+    let bytes = input.as_bytes();
+    let mut end = bytes.len();
+    let mut padding = 0usize;
+    while end > 0 && bytes[end - 1] == b'=' {
+        padding += 1;
+        end -= 1;
+    }
+    if padding > 2 {
+        return Err("too much base64 padding".to_string());
+    }
+    if bytes[..end].contains(&b'=') {
+        return Err("misplaced base64 padding".to_string());
+    }
+    if padding > 0 && bytes.len() % 4 != 0 {
+        return Err("padded base64 length is not a multiple of 4".to_string());
+    }
+    let data = &bytes[..end];
+    if data.len() % 4 == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+    // Canonical padding: one `=` completes a 3-char group, two complete a
+    // 2-char group; unpadded input may end in either short group.
+    let rem = data.len() % 4;
+    if (padding == 1 && rem != 3) || (padding == 2 && rem != 2) {
+        return Err("base64 padding does not match the payload length".to_string());
+    }
+    fn val(byte: u8) -> std::result::Result<u32, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            other => Err(format!("invalid base64 character {:?}", other as char)),
+        }
+    }
+    let mut out = Vec::with_capacity(data.len() * 3 / 4 + 3);
+    let mut groups = data.chunks_exact(4);
+    for group in &mut groups {
+        let n = (val(group[0])? << 18) | (val(group[1])? << 12) | (val(group[2])? << 6) | val(group[3])?;
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    match groups.remainder() {
+        [] => {}
+        [a, b] => {
+            let n = (val(*a)? << 18) | (val(*b)? << 12);
+            out.push((n >> 16) as u8);
+        }
+        [a, b, c] => {
+            let n = (val(*a)? << 18) | (val(*b)? << 12) | (val(*c)? << 6);
+            out.push((n >> 16) as u8);
+            out.push((n >> 8) as u8);
+        }
+        _ => return Err("invalid base64 length".to_string()),
+    }
+    Ok(out)
+}
+
 /// A JSON-RPC error for a request whose headers disagree with its body.
 ///
 /// `HeaderMismatch` is reserved at `-32020` by the 2026-07-28 error-code
-/// allocation (the MCP half of the server-error range, `-32020..-32099`), and
-/// travels as an ordinary JSON-RPC error in a `200 OK` body — the HTTP status is
-/// about the transport, the error object is about the request.
+/// allocation (the MCP half of the server-error range, `-32020..-32099`).
+/// It travels with HTTP `400` — the status-keyed era detection modern
+/// clients run depends on a mismatch never looking like transport success.
 fn header_mismatch(id: Option<&Value>, detail: String) -> String {
     json!({
         "jsonrpc": "2.0",
@@ -1224,6 +1589,94 @@ mod tests {
         assert!(!csrf_ok(true, None));
         assert!(!csrf_ok(true, Some("0")));
         assert!(csrf_ok(true, Some("1")));
+    }
+
+    #[test]
+    fn origin_absent_same_host_or_allowlisted_is_allowed_other_origins_are_not() {
+        let none: &[String] = &[];
+        // Non-browser clients send no Origin: allowed untouched.
+        assert!(origin_allowed(None, Some("localhost:7842"), none));
+        assert!(origin_allowed(Some("  "), Some("localhost:7842"), none));
+        // Same-origin: the Origin authority is the Host authority.
+        assert!(origin_allowed(
+            Some("http://localhost:7842"),
+            Some("localhost:7842"),
+            none
+        ));
+        assert!(origin_allowed(
+            Some("https://mcp.example.com"),
+            Some("mcp.example.com"),
+            none
+        ));
+        // A default port spelled out is still the same origin.
+        assert!(origin_allowed(
+            Some("https://mcp.example.com:443"),
+            Some("mcp.example.com"),
+            none
+        ));
+        // Cross-origin browser pages, opaque origins, and unparseable
+        // values never reach dispatch.
+        assert!(!origin_allowed(
+            Some("https://evil.example"),
+            Some("localhost:7842"),
+            none
+        ));
+        assert!(!origin_allowed(
+            Some("http://localhost:3000"),
+            Some("localhost:7842"),
+            none
+        ));
+        assert!(!origin_allowed(Some("null"), Some("localhost:7842"), none));
+        assert!(!origin_allowed(
+            Some("http://localhost:7842"),
+            None,
+            none
+        ));
+        // The allowlist admits a named origin or a bare authority, still
+        // scheme-checked when the entry carries a scheme.
+        let allowed = parse_allowed_origins(" https://app.example:8443 , dev.internal:9000,");
+        assert_eq!(allowed.len(), 2);
+        assert!(origin_allowed(
+            Some("https://app.example:8443"),
+            Some("localhost:7842"),
+            &allowed
+        ));
+        assert!(!origin_allowed(
+            Some("http://app.example:8443"),
+            Some("localhost:7842"),
+            &allowed
+        ));
+        assert!(origin_allowed(
+            Some("http://dev.internal:9000"),
+            Some("localhost:7842"),
+            &allowed
+        ));
+    }
+
+    #[test]
+    fn routing_header_values_decode_base64_sentinels_and_reject_malformed_ones() {
+        // Plain values pass through; sentinel values decode before compare.
+        assert_eq!(decode_header_value("tools/list").unwrap(), "tools/list");
+        assert_eq!(
+            decode_header_value("=?base64?dG9vbHMvbGlzdA==?=").unwrap(),
+            "tools/list"
+        );
+        assert_eq!(
+            decode_header_value("=?BASE64?bWVtb3J5Oi8vY2Fmw6k=?=").unwrap(),
+            "memory://café"
+        );
+        // Unpadded payloads decode too.
+        assert_eq!(
+            decode_header_value("=?base64?Y2Fmw6k?=").unwrap(),
+            "café"
+        );
+        // Malformed sentinels are errors, never raw compares.
+        assert!(decode_header_value("=?base64?bWVtX3NlYXJjaA===").is_err());
+        assert!(decode_header_value("=?base64?!!!not-base64!!!?=").is_err());
+        assert!(decode_header_value("=?base64??=").is_err());
+        assert!(decode_header_value("=?base64?===?=").is_err());
+        // A sentinel decoding to invalid UTF-8 is an error.
+        assert!(decode_header_value("=?base64?/w==?=").is_err());
     }
 
     #[test]
@@ -1758,7 +2211,7 @@ mod tests {
         let listed = exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{list_raw}",
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{list_raw}",
                 list_raw.len()
             ),
         )
@@ -1778,7 +2231,7 @@ mod tests {
             ),
         )
         .await;
-        assert!(legacy.starts_with("HTTP/1.1 200"), "{legacy}");
+        assert!(legacy.starts_with("HTTP/1.1 404"), "{legacy}");
         let legacy_body: Value =
             serde_json::from_str(legacy.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(legacy_body["error"]["code"], -32601);
@@ -1922,7 +2375,7 @@ mod tests {
             addr,
             &format!(
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-tok\r\n\
-                 MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{list_body}",
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{list_body}",
                 list_body.len()
             ),
         )
@@ -1944,6 +2397,7 @@ mod tests {
                 addr,
                 &format!(
                     "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\n\
+                     Mcp-Method: tools/call\r\nMcp-Name: agent_session_new\r\n\
                      Content-Length: {}\r\n\r\n{create_body}",
                     create_body.len()
                 ),
@@ -1957,7 +2411,8 @@ mod tests {
             addr,
             &format!(
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-tok\r\n\
-                 MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{create_body}",
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: agent_session_new\r\n\
+                 Content-Length: {}\r\n\r\n{create_body}",
                 create_body.len()
             ),
         )
@@ -2024,6 +2479,7 @@ mod tests {
             ),
         )
         .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(parsed["error"]["code"], -32020);
         assert_eq!(parsed["error"]["message"], "Header mismatch");
@@ -2031,6 +2487,233 @@ mod tests {
             parsed.get("result").is_none(),
             "a refused request must not also carry a result: {parsed}"
         );
+    }
+
+    #[tokio::test]
+    async fn version_and_routing_header_failures_carry_http_status_and_json_rpc_code() {
+        let addr = start_server(Some("tok123".into()));
+        let auth = "Host: localhost\r\nAuthorization: Bearer tok123\r\n";
+
+        // Unsupported declared version: 400 (not 200) with -32022 and the
+        // supported list, so a probing client can correct and retry.
+        let body = post_body(1, "tools/list");
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2025-06-18\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32022, "{parsed}");
+        assert_eq!(parsed["error"]["data"]["supported"], json!(["2026-07-28"]));
+        assert_eq!(parsed["error"]["data"]["requested"], "2025-06-18");
+
+        // Header and `_meta` versions that disagree: 400 with -32020.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2025-06-18"}},
+        })
+        .to_string();
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+
+        // A request that declares the version but carries no Mcp-Method
+        // cannot be routed by an intermediary: 400 with -32020 as JSON-RPC,
+        // not plain text.
+        let body = post_body(3, "tools/list");
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+        assert!(
+            parsed["error"]["data"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("missing Mcp-Method"),
+            "{parsed}"
+        );
+
+        // tools/call additionally requires Mcp-Name.
+        let call = |id: u64| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "mem_search", "arguments": {"query": "x"}},
+            })
+            .to_string()
+        };
+        let body = call(4);
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+        assert!(
+            parsed["error"]["data"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("missing Mcp-Name"),
+            "{parsed}"
+        );
+
+        // A present-but-wrong Mcp-Name is a mismatch (400/-32020), and a
+        // malformed sentinel is invalid rather than a raw comparison.
+        for (id, route_name) in [
+            (5, "mem_add_fact".to_string()),
+            (6, "=?base64?!!!not-base64!!!?=".to_string()),
+        ] {
+            let body = call(id);
+            let resp = exchange(
+                addr,
+                &format!(
+                    "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: {route_name}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+            let parsed: Value =
+                serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(parsed["error"]["code"], -32020, "{parsed}");
+        }
+
+        // A sentinel-encoded Mcp-Name decodes before comparing, so a
+        // conforming non-ASCII target (`mem_search` here is ASCII, the
+        // encoding is the same) is served.
+        let body = call(7);
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: =?base64?bWVtX3NlYXJjaA==?=\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(parsed.get("result").is_some(), "{parsed}");
+
+        // The same decode applies to a non-ASCII resources/read URI, which
+        // travels in the body as `uri`, not `name`.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "resources/read",
+            "params": {"uri": "memory://café"},
+        })
+        .to_string();
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: resources/read\r\nMcp-Name: =?base64?bWVtb3J5Oi8vY2Fmw6k=?=\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_ne!(parsed["error"]["code"], -32020, "{parsed}");
+
+        // Unknown method: 404 (not 200, not plain text) with -32601.
+        let body = post_body(9, "bogus/method");
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: bogus/method\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32601, "{parsed}");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("bogus/method"),
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_origin_browser_origin_is_forbidden_but_same_origin_is_served() {
+        let addr = start_server(None);
+        let body = post_body(1, "server/discover");
+        let send = |addr: std::net::SocketAddr, host: &str, origin: Option<&str>, body: String| {
+            let origin = match origin {
+                Some(origin) => format!("Origin: {origin}\r\n"),
+                None => String::new(),
+            };
+            let raw = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{origin}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            async move { exchange(addr, &raw).await }
+        };
+
+        // No Origin (a non-browser client): served.
+        let resp = send(addr, "localhost", None, body.clone()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        // Same-origin: served.
+        let resp = send(addr, "localhost", Some("http://localhost"), body.clone()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let resp = send(
+            addr,
+            "127.0.0.1:7842",
+            Some("http://127.0.0.1:7842"),
+            body.clone(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        // Cross-origin browser page: refused before dispatch.
+        let resp = send(
+            addr,
+            "localhost",
+            Some("https://evil.example"),
+            body.clone(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("Forbidden Origin"), "{resp}");
+        // A different loopback port is still a different origin unless the
+        // operator allowlists it.
+        let resp = send(
+            addr,
+            "localhost:7842",
+            Some("http://localhost:3000"),
+            body,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
     }
 
     /// Legacy clients keep the handshake *and* the session requirement. Adding
@@ -2067,12 +2750,26 @@ mod tests {
     }
 
     /// POST a JSON-RPC body as a modern client and parse the JSON-RPC reply.
+    /// Mirrors the routing headers the server now requires, derived from the
+    /// body itself so callers do not repeat them.
     async fn post_modern(addr: std::net::SocketAddr, body: &str) -> Value {
+        let parsed_body: Value = serde_json::from_str(body).unwrap();
+        let method = parsed_body["method"].as_str().unwrap_or_default();
+        let routed_name = match method {
+            "tools/call" | "prompts/get" => parsed_body["params"]["name"].as_str(),
+            "resources/read" => parsed_body["params"]["uri"].as_str(),
+            _ => None,
+        };
+        let name_header = match routed_name {
+            Some(name) => format!("Mcp-Name: {name}\r\n"),
+            None => String::new(),
+        };
         let resp = exchange(
             addr,
             &format!(
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
-                 MCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{body}",
+                 MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name_header}\
+                 Content-Length: {}\r\n\r\n{body}",
                 body.len()
             ),
         )

@@ -6,6 +6,17 @@
       "extensions": [
         "io.modelcontextprotocol/tasks"
       ],
+      "meter": {
+        "//": "Hosted metering definition: one unit is one admitted hosted call. Denied, discovery, consent and retried calls are not charged, local calls are not charged, and caps are set by the customer.",
+        "caps": "customer-set",
+        "microsPerAdmittedCall": 200,
+        "microsPerConsentCall": 0,
+        "microsPerDeniedCall": 0,
+        "microsPerDiscoveryCall": 0,
+        "microsPerLocalCall": 0,
+        "microsPerRetryCall": 0,
+        "unit": "hosted call"
+      },
       "profiles": {
         "agent": {
           "toolCount": 6,

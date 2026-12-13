@@ -800,3 +800,24 @@ fn schema_lint_enums_wellformed_and_rerank_parser_gap_pinned() {
          remove this pin"
     );
 }
+
+/// Published meter definition: one admitted hosted call is the unit, and
+/// every unmetered category stays at zero micros.
+#[test]
+fn schema_lint_published_meter_definition_invariants() {
+    let meter = &manifest()["_meta"]["io.modelcontextprotocol.registry/publisher-provided"]
+        ["meter"];
+    assert!(meter.is_object(), "server.json publishes no meter definition");
+    assert_eq!(meter["unit"], json!("hosted call"));
+    assert_eq!(meter["microsPerAdmittedCall"], json!(200));
+    for key in [
+        "microsPerDeniedCall",
+        "microsPerDiscoveryCall",
+        "microsPerConsentCall",
+        "microsPerRetryCall",
+        "microsPerLocalCall",
+    ] {
+        assert_eq!(meter[key], json!(0), "{key} must be unmetered");
+    }
+    assert_eq!(meter["caps"], json!("customer-set"));
+}
