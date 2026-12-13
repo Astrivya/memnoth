@@ -1272,6 +1272,17 @@ pub fn unmatched_targets<'a>(targets: &'a [String], expected: &str) -> Vec<&'a s
         .collect()
 }
 
+/// How many connect targets do not equal `expected` under [`connect_target_eq`].
+///
+/// This is the exact complement of [`count_matching_targets`]: the count is the
+/// length of [`unmatched_targets`] for the same slice and expectation, so a blank
+/// target is unmatched for a real expectation and padding is trimmed on both
+/// sides before comparison. Pure composition only: no I/O, no clock, no context
+/// — the only inputs are the borrowed slice and the expected target.
+pub fn unmatched_count(targets: &[String], expected: &str) -> usize {
+    unmatched_targets(targets, expected).len()
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2376,6 +2387,74 @@ mod tests {
             assert_eq!(
                 split, all,
                 "matching_targets + unmatched_targets must partition the slice"
+            );
+        }
+    }
+
+    #[test]
+    fn unmatched_count_exact_cases() {
+        // (targets, expected, want) — `want` is a literal count, never derived
+        // from the helper, so a drift in `connect_target_eq` or in `.len()`
+        // cannot hide here.
+        let cases: &[(&[&str], &str, usize)] = &[
+            // empty slice: zero for any expectation, blank or real
+            (&[], "provider-a", 0),
+            (&[], "", 0),
+            // mixed: every non-match is counted
+            (&["provider-b", "provider-a", "provider-c"], "provider-a", 2),
+            (&["provider-a", "provider-b"], "gateway.example", 2),
+            // duplicates: every non-match is counted, matches are excluded
+            (&["provider-a", "provider-b", "provider-a"], "provider-a", 1),
+            (&["provider-b", "provider-a", "provider-b"], "provider-a", 2),
+            // blanks: empty, spaces and mixed whitespace normalise to `none`
+            (&["", "   ", "\t\n", "none"], "", 0),
+            (&["", " ", "provider-a"], "none", 1),
+            // a blank entry is a non-match for a real target
+            (&["none", "provider-a", ""], "provider-a", 2),
+            // padded: trimmed on both sides before comparison
+            (
+                &["  provider-a  ", "provider-b", "\tprovider-a\t"],
+                "provider-a",
+                1,
+            ),
+            (
+                &["  provider-b  ", "provider-a", "\tprovider-c\t"],
+                "provider-a",
+                2,
+            ),
+            // unicode: whitespace padding trimmed, content byte-exact
+            (
+                &["\u{3000}provider\u{3000}", "provider", "\u{3000}"],
+                "provider",
+                1,
+            ),
+            (&["网关", "网关2", "网关"], "网关", 1),
+            (&["café", "Café"], "café", 1),
+            // no Unicode normalisation: decomposed stays distinct from composed
+            (&["cafe\u{301}", "café"], "café", 1),
+            // case: byte-exact, no folding
+            (&["Provider-A", "PROVIDER-A", "provider-a"], "provider-a", 2),
+        ];
+        for &(targets, expected, want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                unmatched_count(&owned, expected),
+                want,
+                "unmatched_count({targets:?}, {expected:?})"
+            );
+            // Exact composition: the count is precisely the length of the
+            // non-match list, with no second spelling of "how many".
+            assert_eq!(
+                unmatched_count(&owned, expected),
+                unmatched_targets(&owned, expected).len(),
+                "unmatched_count({targets:?}, {expected:?}) must compose unmatched_targets"
+            );
+            // Partition property: matching and unmatched counts together are
+            // exactly the slice length.
+            assert_eq!(
+                count_matching_targets(&owned, expected) + unmatched_count(&owned, expected),
+                owned.len(),
+                "matching + unmatched counts must partition the slice"
             );
         }
     }

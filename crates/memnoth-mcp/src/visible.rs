@@ -478,6 +478,30 @@ pub fn last_visible_names(tools: &[String], n: usize) -> Vec<&str> {
     names[start..].to_vec()
 }
 
+/// The names of the middle `(index, name)` pairs from [`visible_tool_pairs`].
+///
+/// The pairs are that function's one-per-element enumeration, and this drops
+/// the first and the last pair before projecting each remaining pair's name —
+/// the index is dropped. So an empty slice and a single element both yield no
+/// names, two elements yield no names (the first and last pairs are the whole
+/// projection), and longer slices drop only the two ends. Every returned
+/// `&str` borrows an actual element byte-for-byte — no trimming, case folding,
+/// Unicode normalization, de-duplication or invented placeholders — so repeats
+/// appear once per occurrence. Pure composition over [`visible_tool_pairs`]:
+/// no I/O, no clock. It agrees with [`visible_tool_middle`], the same window
+/// over the raw slice.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_pair_middle(tools: &[String]) -> Vec<&str> {
+    let pairs = visible_tool_pairs(tools);
+    if pairs.len() < 2 {
+        return Vec::new();
+    }
+    pairs[1..pairs.len() - 1]
+        .iter()
+        .map(|(_, name)| *name)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1978,6 +2002,79 @@ mod tests {
             assert_eq!(got, visible_pair_count(tools), "{label}: pair count");
             assert_eq!(got, visible_tool_count(tools), "{label}: count parity");
             assert_eq!(got, tools.len(), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn visible_pair_middle_are_the_names_of_the_middle_pairs() {
+        // (label, input, expected) — the names of the middle pairs from
+        // visible_tool_pairs: the pairs between the first and the last, in
+        // original order, with the index dropped. Empty and single-element
+        // slices yield nothing, two elements yield nothing, and longer slices
+        // drop only the two ends. No trimming, case folding, dedup or
+        // normalization: each returned &str borrows a real element byte-for-byte,
+        // once per occurrence.
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec![]),
+            ("two", vec!["a".into(), "b".into()], vec![]),
+            ("three", vec!["a".into(), "b".into(), "c".into()], vec!["b"]),
+            (
+                "many",
+                vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+                vec!["b", "c", "d"],
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into(), "x".into()],
+                vec!["x", "x"],
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "a".into()],
+                vec!["b", "a", "c"],
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "b".into(), "".into()],
+                vec!["a", "b"],
+            ),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into(), " ".into()],
+                vec!["a", "\t"],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into(), "a".into()],
+                vec!["工具", "κόσμος"],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_pair_middle(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: these are exactly the names of the middle
+            // pairs from visible_tool_pairs (skip the first, take the window),
+            // each borrowed byte-for-byte, and they agree with
+            // visible_tool_middle over the raw slice — nothing is invented,
+            // trimmed, reordered or deduplicated.
+            let width = tools.len().saturating_sub(2);
+            assert_eq!(got.len(), width, "{label}: width");
+            assert_eq!(
+                got,
+                visible_tool_pairs(tools)
+                    .into_iter()
+                    .skip(1)
+                    .take(width)
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>(),
+                "{label}: composition invariant"
+            );
+            assert_eq!(got, visible_tool_middle(tools), "{label}: middle parity");
+            for (offset, name) in got.iter().enumerate() {
+                assert_eq!(*name, tools[offset + 1].as_str(), "{label}: borrowed");
+            }
         }
     }
 }
