@@ -15,6 +15,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::now_ms;
 
+/// Integer progress toward a completion condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoalProgress {
+    /// Whole percentage of steps done, saturated at 100.
+    pub percent: u32,
+    /// Whether the goal is complete; an empty goal is complete.
+    pub complete: bool,
+}
+
+/// Compute progress from `done` out of `total` without floating point.
+///
+/// An empty goal (`total == 0`) reports 0% and complete: there is nothing
+/// outstanding. `done >= total` saturates the percentage at 100 and marks the
+/// goal complete, so an over-count can never report more than 100%.
+pub fn goal_progress(done: usize, total: usize) -> GoalProgress {
+    if total == 0 {
+        return GoalProgress {
+            percent: 0,
+            complete: true,
+        };
+    }
+    if done >= total {
+        return GoalProgress {
+            percent: 100,
+            complete: true,
+        };
+    }
+    GoalProgress {
+        percent: ((done as u128 * 100) / total as u128) as u32,
+        complete: false,
+    }
+}
+
 /// One completion condition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
@@ -148,6 +181,57 @@ impl GoalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_progress_empty_is_zero_and_complete() {
+        assert_eq!(
+            goal_progress(0, 0),
+            GoalProgress {
+                percent: 0,
+                complete: true
+            }
+        );
+    }
+
+    #[test]
+    fn goal_progress_partial_is_integer_and_incomplete() {
+        assert_eq!(
+            goal_progress(1, 4),
+            GoalProgress {
+                percent: 25,
+                complete: false
+            }
+        );
+        assert_eq!(
+            goal_progress(1, 3),
+            GoalProgress {
+                percent: 33,
+                complete: false
+            }
+        );
+    }
+
+    #[test]
+    fn goal_progress_full_is_100_and_complete() {
+        assert_eq!(
+            goal_progress(4, 4),
+            GoalProgress {
+                percent: 100,
+                complete: true
+            }
+        );
+    }
+
+    #[test]
+    fn goal_progress_over_saturates_at_100() {
+        assert_eq!(
+            goal_progress(7, 4),
+            GoalProgress {
+                percent: 100,
+                complete: true
+            }
+        );
+    }
 
     #[test]
     fn a_goal_survives_a_new_store_instance() {

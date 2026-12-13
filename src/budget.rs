@@ -25,6 +25,18 @@ use crate::provider;
 /// the last moment to shorten the task rather than discover the loss later.
 pub const WARN_AT: f64 = 0.8;
 
+/// Render a one-line budget state from two counts alone.
+///
+/// Pure: no settings, provider or assembly is read. `remaining` saturates, so
+/// a request already past its ceiling reads as zero left rather than wrapping
+/// or going negative.
+pub fn render_budget_state_text(used: u64, limit: u64) -> String {
+    format!(
+        "budget used={used} limit={limit} remaining={}",
+        limit.saturating_sub(used)
+    )
+}
+
 /// Layer ordinals, as `assemble` records them.
 const LAYERS: [&str; 4] = ["Global", "Project", "Session", "Turn"];
 
@@ -147,4 +159,33 @@ pub fn run(ctx: &AppContext, _args: &BudgetArgs) -> Result<Outcome> {
         outcome.exit_code = 2;
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_budget_state_text;
+
+    #[test]
+    fn budget_state_text_within_limit() {
+        assert_eq!(
+            render_budget_state_text(18, 100),
+            "budget used=18 limit=100 remaining=82"
+        );
+    }
+
+    #[test]
+    fn budget_state_text_exhausted() {
+        assert_eq!(
+            render_budget_state_text(100, 100),
+            "budget used=100 limit=100 remaining=0"
+        );
+    }
+
+    #[test]
+    fn budget_state_text_over_limit_saturates() {
+        assert_eq!(
+            render_budget_state_text(120, 100),
+            "budget used=120 limit=100 remaining=0"
+        );
+    }
 }
