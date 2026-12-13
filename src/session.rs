@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 use memnoth_session::{Role, Session};
 
+use crate::context::SessionMode;
+
 /// The label recorded as the session's model.
 ///
 /// No provider is wired in this build, so the label states that rather than
@@ -38,6 +40,13 @@ const MAX_NAME: usize = 64;
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     dir: PathBuf,
+    /// The mode resolved once for this invocation, via
+    /// [`crate::context::resolve_incognito_mode`]. Carried on the store so
+    /// every create path below constructs the right kind of session and
+    /// every write path refuses under incognito, including the ones that
+    /// never reach `Session::save`. [`SessionMode::Normal`] unless a caller
+    /// sets it with [`SessionStore::with_session_mode`].
+    session_mode: SessionMode,
 }
 
 /// One row of the session list.
@@ -85,9 +94,38 @@ pub struct SessionSummary {
 }
 
 impl SessionStore {
-    /// Point the store at a directory (created on first save).
+    /// Point the store at a directory (created on first save), in normal mode.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            session_mode: SessionMode::Normal,
+        }
+    }
+
+    /// Carry the mode resolved for this invocation (see
+    /// [`crate::context::resolve_incognito_mode`]). Builder-style, so the
+    /// many existing `SessionStore::new` call sites keep their default.
+    pub fn with_session_mode(mut self, mode: SessionMode) -> Self {
+        self.session_mode = mode;
+        self
+    }
+
+    /// The mode this store was resolved with.
+    pub fn session_mode(&self) -> SessionMode {
+        self.session_mode
+    }
+
+    /// A fresh session in this store's mode.
+    ///
+    /// Both incognito presets go through `Session::new_incognito`: the
+    /// session crate records a single boolean today, so the strict
+    /// distinction lives only in [`SessionMode`] until that crate grows it.
+    fn new_session(&self) -> Session {
+        if self.session_mode.is_incognito() {
+            Session::new_incognito(SESSION_MODEL)
+        } else {
+            Session::new(SESSION_MODEL)
+        }
     }
 
     /// The directory sessions live in.
@@ -119,8 +157,14 @@ impl SessionStore {
         let path = self.path(name)?;
         // The default conversation used to live at `session.jsonl`. Move it to
         // the new default rather than starting an empty one beside it: a
-        // rename of the default must not read as lost history.
-        if validate_name(name)? == DEFAULT_SESSION && !path.exists() {
+        // rename of the default must not read as lost history. Skipped under
+        // incognito: the rename is a write, and an incognito store creates
+        // nothing on disk — a legacy file found here is left untouched and
+        // the incognito session starts in memory beside it.
+        if validate_name(name)? == DEFAULT_SESSION
+            && !path.exists()
+            && !self.session_mode.is_incognito()
+        {
             let legacy = self.dir.join("session.jsonl");
             if legacy.exists() {
                 let _ = std::fs::rename(&legacy, &path);
@@ -134,13 +178,26 @@ impl SessionStore {
             session.id = validate_name(name)?.to_string();
             return Ok((session, true));
         }
-        let mut session = Session::new(SESSION_MODEL);
+        let mut session = self.new_session();
         session.id = validate_name(name)?.to_string();
         Ok((session, false))
     }
 
     /// Persist a session. Write-then-rename is `Session::save`'s job.
+    ///
+    /// An incognito-mode store refuses before delegating, whatever flag the
+    /// session object carries: `Session::save` only checks the session's own
+    /// flag, so a normal-flagged session handed to an incognito store would
+    /// otherwise be written by this wiring. `record` funnels through here.
     pub fn save(&self, session: &Session) -> Result<PathBuf> {
+        if self.session_mode.is_incognito() {
+            bail!(
+                "incognito session {} is not saved: this store resolved incognito, \
+                 so nothing is written under {}",
+                session.id,
+                self.dir.display()
+            );
+        }
         session
             .save(&self.dir)
             .with_context(|| format!("cannot write the session under {}", self.dir.display()))
@@ -165,6 +222,17 @@ impl SessionStore {
     /// other's temp file, and a failed rename leaves the old sidecar intact
     /// (and no temp litter behind).
     pub fn save_cwd(&self, name: &str, root: &Path) -> Result<()> {
+        // The sidecar is a direct write that never passes through
+        // `Session::save`, so the crate's incognito refusal cannot cover it:
+        // an incognito-mode store refuses here instead of leaving a
+        // per-session record behind.
+        if self.session_mode.is_incognito() {
+            bail!(
+                "incognito session \"{}\": the working directory is kept in memory only, \
+                 not written beside a session file that will never exist",
+                validate_name(name)?
+            );
+        }
         let path = self.cwd_path(name)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -386,7 +454,7 @@ impl SessionStore {
         if path.exists() {
             bail!("session \"{name}\" already exists — open it, or pick another name");
         }
-        let mut session = Session::new(SESSION_MODEL);
+        let mut session = self.new_session();
         session.id = name;
         Ok(session)
     }
@@ -728,6 +796,73 @@ mod tests {
         assert!(!store.cwd_path("after").unwrap().exists());
         // A session reusing the name starts with no inherited directory.
         assert_eq!(store.load_cwd("after"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incognito_store_creates_sessions_that_refuse_to_save() {
+        let dir = std::env::temp_dir().join(format!("memnoth-incog-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir).with_session_mode(SessionMode::Incognito);
+        assert_eq!(store.session_mode(), SessionMode::Incognito);
+
+        // `load_or_create` on a fresh name constructs an incognito session.
+        let (mut session, resumed) = store.load_or_create("scratch").unwrap();
+        assert!(!resumed);
+        assert!(session.is_incognito());
+        let error = store.save(&session).unwrap_err();
+        assert!(format!("{error:#}").contains("incognito"), "{error:#}");
+        assert!(!store.path("scratch").unwrap().exists());
+        // The crate guard agrees, and `record` (which funnels through
+        // `save`) leaves no file behind either.
+        assert!(session.save(&dir).is_err());
+        assert!(store.record(&mut session, "hi", "hello").is_err());
+        assert!(!store.path("scratch").unwrap().exists());
+
+        // `create` takes the same path.
+        let created = store.create("scratch2").unwrap();
+        assert!(created.is_incognito());
+        assert!(store.save(&created).is_err());
+        assert!(!store.path("scratch2").unwrap().exists());
+
+        // The wiring guard, not just the crate's: a normal-flagged session
+        // handed to an incognito store is refused too, so no caller can
+        // persist one by constructing it outside the store.
+        let mut plain = Session::new(SESSION_MODEL);
+        plain.id = "plain".to_string();
+        assert!(!plain.is_incognito());
+        assert!(store.save(&plain).is_err());
+        assert!(!store.path("plain").unwrap().exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incognito_strict_store_also_creates_unpersisted_sessions() {
+        let dir = std::env::temp_dir().join(format!("memnoth-incog-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir).with_session_mode(SessionMode::IncognitoStrict);
+        assert!(store.session_mode().is_strict());
+        // The session crate records one boolean today, so strict constructs
+        // incognito and inherits the same save refusal.
+        let session = store.create("strict-one").unwrap();
+        assert!(session.is_incognito());
+        assert!(store.save(&session).is_err());
+        assert!(!store.path("strict-one").unwrap().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incognito_store_refuses_the_cwd_sidecar_write() {
+        // `save_cwd` writes directly and never passes through
+        // `Session::save`, so the store's own guard is the only thing
+        // between incognito and a per-session file on disk.
+        let dir = std::env::temp_dir().join(format!("memnoth-incog-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir).with_session_mode(SessionMode::Incognito);
+        let error = store.save_cwd("main", &dir.join("work")).unwrap_err();
+        assert!(format!("{error:#}").contains("incognito"), "{error:#}");
+        assert!(!store.cwd_path("main").unwrap().exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

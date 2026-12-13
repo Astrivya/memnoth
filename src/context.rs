@@ -155,6 +155,132 @@ pub fn mounted_console_page(url: &str) -> String {
 /// the server must not disagree about the profile a bare invocation serves.
 pub const DEFAULT_PROFILE: &str = "memory";
 
+/// How a session is recorded, resolved once at session start.
+///
+/// `IncognitoStrict` is the tighter preset: every suppression `Incognito`
+/// applies, plus (in later slices) no on-demand recall reads. The session
+/// crate carries only a boolean today, so both incognito presets construct
+/// via `Session::new_incognito` and the strict distinction is not yet
+/// recorded on the session itself; this enum keeps it at the resolver,
+/// where later slices read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionMode {
+    /// Recorded normally: session file, vault writes and telemetry as usual.
+    #[default]
+    Normal,
+    /// Nothing Memnoth controls is written: no session file, and (in later
+    /// slices) no vault write, telemetry or sync for this session.
+    Incognito,
+    /// `Incognito`, tightened further in later slices.
+    IncognitoStrict,
+}
+
+impl SessionMode {
+    /// Whether this mode suppresses persistence. Both incognito presets do.
+    pub fn is_incognito(self) -> bool {
+        matches!(self, Self::Incognito | Self::IncognitoStrict)
+    }
+
+    /// Whether this is the strict incognito preset.
+    pub fn is_strict(self) -> bool {
+        matches!(self, Self::IncognitoStrict)
+    }
+}
+
+/// An organization rule about incognito, when a managed source supplies one.
+///
+/// No such source exists in this module today: [`Config`] carries no
+/// org/managed incognito field, so callers pass `None` for now. The level
+/// stays first in [`resolve_incognito_mode`] so a managed source can be
+/// wired in later without reordering the precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgIncognitoPolicy {
+    /// Incognito is mandatory here; nothing below can loosen it.
+    Require,
+    /// Incognito-strict is mandatory here.
+    RequireStrict,
+    /// Incognito is refused here. Asking for it is an error, never a silent
+    /// downgrade to a recorded session.
+    Forbid,
+}
+
+/// Resolve the session mode from its sources, highest precedence first:
+///
+/// 1. organization policy (`org_policy`), when a managed source supplies one
+/// 2. the `MEMNOTH_INCOGNITO` environment value (passed in, so the resolver
+///    stays pure and table-testable)
+/// 3. an explicit flag (`explicit_flag`), when the caller has one
+/// 4. [`SessionMode::Normal`]
+///
+/// `MEMNOTH_INCOGNITO` is parsed strictly (trimmed, case-insensitive):
+/// `1`/`true` is [`SessionMode::Incognito`], `strict` is
+/// [`SessionMode::IncognitoStrict`], and `0`/`false` is an explicit
+/// [`SessionMode::Normal`] — which, sitting above the flag, beats it. Any
+/// other value, including empty, is an error: resolution fails closed and
+/// the caller must refuse to start, never silently fall back to `Normal`
+/// and never silently start incognito on the strength of a typo. The one
+/// exception is a `Require`/`RequireStrict` organization rule, which is
+/// decided before the environment is read, so an invalid value there
+/// cannot loosen the rule either way.
+///
+/// `Forbid` is a gate rather than an answer: a session that resolves to
+/// normal under it proceeds, and one that resolves to either incognito
+/// preset is refused with an error naming the policy.
+pub fn resolve_incognito_mode(
+    org_policy: Option<OrgIncognitoPolicy>,
+    env_value: Option<&str>,
+    explicit_flag: Option<SessionMode>,
+) -> Result<SessionMode> {
+    if let Some(policy) = org_policy {
+        match policy {
+            OrgIncognitoPolicy::Require => return Ok(SessionMode::Incognito),
+            OrgIncognitoPolicy::RequireStrict => return Ok(SessionMode::IncognitoStrict),
+            OrgIncognitoPolicy::Forbid => {}
+        }
+    }
+
+    let mode = if let Some(raw) = env_value {
+        let value = raw.trim();
+        if value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true") {
+            SessionMode::Incognito
+        } else if value.eq_ignore_ascii_case("strict") {
+            SessionMode::IncognitoStrict
+        } else if value.eq_ignore_ascii_case("0") || value.eq_ignore_ascii_case("false") {
+            SessionMode::Normal
+        } else {
+            bail!(
+                "MEMNOTH_INCOGNITO is {raw:?}; expected 1, true, strict, 0 or false — \
+                 refusing to start rather than guess whether this session is recorded"
+            );
+        }
+    } else if let Some(flag) = explicit_flag {
+        flag
+    } else {
+        SessionMode::Normal
+    };
+
+    if matches!(org_policy, Some(OrgIncognitoPolicy::Forbid)) && mode.is_incognito() {
+        bail!(
+            "your organization disabled incognito for this project; \
+             refusing to start it as a recorded session instead"
+        );
+    }
+    Ok(mode)
+}
+
+/// [`resolve_incognito_mode`] with the environment read for the caller.
+///
+/// A non-Unicode value is lossy-decoded rather than read as unset, so it
+/// lands in the resolver's invalid case and fails closed.
+pub fn resolve_incognito_mode_from_env(
+    org_policy: Option<OrgIncognitoPolicy>,
+    explicit_flag: Option<SessionMode>,
+) -> Result<SessionMode> {
+    let env_value =
+        std::env::var_os("MEMNOTH_INCOGNITO").map(|value| value.to_string_lossy().into_owned());
+    resolve_incognito_mode(org_policy, env_value.as_deref(), explicit_flag)
+}
+
 /// The CLI's own settings. Never holds a secret.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -1374,5 +1500,128 @@ mod tests {
         ctx.root = missing.clone();
         assert_eq!(ctx.canonical_root(), missing);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn incognito_resolution_follows_org_then_env_then_flag() {
+        use OrgIncognitoPolicy as Org;
+        use SessionMode as Mode;
+
+        // `(org policy, env value, explicit flag, expected)`; `None` expected
+        // means resolution must refuse (an error), never a mode.
+        let cases: [(Option<Org>, Option<&str>, Option<Mode>, Option<Mode>); 20] = [
+            // Nothing anywhere: the default is a recorded session.
+            (None, None, None, Some(Mode::Normal)),
+            (None, None, Some(Mode::Normal), Some(Mode::Normal)),
+            // The flag alone.
+            (None, None, Some(Mode::Incognito), Some(Mode::Incognito)),
+            (
+                None,
+                None,
+                Some(Mode::IncognitoStrict),
+                Some(Mode::IncognitoStrict),
+            ),
+            // The environment alone, in every accepted spelling.
+            (None, Some("1"), None, Some(Mode::Incognito)),
+            (None, Some("true"), None, Some(Mode::Incognito)),
+            (None, Some("TRUE"), None, Some(Mode::Incognito)),
+            (None, Some(" strict "), None, Some(Mode::IncognitoStrict)),
+            // An explicit env `off` sits above the flag and beats it.
+            (None, Some("0"), Some(Mode::Incognito), Some(Mode::Normal)),
+            (
+                None,
+                Some("false"),
+                Some(Mode::IncognitoStrict),
+                Some(Mode::Normal),
+            ),
+            // And env `on` beats an explicit flag-off below it.
+            (None, Some("1"), Some(Mode::Normal), Some(Mode::Incognito)),
+            // Organization `require` beats env-off, and is decided before
+            // the env value is read at all.
+            (Some(Org::Require), Some("0"), None, Some(Mode::Incognito)),
+            (Some(Org::Require), None, None, Some(Mode::Incognito)),
+            (Some(Org::Require), Some("yes"), None, Some(Mode::Incognito)),
+            (
+                Some(Org::RequireStrict),
+                Some("false"),
+                Some(Mode::Normal),
+                Some(Mode::IncognitoStrict),
+            ),
+            // `forbid` only gates: a session that resolves normal proceeds,
+            // including one the env turned off over a flag.
+            (Some(Org::Forbid), Some("0"), None, Some(Mode::Normal)),
+            (Some(Org::Forbid), None, None, Some(Mode::Normal)),
+            (
+                Some(Org::Forbid),
+                Some("0"),
+                Some(Mode::Incognito),
+                Some(Mode::Normal),
+            ),
+            // Asking for incognito where it is forbidden refuses to start;
+            // it is never silently downgraded to a recorded session.
+            (Some(Org::Forbid), Some("1"), None, None),
+            (Some(Org::Forbid), None, Some(Mode::IncognitoStrict), None),
+        ];
+        for (org, env, flag, expected) in cases {
+            let resolved = resolve_incognito_mode(org, env, flag);
+            match expected {
+                Some(mode) => assert_eq!(
+                    resolved.ok(),
+                    Some(mode),
+                    "org={org:?} env={env:?} flag={flag:?}"
+                ),
+                None => assert!(
+                    resolved.is_err(),
+                    "org={org:?} env={env:?} flag={flag:?} must refuse"
+                ),
+            }
+        }
+
+        assert!(!Mode::Normal.is_incognito());
+        assert!(Mode::Incognito.is_incognito());
+        assert!(Mode::IncognitoStrict.is_incognito());
+        assert!(Mode::IncognitoStrict.is_strict());
+        assert!(!Mode::Incognito.is_strict());
+    }
+
+    #[test]
+    fn an_invalid_incognito_env_fails_closed_instead_of_guessing() {
+        use SessionMode as Mode;
+        // A typo must never read as either a recorded session or an
+        // incognito one: resolution is an error, so the caller refuses to
+        // start. The flag below the env does not rescue it.
+        for bad in ["yes", "on", "off", "2", "-1", "tru", ""] {
+            let error = resolve_incognito_mode(None, Some(bad), Some(Mode::Incognito))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("MEMNOTH_INCOGNITO"), "{bad:?}: {error}");
+            assert!(
+                resolve_incognito_mode(None, Some(bad), None).is_err(),
+                "{bad:?} must not resolve to Normal either"
+            );
+        }
+    }
+
+    #[test]
+    fn the_env_wrapper_reads_memnoth_incognito_and_fails_closed_on_garbage() {
+        let _env = env_lock();
+        let prior = std::env::var_os("MEMNOTH_INCOGNITO");
+        unsafe {
+            std::env::set_var("MEMNOTH_INCOGNITO", "1");
+        }
+        assert_eq!(
+            resolve_incognito_mode_from_env(None, None).unwrap(),
+            SessionMode::Incognito
+        );
+        unsafe {
+            std::env::set_var("MEMNOTH_INCOGNITO", "yes");
+        }
+        assert!(resolve_incognito_mode_from_env(None, Some(SessionMode::Incognito)).is_err());
+        unsafe {
+            match prior {
+                Some(value) => std::env::set_var("MEMNOTH_INCOGNITO", value),
+                None => std::env::remove_var("MEMNOTH_INCOGNITO"),
+            }
+        }
     }
 }
