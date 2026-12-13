@@ -849,6 +849,7 @@ pub fn team_disputed(ctx: &AppContext) -> Result<Outcome> {
 ///
 /// A blank name carries no label worth printing, so it is shown as `none`.
 /// This is a pure formatter: it reads no context and touches no state.
+#[cfg(test)]
 fn render_team_record(name: &str, members: usize) -> String {
     let label = if name.trim().is_empty() { "none" } else { name };
     format!("team {label} members={members}")

@@ -1005,6 +1005,22 @@ fn frame_clock_dependent(app: &App) -> bool {
 ///
 /// Strings enter by hash: hashing the composer and the last transcript
 /// entry per poll is still far cheaper than the draw it can skip.
+/// Role, text hash, stamp, live/expanded flags, settled duration, stats hash,
+/// detail length and follow-up bulk of the newest transcript entry: the entry
+/// a stream or a settle rewrites in place, same length and all.
+type LastEntrySignature = (
+    u8,
+    u64,
+    i64,
+    bool,
+    bool,
+    bool,
+    Option<i64>,
+    u64,
+    usize,
+    usize,
+);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FrameSignature {
     size: (u16, u16),
@@ -1019,21 +1035,7 @@ struct FrameSignature {
     attachments: usize,
     history_pos: Option<usize>,
     entries: usize,
-    /// Role, text hash, stamp, live/expanded flags, settled duration, stats
-    /// hash, detail length, and follow-up bulk of the newest entry: the
-    /// entry a stream or a settle rewrites in place, same length and all.
-    last_entry: Option<(
-        u8,
-        u64,
-        i64,
-        bool,
-        bool,
-        bool,
-        Option<i64>,
-        u64,
-        usize,
-        usize,
-    )>,
+    last_entry: Option<LastEntrySignature>,
     any_live_entry: bool,
     scroll: usize,
     follow: bool,

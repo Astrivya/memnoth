@@ -22,6 +22,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 
 /// Counts of the frame-loop operations worth knowing about.
@@ -37,12 +38,15 @@ pub(crate) struct FrameCounters {
     /// pending updates were coalesced into one frame.
     coalesced_skips: AtomicU64,
     /// Transcript re-wraps: each rebuild of the wrapped visual lines.
+    #[cfg(test)]
     rewraps: AtomicU64,
     /// Vault opens, including the opens a refresh makes only to read the
     /// brief and the context pane.
+    #[cfg(test)]
     vault_opens: AtomicU64,
     /// Graph status walks: each pass that re-reads the tree to decide
     /// whether the index is behind.
+    #[cfg(test)]
     graph_walks: AtomicU64,
 }
 
@@ -52,8 +56,11 @@ impl FrameCounters {
         Self {
             draws: AtomicU64::new(0),
             coalesced_skips: AtomicU64::new(0),
+            #[cfg(test)]
             rewraps: AtomicU64::new(0),
+            #[cfg(test)]
             vault_opens: AtomicU64::new(0),
+            #[cfg(test)]
             graph_walks: AtomicU64::new(0),
         }
     }
@@ -69,22 +76,26 @@ impl FrameCounters {
     }
 
     /// Record one transcript re-wrap.
+    #[cfg(test)]
     pub(crate) fn record_rewrap(&self) {
         self.rewraps.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one vault open.
+    #[cfg(test)]
     pub(crate) fn record_vault_open(&self) {
         self.vault_opens.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one graph status walk.
+    #[cfg(test)]
     pub(crate) fn record_graph_walk(&self) {
         self.graph_walks.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Every count as it stands now, as plain values a caller may keep,
     /// compare, print or serialise without holding the counters.
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> PerfSnapshot {
         PerfSnapshot {
             draws: self.draws.load(Ordering::Relaxed),
@@ -96,6 +107,7 @@ impl FrameCounters {
     }
 
     /// Zero every count, so a measurement window starts empty.
+    #[cfg(test)]
     pub(crate) fn reset(&self) {
         self.draws.store(0, Ordering::Relaxed);
         self.coalesced_skips.store(0, Ordering::Relaxed);
@@ -123,11 +135,13 @@ pub(crate) fn record_coalesced_skip() {
 }
 
 /// The process counters as they stand now.
+#[cfg(test)]
 pub(crate) fn snapshot() -> PerfSnapshot {
     FRAME_COUNTERS.snapshot()
 }
 
 /// Zero the process counters, so a measurement window starts empty.
+#[cfg(test)]
 pub(crate) fn reset() {
     FRAME_COUNTERS.reset();
 }
@@ -137,6 +151,7 @@ pub(crate) fn reset() {
 /// This is the serialisable shape. It owns no atomics, so it can be stored,
 /// compared, written to a log or handed to a test; the counters themselves
 /// stay where the events happen.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PerfSnapshot {
     /// Frames actually drawn.
@@ -151,6 +166,7 @@ pub(crate) struct PerfSnapshot {
     pub graph_walks: u64,
 }
 
+#[cfg(test)]
 impl PerfSnapshot {
     /// Every recorded event in this reading, across all five counts.
     pub(crate) fn total_events(&self) -> u64 {
@@ -163,6 +179,7 @@ impl PerfSnapshot {
 }
 
 /// Every recorded event in `snapshot`, across all five counts.
+#[cfg(test)]
 pub(crate) fn total_events(snapshot: &PerfSnapshot) -> u64 {
     snapshot.total_events()
 }
@@ -171,12 +188,14 @@ pub(crate) fn total_events(snapshot: &PerfSnapshot) -> u64 {
 ///
 /// Alias of [`total_events`] for callers that name the operation
 /// `count_events` rather than `total_events`; the arithmetic is identical.
+#[cfg(test)]
 pub(crate) fn count_events(snapshot: &PerfSnapshot) -> u64 {
     total_events(snapshot)
 }
 
 /// One deterministic line for `snapshot`, in field order, with no trailing
 /// newline: `draws=N coalesced_skips=N rewraps=N vault_opens=N graph_walks=N`.
+#[cfg(test)]
 pub(crate) fn format_snapshot(snapshot: &PerfSnapshot) -> String {
     format!(
         "draws={} coalesced_skips={} rewraps={} vault_opens={} graph_walks={}",
@@ -195,6 +214,7 @@ pub(crate) fn format_snapshot(snapshot: &PerfSnapshot) -> String {
 /// the perf counters. It delegates straight to [`format_snapshot`], formatting
 /// the same five counts in the same field order and appending nothing, so the
 /// rendered line is exactly the snapshot's canonical line.
+#[cfg(test)]
 pub(crate) fn render_perf_counters(snapshot: &PerfSnapshot) -> String {
     format_snapshot(snapshot)
 }
