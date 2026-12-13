@@ -845,10 +845,14 @@ fn run_host_launch(
     ctx: &AppContext,
 ) -> HostLaunch {
     let command = launch.argv.join(" ");
+    // Honour the directory the host's own config names, falling back to this
+    // workspace when the entry names none — exactly what `launch_cwd_for`
+    // decides, so a probe never silently substitutes its own directory.
+    let cwd = clients::launch_cwd_for(&launch, &ctx.root);
     let mut process = Command::new(&launch.argv[0]);
     process
         .args(&launch.argv[1..])
-        .current_dir(&ctx.root)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

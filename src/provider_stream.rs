@@ -47,7 +47,7 @@ pub fn stream_summary(chunks: usize, bytes: usize) -> String {
 /// division: no I/O, clock, or floats. A stream with no chunks carries no
 /// bytes per chunk, so it is defined to be zero rather than dividing by zero.
 pub fn bytes_per_chunk(chunks: usize, bytes: usize) -> usize {
-    if chunks == 0 { 0 } else { bytes / chunks }
+    bytes.checked_div(chunks).unwrap_or(0)
 }
 
 /// The complete one-line stats for a finished stream: the summary followed by
@@ -163,11 +163,7 @@ pub fn byte_ratio(rows: &[(usize, usize)]) -> u32 {
         total.saturating_add(chunks)
     }) as u128;
     let total = bytes + chunks;
-    if total == 0 {
-        0
-    } else {
-        ((bytes * 100) / total).min(100) as u32
-    }
+    ((bytes * 100).checked_div(total).unwrap_or(0)).min(100) as u32
 }
 
 /// One-line rendering of a finished set of streams' byte share: the integer

@@ -1439,10 +1439,14 @@ pub fn decide(experiment: &Experiment) -> DecisionReport {
 mod tests {
     use super::*;
 
+    type CountCase<'a> = (&'a str, Vec<(&'a str, usize)>, String);
+    type ExperimentCase<'a> = (&'a str, Vec<Experiment>, Vec<(&'static str, usize)>);
+    type PairCase<'a> = (&'a str, Vec<usize>, Vec<(usize, &'static str)>);
+
     #[test]
     fn count_summary_line_is_exact_for_zero_mixed_and_overflow() {
         let max = usize::MAX;
-        let cases: Vec<(&str, Vec<(&str, usize)>, String)> = vec![
+        let cases: Vec<CountCase<'_>> = vec![
             ("zero", Vec::new(), "0 runs []".to_string()),
             (
                 "mixed",
@@ -1514,7 +1518,7 @@ mod tests {
             }
         }
 
-        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+        let cases: Vec<ExperimentCase<'_>> = vec![
             ("empty", Vec::new(), Vec::new()),
             (
                 "single",
@@ -1590,7 +1594,7 @@ mod tests {
             }
         }
 
-        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+        let cases: Vec<ExperimentCase<'_>> = vec![
             ("empty", Vec::new(), Vec::new()),
             (
                 "single",
@@ -1668,7 +1672,7 @@ mod tests {
             }
         }
 
-        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+        let cases: Vec<ExperimentCase<'_>> = vec![
             ("empty", Vec::new(), Vec::new()),
             (
                 "single",
@@ -2010,7 +2014,7 @@ mod tests {
         // duplicates are preserved, so a repeated in-range index appears more
         // than once in the output. Labels come only from the declared source —
         // no I/O, no clock, no model and no invented label.
-        let cases: Vec<(&str, Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+        let cases: Vec<PairCase<'_>> = vec![
             ("empty", Vec::new(), Vec::new()),
             (
                 "valid",
