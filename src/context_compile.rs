@@ -240,6 +240,41 @@ pub struct PlanDiff {
     pub added: Vec<String>,
 }
 
+impl PlanDiff {
+    /// Whether all three lists are empty: nothing moved and nothing stayed.
+    pub fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.dropped.is_empty() && self.added.is_empty()
+    }
+}
+
+/// Render `diff` as three deterministic lines, in `kept`, `dropped`,
+/// `added` order.
+///
+/// Each line is `<label>: <ids>`, with ids joined by `, ` in their stored
+/// (candidate) order, or `none` when the list is empty. Lines are joined
+/// by `\n` with no trailing newline, e.g.:
+///
+/// ```text
+/// kept: a, b
+/// dropped: none
+/// added: c
+/// ```
+pub fn render_plan_diff(diff: &PlanDiff) -> String {
+    fn line(label: &str, ids: &[String]) -> String {
+        if ids.is_empty() {
+            format!("{label}: none")
+        } else {
+            format!("{label}: {}", ids.join(", "))
+        }
+    }
+    format!(
+        "{}\n{}\n{}",
+        line("kept", &diff.kept),
+        line("dropped", &diff.dropped),
+        line("added", &diff.added),
+    )
+}
+
 /// The outcome of [`retarget`]: the recompiled plan plus its diff.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetargetedPlan {
@@ -1207,5 +1242,47 @@ mod tests {
                 piece_id: "decision-1".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn render_plan_diff_populated_is_exact() {
+        let diff = PlanDiff {
+            kept: vec!["narrative-a".to_string(), "decision-1".to_string()],
+            dropped: vec!["narrative-b".to_string()],
+            added: vec!["narrative-c".to_string()],
+        };
+        assert_eq!(
+            render_plan_diff(&diff),
+            "kept: narrative-a, decision-1\ndropped: narrative-b\nadded: narrative-c"
+        );
+    }
+
+    #[test]
+    fn render_plan_diff_all_none_is_exact() {
+        let diff = PlanDiff::default();
+        assert_eq!(
+            render_plan_diff(&diff),
+            "kept: none\ndropped: none\nadded: none"
+        );
+    }
+
+    #[test]
+    fn plan_diff_is_empty_only_when_all_lists_are_empty() {
+        assert!(PlanDiff::default().is_empty());
+        assert!(!PlanDiff {
+            kept: vec!["narrative-a".to_string()],
+            ..PlanDiff::default()
+        }
+        .is_empty());
+        assert!(!PlanDiff {
+            dropped: vec!["narrative-b".to_string()],
+            ..PlanDiff::default()
+        }
+        .is_empty());
+        assert!(!PlanDiff {
+            added: vec!["narrative-c".to_string()],
+            ..PlanDiff::default()
+        }
+        .is_empty());
     }
 }
