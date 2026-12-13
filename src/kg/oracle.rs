@@ -1,4 +1,4 @@
-//! Breaking-change oracle, slice 1: a pure core over surface snapshots.
+//! Breaking-change oracle: a pure core over surface snapshots.
 //!
 //! The inputs are plain structs this file owns: an exported surface per
 //! revision (verbatim symbol strings paired with signature hashes) and
@@ -15,6 +15,14 @@
 //! issues one verdict per witnessed usage group: broken, warning, or
 //! unknown. Finally the report counts both levels and predicts a version
 //! bump from the worst delta present.
+//!
+//! [`gate_decision`] then applies a [`GatePolicy`] to a report: a broken
+//! verdict — or a warning, when the policy's fail-on threshold is
+//! `Warning` — fails the gate; an unknown fails it to the distinct
+//! unknown outcome unless the policy allows unknowns; anything else
+//! passes. [`exit_code_for`] maps the outcome to a process exit code:
+//! pass 0, fail 1, unknown 5. A gate that could not verdict is a
+//! different signal from a known break, and the codes keep them apart.
 //!
 //! Two honesty rules are structural, not presentational:
 //!
@@ -675,18 +683,41 @@ impl OracleCounts {
     }
 }
 
-/// What a gate may conclude from a report.
+/// What a gate may conclude from a report. [`OracleReport::gate_outcome`]
+/// reports the raw fact; [`gate_decision`] applies a [`GatePolicy`] on
+/// top. As exit codes: `Clear` is the pass (0), `Broken` the fail (1),
+/// `Unknown` the could-not-verdict signal (5) — see [`exit_code_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateOutcome {
-    /// No broken verdicts, no unknowns, nothing skipped: every breaking
-    /// delta's consumers were actually traversed.
+    /// No verdict at or above the policy's fail-on threshold and nothing
+    /// unallowed-unknown: every breaking delta's consumers were actually
+    /// traversed, or the policy accepted what could not be verdicted.
     Clear,
-    /// At least one broken verdict. Blocking policy (which confidences
-    /// block) belongs to the caller; this core only reports the fact.
+    /// At least one verdict at or above the policy's fail-on threshold:
+    /// a broken verdict, or any warning under a `Warning` threshold.
     Broken,
-    /// No broken verdicts, but something could not be verdicted: an
-    /// unknown row, or a skipped ambiguous identity. Never clear.
+    /// No threshold-breaching verdict, but something could not be
+    /// verdicted: an unknown row, or a skipped ambiguous identity, and
+    /// the policy does not allow unknowns. Never clear.
     Unknown,
+}
+
+impl GateOutcome {
+    /// Whether this outcome is the pass.
+    pub fn is_pass(&self) -> bool {
+        matches!(self, GateOutcome::Clear)
+    }
+
+    /// Whether this outcome is the fail: a known break at or above the
+    /// policy's threshold.
+    pub fn is_fail(&self) -> bool {
+        matches!(self, GateOutcome::Broken)
+    }
+
+    /// Whether this outcome is the could-not-verdict signal.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, GateOutcome::Unknown)
+    }
 }
 
 /// The prediction report for one surface pair and consumer set.
@@ -882,6 +913,107 @@ pub fn oracle_report(
     }
 }
 
+/// Which verdict class trips the gate. Severities are ordered: a
+/// `Warning` threshold fails on warnings and broken verdicts alike; a
+/// `Broken` threshold fails only on broken verdicts, so a warnings-only
+/// report passes under it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GateFailOn {
+    /// Only broken verdicts fail the gate. This is the default.
+    #[default]
+    Broken,
+    /// Warnings fail the gate too, as do broken verdicts.
+    Warning,
+}
+
+impl GateFailOn {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GateFailOn::Broken => "broken",
+            GateFailOn::Warning => "warning",
+        }
+    }
+}
+
+/// The caller's gate policy: which verdicts fail, and whether unknowns
+/// are tolerated.
+///
+/// The default is strict about unknowns and lenient about warnings:
+/// fail only on broken verdicts, and let any unknown hold the gate at
+/// the unknown outcome. Construct one directly with struct syntax, e.g.
+/// `GatePolicy { fail_on: GateFailOn::Warning, ..GatePolicy::default() }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatePolicy {
+    /// The verdict class at or above which the gate fails.
+    pub fail_on: GateFailOn,
+    /// Whether unknown verdicts (and skipped ambiguous identities) may
+    /// pass instead of holding the gate at the unknown outcome.
+    pub allow_unknown: bool,
+}
+
+impl Default for GatePolicy {
+    fn default() -> Self {
+        Self {
+            fail_on: GateFailOn::Broken,
+            allow_unknown: false,
+        }
+    }
+}
+
+/// Apply `policy` to a report and conclude the gate outcome. Pure.
+///
+/// Precedence, strongest signal first:
+///
+/// 1. **Fail** (`Broken`): any broken verdict, plus any warning verdict
+///    when `policy.fail_on` is `Warning`. A warnings-only report
+///    therefore passes under the default `Broken` threshold and fails
+///    under `Warning`.
+/// 2. **Unknown**: no threshold-breaching verdict, but an unknown verdict
+///    row — or a skipped ambiguous surface identity, the same rule
+///    [`OracleReport::has_unknowns`] uses — is present and
+///    `policy.allow_unknown` is false.
+/// 3. **Pass** (`Clear`): everything else, including unknowns the policy
+///    explicitly allows.
+///
+/// Unknowns never downgrade a fail: a known break outranks a cohort that
+/// could not be verdicted, because the break is certain either way.
+pub fn gate_decision(report: &OracleReport, policy: &GatePolicy) -> GateOutcome {
+    let has_broken = report
+        .verdicts
+        .iter()
+        .any(|row| matches!(row.verdict, ConsumerVerdict::Broken { .. }));
+    let has_warning = report
+        .verdicts
+        .iter()
+        .any(|row| matches!(row.verdict, ConsumerVerdict::Warning { .. }));
+    let has_unknown = !report.diff.skipped.is_empty()
+        || report.verdicts.iter().any(|row| row.verdict.is_unknown());
+
+    let threshold_breached = has_broken || (policy.fail_on == GateFailOn::Warning && has_warning);
+    if threshold_breached {
+        return GateOutcome::Broken;
+    }
+    if has_unknown && !policy.allow_unknown {
+        return GateOutcome::Unknown;
+    }
+    GateOutcome::Clear
+}
+
+/// The process exit code for a gate outcome: pass 0, fail 1, unknown 5.
+///
+/// Exit 5 is reserved for "could not verdict" so automation can tell a
+/// known break (1) from missing or mismatched consumer evidence (5)
+/// without parsing the report, and so an unverdictable gate is never
+/// confused with a pass.
+pub fn exit_code_for(outcome: GateOutcome) -> i32 {
+    match outcome {
+        GateOutcome::Clear => 0,
+        GateOutcome::Broken => 1,
+        GateOutcome::Unknown => 5,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +1056,45 @@ mod tests {
                 sym("lib::stable", "function", 10),
             ],
         )
+    }
+
+    /// A report with exactly one broken verdict: an exact call to the
+    /// removed symbol.
+    fn broken_report() -> OracleReport {
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![usage(
+                "app::main",
+                "lib::old",
+                EdgeKind::Calls,
+                Confidence::Exact,
+                "src/main.rs:88",
+            )],
+        )];
+        oracle_report(&base(), &head(), &consumers)
+    }
+
+    /// A report whose only verdict is a warning: an exact reference to
+    /// the signature-changed symbol.
+    fn warning_only_report() -> OracleReport {
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![usage(
+                "app::view",
+                "lib::render",
+                EdgeKind::References,
+                Confidence::Exact,
+                "src/view.rs:7",
+            )],
+        )];
+        oracle_report(&base(), &head(), &consumers)
+    }
+
+    /// A report whose only verdicts are unknown: a cohort with no index
+    /// against two breaking deltas.
+    fn unknown_report() -> OracleReport {
+        let consumers = vec![ConsumerSnapshot::missing_index("cohort-c")];
+        oracle_report(&base(), &head(), &consumers)
     }
 
     #[test]
@@ -1287,5 +1458,173 @@ mod tests {
         let second = oracle_report(&base(), &head(), &consumers(reversed));
 
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn gate_policy_default_fails_on_broken_and_disallows_unknown() {
+        let policy = GatePolicy::default();
+
+        assert_eq!(policy.fail_on, GateFailOn::Broken);
+        assert_eq!(policy.fail_on.as_str(), "broken");
+        assert_eq!(GateFailOn::Warning.as_str(), "warning");
+        assert!(!policy.allow_unknown);
+    }
+
+    #[test]
+    fn gate_decision_clean_report_passes_with_exit_0() {
+        let report = oracle_report(&base(), &base(), &[]);
+
+        let outcome = gate_decision(&report, &GatePolicy::default());
+
+        assert_eq!(outcome, GateOutcome::Clear);
+        assert!(outcome.is_pass());
+        assert!(!outcome.is_fail());
+        assert!(!outcome.is_unknown());
+        assert_eq!(exit_code_for(outcome), 0);
+    }
+
+    #[test]
+    fn gate_decision_broken_verdict_fails_with_exit_1() {
+        let report = broken_report();
+        assert_eq!(report.counts.broken, 1);
+
+        for fail_on in [GateFailOn::Broken, GateFailOn::Warning] {
+            let policy = GatePolicy {
+                fail_on,
+                ..GatePolicy::default()
+            };
+            let outcome = gate_decision(&report, &policy);
+
+            assert_eq!(outcome, GateOutcome::Broken);
+            assert!(outcome.is_fail());
+            assert_eq!(exit_code_for(outcome), 1);
+        }
+    }
+
+    #[test]
+    fn gate_decision_warning_only_passes_by_default_and_fails_on_warning() {
+        let report = warning_only_report();
+        assert_eq!(report.counts.broken, 0);
+        assert_eq!(report.counts.warning, 1);
+
+        // Default threshold is Broken: warnings alone do not fail.
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Clear);
+        assert_eq!(exit_code_for(outcome), 0);
+
+        // A Warning threshold makes the same report fail.
+        let policy = GatePolicy {
+            fail_on: GateFailOn::Warning,
+            ..GatePolicy::default()
+        };
+        let outcome = gate_decision(&report, &policy);
+        assert_eq!(outcome, GateOutcome::Broken);
+        assert_eq!(exit_code_for(outcome), 1);
+    }
+
+    #[test]
+    fn gate_decision_unknown_is_exit_5_unless_policy_allows_it() {
+        let report = unknown_report();
+        assert_eq!(report.counts.unknown, 2);
+        assert_eq!(report.counts.broken, 0);
+
+        // Default policy: an unknown cohort is never a pass.
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Unknown);
+        assert!(outcome.is_unknown());
+        assert_eq!(exit_code_for(outcome), 5);
+
+        // Allowing unknowns lets the same report pass.
+        let policy = GatePolicy {
+            allow_unknown: true,
+            ..GatePolicy::default()
+        };
+        let outcome = gate_decision(&report, &policy);
+        assert_eq!(outcome, GateOutcome::Clear);
+        assert_eq!(exit_code_for(outcome), 0);
+    }
+
+    #[test]
+    fn gate_decision_package_mismatch_unknown_respects_allow_unknown() {
+        let consumers = vec![ConsumerSnapshot::package_mismatch("cohort-d")];
+        let report = oracle_report(&base(), &head(), &consumers);
+        assert_eq!(report.counts.unknown, 2);
+
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Unknown);
+        assert_eq!(exit_code_for(outcome), 5);
+
+        let policy = GatePolicy {
+            allow_unknown: true,
+            ..GatePolicy::default()
+        };
+        assert_eq!(gate_decision(&report, &policy), GateOutcome::Clear);
+    }
+
+    #[test]
+    fn gate_decision_skipped_identity_is_unknown_unless_allowed() {
+        let before = ExportedSurface::new(
+            "v1",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::dup", "function", 2),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+        let after = ExportedSurface::new(
+            "v2",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+        let report = oracle_report(&before, &after, &[]);
+        assert_eq!(report.diff.skipped.len(), 1);
+        assert_eq!(report.counts.unknown, 0);
+
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Unknown);
+        assert_eq!(exit_code_for(outcome), 5);
+
+        let policy = GatePolicy {
+            allow_unknown: true,
+            ..GatePolicy::default()
+        };
+        assert_eq!(gate_decision(&report, &policy), GateOutcome::Clear);
+    }
+
+    #[test]
+    fn gate_decision_broken_outranks_unknown() {
+        // A known break beside an unverdictable cohort is a fail, not an
+        // unknown: the break is certain either way.
+        let consumers = vec![
+            ConsumerSnapshot::indexed(
+                "app",
+                vec![usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:88",
+                )],
+            ),
+            ConsumerSnapshot::missing_index("cohort-c"),
+        ];
+        let report = oracle_report(&base(), &head(), &consumers);
+        assert_eq!(report.counts.broken, 1);
+        assert!(report.counts.unknown > 0);
+
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Broken);
+        assert_eq!(exit_code_for(outcome), 1);
+    }
+
+    #[test]
+    fn exit_code_for_maps_pass_fail_and_unknown() {
+        assert_eq!(exit_code_for(GateOutcome::Clear), 0);
+        assert_eq!(exit_code_for(GateOutcome::Broken), 1);
+        assert_eq!(exit_code_for(GateOutcome::Unknown), 5);
     }
 }
