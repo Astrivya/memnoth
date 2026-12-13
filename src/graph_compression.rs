@@ -273,6 +273,35 @@ pub fn summary_count(summaries: &[CompressionSummary]) -> usize {
     summaries.len()
 }
 
+/// Count the [`CompressionSummary`] values whose `saved` field is strictly
+/// positive.
+///
+/// Pure: it reads only each summary's `saved` field, performs no I/O and no
+/// clock read, and needs no arithmetic beyond the single `saved > 0`
+/// comparison per element — the standard iterator `count` tallies the matches.
+/// An empty slice yields zero; growth and no-change summaries (`saved == 0`)
+/// are not counted.
+pub fn nonempty_count(summaries: &[CompressionSummary]) -> usize {
+    summaries.iter().filter(|summary| summary.saved > 0).count()
+}
+
+/// Count the [`CompressionSummary`] values whose `saved` field is exactly zero.
+///
+/// Pure: it reads only each summary's `saved` field, performs no I/O and no
+/// clock read, and needs no arithmetic beyond the single `saved == 0`
+/// comparison per element — the standard iterator `count` tallies the matches.
+/// It is the exact complement of [`nonempty_count`] within a slice: every
+/// summary has either `saved == 0` or `saved > 0`, never both and never
+/// neither, so `zero_count(s) + nonempty_count(s) == summary_count(s)` for any
+/// slice. An empty slice yields zero; growth and no-change summaries
+/// (`saved == 0`) are counted.
+pub fn zero_count(summaries: &[CompressionSummary]) -> usize {
+    summaries
+        .iter()
+        .filter(|summary| summary.saved == 0)
+        .count()
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1314,6 +1343,87 @@ mod tests {
         let cases: [(&[CompressionSummary], usize); 3] = [(&empty, 0), (&single, 1), (&mixed, 3)];
         for (summaries, expected) in cases {
             assert_eq!(summary_count(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn nonempty_count_counts_positive_savings_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let unchanged = compression_summary(50, 50);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let all_zero = [grew, unchanged];
+        let mixed = [saved_150, grew, saved_80];
+        let all_positive = [saved_150, saved_80];
+        let with_max = [saved_max, grew];
+
+        let cases: [(&[CompressionSummary], usize); 5] = [
+            (&empty, 0),
+            (&all_zero, 0),
+            (&mixed, 2),
+            (&all_positive, 2),
+            (&with_max, 1),
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(nonempty_count(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn zero_count_counts_zero_savings_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let unchanged = compression_summary(50, 50);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+        let grew_from_max = compression_summary(0, u64::MAX);
+
+        let empty: [CompressionSummary; 0] = [];
+        let all_zero = [grew, unchanged, grew_from_max];
+        let mixed = [saved_150, grew, saved_80];
+        let all_positive = [saved_150, saved_80, saved_max];
+        let with_max = [saved_max, grew_from_max];
+
+        let cases: [(&[CompressionSummary], usize); 5] = [
+            (&empty, 0),
+            (&all_zero, 3),
+            (&mixed, 1),
+            (&all_positive, 0),
+            (&with_max, 1), // u64::MAX saved is positive; growth from MAX saturates to zero
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(zero_count(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn zero_count_is_exact_complement_of_nonempty_count() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let unchanged = compression_summary(50, 50);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let all_zero = [grew, unchanged];
+        let mixed = [saved_150, grew, saved_80];
+        let all_positive = [saved_150, saved_80];
+        let with_max = [saved_max, grew];
+
+        let cases: [&[CompressionSummary]; 5] =
+            [&empty, &all_zero, &mixed, &all_positive, &with_max];
+        for summaries in cases {
+            assert_eq!(
+                zero_count(summaries) + nonempty_count(summaries),
+                summaries.len()
+            );
+            assert_eq!(
+                zero_count(summaries),
+                summary_count(summaries) - nonempty_count(summaries)
+            );
         }
     }
 }

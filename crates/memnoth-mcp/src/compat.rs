@@ -171,6 +171,15 @@ pub fn native_label_set() -> Vec<&'static str> {
     labels
 }
 
+/// Whether `target` is an exact, case-sensitive member of `native_targets()` —
+/// the boolean view of `native_index`, composed from the live `native_targets()`
+/// vector rather than re-derived from `NATIVE_TARGETS`, so there is no second
+/// table to drift. Unknown names, blank input, case variants and compat alias
+/// names are all `false`. No I/O, no clock.
+pub fn is_native_target(target: &str) -> bool {
+    native_targets().iter().any(|label| *label == target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +882,73 @@ mod tests {
             );
         }
         assert_eq!(set.len(), expected.len());
+    }
+
+    #[test]
+    fn is_native_target_matches_exact_membership_table() {
+        // (candidate, expected) — exact, case-sensitive membership in
+        // native_targets(). All three real targets are true; unknown names,
+        // blank input, case variants and compat alias names are all false.
+        let cases: [(&str, bool); 16] = [
+            ("mem_ingest", true),
+            ("mem_search", true),
+            ("mem_add_fact", true),
+            ("", false),
+            ("   ", false),
+            ("forget_everything", false),
+            ("kg_index", false),
+            ("mem_search_extra", false),
+            ("MEM_INGEST", false),
+            ("Mem_Search", false),
+            ("MEM_ADD_FACT", false),
+            ("mem_Ingest", false),
+            ("MeM_SeArCh", false),
+            ("retain", false),
+            ("recall", false),
+            ("add_memory", false),
+        ];
+        for (candidate, expected) in cases {
+            assert_eq!(
+                is_native_target(candidate),
+                expected,
+                "is_native_target({candidate:?}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn is_native_target_agrees_with_native_targets_and_native_index() {
+        let targets = native_targets();
+        for label in &targets {
+            assert!(
+                is_native_target(label),
+                "declared target {label} must be accepted"
+            );
+            assert_eq!(is_native_target(label), targets.contains(label));
+            assert_eq!(is_native_target(label), native_index(label).is_some());
+        }
+        let accepted = targets
+            .iter()
+            .filter(|label| is_native_target(label))
+            .count();
+        assert_eq!(accepted, canonical_count());
+        assert_eq!(accepted, targets.len());
+    }
+
+    #[test]
+    fn is_native_target_rejects_every_compat_alias() {
+        // An alias resolves to a native target but is never itself one — the
+        // boolean view must not follow resolve().
+        for (rival, _native) in alias_pairs() {
+            assert!(
+                !is_native_target(rival),
+                "alias {rival} must not be a native target"
+            );
+            let target = canonical_for_alias(rival).expect("known alias must resolve");
+            assert!(
+                is_native_target(target),
+                "resolved target {target} must be a native target"
+            );
+        }
     }
 }
