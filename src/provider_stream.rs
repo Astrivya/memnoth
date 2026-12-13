@@ -36,6 +36,13 @@ fn endpoint_host(url: &str) -> &str {
         .unwrap_or(url)
 }
 
+/// A one-line accounting summary for a finished stream: chunk count and the
+/// bytes the caller measured. Pure — it formats only the two numbers it is
+/// given, so a caller can show it without touching the wire or the screen.
+pub fn stream_summary(chunks: usize, bytes: usize) -> String {
+    format!("stream chunks={chunks} bytes={bytes}")
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -829,6 +836,18 @@ fn reduce_anthropic(payloads: &[Value], on_delta: &mut dyn FnMut(Delta)) -> Stre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_summary_is_exact_for_zero() {
+        assert_eq!(stream_summary(0, 0), "stream chunks=0 bytes=0");
+    }
+
+    #[test]
+    fn stream_summary_is_exact_for_mixed_counts() {
+        let summary = stream_summary(3, 4096);
+        assert_eq!(summary, "stream chunks=3 bytes=4096");
+        assert!(!summary.contains('\n'), "summary must be a single line");
+    }
 
     #[test]
     fn a_status_error_names_the_host_and_never_echoes_a_secret() {

@@ -644,6 +644,40 @@ pub fn render_team_health(members: usize, pending: usize) -> String {
     )
 }
 
+/// A tally of teams in each of the four [`team_state`] states.
+///
+/// The four fields are disjoint labels: each `(members, pending)` row belongs
+/// to exactly one of them, so a tally partitions the table it was built from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StateCounts {
+    pub empty: usize,
+    pub blocked: usize,
+    pub ready: usize,
+    pub active: usize,
+}
+
+/// Tally a table of team headcounts by their [`team_state`].
+///
+/// Pure: no I/O, no clock, no state. Every row is classified by exactly one
+/// call to [`team_state`] — the canonical label — and increments that one
+/// counter with `saturating_add`, so no count can overflow. `usize::MAX`
+/// members or pending values are safe too: [`team_state`] uses only `==` and
+/// `>=` and does no arithmetic. The four counters therefore partition the
+/// table: absent an impossible overflow, they sum to `rows.len()`.
+pub fn state_counts(rows: &[(usize, usize)]) -> StateCounts {
+    let mut counts = StateCounts::default();
+    for &(members, pending) in rows {
+        match team_state(members, pending) {
+            "empty" => counts.empty = counts.empty.saturating_add(1),
+            "blocked" => counts.blocked = counts.blocked.saturating_add(1),
+            "ready" => counts.ready = counts.ready.saturating_add(1),
+            "active" => counts.active = counts.active.saturating_add(1),
+            other => unreachable!("team_state returned an unknown label: {other}"),
+        }
+    }
+    counts
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -1164,6 +1198,166 @@ mod tests {
                 "members={members} pending={pending}"
             );
         }
+    }
+
+    #[test]
+    fn state_counts_on_an_empty_table_is_all_zeroes() {
+        assert_eq!(state_counts(&[]), StateCounts::default());
+        assert_eq!(
+            state_counts(&[]),
+            StateCounts {
+                empty: 0,
+                blocked: 0,
+                ready: 0,
+                active: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn state_counts_counts_each_state_exactly() {
+        // (rows, expected tally) — one table row per state. A single-row table
+        // increments exactly one counter and leaves the other three at 0.
+        let cases: [(&[(usize, usize)], StateCounts); 4] = [
+            (
+                &[(0, 0)],
+                StateCounts {
+                    empty: 1,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+            ),
+            (
+                &[(1, 0)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 1,
+                    active: 0,
+                },
+            ),
+            (
+                &[(5, 2)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 1,
+                },
+            ),
+            (
+                &[(5, 5)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(state_counts(rows), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn state_counts_counts_every_row_of_a_mixed_table() {
+        // Rows span all four states, with repeats: the two ways a team can be
+        // empty, and the boundary and over-boundary ways it can be blocked.
+        let rows = [
+            (0usize, 0usize), // empty
+            (0, 7),           // empty wins over blocked
+            (1, 0),           // ready
+            (10, 0),          // ready
+            (5, 2),           // active
+            (usize::MAX, 1),  // active at max members
+            (5, 5),           // blocked at the boundary
+            (1, usize::MAX),  // blocked past it
+            (5, 6),           // blocked past it
+        ];
+        let counts = state_counts(&rows);
+        assert_eq!(
+            counts,
+            StateCounts {
+                empty: 2,
+                blocked: 3,
+                ready: 2,
+                active: 2,
+            }
+        );
+        // The four counters partition the table: nothing is counted twice or
+        // dropped. This test's counts are small, so the sum cannot overflow.
+        assert_eq!(
+            counts.empty + counts.blocked + counts.ready + counts.active,
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn state_counts_handles_usize_max_rows_without_overflow() {
+        // (rows, expected tally) — every row carries an extreme value. The
+        // classifier does no arithmetic and the counters saturate, so neither
+        // the labels nor the tallies can overflow.
+        let cases: [(&[(usize, usize)], StateCounts); 4] = [
+            (
+                &[(0, usize::MAX)],
+                StateCounts {
+                    empty: 1,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+            ),
+            (
+                &[(usize::MAX, 0)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 1,
+                    active: 0,
+                },
+            ),
+            (
+                &[(usize::MAX, 1)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 1,
+                },
+            ),
+            (
+                &[(usize::MAX, usize::MAX)],
+                StateCounts {
+                    empty: 0,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(state_counts(rows), expected, "rows={rows:?}");
+        }
+
+        // A single table of extremes still partitions exactly.
+        let counts = state_counts(&[
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX, 1),
+            (usize::MAX, usize::MAX),
+            (usize::MAX, usize::MAX - 1),
+        ]);
+        assert_eq!(
+            counts,
+            StateCounts {
+                empty: 1,
+                blocked: 1,
+                ready: 1,
+                active: 2,
+            }
+        );
     }
 
     #[test]
