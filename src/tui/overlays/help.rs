@@ -40,6 +40,26 @@ fn binding_style(selected: bool, t: Tokens) -> Style {
     }
 }
 
+/// A `/help <command>` argument as a match needle: `/vault recall`, `vault
+/// recall` and `VAULT RECALL` are the same ask.
+fn normalize_command_query(query: &str) -> String {
+    query.trim().trim_start_matches('/').trim().to_lowercase()
+}
+
+/// The exact text Ctrl+C puts on the clipboard for one binding row.
+fn binding_copy_text(binding: &KeyBinding) -> String {
+    let mut text = binding.key.clone();
+    if !binding.action.is_empty() {
+        text.push(' ');
+        text.push_str(&binding.action);
+    }
+    if !binding.description.is_empty() {
+        text.push_str(" — ");
+        text.push_str(&binding.description);
+    }
+    text
+}
+
 #[derive(Debug, Default)]
 pub struct HelpOverlay {
     visible: bool,
@@ -52,6 +72,9 @@ pub struct HelpOverlay {
     search_query: String,
     search_cursor: usize,
     filtered_bindings: Vec<(usize, usize, KeyBinding)>, // (group_idx, binding_idx, binding)
+    /// A command to land on when the overlay next opens (`/help <command>`).
+    /// `show` consumes it, so a later plain `/help` starts at the top again.
+    pending_query: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +173,140 @@ impl HelpOverlay {
             list_state: state,
             global_help: default_memnoth_help(),
             ..Default::default()
+        }
+    }
+
+    /// An overlay that lands on the command `query` names when it opens.
+    ///
+    /// This is the constructor a deep-link caller hands to
+    /// `crate::tui::overlays::present`: `present` calls `show`, and `show`
+    /// consumes the query.
+    pub fn new_with_query(query: impl Into<String>) -> Self {
+        Self {
+            pending_query: Some(query.into()),
+            ..Self::new()
+        }
+    }
+
+    /// Show the overlay with `query` pre-selected on the Commands tab.
+    pub fn show_with_query(&mut self, query: &str) {
+        self.pending_query = Some(query.to_string());
+        self.open();
+    }
+
+    /// Opening the overlay: plain `/help` at the top, or at the pending
+    /// query's row when a caller supplied one.
+    fn open(&mut self) {
+        self.visible = true;
+        self.active_tab = 0;
+        self.selected = 0;
+        self.list_state.select(Some(0));
+        self.search_mode = false;
+        self.search_query.clear();
+        self.search_cursor = 0;
+        if let Some(query) = self.pending_query.take() {
+            self.preselect_command(&query);
+        }
+    }
+
+    /// Put the selection on the first Commands row matching `query`.
+    ///
+    /// The match is the `/commands` one — a case-insensitive `contains` on
+    /// the command line — with one fallback: the row's key, action and
+    /// description together, which is what this overlay's own search scans.
+    /// A query nothing matches still opens the Commands tab at its first
+    /// row, so the argument is never silently discarded. An empty query is
+    /// a plain `/help`.
+    fn preselect_command(&mut self, query: &str) {
+        let needle = normalize_command_query(query);
+        if needle.is_empty() {
+            return;
+        }
+        if let Some(index) = self.tabs.iter().position(|tab| *tab == HelpTab::Commands) {
+            self.active_tab = index;
+        }
+        self.selected = Self::command_match_index(&needle).unwrap_or(0);
+        self.list_state.select(Some(self.selected));
+    }
+
+    /// Index into the flattened Commands bindings for `needle`, if any row
+    /// matches. `needle` must already be normalized.
+    fn command_match_index(needle: &str) -> Option<usize> {
+        let help = Self::build_command_help();
+        let bindings: Vec<&KeyBinding> = help
+            .groups
+            .iter()
+            .flat_map(|group| group.bindings.iter())
+            .collect();
+        bindings
+            .iter()
+            .position(|binding| normalize_command_query(&binding.key).contains(needle))
+            .or_else(|| {
+                bindings.iter().position(|binding| {
+                    format!("{} {} {}", binding.key, binding.action, binding.description)
+                        .to_lowercase()
+                        .contains(needle)
+                })
+            })
+    }
+
+    /// Every binding row on the current tab, flattened in draw order.
+    fn tab_bindings(&self) -> Vec<KeyBinding> {
+        match self.tab() {
+            HelpTab::Global => self
+                .global_help
+                .groups
+                .iter()
+                .flat_map(|group| group.bindings.iter().cloned())
+                .collect(),
+            HelpTab::Overlays => Self::build_overlay_help()
+                .groups
+                .into_iter()
+                .flat_map(|group| group.bindings)
+                .collect(),
+            HelpTab::Commands => Self::build_command_help()
+                .groups
+                .into_iter()
+                .flat_map(|group| group.bindings)
+                .collect(),
+            HelpTab::Shortcuts => Self::build_shortcut_help()
+                .groups
+                .into_iter()
+                .flat_map(|group| group.bindings)
+                .collect(),
+        }
+    }
+
+    /// The row the selection is on, in search results while searching.
+    fn selected_binding(&self) -> Option<KeyBinding> {
+        if self.search_mode && !self.search_query.is_empty() {
+            return self
+                .filtered_bindings
+                .get(self.selected)
+                .map(|(_, _, binding)| binding.clone());
+        }
+        self.tab_bindings().into_iter().nth(self.selected)
+    }
+
+    /// Ctrl+C: copy the selected row for real, and say only what happened.
+    fn copy_selected(&mut self, app: &mut App) {
+        let Some(binding) = self.selected_binding() else {
+            app.push(
+                crate::tui::app::EntryRole::Info,
+                "Nothing to copy — no binding is selected",
+            );
+            return;
+        };
+        let text = binding_copy_text(&binding);
+        match crate::auth::copy_to_clipboard(&text) {
+            Ok(()) => app.push(
+                crate::tui::app::EntryRole::Info,
+                format!("Copied binding to the clipboard: {text}"),
+            ),
+            Err(error) => app.push(
+                crate::tui::app::EntryRole::Error,
+                format!("Clipboard unavailable: {error}"),
+            ),
         }
     }
 
@@ -685,12 +842,7 @@ impl Overlay for HelpOverlay {
     }
 
     fn show(&mut self) {
-        self.visible = true;
-        self.active_tab = 0;
-        self.selected = 0;
-        self.list_state.select(Some(0));
-        self.search_mode = false;
-        self.search_query.clear();
+        self.open();
     }
 
     fn hide(&mut self) {
@@ -716,6 +868,9 @@ impl Overlay for HelpOverlay {
                 }
                 KeyCode::Enter => {
                     self.search_mode = false;
+                }
+                KeyCode::Char('c') if ctrl => {
+                    self.copy_selected(app);
                 }
                 KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                     self.search_query.insert(self.search_cursor, ch);
@@ -899,11 +1054,7 @@ impl Overlay for HelpOverlay {
                 self.list_state.select(Some(self.selected));
             }
             KeyCode::Char('c') if ctrl => {
-                // Copy selected binding
-                app.push(
-                    crate::tui::app::EntryRole::Info,
-                    "Copied binding".to_string(),
-                );
+                self.copy_selected(app);
             }
             _ => {}
         }
@@ -924,7 +1075,9 @@ impl Overlay for HelpOverlay {
                 Constraint::Length(3),                                    // Tabs
                 Constraint::Length(if self.search_mode { 3 } else { 0 }), // Search bar
                 Constraint::Min(0),                                       // Content
-                Constraint::Length(2),                                    // Help footer
+                // Three rows, not two: a bordered block in a two-row chunk
+                // has no interior row, so the footer text never drew at all.
+                Constraint::Length(3), // Help footer
             ])
             .split(area);
 
@@ -984,9 +1137,9 @@ impl Overlay for HelpOverlay {
 
         // Help footer
         let help_text = if self.search_mode {
-            "type to filter · ↑↓: navigate · enter: exit search · esc: clear search"
+            "type to filter · ↑↓: navigate · enter: exit search · ctrl+c: copy selected · esc: clear search"
         } else {
-            "↑↓: navigate · pgup/pgdn: page · home/end: top/bottom · /: search · tab: next tab · c: copy · esc: close"
+            "↑↓: navigate · pgup/pgdn: page · home/end: top/bottom · /: search · tab: next tab · ctrl+c: copy selected · esc: close"
         };
         let help = Paragraph::new(help_text)
             .style(Style::default().fg(t.muted))
@@ -1002,7 +1155,7 @@ impl Overlay for HelpOverlay {
             ("PgUp/PgDn", "Page up/down"),
             ("Home/End", "First/last"),
             ("/", "Search/filter"),
-            ("Ctrl+C", "Copy binding"),
+            ("Ctrl+C", "Copy selected binding to the clipboard"),
             ("Esc", "Close overlay"),
         ]
     }
@@ -1014,7 +1167,11 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn screen(help: &mut HelpOverlay) -> String {
-        let backend = TestBackend::new(100, 30);
+        screen_at(help, 100, 30)
+    }
+
+    fn screen_at(help: &mut HelpOverlay, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let app = App::new("s", false);
         terminal
@@ -1144,5 +1301,143 @@ mod tests {
         for (binding, row) in group.bindings.iter().zip(rows.iter()) {
             assert_eq!(binding.key, row.command);
         }
+    }
+
+    /// Index of the first `/vault remember` row in the Commands tab, derived
+    /// from the projection so a registry reorder does not break the test.
+    fn vault_remember_index() -> usize {
+        crate::tui::overlays::command_rows::rows()
+            .iter()
+            .position(|row| row.command.contains("vault remember"))
+            .expect("the registry carries a vault remember row")
+    }
+
+    /// `/help <command>` must not discard its argument: the overlay opens on
+    /// the Commands tab with the matching row selected and drawn.
+    #[test]
+    fn help_with_a_query_preselects_the_matching_command_row() {
+        let mut help = HelpOverlay::new();
+        help.show_with_query("vault remember");
+        assert!(help.is_visible());
+        assert_eq!(help.tab(), HelpTab::Commands);
+        assert_eq!(help.selected, vault_remember_index());
+        assert_eq!(help.list_state.selected(), Some(help.selected));
+
+        let text = screen(&mut help);
+        let marked = text
+            .lines()
+            .find(|line| line.contains('›'))
+            .expect("the selected row carries the marker");
+        assert!(marked.contains("/vault remember"), "{text}");
+    }
+
+    /// The deep-link match is the `/commands` contains match: a leading
+    /// slash and letter case do not change where it lands.
+    #[test]
+    fn help_query_matching_is_slash_and_case_insensitive() {
+        for query in ["vault remember", "/vault remember", "VAULT REMEMBER"] {
+            let mut help = HelpOverlay::new();
+            help.show_with_query(query);
+            assert_eq!(help.tab(), HelpTab::Commands, "{query}");
+            assert_eq!(help.selected, vault_remember_index(), "{query}");
+        }
+    }
+
+    /// A constructor-supplied query survives `present`'s `show` call.
+    #[test]
+    fn new_with_query_lands_on_the_match_when_shown() {
+        let mut help = HelpOverlay::new_with_query("vault remember");
+        help.show();
+        assert_eq!(help.tab(), HelpTab::Commands);
+        assert_eq!(help.selected, vault_remember_index());
+    }
+
+    /// The query is consumed by opening: the next plain `/help` starts at
+    /// the top of the Global tab again, and an empty query never moves.
+    #[test]
+    fn plain_show_after_a_deep_link_starts_at_the_top() {
+        let mut help = HelpOverlay::new();
+        help.show_with_query("vault remember");
+        help.show();
+        assert_eq!(help.tab(), HelpTab::Global);
+        assert_eq!(help.selected, 0);
+
+        help.show_with_query("   ");
+        assert_eq!(help.tab(), HelpTab::Global);
+        assert_eq!(help.selected, 0);
+    }
+
+    /// A query nothing matches still opens the Commands tab (at its first
+    /// row) instead of vanishing.
+    #[test]
+    fn help_with_an_unknown_query_opens_commands_at_the_top() {
+        let mut help = HelpOverlay::new();
+        help.show_with_query("zzz-no-such-command-zzz");
+        assert_eq!(help.tab(), HelpTab::Commands);
+        assert_eq!(help.selected, 0);
+        assert_eq!(help.list_state.selected(), Some(0));
+    }
+
+    /// Ctrl+C copies the selected row through the real clipboard helper, so
+    /// the transcript may claim a copy only together with the copied text —
+    /// and a clipboard failure is reported as one, never as a copy. Which
+    /// branch fires depends on the test machine's clipboard tool.
+    #[test]
+    fn ctrl_c_reports_only_the_copy_that_happened() {
+        let mut help = HelpOverlay::new();
+        help.show();
+        let first = help
+            .global_help
+            .groups
+            .iter()
+            .flat_map(|group| group.bindings.iter())
+            .next()
+            .expect("the Global tab has bindings")
+            .clone();
+        let expected = binding_copy_text(&first);
+
+        let mut app = App::new("s", false);
+        help.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut app,
+        );
+        let text = app
+            .entries
+            .last()
+            .map(|entry| entry.text.clone())
+            .expect("copying writes a transcript entry");
+        if let Some(copied) = text.strip_prefix("Copied binding to the clipboard: ") {
+            assert_eq!(copied, expected);
+        } else {
+            assert!(
+                text.starts_with("Clipboard unavailable:"),
+                "an uncopied binding must not be reported as copied: {text}"
+            );
+        }
+    }
+
+    /// The footer used to advertise a bare `c`, which copies nothing: only
+    /// the Ctrl chord the handler checks may be named, as a copy promise.
+    #[test]
+    fn plain_c_does_not_copy_and_the_help_names_ctrl_c() {
+        let mut help = HelpOverlay::new();
+        help.show();
+        let mut app = App::new("s", false);
+        let before = app.entries.len();
+        help.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert_eq!(app.entries.len(), before, "plain c must not copy");
+
+        let text = screen_at(&mut help, 160, 30);
+        assert!(text.contains("ctrl+c: copy selected"), "{text}");
+        assert!(
+            help.help_text()
+                .iter()
+                .any(|(key, description)| *key == "Ctrl+C" && description.contains("clipboard")),
+            "{:?}",
+            help.help_text()
+        );
     }
 }
