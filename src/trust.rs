@@ -349,6 +349,28 @@ fn check_in(
     Ok(())
 }
 
+/// A pure, deterministic one-line summary of a folder's trust state.
+///
+/// `subject` is the folder label to describe; `tier` is one of this module's
+/// real states only: `"persisted"` ([`Grant::Persisted`]), `"session-only"`
+/// ([`Grant::SessionOnly`], "allowed for this run only"), or `"untrusted"`
+/// (the fail-closed default — "every folder is untrusted"). No tier is
+/// invented: anything else, like a blank `subject`, summarises to `"none"`.
+///
+/// There is no I/O and no clock read here, so the same arguments always yield
+/// the same line.
+pub fn render_trust_state(subject: &str, tier: &str) -> String {
+    if subject.trim().is_empty() {
+        return "none".to_string();
+    }
+    match tier {
+        "persisted" => format!("{subject}: trusted (persisted)"),
+        "session-only" => format!("{subject}: trusted for this run only"),
+        "untrusted" => format!("{subject}: not trusted"),
+        _ => "none".to_string(),
+    }
+}
+
 /// `mn trust list` and `mn trust forget`.
 pub fn run(_ctx: &AppContext, args: &TrustArgs) -> Result<Outcome> {
     match &args.action {
@@ -604,5 +626,28 @@ mod trust_tests {
             !path.exists(),
             "a session-only folder is allowed for this run only"
         );
+    }
+
+    #[test]
+    fn render_trust_state_summaries_are_exact_and_table_driven() {
+        let cases: [(&str, &str, &str); 6] = [
+            ("docs/", "persisted", "docs/: trusted (persisted)"),
+            (
+                "~/repo",
+                "session-only",
+                "~/repo: trusted for this run only",
+            ),
+            ("/mnt/share", "untrusted", "/mnt/share: not trusted"),
+            ("", "persisted", "none"),
+            ("   ", "session-only", "none"),
+            ("docs/", "made-up", "none"),
+        ];
+        for (subject, tier, expected) in cases {
+            assert_eq!(
+                render_trust_state(subject, tier),
+                expected,
+                "subject={subject:?} tier={tier:?}"
+            );
+        }
     }
 }

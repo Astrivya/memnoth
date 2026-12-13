@@ -227,7 +227,12 @@ pub fn run(ctx: &AppContext, args: &crate::cli::SetupArgs) -> Result<Outcome> {
     }
 
     let verdict = build_verdict_text(&state);
-    let mut text = build_summary_text(&state, ctx, &verdict);
+    // Only a host config that `server/discover` actually answered counts as
+    // proved; a written-but-unverified config stays unproved in the summary.
+    let proved = wizard_report
+        .as_ref()
+        .is_some_and(|report| report.results.iter().any(|result| result.proof));
+    let mut text = build_summary_text(&state, ctx, &verdict, proved);
     let mut data = json!({
         "steps": Step::all().iter().map(|s| {
             json!({
@@ -791,10 +796,32 @@ fn build_verdict_text(state: &SetupState) -> String {
     verdict
 }
 
-fn build_summary_text(state: &SetupState, ctx: &AppContext, verdict: &str) -> String {
+/// Pure one-line progress summary shared by the terminal and JSON paths.
+///
+/// `done` and `total` are the real counters from `SetupState::completed` and
+/// `Step::all`; `proved` mirrors the wizard's `HostResult.proof` — a host
+/// config that `server/discover` actually answered for this run, not one that
+/// was merely written. No I/O and no panics: the percentage clamps `done` to
+/// `total`, treats a zero total as one, and multiplies saturatingly.
+fn render_setup_progress(done: usize, total: usize, proved: bool) -> String {
+    let total = total.max(1);
+    let done = done.min(total);
+    let pct = (done as u128).saturating_mul(100) / (total as u128);
+    let pct = pct.min(100) as usize;
+    let proof = if proved { "proved" } else { "unproved" };
+    format!("setup: {done}/{total} ({pct}%) {proof}")
+}
+
+fn build_summary_text(state: &SetupState, ctx: &AppContext, verdict: &str, proved: bool) -> String {
     let mut text = String::new();
 
     text.push_str("setup complete\n\n");
+    text.push_str(&render_setup_progress(
+        state.completed.len(),
+        Step::all().len(),
+        proved,
+    ));
+    text.push('\n');
 
     for step in Step::all() {
         let name = step.name();
@@ -943,10 +970,38 @@ mod tests {
         };
         let state = SetupState::new(&args(&["auth", "provider"], true));
         let verdict = build_verdict_text(&state);
-        let text = build_summary_text(&state, &ctx, &verdict);
+        let text = build_summary_text(&state, &ctx, &verdict, false);
         assert!(text.contains("ready:"), "{text}");
         assert!(text.contains("not ready:"), "{text}");
         assert!(text.contains("auth — skipped (--skip)"), "{text}");
         assert!(text.contains("provider — skipped (--skip)"), "{text}");
+    }
+
+    /// Table-driven exact cases: empty, partial, full, over, zero total and
+    /// both proof states. Each row is (done, total, proved, expected line).
+    #[test]
+    fn render_setup_progress_is_exact_and_safe() {
+        let cases = [
+            (0, 8, false, "setup: 0/8 (0%) unproved"),
+            (3, 8, false, "setup: 3/8 (37%) unproved"),
+            (3, 8, true, "setup: 3/8 (37%) proved"),
+            (8, 8, false, "setup: 8/8 (100%) unproved"),
+            (8, 8, true, "setup: 8/8 (100%) proved"),
+            (10, 8, false, "setup: 8/8 (100%) unproved"),
+            (10, 8, true, "setup: 8/8 (100%) proved"),
+            (0, 0, false, "setup: 0/1 (0%) unproved"),
+            (1, 0, true, "setup: 1/1 (100%) proved"),
+        ];
+        for (done, total, proved, expected) in cases {
+            assert_eq!(render_setup_progress(done, total, proved), expected);
+        }
+
+        // Exact even at the usize ceiling: no overflow, no 101%, portable to
+        // 32-bit targets because the expectation is built from usize::MAX.
+        let max = usize::MAX;
+        assert_eq!(
+            render_setup_progress(max, max, true),
+            format!("setup: {max}/{max} (100%) proved")
+        );
     }
 }
