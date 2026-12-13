@@ -380,7 +380,7 @@ mod tests {
         let modes = telemetry_modes();
         for (index, mode) in modes.iter().enumerate() {
             assert_eq!(
-                telemetry_mode_index(*mode),
+                telemetry_mode_index(mode),
                 Some(index),
                 "{mode:?} must resolve to its declaration index {index}"
             );
