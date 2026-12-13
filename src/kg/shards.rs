@@ -17,7 +17,7 @@
 //! labelled `lexical` is complete coverage at a weak tier; it is never
 //! upgraded, and an incomplete set is partial however strong its tier.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -375,6 +375,183 @@ impl SeamEdgeCandidate {
     }
 }
 
+/// Why a seam candidate did not resolve to a pinned endpoint.
+///
+/// Carried on every non-resolved [`ResolvedSeam`] so a caller can tell
+/// "nothing matched" from "several matched" from "matched, but no current
+/// generation exists to pin it to" without re-running the resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SeamRejectionReason {
+    /// No candidate survived the exactly-one rule in
+    /// [`SeamEdgeCandidate::resolve`]: the name was blank, every offered
+    /// definition was same-shard or differently named, or none was offered.
+    NoSurvivingCandidate,
+    /// More than one distinct candidate survived; see the candidate list
+    /// carried on [`ResolvedSeam::Ambiguous`].
+    MultipleCandidates,
+    /// Exactly one candidate survived, but its shard has no entry in the
+    /// generations list, so there is no current generation to pin the seam
+    /// to. Fail-closed: an unpinned edge is reported, never emitted.
+    MissingShardGeneration,
+}
+
+impl SeamRejectionReason {
+    /// Stable wire label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoSurvivingCandidate => "no-surviving-candidate",
+            Self::MultipleCandidates => "multiple-candidates",
+            Self::MissingShardGeneration => "missing-shard-generation",
+        }
+    }
+}
+
+/// One mention's seam outcome against a set of shard generations.
+///
+/// [`ResolvedSeam::Resolved`] is the only state that licenses drawing an
+/// edge, and it is reached only when both gates pass: the candidate
+/// resolves under the exactly-one rule of [`SeamEdgeCandidate::resolve`],
+/// and the endpoint's shard is present in the generations list at a
+/// current generation. Everything else is carried, with its
+/// [`SeamRejectionReason`], never dropped and never guessed into an edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSeam {
+    /// Exactly one candidate survived and is pinned to its shard's current
+    /// generation: the highest generation for that shard in the list, so a
+    /// superseded entry can never pin a seam.
+    Resolved {
+        /// The single surviving definition the mention lands on.
+        endpoint: SeamEndpoint,
+        /// Shard declaring `endpoint` (the same value as `endpoint.shard`,
+        /// denormalised so the pin reads without opening the endpoint).
+        shard: ShardId,
+        /// Current generation of `shard`: the highest generation listed
+        /// for it.
+        generation: u64,
+    },
+    /// No candidate survived, or the survivor's shard has no current
+    /// generation to pin to. `candidate` is the mention as offered, so the
+    /// caller can report exactly which mention stayed unresolved.
+    Unresolved {
+        /// The mention that did not resolve, as offered.
+        candidate: SeamEdgeCandidate,
+        /// Why it did not resolve.
+        reason: SeamRejectionReason,
+    },
+    /// More than one distinct candidate survived. `candidates` is the
+    /// sorted surviving list from [`SeamEdgeCandidate::resolve`]; the
+    /// mention is reported for disambiguation, not resolved.
+    Ambiguous {
+        /// The mention that did not resolve, as offered.
+        candidate: SeamEdgeCandidate,
+        /// Surviving candidates, sorted.
+        candidates: Vec<SeamEndpoint>,
+        /// Why it did not resolve.
+        reason: SeamRejectionReason,
+    },
+}
+
+impl ResolvedSeam {
+    /// Whether the mention resolved to a pinned endpoint.
+    pub fn is_resolved(&self) -> bool {
+        matches!(self, Self::Resolved { .. })
+    }
+
+    /// The pinned endpoint, when resolved.
+    pub fn endpoint(&self) -> Option<&SeamEndpoint> {
+        match self {
+            Self::Resolved { endpoint, .. } => Some(endpoint),
+            Self::Unresolved { .. } | Self::Ambiguous { .. } => None,
+        }
+    }
+
+    /// The pinned generation, when resolved.
+    pub fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Resolved { generation, .. } => Some(*generation),
+            Self::Unresolved { .. } | Self::Ambiguous { .. } => None,
+        }
+    }
+
+    /// Why the mention did not resolve, when it did not.
+    pub fn reason(&self) -> Option<SeamRejectionReason> {
+        match self {
+            Self::Resolved { .. } => None,
+            Self::Unresolved { reason, .. } | Self::Ambiguous { reason, .. } => Some(*reason),
+        }
+    }
+}
+
+/// Resolve every seam candidate against the current shard generations.
+///
+/// The current generation of a shard is the highest generation listed for
+/// it in `generations` — the same definition the store's current-generation
+/// read uses — so an entry superseded by a higher one for the same shard
+/// can never pin a seam. A candidate becomes [`ResolvedSeam::Resolved`]
+/// only when it resolves under the exactly-one rule and its endpoint's
+/// shard has a current generation; a survivor whose shard is absent from
+/// `generations` stays [`ResolvedSeam::Unresolved`]
+/// ([`SeamRejectionReason::MissingShardGeneration`]) rather than pinning
+/// to a generation nobody asserted.
+///
+/// One output per input candidate: nothing is dropped. Output order is
+/// deterministic — mentions are processed sorted by name, mentioning
+/// shard, file and line, then by their offered candidates — so the same
+/// inputs in any order yield the same output.
+pub fn resolve_seams(
+    candidates: &[SeamEdgeCandidate],
+    generations: &[ShardGeneration],
+) -> Vec<ResolvedSeam> {
+    let mut current: BTreeMap<ShardId, u64> = BTreeMap::new();
+    for entry in generations {
+        let slot = current
+            .entry(entry.shard.clone())
+            .or_insert(entry.generation);
+        if entry.generation > *slot {
+            *slot = entry.generation;
+        }
+    }
+
+    let mut ordered: Vec<&SeamEdgeCandidate> = candidates.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.from_shard.cmp(&b.from_shard))
+            .then_with(|| a.from_file.cmp(&b.from_file))
+            .then_with(|| a.from_line.cmp(&b.from_line))
+            .then_with(|| a.candidates.cmp(&b.candidates))
+    });
+
+    ordered
+        .into_iter()
+        .map(|candidate| match candidate.resolve() {
+            SeamResolution::Resolved(endpoint) => match current.get(&endpoint.shard) {
+                Some(&generation) => {
+                    let shard = endpoint.shard.clone();
+                    ResolvedSeam::Resolved {
+                        endpoint,
+                        shard,
+                        generation,
+                    }
+                }
+                None => ResolvedSeam::Unresolved {
+                    candidate: candidate.clone(),
+                    reason: SeamRejectionReason::MissingShardGeneration,
+                },
+            },
+            SeamResolution::Unresolved => ResolvedSeam::Unresolved {
+                candidate: candidate.clone(),
+                reason: SeamRejectionReason::NoSurvivingCandidate,
+            },
+            SeamResolution::Ambiguous(surviving) => ResolvedSeam::Ambiguous {
+                candidate: candidate.clone(),
+                candidates: surviving,
+                reason: SeamRejectionReason::MultipleCandidates,
+            },
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +579,22 @@ mod tests {
             from_shard: shard(from_shard),
             from_file: PathBuf::from("src/checkout.rs"),
             from_line: 88,
+            candidates,
+        }
+    }
+
+    fn mention(
+        name: &str,
+        from_shard: &str,
+        from_file: &str,
+        from_line: u32,
+        candidates: Vec<SeamEndpoint>,
+    ) -> SeamEdgeCandidate {
+        SeamEdgeCandidate {
+            name: name.to_owned(),
+            from_shard: shard(from_shard),
+            from_file: PathBuf::from(from_file),
+            from_line,
             candidates,
         }
     }
@@ -567,5 +760,147 @@ mod tests {
         let hit = endpoint("auth", "Charge", "src/client.rs", 41);
         let resolution = candidate("app", vec![hit.clone(), hit.clone()]).resolve();
         assert_eq!(resolution, SeamResolution::Resolved(hit));
+    }
+
+    #[test]
+    fn seam_resolves_at_its_shards_current_generation() {
+        let hit = endpoint("auth", "Charge", "src/client.rs", 41);
+        let generations = vec![generation("app", 7), generation("auth", 7)];
+        let outcomes = resolve_seams(&[candidate("app", vec![hit.clone()])], &generations);
+        assert_eq!(
+            outcomes,
+            vec![ResolvedSeam::Resolved {
+                endpoint: hit,
+                shard: shard("auth"),
+                generation: 7,
+            }]
+        );
+        assert!(outcomes[0].is_resolved());
+        assert_eq!(outcomes[0].generation(), Some(7));
+        assert_eq!(outcomes[0].reason(), None);
+        assert_eq!(outcomes[0].endpoint().map(|e| e.line), Some(41));
+    }
+
+    #[test]
+    fn superseded_generation_never_pins_a_seam() {
+        let hit = endpoint("auth", "Charge", "src/client.rs", 41);
+        // Generation 1 for auth is superseded by generation 2 in the same
+        // list, in either order; only the current generation may pin.
+        for generations in [
+            vec![generation("auth", 1), generation("auth", 2)],
+            vec![generation("auth", 2), generation("auth", 1)],
+        ] {
+            let outcomes = resolve_seams(&[candidate("app", vec![hit.clone()])], &generations);
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].generation(), Some(2));
+            assert_ne!(outcomes[0].generation(), Some(1));
+        }
+    }
+
+    #[test]
+    fn ambiguous_seam_stays_ambiguous_with_reason_and_candidates() {
+        let billing = endpoint("billing", "Charge", "src/pay.rs", 9);
+        let auth = endpoint("auth", "Charge", "src/client.rs", 41);
+        let offered = candidate("app", vec![billing.clone(), auth.clone()]);
+        let generations = vec![generation("auth", 3), generation("billing", 3)];
+        let outcomes = resolve_seams(&[offered.clone()], &generations);
+        assert_eq!(
+            outcomes,
+            vec![ResolvedSeam::Ambiguous {
+                candidate: offered,
+                candidates: vec![auth, billing],
+                reason: SeamRejectionReason::MultipleCandidates,
+            }]
+        );
+        assert!(!outcomes[0].is_resolved());
+        assert_eq!(outcomes[0].endpoint(), None);
+        assert_eq!(outcomes[0].generation(), None);
+        assert_eq!(
+            outcomes[0].reason(),
+            Some(SeamRejectionReason::MultipleCandidates)
+        );
+        assert_eq!(
+            SeamRejectionReason::MultipleCandidates.label(),
+            "multiple-candidates"
+        );
+    }
+
+    #[test]
+    fn seam_with_no_surviving_candidate_is_carried_unresolved() {
+        let offered = candidate("app", vec![]);
+        let outcomes = resolve_seams(&[offered.clone()], &[generation("auth", 1)]);
+        assert_eq!(
+            outcomes,
+            vec![ResolvedSeam::Unresolved {
+                candidate: offered,
+                reason: SeamRejectionReason::NoSurvivingCandidate,
+            }]
+        );
+        assert_eq!(
+            outcomes[0].reason().map(SeamRejectionReason::label),
+            Some("no-surviving-candidate")
+        );
+    }
+
+    #[test]
+    fn seam_whose_shard_has_no_generation_is_carried_unresolved() {
+        let hit = endpoint("auth", "Charge", "src/client.rs", 41);
+        let offered = candidate("app", vec![hit]);
+        // Auth is absent from the generations list: no current generation
+        // exists to pin the seam to, so it is reported, not emitted.
+        let outcomes = resolve_seams(&[offered.clone()], &[generation("billing", 1)]);
+        assert_eq!(
+            outcomes,
+            vec![ResolvedSeam::Unresolved {
+                candidate: offered,
+                reason: SeamRejectionReason::MissingShardGeneration,
+            }]
+        );
+        assert_eq!(
+            outcomes[0].reason().map(SeamRejectionReason::label),
+            Some("missing-shard-generation")
+        );
+        assert!(!outcomes[0].is_resolved());
+    }
+
+    #[test]
+    fn resolve_seams_output_is_sorted_regardless_of_input_order() {
+        let charge = endpoint("auth", "Charge", "src/client.rs", 41);
+        let refund = endpoint("billing", "Refund", "src/pay.rs", 12);
+        let charge_mention = mention("Charge", "app", "src/checkout.rs", 88, vec![charge]);
+        let refund_mention = mention("Refund", "app", "src/refunds.rs", 5, vec![refund]);
+        let missing_mention = mention("Payout", "app", "src/payouts.rs", 3, vec![]);
+        let generations = vec![generation("auth", 4), generation("billing", 4)];
+
+        let forward = resolve_seams(
+            &[
+                charge_mention.clone(),
+                refund_mention.clone(),
+                missing_mention.clone(),
+            ],
+            &generations,
+        );
+        let shuffled = resolve_seams(
+            &[missing_mention, refund_mention, charge_mention],
+            &generations,
+        );
+        assert_eq!(forward, shuffled);
+
+        // Sorted by mentioned name: Charge, Payout, Refund.
+        let names: Vec<&str> = forward
+            .iter()
+            .map(|outcome| match outcome {
+                ResolvedSeam::Resolved { endpoint, .. } => endpoint.symbol.as_str(),
+                ResolvedSeam::Unresolved { candidate, .. } => candidate.name.as_str(),
+                ResolvedSeam::Ambiguous { candidate, .. } => candidate.name.as_str(),
+            })
+            .collect();
+        assert_eq!(names, vec!["Charge", "Payout", "Refund"]);
+    }
+
+    #[test]
+    fn resolve_seams_over_no_candidates_is_empty() {
+        assert!(resolve_seams(&[], &[generation("auth", 1)]).is_empty());
+        assert!(resolve_seams(&[], &[]).is_empty());
     }
 }

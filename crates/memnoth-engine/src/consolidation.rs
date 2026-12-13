@@ -591,6 +591,31 @@ pub struct ConsolidationOutcome {
     pub proposed: usize,
 }
 
+/// Render a [`ConsolidationOutcome`] as deterministic plain text: a
+/// `scanned` line and a `merged` line always, then a `proposed` line only
+/// when `proposed` is greater than zero, then a `deferred` line only when
+/// `deferred_ids` is non-empty. The deferred line carries the count only,
+/// never the ids themselves.
+///
+/// Lines are joined with `\n` and there is no trailing newline, so an
+/// outcome with nothing proposed or deferred renders as exactly its two
+/// count lines:
+///
+/// ```text
+/// scanned: 3
+/// merged: 1
+/// ```
+pub fn render_outcome_text(outcome: &ConsolidationOutcome) -> String {
+    let mut out = format!("scanned: {}\nmerged: {}", outcome.scanned, outcome.merged);
+    if outcome.proposed > 0 {
+        out.push_str(&format!("\nproposed: {}", outcome.proposed));
+    }
+    if !outcome.deferred_ids.is_empty() {
+        out.push_str(&format!("\ndeferred: {}", outcome.deferred_ids.len()));
+    }
+    out
+}
+
 /// Entity ids named by any duplicate pair at `at`.
 fn duplicate_entity_ids(engine: &MemoryEngine, at: i64) -> Result<std::collections::HashSet<i64>> {
     let mut ids = std::collections::HashSet::new();
@@ -1423,6 +1448,39 @@ mod policy_runner_tests {
             second.refined + second.created,
             0,
             "second run still a no-op: {second:?}"
+        );
+    }
+
+    fn outcome(
+        scanned: usize,
+        merged: usize,
+        proposed: usize,
+        deferred_ids: Vec<i64>,
+    ) -> ConsolidationOutcome {
+        ConsolidationOutcome {
+            scanned,
+            refined: 0,
+            created: 0,
+            merged,
+            contradicted: 0,
+            skipped_stale: 0,
+            deferred_ids,
+            proposed,
+        }
+    }
+
+    #[test]
+    fn render_outcome_text_omits_zero_proposed_and_empty_deferred() {
+        let out = outcome(12, 0, 0, vec![]);
+        assert_eq!(render_outcome_text(&out), "scanned: 12\nmerged: 0");
+    }
+
+    #[test]
+    fn render_outcome_text_includes_populated_proposed_and_deferred_count() {
+        let out = outcome(30, 2, 4, vec![31, 32, 33]);
+        assert_eq!(
+            render_outcome_text(&out),
+            "scanned: 30\nmerged: 2\nproposed: 4\ndeferred: 3"
         );
     }
 }
