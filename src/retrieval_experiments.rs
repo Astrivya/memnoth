@@ -807,9 +807,7 @@ pub fn precision_labels() -> Vec<&'static str> {
 /// qualifies only when it is byte-for-byte one of the arms declared in this
 /// module — no I/O, no clock, no model, no case folding and no invented label.
 pub fn has_arm(label: &str) -> bool {
-    precision_labels()
-        .iter()
-        .any(|&candidate| candidate == label)
+    precision_labels().contains(&label)
 }
 
 /// Declaration index of an exact, case-sensitive precision label.

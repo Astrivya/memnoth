@@ -958,7 +958,7 @@ mod tests {
 
         for (name, warnings, expected) in cases {
             assert_eq!(
-                render_report_warnings(*warnings),
+                render_report_warnings(warnings),
                 *expected,
                 "case '{name}' rendered differently"
             );

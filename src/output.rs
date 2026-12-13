@@ -441,7 +441,7 @@ impl ErrorOutcome {
             } => {
                 let docs = upgrade_url
                     .as_deref()
-                    .map(|url| bare(url))
+                    .map(&bare)
                     .filter(|url| !url.is_empty())
                     .unwrap_or_else(|| "https://memnoth.astrivya.ai/pricing".to_string());
                 Self::new(
