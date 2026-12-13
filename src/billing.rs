@@ -185,6 +185,17 @@ fn seats_line(org: &OrgInfo) -> String {
     }
 }
 
+/// Plan-name identifiers named in this module, in first-appearance order.
+///
+/// Pure: no client, context or network is read. `Free`, `Pro` and `Starter`
+/// appear only in the comments about the old balance-derived labels; `team` is
+/// the plan value the org actually reports and the one the tests render. No
+/// price figures are listed — the amounts quoted beside those labels are not
+/// plan identifiers.
+pub fn plan_anchor_labels() -> Vec<&'static str> {
+    vec!["Free", "Pro", "team", "Starter"]
+}
+
 /// `mn limits` — the quotas the control plane reports, and nothing more.
 fn limits(ctx: &AppContext) -> Result<Outcome> {
     let client = get_cloud_client(ctx)?;
@@ -356,5 +367,18 @@ mod tests {
         assert!(text.contains("Unassigned sessions: 1"), "{text}");
         assert!(!text.contains("Requests/minute"), "{text}");
         assert!(!text.contains("100,000"), "{text}");
+    }
+
+    #[test]
+    fn plan_anchor_labels_name_only_the_identifiers_in_this_module() {
+        let labels = plan_anchor_labels();
+        assert!(!labels.is_empty());
+        assert_eq!(labels, vec!["Free", "Pro", "team", "Starter"]);
+        // No invented price numbers: every label is alphabetic only.
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.chars().all(char::is_alphabetic))
+        );
     }
 }
