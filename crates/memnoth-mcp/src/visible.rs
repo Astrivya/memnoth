@@ -444,6 +444,21 @@ pub fn visible_names_count(tools: &[String]) -> usize {
     visible_pair_names(tools).len()
 }
 
+/// The first `min(n, len)` names from [`visible_pair_names`], in original order.
+///
+/// Pure composition over [`visible_pair_names`]: the names are that function's
+/// one-per-element projection, and this takes the leading `n` of them — so `n =
+/// 0` yields none, `n >= len` yields the whole projection, and a value between
+/// the two yields exactly the first `n` names. Every returned `&str` borrows an
+/// actual element byte-for-byte — no trimming, case folding, Unicode
+/// normalization, de-duplication or invented placeholders — so a blank is a real
+/// name at its position and a repeat appears once per occurrence. No I/O, no
+/// clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn first_visible_names(tools: &[String], n: usize) -> Vec<&str> {
+    visible_pair_names(tools).into_iter().take(n).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1640,6 +1655,127 @@ mod tests {
                 "{label}: count parity"
             );
             assert_eq!(got.len(), tools.len(), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn first_visible_names_are_the_leading_n_names_from_the_pair_projection() {
+        // (label, input, n, expected) — the first min(n, len) names from
+        // visible_pair_names, in original order: n = 0 yields nothing, n >= len
+        // yields the whole projection, and an in-between n yields exactly the
+        // leading n names. No trimming, case folding, dedup or normalization:
+        // each returned &str borrows a real element byte-for-byte, once per
+        // occurrence.
+        let cases: &[(&str, Vec<String>, usize, Vec<&str>)] = &[
+            ("empty literal", vec![], 0, vec![]),
+            ("empty owned with n", Vec::new(), 3, vec![]),
+            (
+                "n=0 on several",
+                vec!["a".into(), "b".into(), "c".into()],
+                0,
+                vec![],
+            ),
+            ("single n=0", vec!["only".into()], 0, vec![]),
+            ("single full", vec!["only".into()], 1, vec!["only"]),
+            (
+                "single clamped past end",
+                vec!["only".into()],
+                99,
+                vec!["only"],
+            ),
+            (
+                "first of four (n < len)",
+                vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                2,
+                vec!["a", "b"],
+            ),
+            (
+                "first of one (n < len)",
+                vec!["a".into(), "b".into(), "c".into()],
+                1,
+                vec!["a"],
+            ),
+            (
+                "n equals len",
+                vec!["a".into(), "b".into(), "c".into()],
+                3,
+                vec!["a", "b", "c"],
+            ),
+            (
+                "n greater than len",
+                vec!["a".into(), "b".into()],
+                99,
+                vec!["a", "b"],
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into()],
+                2,
+                vec!["x", "x"],
+            ),
+            (
+                "duplicates full",
+                vec!["x".into(), "x".into(), "x".into()],
+                3,
+                vec!["x", "x", "x"],
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into()],
+                2,
+                vec!["a", "b"],
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "".into()],
+                2,
+                vec!["", "a"],
+            ),
+            ("all blanks", vec!["".into(), "".into()], 1, vec![""]),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                2,
+                vec![" ", "a"],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                2,
+                vec!["café", "工具"],
+            ),
+            (
+                "unicode full window",
+                vec!["café".into(), "工具".into()],
+                9,
+                vec!["café", "工具"],
+            ),
+            (
+                "unicode duplicates",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                2,
+                vec!["工具", "a"],
+            ),
+        ];
+        for (label, tools, n, expected) in cases {
+            let got = first_visible_names(tools, *n);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: this is exactly the leading min(n, len)
+            // names of visible_pair_names, each borrowed byte-for-byte —
+            // nothing is invented, trimmed, reordered or deduplicated. It also
+            // agrees with visible_tool_head, the same window over the raw slice.
+            let names = visible_pair_names(tools);
+            let width = (*n).min(names.len());
+            assert_eq!(got.len(), width, "{label}: width");
+            assert_eq!(
+                got,
+                names[..width].to_vec(),
+                "{label}: composition invariant"
+            );
+            assert_eq!(got, visible_tool_head(tools, *n), "{label}: head parity");
+            for (offset, name) in got.iter().enumerate() {
+                assert_eq!(*name, names[offset], "{label}: borrowed");
+            }
         }
     }
 

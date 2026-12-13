@@ -1010,6 +1010,40 @@ pub fn gate_label_sequence(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Distinct real gate labels from [`gate_label_sequence`], sorted by declaration index.
+///
+/// Pure: derives every label from [`gate_label_sequence`], which in turn comes
+/// from the real [`GATE_NAMES`] constant via [`gate_label`] — no I/O, no clock,
+/// no invented strings. Out-of-range indices contribute nothing: the `"none"`
+/// fallback is never produced by [`gate_label_sequence`] and is filtered here
+/// defensively. Duplicates collapse to a single label and the result is ordered
+/// by each label's declaration index in [`GATE_NAMES`], not by input order.
+/// Each call allocates a fresh vector, so mutating the result cannot change the
+/// constant, another caller's copy, or a later call's result.
+pub fn gate_label_set(indices: &[usize]) -> Vec<&'static str> {
+    let mut labels: Vec<&'static str> = gate_label_sequence(indices)
+        .into_iter()
+        .filter(|label| *label != "none")
+        .collect();
+    labels.sort_by_key(|label| gate_index(label).unwrap_or(usize::MAX));
+    labels.dedup();
+    labels
+}
+
+/// Number of distinct real gate labels in [`gate_label_set`].
+///
+/// Pure composition: this delegates entirely to [`gate_label_set`] and counts
+/// its labels, so the count can never disagree with the distinct-label set
+/// about how many distinct real gates the indices name. No I/O, no clock, and
+/// no duplicated gate logic — the distinct-gate rule lives in exactly one
+/// place. Out-of-range indices are skipped and duplicate indices collapse to a
+/// single label exactly as in [`gate_label_set`], so neither can inflate the
+/// count. Every counted label comes from the real [`GATE_NAMES`] constant via
+/// [`gate_label`]. An empty input or all-out-of-range indices yields `0`.
+pub fn gate_label_count(indices: &[usize]) -> usize {
+    gate_label_set(indices).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2260,5 +2294,204 @@ mod tests {
         let repeated = gate_label_sequence(&[2, 2, 2]);
         assert_eq!(repeated, vec![GATE_NAMES[2], GATE_NAMES[2], GATE_NAMES[2]]);
         assert!(gate_label_sequence(&[]).is_empty());
+    }
+
+    #[test]
+    fn gate_label_set_matches_exact_table() {
+        // Table-driven exact expectations: distinct real labels from
+        // gate_label_sequence, ordered by declaration index (not input order).
+        // Out-of-range indices are skipped; duplicates collapse to one label.
+        let cases: Vec<(Vec<usize>, Vec<&'static str>)> = vec![
+            // empty: no indices, no labels
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                vec![
+                    "handshake",
+                    "tools_list_stability",
+                    "call_latency",
+                    "read_only_denial",
+                    "config_parity",
+                ],
+            ),
+            // valid but reversed: output is sorted by declaration index, not
+            // by input order
+            (
+                vec![4, 3, 2, 1, 0],
+                vec![
+                    "handshake",
+                    "tools_list_stability",
+                    "call_latency",
+                    "read_only_denial",
+                    "config_parity",
+                ],
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors kept
+            (
+                vec![0, 5, 2, 99, 4],
+                vec!["handshake", "call_latency", "config_parity"],
+            ),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each label appears once, in declaration order
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                vec!["handshake", "call_latency", "config_parity"],
+            ),
+            // interleaved out-of-order duplicates: dedup and sort together
+            (
+                vec![4, 2, 0, 4, 2, 0, 3, 1],
+                vec![
+                    "handshake",
+                    "tools_list_stability",
+                    "call_latency",
+                    "read_only_denial",
+                    "config_parity",
+                ],
+            ),
+        ];
+
+        for (indices, expected) in cases {
+            let labels = gate_label_set(&indices);
+            assert_eq!(labels, expected, "indices: {indices:?}");
+            assert!(
+                labels.len() <= gate_label_sequence(&indices).len(),
+                "set larger than sequence: {indices:?}"
+            );
+            // Distinct, real, and never the "none" fallback.
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                labels.iter().all(|label| seen.insert(*label)),
+                "duplicate label in result: {labels:?}"
+            );
+            assert!(
+                labels.iter().all(|label| GATE_NAMES.contains(label)),
+                "invented label: {labels:?}"
+            );
+            assert!(labels.iter().all(|label| *label != "none"), "none leaked");
+            // Sorted strictly by declaration index.
+            let positions: Vec<usize> = labels
+                .iter()
+                .map(|label| gate_index(label).unwrap())
+                .collect();
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "not sorted by declaration index: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_label_set_agrees_with_gate_label_sequence() {
+        // Composition invariants: every result label is one gate_label_sequence
+        // produced, each appears once, and ordering follows declaration index.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+        ] {
+            let set = gate_label_set(&indices);
+            let sequence = gate_label_sequence(&indices);
+            assert!(
+                set.iter().all(|label| sequence.contains(label)),
+                "label not in sequence: {set:?} vs {sequence:?}"
+            );
+            let expected: Vec<&'static str> = {
+                let mut sorted = sequence;
+                sorted.sort_by_key(|label| gate_index(label).unwrap_or(usize::MAX));
+                sorted.dedup();
+                sorted
+            };
+            assert_eq!(set, expected, "indices: {indices:?}");
+        }
+
+        // Fresh vector each call: mutating one result leaves the constant and a
+        // later call untouched.
+        let first = gate_label_set(&[3, 1, 3, 4, 1]);
+        let second = gate_label_set(&[3, 1, 3, 4, 1]);
+        assert_eq!(first, second);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = "overwritten";
+        assert_eq!(second[0], GATE_NAMES[1]);
+        assert_eq!(gate_label_set(&[3, 1, 3, 4, 1])[0], GATE_NAMES[1]);
+    }
+
+    #[test]
+    fn gate_label_count_matches_exact_table() {
+        // Table-driven exact expectations: the count is the number of distinct
+        // real gate labels in gate_label_set, so out-of-range indices are
+        // skipped and duplicates collapse into a single label.
+        let cases: Vec<(Vec<usize>, usize)> = vec![
+            // empty: no indices, no labels
+            (vec![], 0),
+            // valid: every real index, five distinct labels
+            (vec![0, 1, 2, 3, 4], 5),
+            // valid but reversed: input order does not change the count
+            (vec![4, 3, 2, 1, 0], 5),
+            // mixed valid/invalid: only the three in-range indices survive
+            (vec![0, 5, 2, 99, 4], 3),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], 0),
+            // duplicates: three distinct labels from six indices
+            (vec![0, 0, 2, 2, 4, 4], 3),
+            // interleaved out-of-order duplicates: still five distinct labels
+            (vec![4, 2, 0, 4, 2, 0, 3, 1], 5),
+        ];
+
+        for (indices, expected) in cases {
+            let count = gate_label_count(&indices);
+            assert_eq!(count, expected, "indices: {indices:?}");
+            // Composition invariant: the count is exactly the length of the
+            // label set, so the two helpers can never disagree.
+            assert_eq!(count, gate_label_set(&indices).len(), "indices: {indices:?}");
+            // Bounded by the distinct in-range labels and the canonical count.
+            assert!(
+                count <= gate_label_sequence(&indices).len(),
+                "count exceeds sequence: {indices:?}"
+            );
+            assert!(count <= gate_count(), "count exceeds gate_count: {indices:?}");
+        }
+    }
+
+    #[test]
+    fn gate_label_count_agrees_with_gate_label_set() {
+        // Composition invariants over representative inputs: the count equals
+        // the number of distinct real labels, never the raw input length when
+        // duplicates or out-of-range indices are present.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+            vec![4, 2, 0, 4, 2, 0, 3, 1],
+        ] {
+            let distinct_in_range: std::collections::HashSet<usize> = indices
+                .iter()
+                .copied()
+                .filter(|index| gate_label(*index).is_some())
+                .collect();
+            assert_eq!(
+                gate_label_count(&indices),
+                gate_label_set(&indices).len(),
+                "indices: {indices:?}"
+            );
+            assert_eq!(
+                gate_label_count(&indices),
+                distinct_in_range.len(),
+                "indices: {indices:?}"
+            );
+        }
+        // A single real index counts once; repeating it still counts once.
+        assert_eq!(gate_label_count(&[2]), 1);
+        assert_eq!(gate_label_count(&[2, 2, 2]), 1);
+        // Out-of-range indices never add to the count.
+        assert_eq!(gate_label_count(&[usize::MAX, usize::MAX]), 0);
     }
 }
