@@ -1,0 +1,69 @@
+# Catalog submission definition for the stdio container image.
+#
+# Companion files in this directory:
+#   mcp-stdio.Dockerfile  image build (stdio entrypoint, vault volume /data)
+#   tools.json            memory-profile tools/list output (22 tools);
+#                         regenerate with generate-tools.py, never hand-edit
+#   server.yaml           this file
+#
+# Submission notes:
+# - Copy server.yaml and tools.json together; tools.json sits beside it.
+# - Replace the <rev> image placeholder with the full commit SHA at
+#   submission time. Confirm that tag was built from
+#   mcp-stdio.Dockerfile (stdio entrypoint), not the HTTP variant.
+#   Publish under that immutable sha- tag; never submit latest.
+# - Stdio needs no credential, so config.secrets is intentionally
+#   empty. Do not add an HTTP token here; HTTP is a separate variant.
+# - The vault lives on the /data volume (fixed database path in the
+#   image). A fresh volume works out of the box; no database env var
+#   is required from the installer.
+# - Graph (kg_*) tools fail closed until a trusted workspace is
+#   granted via MEMNOTH_MCP_WORKSPACE; memory tools work without one.
+#
+# UNVERIFIED AT SUBMISSION TIME (confirm against the live catalog
+# schema/wizard before opening the PR; do not guess):
+# - name form: namespaced value below vs short slug
+# - description vs about key for the summary text
+# - type enum value for a local container server
+# - meta.category enum value (placeholder below) and tag vocabulary
+# - source nesting and commit placeholder
+# - config.env / config.volumes entry shapes, the tools field name,
+#   config.parameters, and the workspace mount container path
+
+name: ai.astrivya/memnoth # UNVERIFIED: confirm namespaced form vs short slug.
+description: "Local-first memory, code intelligence, and multi-agent coordination for coding agents."
+# UNVERIFIED: the generator may name this field `about`; rename if required.
+type: server # UNVERIFIED: confirm the local-server enum value.
+image: "ghcr.io/astrivya/memnoth-mcp:sha-<rev>" # PLACEHOLDER: substitute the full commit SHA; immutable tag only.
+tools: tools.json # UNVERIFIED field name; sibling file, memory profile (22 tools).
+
+meta:
+  category: "<confirm-at-submission>" # UNVERIFIED: pick from the live wizard list.
+  tags: # UNVERIFIED: confirm tag vocabulary.
+    - memory
+    - code-intelligence
+
+source:
+  project: "https://github.com/astrivya/memnoth" # UNVERIFIED nesting.
+  commit: "<rev>" # UNVERIFIED: keep in step with the image tag.
+
+config:
+  secrets: [] # Intentionally empty: stdio transport needs no credential.
+  env:
+    - name: MEMNOTH_MCP_PROFILE
+      default: memory
+      choices: [micro, memory, code, coord, full]
+      # agent is HTTP-only and refused on stdio, so it is not a choice here.
+      description: "Tool surface to expose (memory = 22 tools, as in tools.json)."
+    - name: MEMNOTH_HOME
+      default: /data
+      description: "Vault volume root; database at /data/.memnoth/vault.db."
+    - name: MEMNOTH_MCP_WORKSPACE
+      required: false
+      # UNVERIFIED: confirm how the host mount is declared (see volumes).
+      description: "Optional in-container workspace path; kg_* tools refuse without a trusted workspace."
+  volumes: # UNVERIFIED entry shape; vault persistence is the contract.
+    - path: /data
+      persistent: true
+  # UNVERIFIED: config.parameters omitted rather than guessed; confirm
+  # whether the fixed --db argument or mounts are declared there.
