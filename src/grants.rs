@@ -1,6 +1,7 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
 //! an in-memory grant store, a prompt budget, the pure grant/budget
-//! decision checks over them, and the combined consume (HA-38 slices 1-6).
+//! decision checks over them, the combined consume, and plain-text
+//! rendering of the stored grants (HA-38 slices 1-7).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -72,7 +73,9 @@
 //! pure check against [`PromptBudget::remaining`] that spends nothing.
 //! [`try_consume`] combines the two: it spends from the budget only when
 //! a grant allows the call and the budget covers the cost, and a denial
-//! on either side spends nothing.
+//! on either side spends nothing. [`render_grants_text`] renders every
+//! stored grant as one plain-text line in insertion order, with its
+//! derived state at a given time.
 
 /// The consent level of one concrete call, as a grant sees it.
 ///
@@ -800,6 +803,61 @@ pub fn try_consume(
         grant_id,
         remaining_after: budget.remaining(),
     })
+}
+
+/// Render every stored grant as plain text, one line per grant in
+/// insertion order. Pure formatting: it changes nothing and reads no
+/// clock beyond the given `now_ms`.
+///
+/// Each line is `<id> tool=<tool> class=<class> state=<state>`, where
+/// `class` is the grant's scope-class label ([`GrantScope::as_str`]:
+/// `session` or `pattern`) — the only class label a stored grant
+/// carries — and `state` is one of `active`, `expired`, `revoked` or
+/// `future`. Lines are joined by `\n` with no trailing newline; an
+/// empty store yields an empty string.
+///
+/// State is derived per grant, never stored, with this precedence when
+/// more than one state applies: revoked outranks expired, expired
+/// outranks future, and future outranks active. Revoked is
+/// [`RememberedGrant::is_revoked`] (any recorded revocation, even one
+/// timestamped in the future), expired is
+/// [`RememberedGrant::is_expired_at`] at `now_ms` (the expiry instant
+/// itself is already expired), future is a creation time after
+/// `now_ms`, and active is the remaining live case per
+/// [`RememberedGrant::is_active_at`]. A grant inactive for any other
+/// reason — a persisted grant carrying no expiry, which
+/// [`GrantStore::add_grant`] refuses to store — renders as `expired`
+/// rather than `active`, fail-closed.
+///
+/// A grant carries no secret material: only its id, tool name, scope
+/// class and timestamps, and only the id, tool, class and derived
+/// state are rendered here.
+pub fn render_grants_text(store: &GrantStore, now_ms: i64) -> String {
+    store
+        .grants()
+        .iter()
+        .map(|grant| {
+            let state = if grant.is_revoked() {
+                "revoked"
+            } else if grant.is_expired_at(now_ms) {
+                "expired"
+            } else if grant.created_at_ms > now_ms {
+                "future"
+            } else if grant.is_active_at(now_ms) {
+                "active"
+            } else {
+                "expired"
+            };
+            format!(
+                "{} tool={} class={} state={}",
+                grant.id,
+                grant.tool_pattern,
+                grant.scope_class.as_str(),
+                state
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -2014,5 +2072,59 @@ mod tests {
         );
         assert_eq!(fresh.used, 0);
         assert_eq!(fresh.remaining(), 3);
+    }
+
+    #[test]
+    fn render_grants_text_empty_store_is_empty_string() {
+        assert_eq!(render_grants_text(&GrantStore::new(), 2_000), "");
+    }
+
+    #[test]
+    fn render_grants_text_lists_each_state_in_insertion_order() {
+        let mut future = store_grant("g-future", "open_url", GrantScope::Pattern, Some(9_999));
+        future.created_at_ms = 9_000;
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g-active", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("g-session", "web_fetch", GrantScope::Session, None),
+            store_grant("g-expired", "web_search", GrantScope::Pattern, Some(1_500)),
+            store_grant("g-revoked", "read_file", GrantScope::Session, None),
+            future,
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        assert!(store.revoke("g-revoked", 1_200));
+
+        assert_eq!(
+            render_grants_text(&store, 2_000),
+            "g-active tool=run_command class=pattern state=active\n\
+             g-session tool=web_fetch class=session state=active\n\
+             g-expired tool=web_search class=pattern state=expired\n\
+             g-revoked tool=read_file class=session state=revoked\n\
+             g-future tool=open_url class=pattern state=future",
+            "one line per grant, in insertion order, with no trailing newline"
+        );
+    }
+
+    #[test]
+    fn render_grants_text_revoked_outranks_expired_and_future() {
+        let mut future = store_grant("g-future", "web_fetch", GrantScope::Pattern, Some(9_999));
+        future.created_at_ms = 9_000;
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g-expired", "run_command", GrantScope::Pattern, Some(1_500)),
+            future,
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        assert!(store.revoke("g-expired", 1_200));
+        assert!(store.revoke("g-future", 1_300));
+
+        assert_eq!(
+            render_grants_text(&store, 2_000),
+            "g-expired tool=run_command class=pattern state=revoked\n\
+             g-future tool=web_fetch class=pattern state=revoked",
+            "revoked wins over both expired and future"
+        );
     }
 }
