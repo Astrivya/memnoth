@@ -67,12 +67,45 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
         ALLOWED_TOOLS,
     )?;
 
-    let compacted = build_compacted(&session, &answer.text, KEEP_TAIL);
+    let mut compacted = build_compacted(&session, &answer.text, KEEP_TAIL);
+
+    // Record what the summary replaced: pre-tail messages folded into the
+    // summary, the tail kept verbatim. The record is stamped onto the
+    // compacted session's loss chain and saved with it, so the compacted
+    // file carries its own loss record; the original session is unchanged
+    // and keeps whatever chain it already had.
+    let loss = crate::compaction_loss::record_from_manual(
+        &session_name,
+        "cli",
+        &session.messages,
+        &answer.text,
+        KEEP_TAIL,
+        focus,
+        u64::try_from(memnoth_session::now_ms()).unwrap_or(0),
+        false,
+    );
+    let loss = match loss {
+        Some(record) => {
+            crate::compaction_loss::append_records_to_session(&mut compacted, &[record])?
+                .into_iter()
+                .next()
+        }
+        None => None,
+    };
     let path = compacted.save(&ctx.sessions_dir)?;
+    let loss_line = loss.as_ref().map_or_else(
+        String::new,
+        |record| {
+            format!(
+                "\n  loss: {} summarised, {} tail-kept, {} dropped; retention not checked on this path yet",
+                record.counts.summarised, record.counts.tail_kept, record.counts.dropped,
+            )
+        },
+    );
 
     let kept = compacted.messages.len().saturating_sub(1);
     let text = format!(
-        "compacted {session_name}: {} messages → 1 summary + {kept} kept\n  checkpoint {} \"{}\": {}\n  compacted file: {}\n  resume with: mn --resume {session_name}-compact\n  {session_name} itself is unchanged",
+        "compacted {session_name}: {} messages → 1 summary + {kept} kept\n  checkpoint {} \"{}\": {}\n  compacted file: {}\n  resume with: mn --resume {session_name}-compact\n  {session_name} itself is unchanged{loss_line}",
         session.messages.len(),
         checkpoint.seq,
         checkpoint.name,
@@ -92,6 +125,7 @@ fn compact(ctx: &AppContext, focus: Option<&str>) -> Result<Outcome> {
             "summary_bytes": answer.text.len(),
             "checkpoint": checkpoint.snapshot,
             "checkpoint_seq": checkpoint.seq,
+            "compaction_loss": loss,
             "path": path.display().to_string(),
             "resume": format!("mn --resume {session_name}-compact"),
         }),

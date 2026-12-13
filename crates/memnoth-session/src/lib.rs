@@ -555,9 +555,8 @@ fn parse_body_line(line: &str, path: &Path) -> Result<BodyRow> {
                 .with_context(|| format!("malformed subagent line in {}", path.display()))?,
         ))
     } else if value.get("record").and_then(Value::as_str) == Some(CompactionLossRow::KIND) {
-        let row: CompactionLossRow = serde_json::from_value(value).with_context(|| {
-            format!("malformed compaction loss line in {}", path.display())
-        })?;
+        let row: CompactionLossRow = serde_json::from_value(value)
+            .with_context(|| format!("malformed compaction loss line in {}", path.display()))?;
         // The payload is opaque here, but it is a record object or it is
         // nothing this crate can carry honestly: a bare string under `loss`
         // would load as a row no reader could ever interpret.
@@ -1759,7 +1758,10 @@ mod tests {
         let second = loss_row("id-b", 1, Some("id-a"));
         session.append_loss_record(first.clone());
         session.append_loss_record(second.clone());
-        assert_eq!(session.compaction_losses(), &[first.clone(), second.clone()]);
+        assert_eq!(
+            session.compaction_losses(),
+            &[first.clone(), second.clone()]
+        );
 
         let path = session.save(dir.path()).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();

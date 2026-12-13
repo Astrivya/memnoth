@@ -1847,6 +1847,7 @@ fn host_display(kind: crate::mcp::clients::ClientKind) -> &'static str {
         ClientKind::Zed => "Zed",
         ClientKind::OpenCode => "OpenCode",
         ClientKind::VSCode => "VS Code",
+        ClientKind::Gemini => "Gemini",
     }
 }
 

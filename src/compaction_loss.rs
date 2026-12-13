@@ -1,0 +1,1002 @@
+//! Compaction loss accounting: one record per compaction event (F101 slice 1).
+//!
+//! Compaction partitions a history into kept-verbatim / tail-kept /
+//! summarised / dropped. Until now the in-turn selection path discarded its
+//! `summarised` vec unrecorded and the manual path reported counts only, so a
+//! dropped decision surfaced hours later with nothing to diff against. This
+//! module is the record both paths emit: per-entry partition with reasons,
+//! token estimates before/after, the method that ran, and the retention
+//! verdict for the in-turn path.
+//!
+//! Persistence: records ride on the turn's [`crate::provider::Answer`] for
+//! the in-turn path and in the manual `/compact` outcome for that path, and
+//! the caller settling the turn (or the manual compaction) writes them into
+//! the session file as `CompactionLossRow` rows (format v7) via
+//! [`append_records_to_session`]. The shape here is the serialised one
+//! (`mn-compaction-loss/1`); the session crate carries it verbatim and the
+//! chain stamping stays here, because only this module can recompute a
+//! record's id over its stamped sequence and previous-hash fields.
+
+use std::collections::BTreeSet;
+
+use anyhow::Context as _;
+use memnoth_context::compact::{Fact, FactKind, Selection};
+use memnoth_context::{StableHasher, estimate_tokens, hex};
+use memnoth_session::{Message, Role};
+use serde::{Deserialize, Serialize};
+
+/// Wire schema of every record in this module.
+pub const SCHEMA: &str = "mn-compaction-loss/1";
+
+/// Method label for the deterministic in-turn selection path.
+pub const METHOD_SELECTION: &str = "selection";
+
+/// Method label for the model-summary manual path.
+pub const METHOD_MODEL_SUMMARY: &str = "model_summary";
+
+/// Classification source recorded on slice-1 entries: the speaker-role map
+/// (`System`→Decision, `User`→Task, `Assistant`→Narrative, `Tool`→Path).
+/// Content-based extraction is a later slice; until then every entry says
+/// `role_map` so the coarse classification is visible, not hidden.
+pub const KIND_SOURCE_ROLE_MAP: &str = "role_map";
+
+/// What triggered a compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// Per-turn selection under the prompt budget.
+    InTurn,
+    /// User-invoked `/compact`.
+    Manual,
+    /// Reserved for a future threshold-triggered path.
+    Auto,
+}
+
+impl CompactionTrigger {
+    /// Stable snake-case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InTurn => "in_turn",
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// What happened to one source message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LossAction {
+    /// Survived byte-for-byte (exact or pinned fact, or fit the budget).
+    KeptVerbatim,
+    /// Manual-path verbatim tail after the summary.
+    TailKept,
+    /// Folded into the manual path's summary text.
+    Summarised,
+    /// Left the working history entirely (in-turn narrative over budget —
+    /// the honest label for the pre-record behaviour, which dropped these).
+    Dropped,
+}
+
+impl LossAction {
+    /// Stable snake-case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeptVerbatim => "kept_verbatim",
+            Self::TailKept => "tail_kept",
+            Self::Summarised => "summarised",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    /// Whether the message left the working history.
+    pub fn is_lost(self) -> bool {
+        matches!(self, Self::Summarised | Self::Dropped)
+    }
+}
+
+/// A person's later action on one entry. Append-only; actions never rewrite
+/// the original partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowUpKind {
+    /// Mark the entry must-survive for future compactions.
+    Pin,
+    /// Acknowledge the loss and let it stand.
+    Accept,
+}
+
+/// One source message's fate in a compaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossEntry {
+    /// Index of the message in the before-history.
+    pub src_index: usize,
+    /// Speaker role (`user` / `assistant` / `system` / `tool`).
+    pub role: String,
+    /// Fact-kind name (`decision`, `path`, …, `narrative`).
+    pub kind: String,
+    /// How `kind` was assigned (`role_map` in slice 1).
+    pub kind_source: String,
+    /// What happened to the message.
+    pub action: LossAction,
+    /// Why: `exact`, `within_budget`, `over_budget`, `tail_boundary`.
+    pub reason: String,
+    /// Estimated tokens the message carried (chars/4, labelled estimate).
+    pub tokens_est: usize,
+    /// FNV-1a hex of the message text. Bodies are never stored here.
+    pub content_hash: String,
+    /// Exact-fact ids this entry carried (empty for narrative).
+    pub exact_ids: Vec<String>,
+}
+
+/// Partition totals for one record. Invariant:
+/// `kept_verbatim + tail_kept + summarised + dropped == before_messages`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossCounts {
+    /// Messages kept verbatim.
+    pub kept_verbatim: usize,
+    /// Messages kept as the manual path's verbatim tail.
+    pub tail_kept: usize,
+    /// Messages folded into a summary.
+    pub summarised: usize,
+    /// Messages dropped from the working history.
+    pub dropped: usize,
+    /// Messages in the before-history.
+    pub before_messages: usize,
+}
+
+impl LossCounts {
+    fn from_entries(entries: &[LossEntry]) -> Self {
+        let mut counts = Self {
+            before_messages: entries.len(),
+            ..Self::default()
+        };
+        for entry in entries {
+            match entry.action {
+                LossAction::KeptVerbatim => counts.kept_verbatim += 1,
+                LossAction::TailKept => counts.tail_kept += 1,
+                LossAction::Summarised => counts.summarised += 1,
+                LossAction::Dropped => counts.dropped += 1,
+            }
+        }
+        counts
+    }
+
+    /// Whether the partition accounts for every before-message exactly once
+    /// (by count; per-index uniqueness is checked on the record).
+    pub fn accounts_all(&self) -> bool {
+        self.kept_verbatim + self.tail_kept + self.summarised + self.dropped == self.before_messages
+    }
+
+    /// Messages that left the working history (summarised + dropped).
+    pub fn lost(&self) -> usize {
+        self.summarised + self.dropped
+    }
+}
+
+/// A person-action appended to a record after the fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LossFollowUp {
+    /// Pin or accept.
+    pub kind: FollowUpKind,
+    /// The entry it applies to (`LossEntry::src_index`).
+    pub src_index: usize,
+    /// When the action was taken, milliseconds since the epoch.
+    pub at_ms: u64,
+}
+
+/// One compaction event's loss record (`mn-compaction-loss/1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionLossRecord {
+    /// Always [`SCHEMA`].
+    pub schema: String,
+    /// Content hash over the canonical record body (see `stamp_id`).
+    pub record_id: String,
+    /// Position within the session's log; `None` until a log stamps it.
+    pub seq_in_session: Option<usize>,
+    /// Previous record's id in the session chain; `None` for the first.
+    pub prev_hash: Option<String>,
+    /// Session the compaction ran against.
+    pub session_id: String,
+    /// What triggered the compaction.
+    pub trigger: CompactionTrigger,
+    /// Where it ran from (`harness`, `cli`, …).
+    pub surface: String,
+    /// Verbatim focus instruction when the user gave one.
+    pub focus_instruction: Option<String>,
+    /// How the compaction ran ([`METHOD_SELECTION`] / [`METHOD_MODEL_SUMMARY`]).
+    pub method: String,
+    /// When the compaction ran, milliseconds since the epoch.
+    pub at_ms: u64,
+    /// Budget the selection ran under, when the path has one.
+    pub budget_tokens: Option<usize>,
+    /// Messages in the before-history.
+    pub before_messages: usize,
+    /// Estimated tokens in the before-history.
+    pub before_tokens_est: usize,
+    /// Messages in the after-history (summary + tail on the manual path).
+    pub after_messages: usize,
+    /// Estimated tokens in the after-history.
+    pub after_tokens_est: usize,
+    /// Partition totals; see [`LossCounts`].
+    pub counts: LossCounts,
+    /// One entry per before-message, in order.
+    pub entries: Vec<LossEntry>,
+    /// Whether exact-fact retention was verified for this event.
+    pub retention_checked: bool,
+    /// Retention failure names (`"<id> (missing)"` / `"(text changed)"`).
+    pub retention_failures: Vec<String>,
+    /// Exact facts alone exceeded the budget and were kept anyway.
+    pub accepted_over_budget: bool,
+    /// Append-only pin/accept actions taken after the event.
+    pub follow_ups: Vec<LossFollowUp>,
+}
+
+impl CompactionLossRecord {
+    /// Entries whose messages left the working history.
+    pub fn lost_entries(&self) -> impl Iterator<Item = &LossEntry> {
+        self.entries.iter().filter(|entry| entry.action.is_lost())
+    }
+
+    /// Lost entries the role map classified as decisions — the entries a
+    /// person would pin first.
+    pub fn dropped_decisions(&self) -> Vec<&LossEntry> {
+        self.lost_entries()
+            .filter(|entry| entry.kind == "decision")
+            .collect()
+    }
+
+    /// Whether the partition is honest: counts account for every
+    /// before-message and every `src_index` appears exactly once.
+    pub fn is_partitioned(&self) -> bool {
+        if !self.counts.accounts_all() || self.entries.len() != self.before_messages {
+            return false;
+        }
+        let indices: BTreeSet<usize> = self.entries.iter().map(|entry| entry.src_index).collect();
+        indices.len() == self.before_messages && indices.iter().copied().eq(0..self.before_messages)
+    }
+
+    /// Recompute `record_id` from the canonical body. Sequence and chain
+    /// fields participate once a log has stamped them, so a reordered or
+    /// edited record hashes differently.
+    fn stamp_id(&mut self) {
+        let mut hasher = StableHasher::new();
+        let write = |hasher: &mut StableHasher, part: &str| hasher.write(part);
+        write(&mut hasher, &self.schema);
+        write(&mut hasher, &self.session_id);
+        write(&mut hasher, self.trigger.as_str());
+        write(&mut hasher, &self.surface);
+        write(&mut hasher, &self.method);
+        write(&mut hasher, &self.at_ms.to_string());
+        write(
+            &mut hasher,
+            &self
+                .seq_in_session
+                .map_or_else(String::new, |seq| seq.to_string()),
+        );
+        write(&mut hasher, self.prev_hash.as_deref().unwrap_or(""));
+        write(
+            &mut hasher,
+            &self
+                .budget_tokens
+                .map_or_else(String::new, |budget| budget.to_string()),
+        );
+        write(&mut hasher, &self.before_tokens_est.to_string());
+        write(&mut hasher, &self.after_tokens_est.to_string());
+        write(&mut hasher, &self.retention_failures.join(","));
+        for entry in &self.entries {
+            write(&mut hasher, &entry.src_index.to_string());
+            write(&mut hasher, &entry.content_hash);
+            write(&mut hasher, entry.action.as_str());
+            write(&mut hasher, &entry.reason);
+        }
+        self.record_id = hex(hasher.finish());
+    }
+}
+
+/// The speaker-role → fact-kind map shared by both compaction paths.
+/// Coarse by construction (classification by speaker, not content); entries
+/// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
+pub fn role_kind(role: Role) -> FactKind {
+    match role {
+        Role::System => FactKind::Decision,
+        Role::User => FactKind::Task,
+        Role::Assistant => FactKind::Narrative,
+        Role::Tool => FactKind::Path,
+    }
+}
+
+/// Lowercase stable name for a fact kind.
+pub fn kind_name(kind: FactKind) -> &'static str {
+    match kind {
+        FactKind::Decision => "decision",
+        FactKind::Path => "path",
+        FactKind::Symbol => "symbol",
+        FactKind::Version => "version",
+        FactKind::Task => "task",
+        FactKind::Correction => "correction",
+        FactKind::Narrative => "narrative",
+    }
+}
+
+/// Lowercase stable name for a speaker role.
+pub fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn content_hash(text: &str) -> String {
+    let mut hasher = StableHasher::new();
+    hasher.write(text);
+    hex(hasher.finish())
+}
+
+/// Assemble a record from already-partitioned entries and stamp its id.
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    session_id: &str,
+    trigger: CompactionTrigger,
+    surface: &str,
+    focus_instruction: Option<String>,
+    method: &str,
+    at_ms: u64,
+    budget_tokens: Option<usize>,
+    after_messages: usize,
+    after_tokens_est: usize,
+    retention_checked: bool,
+    accepted_over_budget: bool,
+    entries: Vec<LossEntry>,
+) -> CompactionLossRecord {
+    let counts = LossCounts::from_entries(&entries);
+    let before_tokens_est = entries.iter().map(|entry| entry.tokens_est).sum();
+    let mut record = CompactionLossRecord {
+        schema: SCHEMA.to_string(),
+        record_id: String::new(),
+        seq_in_session: None,
+        prev_hash: None,
+        session_id: session_id.to_string(),
+        trigger,
+        surface: surface.to_string(),
+        focus_instruction,
+        method: method.to_string(),
+        at_ms,
+        budget_tokens,
+        before_messages: entries.len(),
+        before_tokens_est,
+        after_messages,
+        after_tokens_est,
+        counts,
+        entries,
+        retention_checked,
+        retention_failures: Vec::new(),
+        accepted_over_budget,
+        follow_ups: Vec::new(),
+    };
+    record.stamp_id();
+    record
+}
+
+/// Record for one in-turn selection. `roles` runs parallel to `facts`
+/// (facts carry no speaker). Returns `None` when nothing was lost — a
+/// no-op selection is not a compaction event — and always `None` on a
+/// dry run: a dry run computes the partition but records nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn record_from_selection(
+    session_id: &str,
+    trigger: CompactionTrigger,
+    surface: &str,
+    roles: &[Role],
+    facts: &[Fact],
+    selection: &Selection,
+    budget_tokens: usize,
+    after_messages: usize,
+    after_tokens_est: usize,
+    at_ms: u64,
+    dry_run: bool,
+) -> Option<CompactionLossRecord> {
+    if dry_run || selection.summarised.is_empty() {
+        return None;
+    }
+    let kept_ids: BTreeSet<&str> = selection.kept.iter().map(|fact| fact.id.as_str()).collect();
+    let entries: Vec<LossEntry> = facts
+        .iter()
+        .enumerate()
+        .map(|(index, fact)| {
+            // Internal callers pass parallel slices; the fallback only
+            // guards a programming error, never real histories.
+            let role = roles.get(index).copied().unwrap_or(Role::Assistant);
+            let exact = fact.kind.is_exact() || fact.pinned;
+            let (action, reason) = if kept_ids.contains(fact.id.as_str()) {
+                let reason = if exact { "exact" } else { "within_budget" };
+                (LossAction::KeptVerbatim, reason)
+            } else {
+                (LossAction::Dropped, "over_budget")
+            };
+            LossEntry {
+                src_index: index,
+                role: role_name(role).to_string(),
+                kind: kind_name(fact.kind).to_string(),
+                kind_source: KIND_SOURCE_ROLE_MAP.to_string(),
+                action,
+                reason: reason.to_string(),
+                tokens_est: estimate_tokens(&fact.text),
+                content_hash: content_hash(&fact.text),
+                exact_ids: exact.then(|| fact.id.clone()).into_iter().collect(),
+            }
+        })
+        .collect();
+    Some(assemble(
+        session_id,
+        trigger,
+        surface,
+        None,
+        METHOD_SELECTION,
+        at_ms,
+        Some(budget_tokens),
+        after_messages,
+        after_tokens_est,
+        true,
+        selection.exact_over_budget(budget_tokens),
+        entries,
+    ))
+}
+
+/// Record for one manual summary compaction: every pre-tail message was
+/// folded into the summary, the last `keep_tail` stayed verbatim.
+/// Retention is not checked on this path yet (the gate is a later slice),
+/// so the record says `retention_checked: false` rather than implying a
+/// verdict. Returns `None` for an empty history and always `None` on a
+/// dry run.
+#[allow(clippy::too_many_arguments)]
+pub fn record_from_manual(
+    session_id: &str,
+    surface: &str,
+    messages: &[Message],
+    summary: &str,
+    keep_tail: usize,
+    focus: Option<&str>,
+    at_ms: u64,
+    dry_run: bool,
+) -> Option<CompactionLossRecord> {
+    if dry_run || messages.is_empty() {
+        return None;
+    }
+    let boundary = messages.len().saturating_sub(keep_tail);
+    let mut after_tokens_est = estimate_tokens(summary);
+    let entries: Vec<LossEntry> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let kind = role_kind(message.role);
+            let in_tail = index >= boundary;
+            if in_tail {
+                after_tokens_est += estimate_tokens(&message.content);
+            }
+            LossEntry {
+                src_index: index,
+                role: role_name(message.role).to_string(),
+                kind: kind_name(kind).to_string(),
+                kind_source: KIND_SOURCE_ROLE_MAP.to_string(),
+                action: if in_tail {
+                    LossAction::TailKept
+                } else {
+                    LossAction::Summarised
+                },
+                reason: "tail_boundary".to_string(),
+                tokens_est: estimate_tokens(&message.content),
+                content_hash: content_hash(&message.content),
+                // Same synthetic id scheme the in-turn path assigns
+                // (`h-<index>`), so exact entries line up across paths.
+                exact_ids: kind
+                    .is_exact()
+                    .then(|| format!("h-{index}"))
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect();
+    let focus_instruction = focus
+        .map(str::trim)
+        .filter(|focus| !focus.is_empty())
+        .map(str::to_string);
+    Some(assemble(
+        session_id,
+        CompactionTrigger::Manual,
+        surface,
+        focus_instruction,
+        METHOD_MODEL_SUMMARY,
+        at_ms,
+        None,
+        1 + (messages.len() - boundary),
+        after_tokens_est,
+        false,
+        false,
+        entries,
+    ))
+}
+
+/// In-memory, session-scoped log of loss records. Stamps each record with
+/// its sequence position and the previous record's id, forming the hash
+/// chain; [`append_records_to_session`] applies the same stamping against a
+/// session file's existing rows, so the chain continues across saves and
+/// reloads instead of restarting in each process.
+#[derive(Clone, Debug, Default)]
+pub struct CompactionLossLog {
+    session_id: String,
+    records: Vec<CompactionLossRecord>,
+}
+
+impl CompactionLossLog {
+    /// An empty log for one session.
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            records: Vec::new(),
+        }
+    }
+
+    /// The session this log belongs to.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Stamp and append one record, returning the stored copy.
+    pub fn record(&mut self, mut record: CompactionLossRecord) -> &CompactionLossRecord {
+        record.seq_in_session = Some(self.records.len());
+        record.prev_hash = self.records.last().map(|last| last.record_id.clone());
+        record.stamp_id();
+        self.records.push(record);
+        self.records.last().expect("just pushed")
+    }
+
+    /// Every record captured so far, in order.
+    pub fn compaction_losses(&self) -> &[CompactionLossRecord] {
+        &self.records
+    }
+
+    /// Pin one entry: mark it must-survive for future compactions.
+    ///
+    /// Slice-1 stub: the action is appended to the record in memory.
+    /// Persisting the pin (vault observation + honouring it in selection
+    /// across sessions) is the follow-up. TODO(F101-sql/pin): vault pin.
+    ///
+    /// Returns `false` when the record or entry does not exist.
+    pub fn pin(&mut self, record_id: &str, src_index: usize) -> bool {
+        self.follow_up(FollowUpKind::Pin, record_id, src_index)
+    }
+
+    /// Accept one entry's loss: record that a person saw it and let it
+    /// stand. Slice-1 stub: appended in memory only (see [`Self::pin`]).
+    ///
+    /// Returns `false` when the record or entry does not exist.
+    pub fn accept(&mut self, record_id: &str, src_index: usize) -> bool {
+        self.follow_up(FollowUpKind::Accept, record_id, src_index)
+    }
+
+    fn follow_up(&mut self, kind: FollowUpKind, record_id: &str, src_index: usize) -> bool {
+        let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| record.record_id == record_id)
+        else {
+            return false;
+        };
+        if !record
+            .entries
+            .iter()
+            .any(|entry| entry.src_index == src_index)
+        {
+            return false;
+        }
+        record.follow_ups.push(LossFollowUp {
+            kind,
+            src_index,
+            at_ms: u64::try_from(memnoth_session::now_ms()).unwrap_or(0),
+        });
+        true
+    }
+}
+
+/// Stamp each record onto `session`'s loss chain and append it as a session
+/// row, returning the stamped copies in order.
+///
+/// The sequence position and previous-hash link are taken from the rows the
+/// session already carries — including rows a reload brought back — so the
+/// chain continues across saves rather than restarting at zero in a new
+/// process. Each record's id is recomputed after stamping, counts included.
+pub fn append_records_to_session(
+    session: &mut memnoth_session::Session,
+    records: &[CompactionLossRecord],
+) -> anyhow::Result<Vec<CompactionLossRecord>> {
+    let mut stamped = Vec::with_capacity(records.len());
+    for record in records {
+        let mut record = record.clone();
+        record.seq_in_session = Some(session.compaction_losses().len());
+        record.prev_hash = session
+            .compaction_losses()
+            .last()
+            .and_then(memnoth_session::CompactionLossRow::record_id)
+            .map(str::to_string);
+        record.stamp_id();
+        let loss = serde_json::to_value(&record)
+            .map_err(anyhow::Error::from)
+            .context("serialising a compaction loss record for the session file")?;
+        session.append_loss_record(memnoth_session::CompactionLossRow::new(loss));
+        stamped.push(record);
+    }
+    Ok(stamped)
+}
+
+/// The loss records a loaded session carries, in chain order.
+///
+/// The inverse of [`append_records_to_session`]: each row's payload is read
+/// back as a [`CompactionLossRecord`]. A payload that no longer parses is an
+/// error naming the row, never a silently shortened chain.
+pub fn records_from_session(
+    session: &memnoth_session::Session,
+) -> anyhow::Result<Vec<CompactionLossRecord>> {
+    session
+        .compaction_losses()
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::from_value(row.loss.clone())
+                .map_err(anyhow::Error::from)
+                .with_context(|| {
+                    format!("compaction loss record {index} in session {}", session.id)
+                })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memnoth_context::compact::select;
+
+    fn fabricated_facts() -> Vec<Fact> {
+        vec![
+            Fact::new("h-0", FactKind::Decision, "ship behind the flag"),
+            Fact::new("h-1", FactKind::Path, "src/login.rs"),
+            Fact::narrative("h-2", "tried the long way around the redirect"),
+            Fact::narrative("h-3", "then a shorter path through the handler"),
+        ]
+    }
+
+    fn fabricated_roles() -> Vec<Role> {
+        vec![Role::System, Role::Tool, Role::Assistant, Role::Assistant]
+    }
+
+    #[test]
+    fn compact_selection_records_partition_counts() {
+        let facts = fabricated_facts();
+        // Budget fits the exact facts only; both narratives are summarised
+        // by the selection (and dropped by today's caller — recorded now).
+        let selection = select(&facts, 10);
+        assert_eq!(selection.summarised.len(), 2);
+
+        let record = record_from_selection(
+            "sess-1",
+            CompactionTrigger::InTurn,
+            "harness",
+            &fabricated_roles(),
+            &facts,
+            &selection,
+            10,
+            selection.kept.len(),
+            selection.tokens,
+            1_700_000_000_000,
+            false,
+        )
+        .expect("a lossy selection must yield a record");
+
+        assert_eq!(record.schema, SCHEMA);
+        assert_eq!(record.method, METHOD_SELECTION);
+        assert_eq!(record.trigger, CompactionTrigger::InTurn);
+        assert_eq!(record.before_messages, 4);
+        assert_eq!(record.counts.kept_verbatim, 2);
+        assert_eq!(record.counts.dropped, 2);
+        assert_eq!(record.counts.summarised, 0);
+        assert_eq!(record.counts.tail_kept, 0);
+        assert!(record.counts.accounts_all());
+        assert!(record.is_partitioned());
+        assert!(record.before_tokens_est > record.after_tokens_est);
+        assert!(record.retention_checked);
+        assert_eq!(record.lost_entries().count(), 2);
+        assert!(
+            record
+                .lost_entries()
+                .all(|entry| entry.kind == "narrative" && entry.reason == "over_budget")
+        );
+        assert_eq!(record.entries[0].kind, "decision");
+        assert_eq!(record.entries[0].exact_ids, vec!["h-0".to_string()]);
+        assert!(record.entries[2].exact_ids.is_empty());
+        assert!(!record.record_id.is_empty());
+        assert_eq!(record.seq_in_session, None);
+    }
+
+    #[test]
+    fn compact_selection_without_loss_records_nothing() {
+        let facts = fabricated_facts();
+        let selection = select(&facts, 10_000);
+        assert!(selection.summarised.is_empty());
+        let record = record_from_selection(
+            "sess-1",
+            CompactionTrigger::InTurn,
+            "harness",
+            &fabricated_roles(),
+            &facts,
+            &selection,
+            10_000,
+            selection.kept.len(),
+            selection.tokens,
+            1_700_000_000_000,
+            false,
+        );
+        assert!(record.is_none(), "a no-op selection is not an event");
+    }
+
+    #[test]
+    fn compact_dry_run_records_nothing() {
+        let facts = fabricated_facts();
+        let selection = select(&facts, 10);
+        let mut log = CompactionLossLog::new("sess-1");
+
+        let selection_record = record_from_selection(
+            "sess-1",
+            CompactionTrigger::InTurn,
+            "harness",
+            &fabricated_roles(),
+            &facts,
+            &selection,
+            10,
+            selection.kept.len(),
+            selection.tokens,
+            1_700_000_000_000,
+            true,
+        );
+        assert!(selection_record.is_none());
+        if let Some(record) = selection_record {
+            log.record(record);
+        }
+
+        let messages = fabricated_messages();
+        let manual_record = record_from_manual(
+            "sess-1",
+            "cli",
+            &messages,
+            "summary",
+            2,
+            None,
+            1_700_000_000_000,
+            true,
+        );
+        assert!(manual_record.is_none());
+        if let Some(record) = manual_record {
+            log.record(record);
+        }
+
+        assert!(log.compaction_losses().is_empty());
+    }
+
+    fn fabricated_messages() -> Vec<Message> {
+        vec![
+            Message::new(
+                Role::User,
+                "fix the redirect on the login page when the session token expires",
+            ),
+            Message::new(
+                Role::Assistant,
+                "edited src/login.rs and taught the session handler to refresh tokens",
+            ),
+            Message::new(Role::User, "now add a test"),
+            Message::new(Role::Assistant, "added tests/login.rs"),
+        ]
+    }
+
+    #[test]
+    fn manual_compact_records_summary_and_tail() {
+        let messages = fabricated_messages();
+        let record = record_from_manual(
+            "payments",
+            "cli",
+            &messages,
+            "the redirect was fixed in src/login.rs",
+            2,
+            Some("keep the auth decisions"),
+            1_700_000_000_000,
+            false,
+        )
+        .expect("a manual compaction must yield a record");
+
+        assert_eq!(record.trigger, CompactionTrigger::Manual);
+        assert_eq!(record.method, METHOD_MODEL_SUMMARY);
+        assert_eq!(
+            record.focus_instruction.as_deref(),
+            Some("keep the auth decisions")
+        );
+        assert_eq!(record.before_messages, 4);
+        assert_eq!(record.after_messages, 3, "summary + two tail messages");
+        assert_eq!(record.counts.summarised, 2);
+        assert_eq!(record.counts.tail_kept, 2);
+        assert_eq!(record.counts.dropped, 0);
+        assert_eq!(record.counts.kept_verbatim, 0);
+        assert!(record.is_partitioned());
+        assert!(
+            !record.retention_checked,
+            "the manual gate is a later slice; the record must not imply it"
+        );
+        assert_eq!(record.entries[0].action, LossAction::Summarised);
+        assert_eq!(record.entries[0].reason, "tail_boundary");
+        assert_eq!(record.entries[3].action, LossAction::TailKept);
+        assert_eq!(record.entries[1].kind, "narrative");
+        assert_eq!(record.entries[1].exact_ids.len(), 0);
+        assert_eq!(record.entries[2].exact_ids, vec!["h-2".to_string()]);
+        assert!(record.before_tokens_est > record.after_tokens_est);
+    }
+
+    #[test]
+    fn loss_log_accessor_stamps_chain_and_follow_ups() {
+        let facts = fabricated_facts();
+        let selection = select(&facts, 10);
+        let first = record_from_selection(
+            "sess-1",
+            CompactionTrigger::InTurn,
+            "harness",
+            &fabricated_roles(),
+            &facts,
+            &selection,
+            10,
+            selection.kept.len(),
+            selection.tokens,
+            1_700_000_000_000,
+            false,
+        )
+        .unwrap();
+        let messages = fabricated_messages();
+        let second = record_from_manual(
+            "sess-1",
+            "cli",
+            &messages,
+            "summary",
+            1,
+            None,
+            1_700_000_100_000,
+            false,
+        )
+        .unwrap();
+
+        let mut log = CompactionLossLog::new("sess-1");
+        log.record(first);
+        let second_id = log.record(second).record_id.clone();
+
+        let losses = log.compaction_losses();
+        assert_eq!(losses.len(), 2);
+        assert_eq!(losses[0].seq_in_session, Some(0));
+        assert_eq!(losses[0].prev_hash, None);
+        assert_eq!(losses[1].seq_in_session, Some(1));
+        assert_eq!(
+            losses[1].prev_hash.as_deref(),
+            Some(losses[0].record_id.as_str())
+        );
+        assert_ne!(losses[0].record_id, second_id);
+
+        let first_id = losses[0].record_id.clone();
+        assert!(log.pin(&first_id, 2), "pinning a lost entry appends");
+        assert!(log.accept(&second_id, 0), "accepting an entry appends");
+        assert!(!log.pin(&first_id, 99), "unknown entry is refused");
+        assert!(
+            !log.accept("no-such-record", 0),
+            "unknown record is refused"
+        );
+
+        let losses = log.compaction_losses();
+        assert_eq!(losses[0].follow_ups.len(), 1);
+        assert_eq!(losses[0].follow_ups[0].kind, FollowUpKind::Pin);
+        assert_eq!(losses[0].follow_ups[0].src_index, 2);
+        assert_eq!(losses[1].follow_ups.len(), 1);
+        assert_eq!(losses[1].follow_ups[0].kind, FollowUpKind::Accept);
+    }
+
+    fn selection_record(session_id: &str, at_ms: u64) -> CompactionLossRecord {
+        let facts = fabricated_facts();
+        let selection = select(&facts, 10);
+        record_from_selection(
+            session_id,
+            CompactionTrigger::InTurn,
+            "harness",
+            &fabricated_roles(),
+            &facts,
+            &selection,
+            10,
+            selection.kept.len(),
+            selection.tokens,
+            at_ms,
+            false,
+        )
+        .expect("a lossy selection must yield a record")
+    }
+
+    #[test]
+    fn compact_records_persist_to_a_session_and_reload_with_the_chain_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = memnoth_session::Session::new("m");
+        session.id = "sess-1".to_string();
+        session.user("fix the redirect on the login page");
+        session.assistant("edited src/login.rs");
+
+        let first = selection_record("sess-1", 1_700_000_000_000);
+        let second = record_from_manual(
+            "sess-1",
+            "cli",
+            &fabricated_messages(),
+            "summary",
+            1,
+            None,
+            1_700_000_100_000,
+            false,
+        )
+        .expect("a manual compaction must yield a record");
+        let stamped =
+            append_records_to_session(&mut session, &[first, second]).expect("appending records");
+        assert_eq!(stamped.len(), 2);
+        assert_eq!(stamped[0].seq_in_session, Some(0));
+        assert_eq!(stamped[0].prev_hash, None);
+        assert_eq!(stamped[1].seq_in_session, Some(1));
+        assert_eq!(
+            stamped[1].prev_hash.as_deref(),
+            Some(stamped[0].record_id.as_str())
+        );
+        assert_eq!(session.compaction_losses().len(), 2);
+
+        let path = session.save(dir.path()).unwrap();
+        assert_eq!(memnoth_session::load_loss_records(&path).unwrap().len(), 2);
+
+        let back = memnoth_session::Session::load(&path).unwrap();
+        assert_eq!(
+            records_from_session(&back).expect("reading records back"),
+            stamped,
+            "every field, chain links included, survives save and reload"
+        );
+        assert_eq!(back.messages.len(), 2, "loss rows are not messages");
+
+        // The chain continues after a reload instead of restarting: a third
+        // record appended to the reloaded session links to the second.
+        let mut back = back;
+        let third = selection_record("sess-1", 1_700_000_200_000);
+        let mut expected = stamped.clone();
+        expected.extend(
+            append_records_to_session(&mut back, &[third]).expect("appending after reload"),
+        );
+        assert_eq!(expected[2].seq_in_session, Some(2));
+        assert_eq!(
+            expected[2].prev_hash.as_deref(),
+            Some(expected[1].record_id.as_str())
+        );
+
+        let path = back.save(dir.path()).unwrap();
+        let again = memnoth_session::Session::load(&path).unwrap();
+        assert_eq!(
+            records_from_session(&again).expect("reading the extended chain back"),
+            expected
+        );
+    }
+
+    #[test]
+    fn compact_records_from_a_session_without_loss_rows_are_empty() {
+        let mut session = memnoth_session::Session::new("m");
+        assert!(session.compaction_losses().is_empty());
+        assert!(
+            records_from_session(&session)
+                .expect("no rows, no error")
+                .is_empty()
+        );
+        let stamped = append_records_to_session(&mut session, &[]).expect("appending nothing");
+        assert!(stamped.is_empty());
+        assert!(session.compaction_losses().is_empty());
+    }
+}

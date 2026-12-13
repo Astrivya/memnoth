@@ -53,6 +53,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cli::{KgArgs, KgCommand, VaultArgs, VaultCommand, Verb};
+use crate::compaction_loss::{CompactionLossRecord, CompactionTrigger};
 use crate::context::Config;
 use memnoth_auth::{KeyringCredentialStore, account_key_sync, get_credential_sync};
 
@@ -1261,6 +1262,11 @@ pub struct Answer {
     pub pieces: usize,
     /// Pieces the budget refused, with the reason each was refused.
     pub dropped: Vec<(&'static str, DropReason)>,
+    /// Compaction loss records captured while preparing this turn's history
+    /// (empty when nothing left the history). Carried here the same way
+    /// assembly drops ride on `dropped`; the caller settling the turn writes
+    /// them into the session file (see [`crate::compaction_loss`]).
+    pub compaction_losses: Vec<CompactionLossRecord>,
     /// The final reply ended because the provider's token budget ran out.
     /// Rendered as a quiet line beside the usage stats, never inside the text.
     pub truncated: bool,
@@ -1270,6 +1276,11 @@ impl Answer {
     /// Accounting for the session file.
     pub fn usage(&self) -> (u64, u64) {
         (self.input_tokens, self.output_tokens)
+    }
+
+    /// Compaction loss records captured for this turn, in order.
+    pub fn compaction_losses(&self) -> &[CompactionLossRecord] {
+        &self.compaction_losses
     }
 }
 
@@ -4620,13 +4631,11 @@ fn system_prompt(root: &Path) -> String {
 /// everything a later `grep` might depend on — and survive verbatim. The assistant's
 /// own words and the user's story are narrative: they may be summarised.
 fn exchange_to_fact((index, exchange): (usize, &Exchange)) -> Fact {
-    let kind = match exchange.role {
-        Role::System => FactKind::Decision,
-        Role::User => FactKind::Task,
-        Role::Assistant => FactKind::Narrative,
-        Role::Tool => FactKind::Path,
-    };
-    Fact::new(format!("h-{index}"), kind, exchange.text.clone())
+    Fact::new(
+        format!("h-{index}"),
+        crate::compaction_loss::role_kind(exchange.role),
+        exchange.text.clone(),
+    )
 }
 
 /// Rebuild history from a compaction selection, in the recorded order.
@@ -4656,13 +4665,38 @@ fn history_from_selection(selection: &Selection) -> Vec<Exchange> {
 /// Wire compaction into the turn's history: exact facts survive verbatim,
 /// narrative may be summarised, and retention is asserted so an exact fact
 /// is never silently paraphrased or dropped.
-fn compact_history(history: &[Exchange], budget_tokens: usize) -> Result<Vec<Exchange>> {
+///
+/// Also returns the turn's compaction loss record: what the selection
+/// summarised away is recorded (never silently dropped), unless nothing was
+/// lost or `dry_run` is set — a dry run records nothing (F101 slice 1; see
+/// [`crate::compaction_loss`]).
+fn compact_history(
+    history: &[Exchange],
+    budget_tokens: usize,
+    session_id: &str,
+    dry_run: bool,
+) -> Result<(Vec<Exchange>, Option<CompactionLossRecord>)> {
     let facts: Vec<Fact> = history.iter().enumerate().map(exchange_to_fact).collect();
     let selection = select(&facts, budget_tokens);
     retention_ok(&facts, &selection).map_err(|failures| {
         anyhow::anyhow!("compaction lost exact facts: {}", failures.join(", "))
     })?;
-    Ok(history_from_selection(&selection))
+    let kept_history = history_from_selection(&selection);
+    let roles: Vec<Role> = history.iter().map(|exchange| exchange.role).collect();
+    let loss = crate::compaction_loss::record_from_selection(
+        session_id,
+        CompactionTrigger::InTurn,
+        "harness",
+        &roles,
+        &facts,
+        &selection,
+        budget_tokens,
+        kept_history.len(),
+        selection.tokens,
+        u64::try_from(session_now_ms()).unwrap_or(0),
+        dry_run,
+    );
+    Ok((kept_history, loss))
 }
 
 /// Run one turn: the prompt, the tools, and whatever the model asks for in
@@ -4925,9 +4959,13 @@ pub(crate) fn run_turn_attached_activatable(
     });
 
     // Compact history: exact facts verbatim, narrative summarised,
-    // retention asserted so no exact fact is silently dropped.
+    // retention asserted so no exact fact is silently dropped. What the
+    // selection summarised away is captured as a loss record and carried
+    // on the turn's `Answer`.
     let before_compaction = history.len();
-    let history = compact_history(history, settings.prompt_budget())?;
+    let (history, turn_loss) =
+        compact_history(history, settings.prompt_budget(), session_id, false)?;
+    let turn_losses: Vec<CompactionLossRecord> = turn_loss.into_iter().collect();
     if history.len() < before_compaction {
         emit(ApiEvent::Compacted);
     }
@@ -5072,6 +5110,7 @@ pub(crate) fn run_turn_attached_activatable(
                 layer_tokens: conversation.receipt.layer_tokens,
                 pieces: conversation.receipt.pieces.len(),
                 dropped: conversation.receipt.dropped.clone(),
+                compaction_losses: turn_losses,
                 truncated: step.truncated,
             });
         }
@@ -5300,7 +5339,7 @@ pub(crate) fn run_turn_attached_activatable(
             }
         }
     }
-    Ok(finish_out_of_rounds(
+    let mut answer = finish_out_of_rounds(
         &conversation,
         session_id,
         emit,
@@ -5311,7 +5350,9 @@ pub(crate) fn run_turn_attached_activatable(
             truncated: final_truncated,
             synthesis_failure: synthesis_failure.as_deref(),
         },
-    ))
+    );
+    answer.compaction_losses = turn_losses;
+    Ok(answer)
 }
 
 /// A turn that spent its whole tool budget always produces an `Answer`.
@@ -5384,6 +5425,8 @@ fn finish_out_of_rounds(
         layer_tokens: conversation.receipt.layer_tokens,
         pieces: conversation.receipt.pieces.len(),
         dropped: conversation.receipt.dropped.clone(),
+        // The caller attaches the turn's captured losses after return.
+        compaction_losses: Vec::new(),
         truncated,
     }
 }
@@ -7024,6 +7067,49 @@ mod tests {
         assert_eq!(lifecycle_call_id("", 0, 0), "missing-0-0");
         assert_eq!(lifecycle_call_id("", 0, 1), "missing-0-1");
         assert_ne!(lifecycle_call_id("", 0, 0), lifecycle_call_id("", 1, 0));
+    }
+
+    fn fabricated_history() -> Vec<Exchange> {
+        vec![
+            Exchange {
+                role: Role::System,
+                text: "ship behind the flag".into(),
+            },
+            Exchange {
+                role: Role::Assistant,
+                text: "tried the long way around the redirect ".repeat(8),
+            },
+            Exchange {
+                role: Role::Assistant,
+                text: "then a shorter path through the handler ".repeat(8),
+            },
+        ]
+    }
+
+    #[test]
+    fn compact_history_captures_loss_record_for_summarised_narrative() {
+        let history = fabricated_history();
+        let (kept, loss) = compact_history(&history, 10, "sess-test", false).unwrap();
+        assert!(kept.len() < history.len(), "narrative over budget left");
+
+        let loss = loss.expect("summarised narrative must be recorded, not dropped silently");
+        assert_eq!(loss.session_id, "sess-test");
+        assert_eq!(loss.method, crate::compaction_loss::METHOD_SELECTION);
+        assert_eq!(loss.before_messages, 3);
+        assert_eq!(loss.counts.kept_verbatim, 1);
+        assert_eq!(loss.counts.dropped, 2);
+        assert!(loss.counts.accounts_all());
+        assert!(loss.is_partitioned());
+        assert_eq!(loss.lost_entries().count(), 2);
+        assert!(loss.before_tokens_est > loss.after_tokens_est);
+    }
+
+    #[test]
+    fn compact_history_dry_run_records_no_loss() {
+        let history = fabricated_history();
+        let (kept, loss) = compact_history(&history, 10, "sess-test", true).unwrap();
+        assert!(kept.len() < history.len(), "compaction itself still runs");
+        assert!(loss.is_none(), "a dry run records nothing");
     }
 
     #[test]

@@ -269,9 +269,11 @@ fn seed_sessions(ctx: &AppContext, fixture: &Fixture) -> Result<BTreeMap<String,
             checkpoints: seed.checkpoints.clone(),
             approvals: seed.approvals.clone(),
             subagents: Vec::new(),
+            compaction_losses: Vec::new(),
             input_tokens,
             output_tokens,
             project_id: None,
+            incognito: false,
         };
         store
             .save(&session)
