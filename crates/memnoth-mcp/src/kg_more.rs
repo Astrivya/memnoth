@@ -57,8 +57,14 @@ pub(crate) fn call(
     let requested = args.get("tool").and_then(Value::as_str);
     let Some(tool) = resolve(requested, profile)? else {
         let names = visible::kg_more_names(profile);
+        let summary = render_kg_more_summary(
+            visible::KG_PRIMARY.len(),
+            names.len(),
+            usize::from(!visible::hidden_kg_tools(profile).is_empty()),
+        );
         return Ok(json!({
             "tools": names,
+            "summary": summary,
             "note": "call kg_more with {\"tool\": \"<name>\", \"args\": {..}} to run one; the primary kg_* tools are advertised directly",
         }));
     };
@@ -73,9 +79,89 @@ pub(crate) fn call(
     )
 }
 
+/// Render a one-line summary of the `kg_more` surface from its three real tool
+/// classes: the primary `kg_*` tools advertised directly (`visible::KG_PRIMARY`),
+/// the extended tools reachable only through the hatch
+/// (`visible::kg_more_names`), and the `kg_more` hatch itself.
+///
+/// Pure formatting — no I/O, no clock, no environment — so the exact bytes are
+/// assertable and the line can never grow a stray newline. The `total` field is
+/// a saturating sum, so even `usize::MAX` inputs cannot wrap it.
+///
+/// Shape: `kg_more primary=<p> hidden=<h> hatch=<k> total=<t>`.
+pub fn render_kg_more_summary(primary: usize, hidden: usize, hatch: usize) -> String {
+    let total = primary.saturating_add(hidden).saturating_add(hatch);
+    format!("kg_more primary={primary} hidden={hidden} hatch={hatch} total={total}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact wire shape is the contract: the three class counts, then a
+    /// saturating total. Zero, each class alone, a mixed tally and the overflow
+    /// case are all asserted byte-for-byte.
+    #[test]
+    fn render_kg_more_summary_matches_exact_cases() {
+        let max = usize::MAX;
+        for (primary, hidden, hatch, expected) in [
+            (
+                0,
+                0,
+                0,
+                "kg_more primary=0 hidden=0 hatch=0 total=0".to_string(),
+            ),
+            (
+                11,
+                0,
+                0,
+                "kg_more primary=11 hidden=0 hatch=0 total=11".to_string(),
+            ),
+            (
+                0,
+                9,
+                0,
+                "kg_more primary=0 hidden=9 hatch=0 total=9".to_string(),
+            ),
+            (
+                0,
+                0,
+                1,
+                "kg_more primary=0 hidden=0 hatch=1 total=1".to_string(),
+            ),
+            (
+                11,
+                9,
+                1,
+                "kg_more primary=11 hidden=9 hatch=1 total=21".to_string(),
+            ),
+            (
+                max,
+                max,
+                max,
+                format!("kg_more primary={max} hidden={max} hatch={max} total={max}"),
+            ),
+        ] {
+            assert_eq!(
+                render_kg_more_summary(primary, hidden, hatch),
+                expected,
+                "case ({primary}, {hidden}, {hatch})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_kg_more_summary_is_a_single_line() {
+        let line = render_kg_more_summary(11, 9, 1);
+        assert!(!line.contains('\n'), "embedded newline: {line:?}");
+        assert!(!line.contains('\r'), "embedded carriage return: {line:?}");
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "summary was not one line: {line:?}"
+        );
+        assert_eq!(line, line.trim(), "leading/trailing whitespace");
+    }
 
     #[test]
     fn the_listing_call_names_every_reachable_tool() {

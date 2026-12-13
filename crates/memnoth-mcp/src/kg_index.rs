@@ -183,6 +183,18 @@ pub fn render_kg_index_status(paths: &[String]) -> String {
     text
 }
 
+/// The count [`render_kg_index_status`] puts on its first line, derived from
+/// the same slice.
+///
+/// Pure composition over `paths`: no I/O, no clock, no inspection of the
+/// strings themselves. A blank path is still one row — this counts the rows a
+/// caller supplied, once per occurrence, not the ones that resolved or existed
+/// on disk. Callers that want only real paths filter the slice first.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn kg_index_count(paths: &[String]) -> usize {
+    paths.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +215,38 @@ mod tests {
             render_kg_index_status(&paths),
             "kg indexes=3\ncrates/memnoth-mcp\nCLI\nweb"
         );
+    }
+
+    #[test]
+    fn kg_index_count_matches_len_for_every_shape() {
+        // (label, input, expected) — the four shapes a count seam must get right:
+        // nothing, one, several distinct, and blanks (counted, not ignored).
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty literal", vec![], 0),
+            ("empty owned", Vec::new(), 0),
+            ("single", vec!["crates/memnoth-mcp".into()], 1),
+            (
+                "mixed",
+                vec!["crates/memnoth-mcp".into(), "CLI".into(), "web".into()],
+                3,
+            ),
+            ("blank", vec!["".into(), "   ".into(), "".into()], 3),
+        ];
+        for (label, paths, expected) in cases {
+            assert_eq!(kg_index_count(paths), *expected, "{label}");
+            // Composition invariant: the count is exactly len(), and it agrees
+            // with the number rendered on the first line of the block helper.
+            assert_eq!(kg_index_count(paths), paths.len(), "{label}");
+            assert_eq!(
+                kg_index_count(paths),
+                render_kg_index_status(paths)
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("kg indexes="))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap(),
+                "{label}: count parity"
+            );
+        }
     }
 }

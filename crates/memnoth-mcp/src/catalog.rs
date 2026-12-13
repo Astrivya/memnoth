@@ -725,6 +725,36 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
             )],
             READ_ONLY,
         ),
+        // Registered but not yet bridged: the structural-diff core lives in
+        // the CLI crate, which this server crate cannot link (its manifest
+        // has no path to that crate), and the server holds no pair of
+        // indexed snapshots to diff. Until the bridge lands this answers
+        // supported=false naming it, like kg_services/kg_risk, rather than
+        // fabricating a receipt. Untyped on purpose: a tool reachable only
+        // through kg_more must not declare an outputSchema the hatch would
+        // drop (schema_lint L9).
+        tool(
+            "kg_semdiff",
+            "Structural diff between two revisions: NOT AVAILABLE in this build — the diff core lives in the CLI crate, which this server cannot link, and the server holds no pair of indexed snapshots to diff, so this answers supported=false naming the bridge it needs instead of a fabricated receipt. Use `memnoth kg semdiff <base> <head>` for the canonical receipt.",
+            &[
+                opt(
+                    "workspace",
+                    "string",
+                    "Workspace root (default: server cwd)",
+                ),
+                req(
+                    "base",
+                    "string",
+                    "Base revision label (a branch, tag or sha, as `memnoth kg semdiff` takes it)",
+                ),
+                req(
+                    "head",
+                    "string",
+                    "Head revision label (a branch, tag or sha, as `memnoth kg semdiff` takes it)",
+                ),
+            ],
+            READ_ONLY,
+        ),
         // Network egress. Read-only in capability terms, but a local read-only
         // coding agent must not silently browse: the server hides both names
         // from tools/list and refuses calls unless MEMNOTH_WEB_RESEARCH=1.
