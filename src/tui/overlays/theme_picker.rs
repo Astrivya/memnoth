@@ -209,6 +209,10 @@ impl ThemePickerOverlay {
         };
         // The shared `set_palette` seam: same switch as preview, now kept.
         init_palette(chosen);
+        // Sync the app theme the frame-wide strip gates on: choosing NoColor
+        // here must arm that strip, not rely on the startup theme still
+        // saying so. Cancel paths restore the derived theme of the original.
+        app.theme = chosen.theme();
         if !self.committed {
             self.committed = true;
             let id = chosen.id().to_string();
@@ -217,7 +221,13 @@ impl ThemePickerOverlay {
             if config.save(&app.config_path).is_ok() {
                 app.config = config;
             } else {
+                // Stay open with the failure in the footer. Closing here set
+                // the note after the last render that could show it, so the
+                // person believed an unsaved theme had persisted. A second
+                // Enter acknowledges and closes session-only (the committed
+                // guard above skips the save); Esc still cancels.
                 self.note = Some(format!("{id} set for this session; config not saved"));
+                return OverlayAction::None;
             }
         }
         OverlayAction::Close
@@ -304,10 +314,13 @@ impl Overlay for ThemePickerOverlay {
         self.rebuild();
     }
 
-    fn on_open(&mut self, _app: &mut App) {
+    fn on_open(&mut self, app: &mut App) {
         // Snapshot before any preview. `present` calls this right after `show`,
         // before the first key can move the cursor.
         self.original = palette();
+        // Re-derive the gated app theme from the snapshot, so a palette an
+        // earlier cancel restored cannot leave the two disagreeing.
+        app.theme = self.original.theme();
         if Palette::parse_id(self.original.id()).is_some() {
             self.selected_id = self.original.id();
         }
@@ -333,6 +346,7 @@ impl Overlay for ThemePickerOverlay {
         // A control chord is a command, never filter text.
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.cancel();
+            app.theme = self.original.theme();
             return OverlayAction::Close;
         }
 
@@ -347,6 +361,7 @@ impl Overlay for ThemePickerOverlay {
                     OverlayAction::None
                 } else {
                     self.cancel();
+                    app.theme = self.original.theme();
                     OverlayAction::Close
                 }
             }
@@ -736,5 +751,95 @@ mod tests {
         let action = overlay.handle_key(key(KeyCode::Esc), &mut app);
         assert!(matches!(action, OverlayAction::Close));
         assert_eq!(palette(), Palette::Dark);
+    }
+
+    #[test]
+    fn choosing_no_color_syncs_the_app_theme_the_strip_gates_on() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (mut overlay, mut app) = open(Palette::Dark);
+        let path = std::env::temp_dir().join(format!(
+            "memnoth-theme-picker-nocolor-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        app.config_path = path.clone();
+
+        overlay.selected_id = Palette::NoColor.id();
+        overlay.sync_list_state();
+        overlay.preview();
+        assert_eq!(palette(), Palette::NoColor);
+        // Previewing NoColor already arms the strip through the palette arm
+        // of the resolver, before Enter syncs the app theme.
+        assert!(crate::tui::theme::strip_armed(app.theme, palette()));
+
+        let action = overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(
+            app.theme,
+            Palette::NoColor.theme(),
+            "the committed palette derives the app theme the strip gates on"
+        );
+        assert!(crate::tui::theme::strip_armed(app.theme, palette()));
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("config was saved")
+                .contains(Palette::NoColor.id())
+        );
+
+        overlay.hide();
+        assert_eq!(palette(), Palette::NoColor, "a commit survives hide");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failed_save_stays_open_and_renders_the_failure_note() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let (mut overlay, mut app) = open(Palette::Dark);
+        // A directory as the config path: the write cannot succeed.
+        app.config_path = std::env::temp_dir();
+        overlay.selected_id = Palette::NoColor.id();
+        overlay.sync_list_state();
+        overlay.preview();
+
+        let action = overlay.handle_key(key(KeyCode::Enter), &mut app);
+        assert!(
+            matches!(action, OverlayAction::None),
+            "a failed save must not close over its own note"
+        );
+        assert_eq!(palette(), Palette::NoColor, "the theme is session-only");
+        assert_eq!(app.theme, Palette::NoColor.theme());
+        assert!(
+            overlay
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("config not saved")),
+            "the failure is recorded for the footer"
+        );
+
+        // The note is reachable: it renders in the still-open picker.
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        terminal
+            .draw(|frame| overlay.render(frame, frame.area(), &app))
+            .expect("draw must not fail");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("no-color set for this session; config not saved"),
+            "the footer must show the failure while open:\n{text}"
+        );
+
+        // Esc still cancels the whole choice, theme state included.
+        let action = overlay.handle_key(key(KeyCode::Esc), &mut app);
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(palette(), Palette::Dark);
+        assert_eq!(app.theme, Palette::Dark.theme());
     }
 }

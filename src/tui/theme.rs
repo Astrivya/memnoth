@@ -50,6 +50,18 @@ pub fn strip_colors(buffer: &mut Buffer) {
     }
 }
 
+/// Whether a finished frame must have every colour stripped.
+///
+/// Two signals arm the strip, and either is enough: the app theme says
+/// no-colour (the environment guard at startup, or a palette choice synced
+/// through [`Palette::theme`]), or the active palette itself is the
+/// no-colour one. The second arm is what makes a picker-chosen `NoColor`
+/// arm the strip even while it is only being previewed, before Enter has
+/// synced `app.theme`.
+pub fn strip_armed(app_theme: Theme, active: Palette) -> bool {
+    app_theme == Theme::NoColor || active == Palette::NoColor
+}
+
 /// Color scheme for a theme
 #[derive(Debug, Clone)]
 pub struct ColorScheme {
@@ -307,6 +319,21 @@ impl Palette {
             .as_deref()
             .and_then(Self::parse_id)
             .unwrap_or(Self::GithubDarkDimmed)
+    }
+
+    /// The app-level [`Theme`] this palette derives.
+    ///
+    /// `app.theme` is the state the frame-wide colour strip gates on, so a
+    /// palette chosen in the picker must derive its theme here rather than
+    /// leaving the strip armed (or disarmed) by whatever theme was active at
+    /// startup. Only the two accessibility palettes map to a non-default
+    /// theme; every other palette is the default theme with different tokens.
+    pub fn theme(self) -> Theme {
+        match self {
+            Self::NoColor => Theme::NoColor,
+            Self::HighContrast => Theme::HighContrast,
+            _ => Theme::Default,
+        }
     }
 }
 
@@ -1554,5 +1581,38 @@ mod tests {
         assert_eq!(buffer[(0, 0)].bg, Color::Reset);
         assert_eq!(buffer[(0, 0)].modifier, Modifier::BOLD);
         assert_eq!(buffer[(1, 0)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn no_color_selection_arms_the_strip() {
+        // The picker path in one line: a palette choice derives the app
+        // theme, and the derived theme arms the strip gate.
+        assert_eq!(Palette::NoColor.theme(), Theme::NoColor);
+        assert!(strip_armed(Palette::NoColor.theme(), Palette::NoColor));
+        // The palette arm alone (a preview, before Enter synced the theme)
+        // already arms it.
+        assert!(strip_armed(Theme::Default, Palette::NoColor));
+        // The pre-existing environment signal still arms it on its own.
+        assert!(strip_armed(Theme::NoColor, Palette::Dark));
+    }
+
+    #[test]
+    fn only_the_accessibility_palettes_derive_a_non_default_theme() {
+        for &p in Palette::all() {
+            let expected = match p {
+                Palette::NoColor => Theme::NoColor,
+                Palette::HighContrast => Theme::HighContrast,
+                _ => Theme::Default,
+            };
+            assert_eq!(p.theme(), expected, "{p:?}");
+            // No coloured palette arms the strip by itself; high contrast
+            // keeps its colours, so it must not arm it either.
+            assert_eq!(
+                strip_armed(Theme::Default, p),
+                p == Palette::NoColor,
+                "{p:?}"
+            );
+        }
+        assert!(!strip_armed(Theme::HighContrast, Palette::HighContrast));
     }
 }

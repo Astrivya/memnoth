@@ -1462,7 +1462,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
                 let area = frame.area();
                 ui::draw(frame, &mut app);
                 crate::tui::rail::Rail::default().render(frame, area);
-                if app.theme == crate::tui::app::Theme::NoColor {
+                if crate::tui::theme::strip_armed(app.theme, crate::tui::theme::palette()) {
                     crate::tui::theme::strip_colors(frame.buffer_mut());
                 }
             })
