@@ -424,6 +424,20 @@ pub fn render_shares(counts: &LossPathCounts) -> String {
     )
 }
 
+/// Saturating total of the three loss shares.
+///
+/// Pure: composes [`selection_share`], [`manual_share`] and [`other_share`],
+/// with no I/O and no clock access and no new arithmetic beyond the addition.
+/// Each constituent percentage is produced by its own helper and clamped to
+/// `100`, so the three shares are independent and this sum can reach `300`
+/// rather than being constrained to `100`. `saturating_add` keeps the result
+/// defined at [`u32::MAX`] instead of overflowing in a debug build.
+pub fn share_total(counts: &LossPathCounts) -> u32 {
+    selection_share(counts)
+        .saturating_add(manual_share(counts))
+        .saturating_add(other_share(counts))
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1594,6 +1608,80 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(render_shares(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn share_total_is_saturating_sum_of_the_three_shares() {
+        let large = usize::MAX / 100 + 1;
+        let cases: &[(&str, LossPathCounts, u32)] = &[
+            ("empty", LossPathCounts::default(), 0),
+            (
+                "selection-only",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                100,
+            ),
+            (
+                "manual-only",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                100,
+            ),
+            (
+                "all-other",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 0,
+                    total: 3,
+                },
+                100,
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                100,
+            ),
+            (
+                "mixed-with-other",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                124,
+            ),
+            (
+                "large-values-half",
+                LossPathCounts {
+                    selection: large,
+                    manual: large,
+                    total: large.saturating_mul(2),
+                },
+                100,
+            ),
+            (
+                "u128-overflow",
+                LossPathCounts {
+                    selection: usize::MAX,
+                    manual: usize::MAX,
+                    total: usize::MAX,
+                },
+                200,
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(share_total(counts), *expected, "case: {name}");
         }
     }
 }
