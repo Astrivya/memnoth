@@ -256,6 +256,31 @@ pub fn unique_visible_tools(tools: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Exact membership: `name` is present iff some element of `tools` is
+/// byte-for-byte equal to it.
+///
+/// No trimming, case folding, Unicode normalization, substring matching or
+/// de-duplication happens — a blank name matches only a blank element, a
+/// whitespace-only string is a name in its own right, and a repeated element is
+/// still just a match. Pure composition over `tools` and `name`: no I/O, no
+/// clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn has_visible_tool(tools: &[String], name: &str) -> bool {
+    tools.iter().any(|tool| tool.as_str() == name)
+}
+
+/// The first position of an exact match for `name`, or `None` if there is none.
+///
+/// The position is of the *first* byte-for-byte equal element: duplicates return
+/// the earliest index. As with [`has_visible_tool`], there is no trimming, case
+/// folding, Unicode normalization or substring matching — a blank matches only
+/// a blank element, and a whitespace-only string is a name in its own right.
+/// Pure composition over `tools` and `name`: no I/O, no clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_index(tools: &[String], name: &str) -> Option<usize> {
+    tools.iter().position(|tool| tool.as_str() == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +446,234 @@ mod tests {
                 assert!(tools.iter().any(|t| t.as_str() == *name), "{label}");
                 seen.push(name);
             }
+        }
+    }
+
+    #[test]
+    fn has_visible_tool_is_exact_membership() {
+        // (label, tools, name, expected) — membership is byte-for-byte: no trim,
+        // no case fold, no Unicode normalization, no substring match. Blanks and
+        // duplicates are treated exactly like any other name.
+        let cases: &[(&str, Vec<String>, &str, bool)] = &[
+            ("empty list", vec![], "kg_search", false),
+            (
+                "present single",
+                vec!["kg_search".into()],
+                "kg_search",
+                true,
+            ),
+            (
+                "absent single",
+                vec!["kg_search".into()],
+                "kg_explore",
+                false,
+            ),
+            (
+                "present among many",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                "now",
+                true,
+            ),
+            (
+                "uppercase variant is a different name",
+                vec!["kg_search".into()],
+                "KG_SEARCH",
+                false,
+            ),
+            (
+                "lowercase query against mixed-case name",
+                vec!["Café".into()],
+                "café",
+                false,
+            ),
+            (
+                "blank name matches a blank element",
+                vec!["".into(), "a".into()],
+                "",
+                true,
+            ),
+            (
+                "blank name absent when no blank element",
+                vec!["a".into(), " ".into()],
+                "",
+                false,
+            ),
+            (
+                "blank query does not match whitespace (no trim)",
+                vec![" ".into()],
+                "",
+                false,
+            ),
+            (
+                "whitespace matches exactly",
+                vec![" ".into(), "\t".into()],
+                " ",
+                true,
+            ),
+            ("no substring match", vec!["kg_search".into()], "kg", false),
+            (
+                "no suffix match",
+                vec!["vault_search".into()],
+                "search",
+                false,
+            ),
+            (
+                "duplicates are still present",
+                vec!["x".into(), "x".into(), "x".into()],
+                "x",
+                true,
+            ),
+            (
+                "duplicate absent names stay absent",
+                vec!["x".into(), "x".into()],
+                "y",
+                false,
+            ),
+            (
+                "unicode exact",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                "工具",
+                true,
+            ),
+            (
+                "unicode case variant absent",
+                vec!["Café".into()],
+                "café",
+                false,
+            ),
+        ];
+        for (label, tools, name, expected) in cases {
+            let got = has_visible_tool(tools, name);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: a true result means an element is exactly
+            // equal to name and a false result means none is. Order, blanks and
+            // repeats change nothing about membership.
+            assert_eq!(
+                got,
+                tools.iter().any(|tool| tool.as_str() == *name),
+                "{label}: membership invariant"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_tool_index_is_first_exact_position() {
+        // (label, tools, name, expected) — the index of the first byte-for-byte
+        // match, or None. No trim, case fold, Unicode normalization or substring
+        // match; duplicates return the earliest position, blanks match only blank
+        // elements, and whitespace is a name in its own right.
+        let cases: &[(&str, Vec<String>, &str, Option<usize>)] = &[
+            ("empty list", vec![], "kg_search", None),
+            (
+                "present single",
+                vec!["kg_search".into()],
+                "kg_search",
+                Some(0),
+            ),
+            (
+                "absent single",
+                vec!["kg_search".into()],
+                "kg_explore",
+                None,
+            ),
+            (
+                "present among many returns its position",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                "now",
+                Some(1),
+            ),
+            (
+                "first position wins over a later match",
+                vec!["a".into(), "b".into(), "a".into()],
+                "a",
+                Some(0),
+            ),
+            (
+                "duplicates return the earliest index",
+                vec!["x".into(), "x".into(), "x".into()],
+                "x",
+                Some(0),
+            ),
+            (
+                "duplicate absent names stay absent",
+                vec!["x".into(), "x".into()],
+                "y",
+                None,
+            ),
+            (
+                "uppercase variant is a different name",
+                vec!["kg_search".into()],
+                "KG_SEARCH",
+                None,
+            ),
+            (
+                "lowercase query against mixed-case name",
+                vec!["Café".into()],
+                "café",
+                None,
+            ),
+            (
+                "blank name matches the first blank element",
+                vec!["".into(), "a".into()],
+                "",
+                Some(0),
+            ),
+            (
+                "blank name matches a later blank element",
+                vec!["a".into(), "".into()],
+                "",
+                Some(1),
+            ),
+            (
+                "blank name absent when no blank element",
+                vec!["a".into(), " ".into()],
+                "",
+                None,
+            ),
+            (
+                "blank query does not match whitespace (no trim)",
+                vec![" ".into()],
+                "",
+                None,
+            ),
+            (
+                "whitespace matches exactly",
+                vec![" ".into(), "\t".into()],
+                " ",
+                Some(0),
+            ),
+            ("no substring match", vec!["kg_search".into()], "kg", None),
+            (
+                "no suffix match",
+                vec!["vault_search".into()],
+                "search",
+                None,
+            ),
+            (
+                "unicode exact returns its position",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                "工具",
+                Some(1),
+            ),
+            (
+                "unicode case variant absent",
+                vec!["Café".into()],
+                "café",
+                None,
+            ),
+        ];
+        for (label, tools, name, expected) in cases {
+            let got = visible_tool_index(tools, name);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: Some(i) means tools[i] equals name and no
+            // earlier element does; None means no element equals name. This is
+            // exactly position() over byte-for-byte equality, so order, blanks
+            // and repeats are handled by the same rule as has_visible_tool.
+            assert_eq!(
+                got,
+                tools.iter().position(|tool| tool.as_str() == *name),
+                "{label}: position invariant"
+            );
         }
     }
 }

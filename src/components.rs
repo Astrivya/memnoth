@@ -8,6 +8,7 @@
 
 use crate::context::AppContext;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// One installed component and where its version came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,6 +78,18 @@ pub fn text(rows: &[Component]) -> String {
         .join("\n")
 }
 
+/// Count names by exact match, returned in ascending name order.
+///
+/// Pure: it only reads `names`. Repeated names are folded into a single row,
+/// so the result is deduped; an empty input yields an empty vector.
+pub fn component_inventory(names: &[String]) -> Vec<(String, usize)> {
+    let mut counts = BTreeMap::new();
+    for name in names {
+        *counts.entry(name.clone()).or_insert(0) += 1;
+    }
+    counts.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +123,49 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(rendered.lines().count(), 2);
+    }
+
+    #[test]
+    fn inventory_counts_mixed_names_by_exact_name() {
+        let names = vec![
+            "cli".to_string(),
+            "mcp".to_string(),
+            "cli".to_string(),
+            "vault".to_string(),
+            "mcp".to_string(),
+            "cli".to_string(),
+        ];
+        assert_eq!(
+            component_inventory(&names),
+            vec![
+                ("cli".to_string(), 3),
+                ("mcp".to_string(), 2),
+                ("vault".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn inventory_is_sorted_ascending_and_deduped() {
+        let names = vec![
+            "vault".to_string(),
+            "cli".to_string(),
+            "mcp".to_string(),
+            "cli".to_string(),
+        ];
+        assert_eq!(
+            component_inventory(&names),
+            vec![
+                ("cli".to_string(), 2),
+                ("mcp".to_string(), 1),
+                ("vault".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn inventory_of_empty_names_is_empty() {
+        let names: Vec<String> = Vec::new();
+        assert!(component_inventory(&names).is_empty());
     }
 }
