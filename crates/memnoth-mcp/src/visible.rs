@@ -411,6 +411,26 @@ pub fn visible_pair_indices(tools: &[String]) -> Vec<usize> {
         .collect()
 }
 
+/// The names from [`visible_tool_pairs`], in original order.
+///
+/// Pure composition over [`visible_tool_pairs`]: this is that function's second
+/// field with the index dropped, so there is exactly one name per element in
+/// original order — `[tools[0], tools[1], ..., tools[len - 1]]` for a slice of
+/// length `len`, each borrowed byte-for-byte. Nothing is filtered, trimmed, case
+/// folded, Unicode-normalized, de-duplicated or reordered — a blank is a real
+/// name at its position, a whitespace-only string is a name in its own right,
+/// and a repeat appears once per occurrence. No I/O, no clock, no invented
+/// placeholders. It agrees with [`visible_pair_count`], [`visible_pair_indices`]
+/// and [`visible_tool_count`], the one-name-per-element projection the pairs
+/// are built from.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_pair_names(tools: &[String]) -> Vec<&str> {
+    visible_tool_pairs(tools)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1521,6 +1541,84 @@ mod tests {
                 got,
                 (0..tools.len()).collect::<Vec<_>>(),
                 "{label}: indices are 0..len"
+            );
+            assert_eq!(got.len(), visible_pair_count(tools), "{label}: pair count");
+            assert_eq!(
+                got.len(),
+                visible_tool_count(tools),
+                "{label}: count parity"
+            );
+            assert_eq!(got.len(), tools.len(), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn visible_pair_names_are_the_names_of_the_pairs_in_order() {
+        // (label, input, expected) — one name per element, in original order:
+        // the second field of every pair from visible_tool_pairs, with the index
+        // dropped. Nothing is filtered, trimmed, case folded, Unicode-normalized,
+        // de-duplicated or reordered — blanks, whitespace and repeats are real
+        // names at their positions.
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec!["only"]),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                vec!["kg_search", "now", "vault_search"],
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                vec!["x", "x", "x"],
+            ),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                vec!["a", "b", "a", "c", "b"],
+            ),
+            (
+                "blanks are real names at their positions",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                vec!["", "a", "", "b"],
+            ),
+            ("all blanks", vec!["".into(), "".into()], vec!["", ""]),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                vec![" ", "a", "\t"],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                vec!["café", "工具", "κόσμος"],
+            ),
+            (
+                "unicode duplicates keep their positions",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                vec!["工具", "a", "工具"],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_pair_names(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: the names are exactly the second field of
+            // every pair from visible_tool_pairs, one per element in original
+            // order, each borrowed byte-for-byte — nothing is invented, trimmed,
+            // reordered or deduplicated.
+            assert_eq!(
+                got,
+                visible_tool_pairs(tools)
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>(),
+                "{label}: composition invariant"
+            );
+            assert_eq!(
+                got,
+                tools.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{label}: names are the input verbatim"
             );
             assert_eq!(got.len(), visible_pair_count(tools), "{label}: pair count");
             assert_eq!(
