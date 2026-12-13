@@ -853,6 +853,18 @@ pub fn arm_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// Number of precision-label pairs emitted by [`arm_pairs`] for a sequence of
+/// declaration indices.
+///
+/// Pure and deterministic: this is exactly the composition
+/// `arm_pairs(indices).len()` — the count comes only from [`arm_pairs`], the
+/// module's own declared source, so every in-range index counts once
+/// (duplicates included) and every out-of-range index is skipped, with no I/O,
+/// no clock, no model and no invented metric.
+pub fn arm_total(indices: &[usize]) -> usize {
+    arm_pairs(indices).len()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1864,5 +1876,35 @@ mod tests {
             vec![(0, "bm25"), (1, "rrf")],
             "must be a fresh vector"
         );
+    }
+
+    #[test]
+    fn arm_total_is_exact_for_empty_valid_mixed_duplicates_and_all_invalid() {
+        // Table-driven: arm_total is exactly arm_pairs(...).len(), so it counts
+        // the surviving (in-range) pairs — duplicates included, out-of-range
+        // skipped. Every case is cross-checked against arm_pairs so the table
+        // cannot drift from the declared source; no I/O, clock or model.
+        let cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("empty", Vec::new(), 0),
+            ("valid", vec![0, 1, 2, 3], 4),
+            ("mixed", vec![3, 0, 4, 1, usize::MAX, 2], 4),
+            ("duplicates", vec![1, 1, 0, 1, 4, 4, 0], 5),
+            ("all-invalid", vec![4, 5, 99, usize::MAX], 0),
+        ];
+        for (name, indices, expected) in cases {
+            let total = arm_total(&indices);
+            assert_eq!(total, expected, "{name}");
+            assert_eq!(total, arm_pairs(&indices).len(), "{name}: composition");
+        }
+
+        // Boundary: every declared index counts once; appending indices past
+        // the end (including usize::MAX) contributes nothing.
+        let labels = precision_labels();
+        let all: Vec<usize> = (0..labels.len()).collect();
+        assert_eq!(arm_total(&all), labels.len());
+        let mut with_invalid = all;
+        with_invalid.push(labels.len());
+        with_invalid.push(usize::MAX);
+        assert_eq!(arm_total(&with_invalid), labels.len());
     }
 }

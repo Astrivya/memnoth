@@ -329,6 +329,21 @@ pub fn count_with_prefix(names: &[String], prefix: &str) -> usize {
         .count()
 }
 
+/// Count exact, non-blank entries that end with `suffix`. Pure — it only
+/// reads its input, with no store access, I/O, or clock. Comparison is
+/// case-sensitive and uses the exact strings, with no trimming or
+/// normalization on either side: an entry is counted only when its exact
+/// stored form ends with `suffix`. Blank (empty or whitespace-only) entries
+/// are ignored entirely — they are never counted. An empty `suffix`
+/// therefore matches every non-blank entry; a whitespace-only `suffix`
+/// matches only non-blank entries that literally end with that whitespace.
+pub fn count_with_suffix(names: &[String], suffix: &str) -> usize {
+    names
+        .iter()
+        .filter(|name| !name.trim().is_empty() && name.ends_with(suffix))
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,6 +871,96 @@ mod tests {
         ];
         for (label, names, prefix, expected) in cases {
             assert_eq!(count_with_prefix(&names, prefix), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn count_with_suffix_table_driven() {
+        let cases: Vec<(&str, Vec<String>, &str, usize)> = vec![
+            ("empty", vec![], "alpha", 0),
+            (
+                "mixed",
+                vec![
+                    "zeta".into(),
+                    "alpha".into(),
+                    "mid".into(),
+                    "beta-alpha".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "blank suffix matches every non-blank entry",
+                vec!["alpha".into(), "beta".into(), "".into(), "   ".into()],
+                "",
+                2,
+            ),
+            (
+                "whitespace-only suffix is not normalized",
+                vec!["x   ".into(), "x".into(), "y  ".into()],
+                "   ",
+                1,
+            ),
+            (
+                "duplicates each count",
+                vec![
+                    "a-alpha".into(),
+                    "a-alpha".into(),
+                    "b-alpha".into(),
+                    "beta".into(),
+                ],
+                "alpha",
+                3,
+            ),
+            (
+                "blanks ignored",
+                vec![
+                    "alpha".into(),
+                    "".into(),
+                    "   ".into(),
+                    "\t".into(),
+                    "beta-alpha".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "case-sensitive",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "beta-alpha".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "exact no trim",
+                vec!["alpha ".into(), " alpha".into(), "alpha".into()],
+                "alpha",
+                2,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "journal-café".into(),
+                    "日本".into(),
+                    "日本語".into(),
+                ],
+                "café",
+                2,
+            ),
+            (
+                "unicode suffix",
+                vec!["日本".into(), "日本語".into(), "café".into()],
+                "語",
+                1,
+            ),
+        ];
+        for (label, names, suffix, expected) in cases {
+            assert_eq!(count_with_suffix(&names, suffix), expected, "case: {label}");
         }
     }
 }
