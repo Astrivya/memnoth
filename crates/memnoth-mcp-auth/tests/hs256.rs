@@ -14,7 +14,7 @@
 
 use chrono::Utc;
 use jsonwebtoken::{EncodingKey, Header, encode};
-use memnoth_mcp_auth::hs256::Hs256UserJwtVerifier;
+use memnoth_mcp_auth::hs256::{Hs256UserJwtVerifier, LEGACY_AUDIENCE};
 use memnoth_mcp_auth::verifier::{MultiAuthenticator, StaticBearerVerifier};
 use memnoth_mcp_auth::{AuthFailureReason, AuthMode, Authenticator};
 use serde_json::json;
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 const SECRET: &[u8] = b"shared-secret-for-tests-9f2b";
 const OTHER_SECRET: &[u8] = b"different-secret-8e3c";
-const AUDIENCE: &str = "memnoth-mcp";
+const AUDIENCE: &str = "memnoth-mcp-hosted";
 const ISSUER: &str = "astrivya-memnoth-install";
 
 fn verifier() -> Hs256UserJwtVerifier {
@@ -153,6 +153,62 @@ async fn hs256_rejects_wrong_audience() {
         .verify(Some(&bearer(&token)))
         .await
         .expect_err("wrong aud must fail");
+    assert_eq!(err.reason, AuthFailureReason::WrongAudience);
+}
+
+#[tokio::test]
+async fn hs256_default_verifier_accepts_hosted_and_legacy_audiences() {
+    // No explicit audience: the verifier uses the documented default
+    // (`memnoth-mcp-hosted`) and, during the transition, also accepts
+    // tokens minted before the flip with the legacy audience. Any
+    // other audience still fails.
+    let v = Hs256UserJwtVerifier::new(SECRET, None, Some(ISSUER.into()))
+        .expect("non-empty secret must produce a verifier");
+    assert_eq!(v.audience(), AUDIENCE);
+
+    for aud in [AUDIENCE, LEGACY_AUDIENCE] {
+        let mut c = claims_base();
+        c["aud"] = json!(aud);
+        let token = sign(c, SECRET, None);
+        let ctx = v
+            .verify(Some(&bearer(&token)))
+            .await
+            .unwrap_or_else(|e| panic!("aud {aud} must verify on the default path: {e:?}"));
+        assert_eq!(ctx.mode, AuthMode::Hs256UserJwt);
+    }
+
+    let mut c = claims_base();
+    c["aud"] = json!("other-service");
+    let token = sign(c, SECRET, None);
+    let err = v
+        .verify(Some(&bearer(&token)))
+        .await
+        .expect_err("unrelated aud must fail even on the default path");
+    assert_eq!(err.reason, AuthFailureReason::WrongAudience);
+}
+
+#[tokio::test]
+async fn hs256_explicit_audience_is_exact_not_dual() {
+    // An explicitly configured audience is authoritative: the legacy
+    // fallback applies only when no audience was configured.
+    let v = Hs256UserJwtVerifier::new(SECRET, Some(AUDIENCE.into()), Some(ISSUER.into()))
+        .expect("non-empty secret must produce a verifier");
+    let mut c = claims_base();
+    c["aud"] = json!(LEGACY_AUDIENCE);
+    let token = sign(c, SECRET, None);
+    let err = v
+        .verify(Some(&bearer(&token)))
+        .await
+        .expect_err("legacy aud must not verify against an explicit hosted audience");
+    assert_eq!(err.reason, AuthFailureReason::WrongAudience);
+
+    let v = Hs256UserJwtVerifier::new(SECRET, Some(LEGACY_AUDIENCE.into()), Some(ISSUER.into()))
+        .expect("non-empty secret must produce a verifier");
+    let token = sign(claims_base(), SECRET, None);
+    let err = v
+        .verify(Some(&bearer(&token)))
+        .await
+        .expect_err("hosted aud must not verify against an explicit legacy audience");
     assert_eq!(err.reason, AuthFailureReason::WrongAudience);
 }
 

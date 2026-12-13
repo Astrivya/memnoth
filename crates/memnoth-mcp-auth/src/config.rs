@@ -20,7 +20,10 @@ pub struct AuthConfig {
     pub static_bearer: Option<String>,
     /// `MEMNOTH_MCP_USER_TOKEN_SECRET` raw value (HS256).
     pub hs256_secret: Option<String>,
-    /// `MEMNOTH_MCP_AUTH_AUDIENCE` (HS256). Defaults to `memnoth-mcp`.
+    /// `MEMNOTH_MCP_AUTH_AUDIENCE` (HS256). Defaults to
+    /// `memnoth-mcp-hosted` (the unset default also accepts the legacy
+    /// `memnoth-mcp` audience during the transition; an explicit value
+    /// is accepted exactly as given).
     pub hs256_audience: Option<String>,
     /// `MEMNOTH_MCP_AUTH_ISSUER` (HS256). Defaults to
     /// `astrivya-memnoth-install`.

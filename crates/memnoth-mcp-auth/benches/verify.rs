@@ -26,7 +26,7 @@ use rsa::traits::PublicKeyParts;
 use serde_json::json;
 
 const HS_SECRET: &[u8] = b"bench-secret-not-real-9f2b-7c3a";
-const HS_AUD: &str = "memnoth-mcp";
+const HS_AUD: &str = "memnoth-mcp-hosted";
 const HS_ISS: &str = "astrivya-memnoth-install";
 
 fn hs256_token() -> String {

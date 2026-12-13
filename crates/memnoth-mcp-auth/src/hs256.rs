@@ -5,7 +5,7 @@
 //! ```json
 //! {
 //!   "iss": "astrivya-memnoth-install",
-//!   "aud": "memnoth-mcp",
+//!   "aud": "memnoth-mcp-hosted",
 //!   "sub": "usr_2a3f...",
 //!   "jti": "<uuid>",
 //!   "exp": <unix-seconds, now + 90d>,
@@ -42,7 +42,16 @@ pub const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
 /// Default audience (aud) and issuer (iss) expected on user install
 /// tokens. Override via `AuthConfig` env vars if you ever rotate.
-pub const DEFAULT_AUDIENCE: &str = "memnoth-mcp";
+pub const DEFAULT_AUDIENCE: &str = "memnoth-mcp-hosted";
+
+/// Audience carried by user install tokens minted before the
+/// `memnoth-mcp-hosted` flip. A verifier constructed with no explicit
+/// audience still accepts this audience during the transition, so
+/// tokens minted before the flip keep working until they expire
+/// (the sidecar tokens above live up to 90 days). An explicitly
+/// configured audience is exact and does not get this fallback.
+/// Remove once every pre-flip token has expired.
+pub const LEGACY_AUDIENCE: &str = "memnoth-mcp";
 /// Default JWT issuer; the Hono sidecar mints with this `iss`.
 pub const DEFAULT_ISSUER: &str = "astrivya-memnoth-install";
 
@@ -79,6 +88,12 @@ struct Claims {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     team_ids: Vec<String>,
+    /// Call-budget reservation the token draws against. Additive claim:
+    /// tokens minted without it parse as `None`, and it is omitted from
+    /// serialization when absent so pre-existing token payloads are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation_id: Option<String>,
 }
 
 impl Claims {
@@ -131,7 +146,11 @@ impl Hs256UserJwtVerifier {
     /// Construct a new HS256 verifier.
     ///
     /// - `secret`: the raw shared secret bytes. Must be non-empty.
-    /// - `audience`: expected `aud` claim. Defaults to `memnoth-mcp`.
+    /// - `audience`: expected `aud` claim. Defaults to
+    ///   `memnoth-mcp-hosted`; on that default path the legacy
+    ///   `memnoth-mcp` audience is also accepted during the transition
+    ///   (see `LEGACY_AUDIENCE`). An explicit audience is authoritative
+    ///   and accepted exactly as given.
     /// - `issuer`: expected `iss` claim. Defaults to `astrivya-memnoth-install`.
     pub fn new(
         secret: impl AsRef<[u8]>,
@@ -142,12 +161,20 @@ impl Hs256UserJwtVerifier {
         if secret.is_empty() {
             return None;
         }
+        let audience_is_default = audience.is_none();
         let audience = audience.unwrap_or_else(|| DEFAULT_AUDIENCE.to_string());
         let issuer = issuer.unwrap_or_else(|| DEFAULT_ISSUER.to_string());
 
         let key = DecodingKey::from_secret(secret);
         let mut validation = Validation::new(Algorithm::HS256);
-        validation.set_audience(&[&audience]);
+        if audience_is_default {
+            // Transition: the default verifier accepts the hosted
+            // audience and the legacy one, so pre-flip tokens keep
+            // working until they expire.
+            validation.set_audience(&[&audience, LEGACY_AUDIENCE]);
+        } else {
+            validation.set_audience(&[&audience]);
+        }
         validation.set_issuer(&[&issuer]);
         validation.leeway = CLOCK_SKEW_LEEWAY_SECS;
         // We do our own required-claims enforcement in the Claims struct
@@ -167,7 +194,10 @@ impl Hs256UserJwtVerifier {
         })
     }
 
-    /// The expected audience (handy for tests + diagnostics).
+    /// The primary expected audience (handy for tests + diagnostics).
+    /// On the default path this is `DEFAULT_AUDIENCE`; see
+    /// `LEGACY_AUDIENCE` for the audience also accepted there during
+    /// the transition.
     pub fn audience(&self) -> &str {
         &self.audience
     }
@@ -264,7 +294,9 @@ mod tests {
     #[test]
     fn new_uses_documented_defaults() {
         let v = Hs256UserJwtVerifier::new(b"secret", None, None).unwrap();
-        assert_eq!(v.audience(), "memnoth-mcp");
+        assert_eq!(v.audience(), "memnoth-mcp-hosted");
+        assert_eq!(DEFAULT_AUDIENCE, "memnoth-mcp-hosted");
+        assert_eq!(LEGACY_AUDIENCE, "memnoth-mcp");
     }
 
     /// Scope normalization handles both `scope` (space-separated) and
@@ -280,6 +312,7 @@ mod tests {
             scope: Some("mcp:read mcp:write".into()),
             scopes: Some(vec!["mcp:write".into(), "mcp:admin".into()]),
             team_ids: Vec::new(),
+            reservation_id: None,
         };
         let s = c.normalized_scopes();
         assert_eq!(s, vec!["mcp:read", "mcp:write", "mcp:admin"]);
@@ -297,6 +330,7 @@ mod tests {
             scope: None,
             scopes: None,
             team_ids: Vec::new(),
+            reservation_id: None,
         };
         assert!(c.normalized_scopes().is_empty());
     }
@@ -313,6 +347,7 @@ mod tests {
             scope: None,
             scopes: None,
             team_ids: vec!["team-a".into(), "team-b".into()],
+            reservation_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(
@@ -336,6 +371,7 @@ mod tests {
             scope: None,
             scopes: None,
             team_ids: Vec::new(),
+            reservation_id: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("team_ids"), "{json}");
@@ -357,6 +393,64 @@ mod tests {
         assert_eq!(c.sub, "usr_old");
         assert_eq!(c.jti, "tok_old");
         assert!(c.teams().is_empty());
+    }
+
+    /// `reservation_id` survives a serde round trip when present.
+    #[test]
+    fn reservation_id_round_trip_when_present() {
+        let c = Claims {
+            sub: "u".into(),
+            jti: "j".into(),
+            exp: 0,
+            iat: None,
+            nbf: None,
+            scope: None,
+            scopes: None,
+            team_ids: Vec::new(),
+            reservation_id: Some("3f6d8c2e-0000-4000-8000-000000000001".into()),
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            json.contains("\"reservation_id\":\"3f6d8c2e-0000-4000-8000-000000000001\""),
+            "{json}"
+        );
+        let back: Claims = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.reservation_id.as_deref(),
+            Some("3f6d8c2e-0000-4000-8000-000000000001")
+        );
+    }
+
+    /// `reservation_id` is omitted from serialization when absent, so
+    /// tokens minted without a reservation keep their pre-existing
+    /// payload shape, and an old payload without the field parses as
+    /// `None`.
+    #[test]
+    fn reservation_id_round_trip_omitted_when_absent() {
+        let c = Claims {
+            sub: "u".into(),
+            jti: "j".into(),
+            exp: 0,
+            iat: None,
+            nbf: None,
+            scope: None,
+            scopes: None,
+            team_ids: Vec::new(),
+            reservation_id: None,
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("reservation_id"), "{json}");
+        let back: Claims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.reservation_id, None);
+
+        let old = r#"{
+            "sub": "usr_old",
+            "jti": "tok_old",
+            "exp": 4102444800,
+            "scope": "mcp:read"
+        }"#;
+        let old: Claims = serde_json::from_str(old).unwrap();
+        assert_eq!(old.reservation_id, None);
     }
 
     /// The 60s leeway is a u64 constant — surface it for runtime
