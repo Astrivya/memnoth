@@ -91,8 +91,10 @@ pub fn render_doctor(report: &DoctorReport) -> String {
             text.push_str(&format!(
                 "  {:<8} {} · {} tools\n",
                 launch.client,
-                if launch.initialized {
+                if launch.healthy() {
                     "initialize ok"
+                } else if launch.initialized {
+                    "tools/list failed"
                 } else if launch.started {
                     "failed"
                 } else {
@@ -100,7 +102,7 @@ pub fn render_doctor(report: &DoctorReport) -> String {
                 },
                 launch.tool_count,
             ));
-            if !launch.initialized {
+            if !launch.healthy() {
                 text.push_str(&format!("           {}\n", ellipsize(&launch.detail, 110)));
             }
         }

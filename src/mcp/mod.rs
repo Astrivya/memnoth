@@ -27,6 +27,7 @@
 
 pub mod apps;
 pub(crate) mod clients;
+pub(crate) mod health;
 mod render;
 
 use std::collections::BTreeMap;
@@ -112,6 +113,15 @@ pub struct HostLaunch {
     pub initialized: bool,
     /// Tools the server advertised after the handshake.
     pub tool_count: usize,
+    /// Whether `tools/list` answered with at least one tool. A handshake
+    /// that answers but whose `tools/list` fails, never arrives, or returns
+    /// zero tools is not ok: every registration this probe launches serves
+    /// at least one tool, so zero is a broken advertisement, not health.
+    pub tools_list_ok: bool,
+    /// Epoch milliseconds when this probe snapshot was taken, when the probe
+    /// ran. Compared against the config file's mtime to tell a snapshot of
+    /// the current config from one a later edit superseded.
+    pub probed_at_ms: Option<i64>,
     /// Protocol the initialize reply named, when it answered.
     pub protocol: Option<String>,
     /// Version the server reported in `serverInfo`, when it answered.
@@ -120,6 +130,22 @@ pub struct HostLaunch {
     pub read_only: Option<bool>,
     /// The verdict, or the first failure line.
     pub detail: String,
+}
+
+impl HostLaunch {
+    /// Whether this probe proves a working launch: the process started, the
+    /// handshake answered, and `tools/list` returned at least one tool.
+    pub fn healthy(&self) -> bool {
+        self.started && self.initialized && self.tools_list_ok
+    }
+
+    /// Whether this snapshot predates the config file it was read from, so
+    /// it describes a config that may no longer exist. A snapshot with no
+    /// timestamp is stale; an unreadable config is not evidence of a newer
+    /// write and is not stale on this evidence alone.
+    pub fn is_probe_stale(&self) -> bool {
+        health::launch_is_stale(self)
+    }
 }
 
 /// What `mcp add` wrote.
@@ -523,6 +549,40 @@ const KG_PRIMARY_ADVERTISED: &[&str] = &[
     "kg_dead",
 ];
 
+/// Tools that refuse while the server is read-only, restated from the server
+/// catalogue for the same reason [`KG_PRIMARY_ADVERTISED`] is: this crate
+/// cannot depend on the server crate. Only membership matters here — a host
+/// with a deny list is told not to offer these names on a read-only
+/// registration, so it never prompts for a call the server would refuse.
+/// Tools that still serve while read-only are deliberately absent, including
+/// the search tools whose access counters make their wire annotations say
+/// otherwise.
+const READ_ONLY_REFUSED_TOOLS: &[&str] = &[
+    "mem_add_fact",
+    "mem_forget",
+    "mem_ingest",
+    "mem_merge",
+    "mem_supersede",
+    "coord_claim",
+    "coord_heartbeat",
+    "coord_join",
+    "coord_leave",
+    "coord_release",
+    "coord_send",
+    "coord_task_claim",
+    "coord_task_create",
+    "kg_index",
+];
+
+/// The refused-while-read-only tools one profile advertises, in the sorted
+/// order [`advertised_names`] already returns.
+fn read_only_disabled_tools(profile: Profile) -> Vec<String> {
+    advertised_names(profile, web_research_enabled())
+        .into_iter()
+        .filter(|name| READ_ONLY_REFUSED_TOOLS.contains(&name.as_str()))
+        .collect()
+}
+
 /// Whether web-research tools are opted into, mirroring
 /// `crates/memnoth-mcp/src/web.rs::enabled`.
 fn web_research_enabled() -> bool {
@@ -624,7 +684,7 @@ pub fn doctor(ctx: &AppContext) -> Result<DoctorReport> {
 
     let ok = server_ok != Some(false)
         && clients.iter().all(|client| client.ok)
-        && host_launches.iter().all(|launch| launch.initialized);
+        && host_launches.iter().all(HostLaunch::healthy);
 
     Ok(DoctorReport {
         url: ctx.mcp_url(),
@@ -701,6 +761,8 @@ fn run_http_launch(client: &str, path: String, http: clients::RegisteredHttp) ->
         started: false,
         initialized: false,
         tool_count: 0,
+        tools_list_ok: false,
+        probed_at_ms: Some(crate::session::now_ms()),
         protocol: None,
         server_version: None,
         read_only: None,
@@ -717,20 +779,43 @@ fn run_http_launch(client: &str, path: String, http: clients::RegisteredHttp) ->
             return base;
         }
     };
+    // `started` here means the connection was attempted, not that a process
+    // was spawned — there is no local process to start. The stdio probe
+    // reserves the flag for a successful spawn; both keep `healthy()` honest
+    // because it also requires `initialized` and `tools_list_ok`.
     base.started = true;
     match Client::connect(Box::new(transport), HOST_LAUNCH_TIMEOUT) {
         Ok(mut connected) => {
             base.initialized = true;
             base.protocol = Some(connected.server().protocol.clone());
             base.server_version = Some(connected.server().version.clone());
-            base.tool_count = connected
-                .refresh_tools()
-                .map(|tools| tools.len())
-                .unwrap_or(0);
-            base.detail = format!("{} answered · {} tools", "server/discover", base.tool_count);
+            match connected.refresh_tools() {
+                Ok(tools) => {
+                    base.tool_count = tools.len();
+                    base.tools_list_ok = !tools.is_empty();
+                    base.detail = if base.tools_list_ok {
+                        format!("{} answered · {} tools", "server/discover", base.tool_count)
+                    } else {
+                        format!(
+                            "{} answered · 0 tools (tools/list returned no tools)",
+                            "server/discover"
+                        )
+                    };
+                }
+                Err(error) => {
+                    base.tool_count = 0;
+                    base.tools_list_ok = false;
+                    base.detail = format!(
+                        "{} answered · tools/list failed: {error:#}",
+                        "server/discover"
+                    );
+                }
+            }
+            base.probed_at_ms = Some(crate::session::now_ms());
             base
         }
         Err(error) => {
+            base.probed_at_ms = Some(crate::session::now_ms());
             base.detail = format!("HTTP probe failed: {error:#}");
             base
         }
@@ -774,6 +859,8 @@ fn run_host_launch(
                 started: false,
                 initialized: false,
                 tool_count: 0,
+                tools_list_ok: false,
+                probed_at_ms: Some(crate::session::now_ms()),
                 protocol: None,
                 server_version: None,
                 read_only: read_only_flag(&launch),
@@ -907,23 +994,30 @@ fn run_host_launch(
         .and_then(|info| info.get("version"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let tool_count = replies
-        .iter()
-        .find_map(|reply| reply.pointer("/result/tools").and_then(Value::as_array))
-        .map(Vec::len)
-        .unwrap_or(0);
+    let tools_outcome = health::tools_list_outcome(&replies);
+    let tool_count = tools_outcome.tool_count;
+    let tools_list_ok = tools_outcome.ok;
+    let handshake = if discover.is_some() {
+        "server/discover"
+    } else {
+        "initialize"
+    };
     // Precedence: a server that answered is `initialized` even if it then
     // had to be killed at the deadline — the same rule the TUI probe uses,
-    // so doctor and `/mcps` never disagree about one launch.
-    let detail = if initialized {
-        format!(
-            "{} answered · {tool_count} tools",
-            if discover.is_some() {
-                "server/discover"
-            } else {
-                "initialize"
-            }
-        )
+    // so doctor and `/mcps` never disagree about one launch. An answered
+    // handshake whose `tools/list` failed, never arrived, or came back
+    // empty names that failure instead of the answered line: initialized
+    // without tools is not ok.
+    let detail = if initialized && tools_list_ok {
+        format!("{handshake} answered · {tool_count} tools")
+    } else if initialized {
+        if let Some(error) = &tools_outcome.error {
+            format!("{handshake} answered · tools/list failed: {error}")
+        } else if tools_outcome.has_tools_array {
+            format!("{handshake} answered · 0 tools")
+        } else {
+            format!("{handshake} answered · tools/list did not answer")
+        }
     } else if timed_out {
         format!("did not answer within {}s", HOST_LAUNCH_TIMEOUT.as_secs())
     } else {
@@ -941,6 +1035,8 @@ fn run_host_launch(
         started: true,
         initialized,
         tool_count,
+        tools_list_ok,
+        probed_at_ms: Some(crate::session::now_ms()),
         protocol,
         server_version,
         read_only: read_only_flag(&launch),
@@ -1024,6 +1120,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
             "--token-env names a bearer indirection for HTTP registrations; drop it with --local (local stdio needs no token)"
         );
     }
+    let mut token_came_from_env = false;
     let (url, token, entry, command, vault) = if local {
         if url.is_some() || token.is_some() {
             bail!("--url/--token are for the cloud endpoint; drop them with --local");
@@ -1093,7 +1190,15 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         // it, so it gets the same policy as a provider endpoint.
         crate::net_guard::validate_configured_url(&url)
             .map_err(|error| anyhow::anyhow!("refusing to register an unsafe MCP URL: {error}"))?;
-        let token = token.map(str::to_string).or_else(|| ctx.mcp_token());
+        let (token, came_from_env) = match token {
+            Some(token) => (Some(token.to_string()), false),
+            None => {
+                let from_env = ctx.mcp_token();
+                let came_from_env = from_env.is_some();
+                (from_env, came_from_env)
+            }
+        };
+        token_came_from_env = came_from_env;
         let mut entry = Entry::http(url.clone(), token.clone());
         entry.token_env = token_env;
         (url, token, entry, None, None)
@@ -1149,6 +1254,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         // instead of depending on the host's launch cwd. User-scoped entries
         // get no pin — a personal registration must not freeze one checkout.
         let pinned_entry;
+        let host_entry;
         let entry_ref = if local && matches!(kind, ClientKind::VSCode | ClientKind::OpenCode) {
             pinned_entry = {
                 let mut pinned = entry.clone();
@@ -1159,6 +1265,25 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
                 pinned
             };
             &pinned_entry
+        } else if *kind == ClientKind::Codex
+            && ((local && !allow_writes)
+                || (!entry.is_stdio() && token_came_from_env && entry.token_env.is_none()))
+        {
+            // A host with a deny list gets the refused-while-read-only names
+            // on a read-only local entry. A host with bearer indirection gets
+            // the env var's name when the token itself came from that env
+            // var — never the literal token in its config. An explicitly
+            // passed token keeps the inline form the caller asked for.
+            host_entry = {
+                let mut adjusted = entry.clone();
+                if local {
+                    adjusted.disabled_tools = read_only_disabled_tools(profile);
+                } else {
+                    adjusted.token_env = Some("MEMNOTH_MCP_TOKEN".to_string());
+                }
+                adjusted
+            };
+            &host_entry
         } else {
             &entry
         };
@@ -4023,6 +4148,38 @@ mod tests {
                 },
             );
             assert!(result.is_err(), "team `{bad}` must be refused");
+        }
+    }
+
+    #[test]
+    fn read_only_disabled_tools_match_the_profile_and_never_name_a_serving_tool() {
+        let memory = read_only_disabled_tools(Profile::Memory);
+        assert!(memory.contains(&"mem_add_fact".to_string()), "{memory:?}");
+        assert!(memory.contains(&"kg_index".to_string()), "{memory:?}");
+        assert_eq!(
+            read_only_disabled_tools(Profile::Micro),
+            vec!["mem_add_fact".to_string()],
+            "the micro profile advertises exactly one refused tool"
+        );
+        let coord = read_only_disabled_tools(Profile::Coord);
+        assert!(coord.contains(&"coord_claim".to_string()), "{coord:?}");
+        assert!(coord.contains(&"coord_send".to_string()), "{coord:?}");
+        // Tools that still serve while read-only must never be denied: the
+        // search surface is the read-only registration's whole point.
+        for profile in [
+            Profile::Micro,
+            Profile::Memory,
+            Profile::Coord,
+            Profile::Code,
+            Profile::Full,
+        ] {
+            let disabled = read_only_disabled_tools(profile);
+            for serving in ["mem_search", "mem_find_facts", "think", "kg_explore", "now"] {
+                assert!(
+                    !disabled.iter().any(|name| name == serving),
+                    "{profile:?} must not deny {serving}: {disabled:?}"
+                );
+            }
         }
     }
 

@@ -3072,6 +3072,8 @@ mod tests {
                 started: true,
                 initialized: true,
                 tool_count: 22,
+                tools_list_ok: true,
+                probed_at_ms: None,
                 protocol: Some("2026-07-28".to_string()),
                 server_version: Some("9.9.9".to_string()),
                 read_only: Some(true),

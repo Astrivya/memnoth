@@ -40,7 +40,12 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(BIN);
+        command
             .arg("--trust-folder")
             .arg("--root")
             .arg(&self.root)
@@ -52,8 +57,17 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("PATH", &self.bin)
             .env("MEMNOTH_MCP_BIN", self.bin.join("not-a-server"))
-            .output()
-            .unwrap()
+            // Env-named host directories and the bearer env are the
+            // developer's ambient state, not the sandbox's: a test that
+            // wants one sets it explicitly through `run_with_env`.
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("MEMNOTH_MCP_TOKEN");
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        command.output().unwrap()
     }
 
     fn text(output: &Output) -> String {
@@ -245,6 +259,9 @@ fn local_registration_writes_all_four_advertised_clients() {
         assert_eq!(entry["env"]["MEMNOTH_MCP_READ_ONLY"], "1");
         assert!(entry.get("url").is_none(), "{entry}");
         assert!(entry.get("headers").is_none(), "{entry}");
+        if config == sandbox.home.join(".claude.json") {
+            assert_eq!(entry["type"], "stdio", "{entry}");
+        }
     }
 
     let codex = std::fs::read_to_string(sandbox.home.join(".codex").join("config.toml")).unwrap();
@@ -301,6 +318,142 @@ fn allow_writes_changes_the_config_and_the_report() {
     assert_eq!(
         config["mcpServers"]["memnoth"]["env"]["MEMNOTH_MCP_READ_ONLY"],
         "0"
+    );
+}
+
+/// An env-named config directory is where the host reads its config, so it
+/// is where this CLI must write it — never the home-derived default.
+#[test]
+fn an_env_named_config_dir_is_honoured_for_codex() {
+    let sandbox = Sandbox::new();
+    let named = sandbox.home.join("codex-alt");
+    let output = sandbox.run_with_env(
+        &["mcp", "add", "--local", "--clients", "codex"],
+        &[("CODEX_HOME", named.to_str().unwrap())],
+    );
+    // Bogus sandbox server: the verification probe fails, the config stands.
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
+
+    let text = std::fs::read_to_string(named.join("config.toml")).unwrap();
+    assert!(
+        !sandbox.home.join(".codex").join("config.toml").exists(),
+        "the home-derived config must not be written while the env dir is named"
+    );
+    let root: toml::Value = toml::from_str(&text).unwrap();
+    let entry = root
+        .get("mcp_servers")
+        .and_then(|servers| servers.get("memnoth"))
+        .expect("memnoth entry");
+    // The roomier budgets and state-change prompts travel with the entry.
+    assert_eq!(entry["startup_timeout_sec"], toml::Value::Integer(30));
+    assert_eq!(entry["tool_timeout_sec"], toml::Value::Integer(300));
+    assert_eq!(
+        entry["default_tools_approval_mode"],
+        toml::Value::String("writes".to_string())
+    );
+    // A read-only local entry denies the tools that would refuse, and only
+    // those: the search tools must stay reachable.
+    let disabled: Vec<&str> = entry["disabled_tools"]
+        .as_array()
+        .expect("disabled_tools")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert!(disabled.contains(&"mem_add_fact"), "{disabled:?}");
+    assert!(disabled.contains(&"kg_index"), "{disabled:?}");
+    assert!(!disabled.contains(&"mem_search"), "{disabled:?}");
+    assert!(!disabled.contains(&"mem_find_facts"), "{disabled:?}");
+    assert!(!disabled.contains(&"think"), "{disabled:?}");
+}
+
+#[test]
+fn an_env_named_config_dir_is_honoured_for_claude() {
+    let sandbox = Sandbox::new();
+    let named = sandbox.home.join("claude-alt");
+    let output = sandbox.run_with_env(
+        &["mcp", "add", "--local", "--clients", "claude"],
+        &[("CLAUDE_CONFIG_DIR", named.to_str().unwrap())],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", Sandbox::text(&output));
+
+    assert!(
+        !sandbox.home.join(".claude.json").exists(),
+        "the home-derived config must not be written while the env dir is named"
+    );
+    let root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(named.join(".claude.json")).unwrap())
+            .unwrap();
+    let entry = &root["mcpServers"]["memnoth"];
+    assert_eq!(entry["type"], "stdio", "{entry}");
+    assert!(entry.get("url").is_none(), "{entry}");
+}
+
+/// Without the host binary the HTTP registration is written directly, and a
+/// url-only entry must still name its transport or the host reads it as a
+/// local process and skips it.
+#[test]
+fn a_direct_http_registration_names_its_transport() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&[
+        "mcp",
+        "add",
+        "--clients",
+        "claude",
+        "--url",
+        "http://127.0.0.1:9/mcp",
+        "--token",
+        "direct-token",
+    ]);
+    // Closed loopback port: the verification probe fails, the config stands.
+    assert_ne!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+
+    let root: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sandbox.home.join(".claude.json")).unwrap())
+            .unwrap();
+    let entry = &root["mcpServers"]["memnoth"];
+    assert_eq!(entry["type"], "http", "{entry}");
+    assert_eq!(entry["url"], "http://127.0.0.1:9/mcp", "{entry}");
+    assert_eq!(
+        entry["headers"]["Authorization"], "Bearer direct-token",
+        "{entry}"
+    );
+}
+
+/// When the token came from the environment, a host with bearer indirection
+/// gets the env var's name — the literal token never lands in its config.
+#[test]
+fn an_env_sourced_token_is_written_as_an_env_var_name_for_codex() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run_with_env(
+        &[
+            "mcp",
+            "add",
+            "--clients",
+            "codex",
+            "--url",
+            "http://127.0.0.1:9/mcp",
+        ],
+        &[("MEMNOTH_MCP_TOKEN", "env-secret-token")],
+    );
+    assert_ne!(output.status.code(), Some(0), "{}", Sandbox::text(&output));
+
+    let text = std::fs::read_to_string(sandbox.home.join(".codex").join("config.toml")).unwrap();
+    assert!(
+        text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""),
+        "{text}"
+    );
+    assert!(
+        !text.contains("env-secret-token"),
+        "the literal token must not be written: {text}"
+    );
+    assert!(!text.contains("disabled_tools"), "{text}");
+    let root: toml::Value = toml::from_str(&text).unwrap();
+    let entry = &root["mcp_servers"]["memnoth"];
+    assert_eq!(entry["startup_timeout_sec"], toml::Value::Integer(30));
+    assert_eq!(entry["tool_timeout_sec"], toml::Value::Integer(300));
+    assert_eq!(
+        entry["default_tools_approval_mode"],
+        toml::Value::String("writes".to_string())
     );
 }
 

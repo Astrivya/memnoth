@@ -217,7 +217,34 @@ impl ClientKind {
     /// Zed is the only client whose path is not `~/.<name>`: its settings live
     /// under the XDG config directory, and under `%APPDATA%/Zed` on Windows.
     /// VS Code follows the same home-rooted rule for its user `mcp.json`.
+    ///
+    /// Two hosts also honour an env-named config directory: when that variable
+    /// is set and non-empty it replaces the home-derived directory, because
+    /// that is where the host itself reads and writes. An empty value is
+    /// treated as unset rather than as a relative directory.
     pub fn config_path(self, home: &Path) -> PathBuf {
+        match self {
+            Self::Claude => config_path_with_override(
+                home,
+                Path::new(".claude.json"),
+                std::env::var_os("CLAUDE_CONFIG_DIR"),
+                ".claude.json",
+            ),
+            Self::Codex => config_path_with_override(
+                home,
+                Path::new(".codex/config.toml"),
+                std::env::var_os("CODEX_HOME"),
+                "config.toml",
+            ),
+            _ => self.home_config_path(home),
+        }
+    }
+
+    /// The home-derived config path, ignoring any env-named config directory.
+    ///
+    /// The manifest renders paths against a sentinel home, so it must never
+    /// leak the real env-named directory a machine happens to carry.
+    fn home_config_path(self, home: &Path) -> PathBuf {
         match self {
             Self::Claude => home.join(".claude.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
@@ -268,23 +295,44 @@ pub fn manifest() -> Vec<serde_json::Value> {
     ClientKind::ALL
         .into_iter()
         .map(|kind| {
-            // Hosts without project scope report the user path here too;
-            // `config_path_for` is the same function `add` and `doctor` use.
+            // Hosts without project scope report the user path here too. The
+            // sentinel rendering uses the home-derived paths only, so an
+            // env-named config directory on this machine never leaks into a
+            // document meant to be stable across machines.
             json!({
                 "name": kind.name(),
                 "aliases": kind.aliases(),
                 "binary": kind.binary(),
-                "user_config_path": kind.config_path(home).display().to_string(),
-                "project_config_path": kind
-                    .config_path_for(home, Some(workspace))
-                    .display()
-                    .to_string(),
+                "user_config_path": kind.home_config_path(home).display().to_string(),
+                "project_config_path": match kind {
+                    ClientKind::OpenCode | ClientKind::VSCode => kind
+                        .config_path_for(home, Some(workspace))
+                        .display()
+                        .to_string(),
+                    _ => kind.home_config_path(home).display().to_string(),
+                },
                 "container_key": kind.container_key(),
                 "registration_strategy": kind.registration_strategy(),
                 "deep_link_supported": kind.supports_deep_link(),
             })
         })
         .collect()
+}
+
+/// A config path honouring an env-named config directory: the override
+/// directory plus the file's own name when set and non-empty, the
+/// home-derived relative path otherwise. Pure in the override value so tests
+/// need no environment mutation.
+fn config_path_with_override(
+    home: &Path,
+    home_relative: &Path,
+    override_dir: Option<std::ffi::OsString>,
+    override_file: &str,
+) -> PathBuf {
+    match override_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(override_file),
+        None => home.join(home_relative),
+    }
 }
 
 fn opencode_global_config_path(home: &Path) -> PathBuf {
@@ -381,6 +429,10 @@ pub struct Entry {
     /// Env var a supporting host should read the bearer from instead of
     /// storing the token in its config. `None` keeps the legacy inline form.
     pub token_env: Option<String>,
+    /// Tool names a host with a deny list should not offer. Empty unless the
+    /// registering side asked for a narrowed surface, such as a read-only
+    /// local entry, where prompting for a refused call helps nobody.
+    pub disabled_tools: Vec<String>,
     /// Local command to launch. `Some` means stdio, and `url` is ignored.
     pub command: Option<String>,
     /// Arguments passed to `command`.
@@ -396,6 +448,7 @@ impl Entry {
             url: url.into(),
             token,
             token_env: None,
+            disabled_tools: Vec::new(),
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -414,6 +467,7 @@ impl Entry {
             url: String::new(),
             token: None,
             token_env: None,
+            disabled_tools: Vec::new(),
             command: Some(command.into()),
             args,
             env,
@@ -810,9 +864,11 @@ pub fn enabled_state(kind: ClientKind, home: &Path, workspace: Option<&Path>) ->
             codex_enabled(&text)
         }
         ClientKind::Claude => {
-            let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+            let text = std::fs::read_to_string(ClientKind::Claude.config_path(home)).ok()?;
             let root: Value = serde_json::from_str(&text).ok()?;
-            let want = workspace.map(|path| normalize_project_key(&path.display().to_string()))?;
+            let workspace =
+                workspace_or_env_dir(workspace, std::env::var_os("CLAUDE_PROJECT_DIR"))?;
+            let want = normalize_project_key(&workspace.display().to_string());
             let project = root
                 .get("projects")?
                 .as_object()?
@@ -958,6 +1014,21 @@ pub fn set_server_enabled(
     }
 }
 
+/// The project directory a per-project record is keyed by: the caller's
+/// workspace when given, else the env-named project directory the host
+/// exports to the processes it launches. An explicit workspace always wins,
+/// and an empty env value counts as unset. Pure in the env value so tests
+/// need no environment mutation.
+fn workspace_or_env_dir(
+    workspace: Option<&Path>,
+    env_dir: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(workspace) = workspace {
+        return Some(workspace.to_path_buf());
+    }
+    env_dir.filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
 /// Claude keys projects by path with either separator and either case.
 fn normalize_project_key(path: &str) -> String {
     path.replace('\\', "/")
@@ -1062,9 +1133,9 @@ fn set_claude_enabled(
     name: &str,
     enabled: bool,
 ) -> Result<String> {
-    let workspace =
-        workspace.context("Claude's switch is per project, and no workspace was given")?;
-    let path = home.join(".claude.json");
+    let workspace = workspace_or_env_dir(workspace, std::env::var_os("CLAUDE_PROJECT_DIR"))
+        .context("a per-project switch needs a workspace, and no workspace was given")?;
+    let path = ClientKind::Claude.config_path(home);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("cannot read {}", path.display()))?;
     let mut root: Value =
@@ -1521,7 +1592,15 @@ pub fn write_named_for_workspace(
     match kind {
         ClientKind::Codex => write_codex_backup(&path, name, entry, dry_run, true)?,
         ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            write_json_backup(&path, kind.container_key(), name, entry, dry_run, true)?
+            write_json_backup(
+                &path,
+                kind.container_key(),
+                name,
+                entry,
+                dry_run,
+                true,
+                kind == ClientKind::Claude,
+            )?
         }
         ClientKind::OpenCode => write_opencode_backup(&path, name, entry, dry_run, true)?,
     }
@@ -1621,9 +1700,13 @@ fn write_json(
     entry: &Entry,
     dry_run: bool,
 ) -> Result<()> {
-    write_json_backup(path, container, name, entry, dry_run, false)
+    write_json_backup(path, container, name, entry, dry_run, false, false)
 }
 
+/// `typed` names the transport in the written entry. One host reads a
+/// typeless entry by its fields and treats a url-only entry as a local
+/// process, so its direct-file fallback must say which transport it means;
+/// the other JSON hosts keep their untyped shape.
 fn write_json_backup(
     path: &Path,
     container: &str,
@@ -1631,6 +1714,7 @@ fn write_json_backup(
     entry: &Entry,
     dry_run: bool,
     backup_once: bool,
+    typed: bool,
 ) -> Result<()> {
     let mut root = match std::fs::read_to_string(path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -1699,6 +1783,12 @@ fn write_json_backup(
         merged.remove("command");
         merged.remove("args");
         merged.remove("env");
+    }
+    if typed {
+        merged.insert(
+            "type".to_string(),
+            json!(if entry.is_stdio() { "stdio" } else { "http" }),
+        );
     }
     // Registering a server is its on state. A disabled entry that is written
     // again must not come back still disabled under a fresh install.
@@ -2237,6 +2327,7 @@ fn write_codex_backup(
         }
         server.remove("url");
         server.remove("http_headers");
+        server.remove("bearer_token_env_var");
     } else {
         server.insert("url".to_string(), toml::Value::String(entry.url.clone()));
         server.remove("command");
@@ -2263,6 +2354,38 @@ fn write_codex_backup(
             headers.insert(
                 "Authorization".to_string(),
                 toml::Value::String(authorization),
+            );
+        }
+    }
+
+    if name.eq_ignore_ascii_case(SERVER_NAME) {
+        // The host's own budgets are hostile to this server: a short startup
+        // budget can leave the first turn with no tools at all, and a short
+        // per-call budget cuts long-running calls. Write roomier defaults,
+        // and restrict prompts to the tools that change state. A value the
+        // person hand-set in this table wins over every default here.
+        server
+            .entry("startup_timeout_sec".to_string())
+            .or_insert_with(|| toml::Value::Integer(30));
+        server
+            .entry("tool_timeout_sec".to_string())
+            .or_insert_with(|| toml::Value::Integer(300));
+        server
+            .entry("default_tools_approval_mode".to_string())
+            .or_insert_with(|| toml::Value::String("writes".to_string()));
+        if entry.disabled_tools.is_empty() {
+            server.remove("disabled_tools");
+        } else {
+            server.insert(
+                "disabled_tools".to_string(),
+                toml::Value::Array(
+                    entry
+                        .disabled_tools
+                        .iter()
+                        .cloned()
+                        .map(toml::Value::String)
+                        .collect(),
+                ),
             );
         }
     }
@@ -3452,5 +3575,151 @@ mod tests {
         // A second add must not overwrite the one-time backup.
         write_for_workspace(ClientKind::Cursor, dir.path(), None, &entry(), false).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    }
+
+    #[test]
+    fn an_env_named_config_dir_wins_and_empty_counts_as_unset() {
+        let home = Path::new("/home/example");
+        let relative = Path::new(".codex/config.toml");
+        let named = config_path_with_override(
+            home,
+            relative,
+            Some(std::ffi::OsString::from("/opt/host-config")),
+            "config.toml",
+        );
+        assert_eq!(named, Path::new("/opt/host-config/config.toml"));
+        for unset in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(
+                config_path_with_override(home, relative, unset, "config.toml"),
+                home.join(".codex/config.toml"),
+                "an unset or empty override keeps the home-derived path"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_workspace_beats_the_env_named_project_dir() {
+        let explicit = Path::new("/explicit/repo");
+        assert_eq!(
+            workspace_or_env_dir(Some(explicit), Some(std::ffi::OsString::from("/env/repo"))),
+            Some(explicit.to_path_buf())
+        );
+        assert_eq!(
+            workspace_or_env_dir(None, Some(std::ffi::OsString::from("/env/repo"))),
+            Some(PathBuf::from("/env/repo"))
+        );
+        assert_eq!(
+            workspace_or_env_dir(None, Some(std::ffi::OsString::new())),
+            None,
+            "an empty env value names no project"
+        );
+        assert_eq!(workspace_or_env_dir(None, None), None);
+    }
+
+    #[test]
+    fn a_typed_direct_entry_names_its_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+
+        write_json_backup(&path, "mcpServers", "memnoth", &entry(), false, false, true).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = &root["mcpServers"][SERVER_NAME];
+        assert_eq!(written["type"], "http", "{written}");
+        assert_eq!(written["url"], entry().url, "{written}");
+
+        write_json_backup(
+            &path,
+            "mcpServers",
+            "memnoth",
+            &local_entry(),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = &root["mcpServers"][SERVER_NAME];
+        assert_eq!(written["type"], "stdio", "{written}");
+        assert!(written.get("url").is_none(), "{written}");
+    }
+
+    #[test]
+    fn codex_writer_defaults_timeouts_and_approval_and_keeps_hand_set_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_codex(&path, "memnoth", &entry(), false).unwrap();
+        let read_entry = |path: &Path| -> toml::Value {
+            let root: toml::Value =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            root["mcp_servers"][SERVER_NAME].clone()
+        };
+        let written = read_entry(&path);
+        assert_eq!(written["startup_timeout_sec"], toml::Value::Integer(30));
+        assert_eq!(written["tool_timeout_sec"], toml::Value::Integer(300));
+        assert_eq!(
+            written["default_tools_approval_mode"],
+            toml::Value::String("writes".to_string())
+        );
+
+        // A hand-set budget survives a re-add untouched.
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nstartup_timeout_sec = 45\ntool_timeout_sec = 600\ndefault_tools_approval_mode = \"prompt\"\n",
+        )
+        .unwrap();
+        write_codex(&path, "memnoth", &entry(), false).unwrap();
+        let written = read_entry(&path);
+        assert_eq!(written["startup_timeout_sec"], toml::Value::Integer(45));
+        assert_eq!(written["tool_timeout_sec"], toml::Value::Integer(600));
+        assert_eq!(
+            written["default_tools_approval_mode"],
+            toml::Value::String("prompt".to_string())
+        );
+    }
+
+    #[test]
+    fn codex_writer_deny_list_follows_the_entry_and_stdio_clears_a_stale_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        let mut http = Entry::http("https://example.test/mcp", None);
+        http.token_env = Some("MEMNOTH_MCP_TOKEN".to_string());
+        write_codex(&path, "memnoth", &http, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("bearer_token_env_var = \"MEMNOTH_MCP_TOKEN\""),
+            "{text}"
+        );
+
+        // Switching to a local entry with a deny list: the stale bearer
+        // indirection goes, the deny list arrives.
+        let mut local = local_entry();
+        local.disabled_tools = vec!["mem_add_fact".to_string(), "kg_index".to_string()];
+        write_codex(&path, "memnoth", &local, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("bearer_token_env_var"), "{text}");
+        assert!(text.contains("disabled_tools"), "{text}");
+        assert!(text.contains("\"mem_add_fact\""), "{text}");
+
+        // Re-registering without a deny list (writes allowed) removes it, so
+        // a stale read-only restriction cannot outlive the switch.
+        let mut writable = local_entry();
+        writable
+            .env
+            .insert("MEMNOTH_MCP_READ_ONLY".to_string(), "0".to_string());
+        write_codex(&path, "memnoth", &writable, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("disabled_tools"), "{text}");
+    }
+
+    #[test]
+    fn codex_writer_leaves_third_party_entries_on_the_old_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_codex(&path, "other", &entry(), false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("startup_timeout_sec"), "{text}");
+        assert!(!text.contains("default_tools_approval_mode"), "{text}");
+        assert!(text.contains("Bearer secret-token"), "{text}");
     }
 }
