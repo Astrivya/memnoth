@@ -182,6 +182,20 @@ pub fn render_env_file_summary(path: &str, keys: usize) -> String {
     }
 }
 
+/// Render environment key names, one per line, in input order.
+///
+/// Safe to print for the same reason as [`render_env_file_summary`]: this
+/// accepts only names, never pairs or values. A secret lives in a value, and no
+/// value can reach output through this function. Names are expected to be the
+/// single-line keys [`parse`] accepts; an empty slice renders as `no env keys`.
+pub fn render_env_key_names(names: &[String]) -> String {
+    if names.is_empty() {
+        "no env keys".to_string()
+    } else {
+        names.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +314,49 @@ mod tests {
         assert_eq!(rendered, "env .env keys=0");
         assert!(!rendered.contains('\n'));
         assert!(!rendered.contains('\r'));
+    }
+
+    #[test]
+    fn env_key_names_render_exactly_as_expected() {
+        // (input names, exact expected output): empty, mixed, duplicate, unicode.
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "no env keys"),
+            (
+                &["MEMNOTH_LOG_FILTER", "A", "MEMNOTH_MCP_PROFILE"],
+                "MEMNOTH_LOG_FILTER\nA\nMEMNOTH_MCP_PROFILE",
+            ),
+            (&["A", "A", "B", "A"], "A\nA\nB\nA"),
+            (
+                &["ÜBER_KEY", "中文键", "ключ", "E_🔑"],
+                "ÜBER_KEY\n中文键\nключ\nE_🔑",
+            ),
+        ];
+
+        for (names, expected) in cases {
+            let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+            assert_eq!(render_env_key_names(&owned), *expected, "input: {names:?}");
+        }
+    }
+
+    #[test]
+    fn env_key_names_render_one_line_per_item_and_no_values() {
+        let names: Vec<String> = ["A", "B", "A", "ÜBER", "中文键"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let rendered = render_env_key_names(&names);
+
+        let lines: Vec<&str> = rendered.split('\n').collect();
+        assert_eq!(lines.len(), names.len(), "exactly one line per item");
+        for (line, name) in lines.iter().zip(names.iter()) {
+            assert_eq!(*line, name, "each line is the name in input order");
+            assert!(!line.contains('='), "no values may be rendered");
+            assert!(!line.contains('\r'), "a rendered line must not carry CR");
+        }
+
+        let empty = render_env_key_names(&[]);
+        assert_eq!(empty, "no env keys");
+        assert!(!empty.contains('\n'));
+        assert!(!empty.contains('='));
     }
 }

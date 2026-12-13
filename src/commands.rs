@@ -359,6 +359,18 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
                     data,
                 ))
             }
+            KgCommand::Semdiff { base, head } => {
+                let receipt = kg::semantic_diff_refs(ctx, base, head)
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                let data = serde_json::to_value(&receipt)
+                    .context("serialize kg semdiff receipt")
+                    .map_err(|e| ErrorOutcome::from_anyhow(&e))?;
+                Ok(Outcome::new(
+                    "kg.semdiff",
+                    kg::render_semdiff(&receipt),
+                    data,
+                ))
+            }
             KgCommand::Callpath { from, to } => {
                 let report =
                     kg::callpath(ctx, from, to).map_err(|e| ErrorOutcome::from_anyhow(&e))?;
@@ -1443,6 +1455,7 @@ pub fn execute(ctx: &AppContext, verb: &Verb) -> Result<Outcome, ErrorOutcome> {
         Verb::Pwd(_) => Ok(crate::cd::pwd(ctx)),
         Verb::Demo => demo::run(ctx),
         Verb::Brief => crate::tui::commands::brief::run(ctx),
+        Verb::Import(args) => crate::external_import::run(ctx, args),
     }
 }
 

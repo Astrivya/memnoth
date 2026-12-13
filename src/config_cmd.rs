@@ -574,7 +574,23 @@ pub fn set(ctx: &crate::context::AppContext, args: &crate::cli::ConfigSetArgs) -
                 Some(preset.wire_format.name().to_string());
         }
         "provider.model" => {
-            config.provider.get_or_insert_default().model = Some(args.value.clone())
+            let provider = config.provider.get_or_insert_default();
+            // An explicit price pair states what one model costs, so it
+            // belongs to the model it was set under — the rule the
+            // context-window and reasoning-efforts stamps below enforce
+            // by name. The pair has no stamp field yet, so this write
+            // side enforces it instead: switching models drops the pair
+            // in the same save, and pricing falls back to the built-in
+            // rate for the new model at load. Copying that rate into the
+            // file would freeze it and let it outlive an env model
+            // override. Re-setting the current model keeps the pair, as
+            // does naming a first model (a pair set with no model is
+            // provider-wide, like an unset stamp).
+            if provider.model.is_some() && provider.model.as_deref() != Some(args.value.as_str()) {
+                provider.input_per_mtok = None;
+                provider.output_per_mtok = None;
+            }
+            provider.model = Some(args.value.clone());
         }
         "provider.base_url" => {
             config.provider.get_or_insert_default().base_url = Some(args.value.clone())
@@ -866,6 +882,26 @@ mod tests {
         }
     }
 
+    /// Serialises the tests that resolve settings, so a `MEMNOTH_MODEL`
+    /// set by one cannot leak into another's `Settings::load`.
+    static ENV_MODEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn set_key(ctx: &crate::context::AppContext, key: &str, value: &str) {
+        set(
+            ctx,
+            &crate::cli::ConfigSetArgs {
+                key: key.to_string(),
+                value: value.to_string(),
+                json: false,
+            },
+        )
+        .unwrap_or_else(|error| panic!("{key}={value} must be accepted: {error:#}"));
+    }
+
+    fn saved_config(ctx: &crate::context::AppContext) -> Config {
+        toml::from_str(&std::fs::read_to_string(&ctx.config_path).unwrap()).unwrap()
+    }
+
     #[test]
     fn provider_kind_uses_the_runtime_parser_not_a_second_allow_list() {
         let dir = tempfile::tempdir().unwrap();
@@ -1054,6 +1090,113 @@ mod tests {
         assert!(
             !ctx.config_path.exists(),
             "a refused value must not be written"
+        );
+    }
+
+    #[test]
+    fn switching_model_drops_the_previous_models_price_pair() {
+        let _lock = ENV_MODEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prior_model = std::env::var_os("MEMNOTH_MODEL");
+        // SAFETY: ENV_MODEL_LOCK is held for the whole test and the prior
+        // value is restored below before any assertion can panic, so the
+        // load under test sees no env model.
+        unsafe {
+            std::env::remove_var("MEMNOTH_MODEL");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        set_key(&ctx, "provider.model", "claude-sonnet-4-5");
+        set_key(&ctx, "provider.input_per_mtok", "111");
+        set_key(&ctx, "provider.output_per_mtok", "222");
+        let provider = saved_config(&ctx).provider.unwrap();
+        assert_eq!(provider.input_per_mtok, Some(111.0));
+        assert_eq!(provider.output_per_mtok, Some(222.0));
+
+        set_key(&ctx, "provider.model", "gpt-4.1-mini");
+        let saved = saved_config(&ctx);
+        let provider = saved.provider.as_ref().unwrap();
+        assert_eq!(provider.model.as_deref(), Some("gpt-4.1-mini"));
+        assert_eq!(
+            provider.input_per_mtok, None,
+            "the previous model's pair must not survive a switch"
+        );
+        assert_eq!(provider.output_per_mtok, None);
+
+        // Resolving falls back to the built-in rate for the new model,
+        // never to the switched-away custom pair.
+        let settings = crate::provider::Settings::load(&saved).unwrap();
+        assert_eq!(settings.model, "gpt-4.1-mini");
+        assert_eq!(
+            settings.pricing,
+            crate::provider::builtin_price("gpt-4.1-mini")
+        );
+
+        // Re-setting the same model keeps a pair set for it.
+        set_key(&ctx, "provider.input_per_mtok", "11");
+        set_key(&ctx, "provider.output_per_mtok", "22");
+        set_key(&ctx, "provider.model", "gpt-4.1-mini");
+        let provider = saved_config(&ctx).provider.unwrap();
+        assert_eq!(provider.input_per_mtok, Some(11.0));
+        assert_eq!(provider.output_per_mtok, Some(22.0));
+
+        // Switching to a model with no built-in rate leaves the pair
+        // cleared, so pricing resolves as unknown rather than stale.
+        set_key(&ctx, "provider.model", "a-local-model");
+        let saved = saved_config(&ctx);
+        let provider = saved.provider.as_ref().unwrap();
+        assert_eq!(provider.input_per_mtok, None);
+        assert_eq!(provider.output_per_mtok, None);
+        let settings = crate::provider::Settings::load(&saved).unwrap();
+        assert_eq!(settings.pricing, None);
+
+        // SAFETY: still under ENV_MODEL_LOCK; restore the prior value.
+        unsafe {
+            match prior_model {
+                Some(value) => std::env::set_var("MEMNOTH_MODEL", value),
+                None => std::env::remove_var("MEMNOTH_MODEL"),
+            }
+        }
+    }
+
+    #[test]
+    fn env_model_override_does_not_resurrect_a_switched_away_price_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = scratch_context(dir.path());
+        set_key(&ctx, "provider.model", "claude-sonnet-4-5");
+        set_key(&ctx, "provider.input_per_mtok", "111");
+        set_key(&ctx, "provider.output_per_mtok", "222");
+        set_key(&ctx, "provider.model", "gpt-4.1-mini");
+        let saved = saved_config(&ctx);
+        assert_eq!(saved.provider.as_ref().unwrap().input_per_mtok, None);
+        assert_eq!(saved.provider.as_ref().unwrap().output_per_mtok, None);
+
+        let _lock = ENV_MODEL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prior_model = std::env::var_os("MEMNOTH_MODEL");
+        // SAFETY: ENV_MODEL_LOCK is held and the prior value is restored
+        // before any assertion can panic.
+        unsafe {
+            std::env::set_var("MEMNOTH_MODEL", "claude-sonnet-4-5");
+        }
+        let resolved = crate::provider::Settings::load(&saved);
+        // SAFETY: still under ENV_MODEL_LOCK; restore the prior value.
+        unsafe {
+            match prior_model {
+                Some(value) => std::env::set_var("MEMNOTH_MODEL", value),
+                None => std::env::remove_var("MEMNOTH_MODEL"),
+            }
+        }
+
+        let settings = resolved.unwrap();
+        assert_eq!(settings.model, "claude-sonnet-4-5");
+        assert_eq!(
+            settings.pricing,
+            crate::provider::builtin_price("claude-sonnet-4-5"),
+            "the env model must price from its own rate, not the pair \
+             set for it before the switch away"
         );
     }
 }
