@@ -225,8 +225,176 @@ pub fn comparison(a: Option<&Observation>, b: &Observation) -> Option<String> {
     ))
 }
 
+/// A compact one-line summary drawn entirely from an observation's own fields.
+///
+/// Pure and deterministic: no I/O, clock or global state is read, so the same
+/// observation always renders the same single line, with no trailing newline.
+/// Nothing is invented: an absent seed reads as `seed=?`, never `seed=0`.
+/// `unsolved` uses saturating subtraction, so a malformed row with
+/// `solved > total` reads as `unsolved=0` instead of wrapping.
+pub fn summary_line(obs: &Observation) -> String {
+    let unsolved = obs.total.saturating_sub(obs.solved);
+    let seed = match obs.seed {
+        Some(seed) => seed.to_string(),
+        None => "?".to_owned(),
+    };
+    format!(
+        "mn benchmark {} {} solved unsolved={} seed={} ({})",
+        obs.dataset,
+        obs.count_label(),
+        unsolved,
+        seed,
+        obs.ci_method
+    )
+}
+
+/// The dataset label for an observation, echoed verbatim from the field.
+///
+/// Pure and deterministic: the dataset is read as-is, never invented,
+/// normalised or trimmed. A missing (empty or whitespace-only) dataset reads
+/// as `unknown` rather than an empty label or a guessed name — matching
+/// [`Observation::validation_errors`], which treats a trimmed-empty dataset as
+/// absent. `unknown` is a sentinel for missing data, never a dataset name.
+pub fn dataset_label(observation: &Observation) -> String {
+    if observation.dataset.trim().is_empty() {
+        "unknown".to_owned()
+    } else {
+        observation.dataset.clone()
+    }
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+#[cfg(test)]
+mod summary_line_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_strings_for_zero_mixed_and_large_counts() {
+        let cases = [
+            (
+                observation(0, 0),
+                "mn benchmark suite v1 (100q) 0/0 solved unsolved=0 seed=7 \
+                 (bootstrap percentile, 95%)"
+                    .to_owned(),
+            ),
+            (
+                observation(47, 500),
+                "mn benchmark suite v1 (100q) 47/500 solved unsolved=453 seed=7 \
+                 (bootstrap percentile, 95%)"
+                    .to_owned(),
+            ),
+            (
+                observation(usize::MAX, usize::MAX),
+                format!(
+                    "mn benchmark suite v1 (100q) {0}/{0} solved unsolved=0 seed=7 \
+                     (bootstrap percentile, 95%)",
+                    usize::MAX
+                ),
+            ),
+        ];
+
+        for (obs, expected) in cases {
+            let line = summary_line(&obs);
+            assert_eq!(line, expected);
+            assert!(
+                !line.contains('\n'),
+                "summary must be a single line: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn counts_saturate_instead_of_wrapping() {
+        let inverted = observation(usize::MAX, 10);
+        assert_eq!(
+            summary_line(&inverted),
+            format!(
+                "mn benchmark suite v1 (100q) {}/10 solved unsolved=0 seed=7 \
+                 (bootstrap percentile, 95%)",
+                usize::MAX
+            )
+        );
+
+        let wide = observation(5, usize::MAX);
+        assert_eq!(
+            summary_line(&wide),
+            format!(
+                "mn benchmark suite v1 (100q) 5/{} solved unsolved={} seed=7 \
+                 (bootstrap percentile, 95%)",
+                usize::MAX,
+                usize::MAX - 5
+            )
+        );
+    }
+
+    #[test]
+    fn absent_seed_is_unknown_not_zero() {
+        let mut obs = observation(1, 2);
+        obs.seed = None;
+        assert_eq!(
+            summary_line(&obs),
+            "mn benchmark suite v1 (100q) 1/2 solved unsolved=1 seed=? \
+             (bootstrap percentile, 95%)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dataset_label_tests {
+    use super::*;
+
+    fn observation(dataset: &str) -> Observation {
+        Observation {
+            solved: 47,
+            total: 500,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: dataset.to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_normal_blank_whitespace_and_unicode() {
+        let cases = [
+            ("suite v1 (100q)", "suite v1 (100q)"),
+            ("", "unknown"),
+            ("   \t  \n", "unknown"),
+            ("日本語ベンチ v2 (500q)", "日本語ベンチ v2 (500q)"),
+            ("\u{3000}", "unknown"),
+        ];
+
+        for (dataset, expected) in cases {
+            let label = dataset_label(&observation(dataset));
+            assert_eq!(label, expected);
+            assert!(
+                !label.contains('\n'),
+                "no blank dataset may leak a newline: {label:?}"
+            );
+        }
+    }
 }

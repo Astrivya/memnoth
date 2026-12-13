@@ -86,6 +86,17 @@ pub fn compression_summary(before: u64, after: u64) -> CompressionSummary {
     }
 }
 
+/// Render a [`CompressionSummary`] as one stable, single-line report.
+///
+/// Pure: it reads only the summary's fields and performs no I/O and no clock
+/// read. The layout is `compression before=<b> after=<a> saved=<s> ratio=<r>%`.
+pub fn render_compression_summary(summary: &CompressionSummary) -> String {
+    format!(
+        "compression before={} after={} saved={} ratio={}%",
+        summary.before, summary.after, summary.saved, summary.ratio_percent
+    )
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -783,5 +794,34 @@ mod tests {
         let summary = compression_summary(0, 0);
         assert_eq!(summary.saved, 0);
         assert_eq!(summary.ratio_percent, 0);
+    }
+
+    #[test]
+    fn render_compression_summary_formats_all_cases() {
+        let cases = [
+            (
+                200,
+                50,
+                "compression before=200 after=50 saved=150 ratio=75%",
+            ),
+            (50, 200, "compression before=50 after=200 saved=0 ratio=0%"),
+            (0, 0, "compression before=0 after=0 saved=0 ratio=0%"),
+            (
+                u64::MAX,
+                0,
+                "compression before=18446744073709551615 after=0 \
+                 saved=18446744073709551615 ratio=100%",
+            ),
+            (
+                u64::MAX,
+                u64::MAX,
+                "compression before=18446744073709551615 \
+                 after=18446744073709551615 saved=0 ratio=0%",
+            ),
+        ];
+        for (before, after, expected) in cases {
+            let summary = compression_summary(before, after);
+            assert_eq!(render_compression_summary(&summary), expected);
+        }
     }
 }
