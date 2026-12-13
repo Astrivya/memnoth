@@ -1,14 +1,17 @@
-//! Predictive context prefetch: the pure capsule core (F81 slice 1).
+//! Predictive context prefetch: the pure capsule and planning core
+//! (F81 slices 1-2).
 //!
 //! A prefetch capsule is a derived, expiring, generation-stamped bundle of
 //! *predicted* context pieces for the next prompt: pointers to symbols,
 //! tests, decisions and facts, each with a predicted-use probability and a
 //! support count behind it. Prediction proposes; the next prompt disposes.
-//! This module is only the core types and the two gates every capsule must
-//! pass — there is no trajectory recording, no scoring, no store and no
-//! verb wired to it yet.
+//! Slice 1 defines the core types and the two gates every capsule must
+//! pass. Slice 2 adds the pure planner ([`plan_prefetch`]): from observed
+//! turn signals it computes per-kind use rates and selects the pieces a
+//! capsule would carry. There is no store and no verb wired to either
+//! slice yet.
 //!
-//! Two rules shape the core:
+//! Three rules shape the core:
 //!
 //! * **Expired evidence is never served.** A piece whose verification state
 //!   is [`VerificationState::ExpiredEvidence`] is dropped by the expiry gate
@@ -21,6 +24,10 @@
 //!   capsule before they may be reported ([`CapsuleReport::reconcile`]):
 //!   `used + wasted` cannot exceed `predicted`, and rates with a zero
 //!   denominator are `None`, never a fabricated zero.
+//! * **Shadow plans are computed, never served.** In shadow mode the
+//!   planner still selects pieces exactly as it would live, but the plan
+//!   is not serveable, serves nothing, and cannot materialise into a
+//!   capsule: observation without exposure.
 //!
 //! The core reads no clock and performs no I/O: callers pass `now` (seconds
 //! since the Unix epoch) to the gate, so freshness is decided by the caller
@@ -176,6 +183,9 @@ pub enum CapsuleError {
     /// `expires_at` was not after `created_at`: a capsule that is already
     /// expired at birth can never serve a piece.
     InvalidWindow { created_at: i64, expires_at: i64 },
+    /// The plan was not serveable (shadow mode), so it must not materialise
+    /// as a capsule that could be served.
+    NotServeable,
 }
 
 impl fmt::Display for CapsuleError {
@@ -188,6 +198,10 @@ impl fmt::Display for CapsuleError {
             } => write!(
                 f,
                 "capsule expiry {expires_at} is not after creation {created_at}"
+            ),
+            CapsuleError::NotServeable => write!(
+                f,
+                "plan is not serveable and cannot be materialised as a capsule"
             ),
         }
     }
@@ -361,7 +375,7 @@ impl CapsuleReport {
         wasted: u64,
         missed: u64,
     ) -> Result<Self, ReconcileError> {
-        let disposed = used.checked_add(wasted).unwrap_or(u64::MAX);
+        let disposed = used.saturating_add(wasted);
         if disposed > predicted {
             return Err(ReconcileError::OverDisposed {
                 predicted,
@@ -386,6 +400,277 @@ impl CapsuleReport {
             waste_rate: rate(wasted, predicted),
             coverage: rate(used, used + missed),
         })
+    }
+}
+
+/// One observed turn outcome fed to the planner.
+///
+/// A turn signal records that a piece of a given [`PieceKind`] was used (or
+/// offered and not used) at `at_ms`. Signals mirror [`PredictedPiece`]
+/// references: `piece_ref` and `kind` name the same target a predicted
+/// piece would point at. The planner in this slice uses only the kind and
+/// the `used` flag; `at_ms` is carried so a later slice can weight recent
+/// turns without changing this input's shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnSignal {
+    /// Pointer to the piece observed this turn, as in [`PredictedPiece`].
+    pub piece_ref: String,
+    /// What kind of context the pointer names.
+    pub kind: PieceKind,
+    /// Whether the piece was actually used this turn.
+    pub used: bool,
+    /// Turn time, milliseconds since the Unix epoch.
+    pub at_ms: i64,
+}
+
+impl TurnSignal {
+    /// Build a signal, refusing an empty piece reference.
+    pub fn new(
+        piece_ref: String,
+        kind: PieceKind,
+        used: bool,
+        at_ms: i64,
+    ) -> Result<Self, PieceError> {
+        if piece_ref.trim().is_empty() {
+            return Err(PieceError::EmptyRef);
+        }
+        Ok(Self {
+            piece_ref,
+            kind,
+            used,
+            at_ms,
+        })
+    }
+}
+
+/// Why a [`PrefetchPolicy`] could not be constructed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PolicyError {
+    /// The selection threshold was outside `0.0..=1.0` (or not a number).
+    ThresholdOutOfRange(f64),
+}
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PolicyError::ThresholdOutOfRange(t) => {
+                write!(f, "selection threshold {t} is outside 0.0..=1.0")
+            }
+        }
+    }
+}
+
+impl Error for PolicyError {}
+
+/// How the planner turns history into a plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefetchPolicy {
+    /// A kind's use rate must be strictly above this to select its pieces.
+    /// A rate exactly equal to the threshold is not selected.
+    pub threshold: f64,
+    /// Shadow mode: compute the plan for observation only; the plan is
+    /// never serveable while this is set.
+    pub shadow: bool,
+    /// Generation stamp passed through to the plan (and any capsule
+    /// materialised from it) unchanged.
+    pub stamp: GenerationStamp,
+}
+
+impl PrefetchPolicy {
+    /// Build a policy, refusing a threshold outside `0.0..=1.0` (NaN fails
+    /// the range check).
+    pub fn new(threshold: f64, shadow: bool, stamp: GenerationStamp) -> Result<Self, PolicyError> {
+        if !(0.0..=1.0).contains(&threshold) {
+            return Err(PolicyError::ThresholdOutOfRange(threshold));
+        }
+        Ok(Self {
+            threshold,
+            shadow,
+            stamp,
+        })
+    }
+}
+
+/// The observed use rate for one [`PieceKind`]: `used / support_n` over
+/// the signals of that kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KindUseRate {
+    /// The kind this rate describes.
+    pub kind: PieceKind,
+    /// Fraction of this kind's signals that were used, in `0.0..=1.0`.
+    pub use_rate: f64,
+    /// Signals of this kind behind the rate (used and unused).
+    pub support_n: u64,
+}
+
+/// The planner's output for one planning pass: the selected capsule
+/// pieces, the per-kind rates behind them, and the serving gate for this
+/// pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefetchPlan {
+    /// Selected pieces, pointers only, in first-seen history order.
+    pub pieces: Vec<PredictedPiece>,
+    /// Per-kind use rates for every kind present in the history, in
+    /// [`PieceKind`] declaration order — including kinds below the
+    /// threshold, which contribute no pieces.
+    pub kind_rates: Vec<KindUseRate>,
+    /// The policy's generation stamp, passed through unchanged.
+    pub stamp: GenerationStamp,
+    /// The threshold the selection was made against, echoed for receipts.
+    pub threshold: f64,
+    /// Shadow mode this plan was computed under.
+    pub shadow: bool,
+    /// Whether this plan may be served at all: the negation of `shadow` at
+    /// plan time. [`PrefetchPlan::serveable_pieces`] also rechecks
+    /// `shadow`, so an inconsistently hand-built plan fails closed.
+    pub serveable: bool,
+}
+
+impl PrefetchPlan {
+    /// Whether this plan may be served. A shadow plan never may.
+    pub fn is_serveable(&self) -> bool {
+        self.serveable && !self.shadow
+    }
+
+    /// The pieces that may be served from this plan.
+    ///
+    /// Empty for a shadow (or otherwise not serveable) plan, however many
+    /// pieces were computed. Within a serveable plan, pieces carrying
+    /// expired evidence are dropped, as in
+    /// [`PrefetchCapsule::serveable_pieces`]; time expiry is applied when
+    /// the plan materialises into a capsule.
+    pub fn serveable_pieces(&self) -> Vec<&PredictedPiece> {
+        if !self.is_serveable() {
+            return Vec::new();
+        }
+        self.pieces
+            .iter()
+            .filter(|p| !p.is_expired_evidence())
+            .collect()
+    }
+
+    /// Materialise this plan as a capsule carrying its stamp and pieces.
+    ///
+    /// A shadow plan refuses with [`CapsuleError::NotServeable`]: its
+    /// pieces were computed for observation only and must not become a
+    /// capsule that could be served.
+    pub fn into_capsule(
+        self,
+        capsule_id: String,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<PrefetchCapsule, CapsuleError> {
+        if !self.is_serveable() {
+            return Err(CapsuleError::NotServeable);
+        }
+        PrefetchCapsule::new(capsule_id, created_at, expires_at, self.stamp, self.pieces)
+    }
+}
+
+/// Every [`PieceKind`], in declaration order. Rate tallies and receipts
+/// follow this order so output does not depend on history ordering.
+const KIND_ORDER: [PieceKind; 7] = [
+    PieceKind::SymbolSlice,
+    PieceKind::BlastRow,
+    PieceKind::TestRef,
+    PieceKind::Decision,
+    PieceKind::Fact,
+    PieceKind::DocRef,
+    PieceKind::RuleBlock,
+];
+
+fn kind_index(kind: PieceKind) -> usize {
+    match kind {
+        PieceKind::SymbolSlice => 0,
+        PieceKind::BlastRow => 1,
+        PieceKind::TestRef => 2,
+        PieceKind::Decision => 3,
+        PieceKind::Fact => 4,
+        PieceKind::DocRef => 5,
+        PieceKind::RuleBlock => 6,
+    }
+}
+
+/// Plan the next prefetch from observed turn history. Pure: no clock, no
+/// I/O, no mutation of the inputs.
+///
+/// Rates are per kind, not per piece (the slice 2 baseline): for each
+/// [`PieceKind`], `use_rate` is `used / support_n` over the signals of
+/// that kind. Every distinct `(piece_ref, kind)` seen for a kind whose
+/// rate is strictly above `policy.threshold` is emitted once, in
+/// first-seen order, with `p_use` set to that kind's rate and `support_n`
+/// set to the kind's signal count — the evidence behind the rate.
+/// Emitted pieces are [`Grade::Learned`] and
+/// [`VerificationState::NeedsReview`]: the planner has observed use, but
+/// has not rechecked the pieces' evidence, so it claims no verification.
+///
+/// Signals with an empty `piece_ref` are skipped entirely: they cannot
+/// name a piece, so they feed neither the rates nor the output. `at_ms`
+/// does not weight the rates in this slice. The policy's generation stamp
+/// passes through to the plan unchanged.
+///
+/// In shadow mode the selection is still computed in full (for observation
+/// and receipts) but the plan is never serveable.
+pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> PrefetchPlan {
+    let mut totals = [0u64; 7];
+    let mut used_counts = [0u64; 7];
+    let mut distinct: Vec<(&str, PieceKind)> = Vec::new();
+    for signal in history {
+        if signal.piece_ref.trim().is_empty() {
+            continue;
+        }
+        let idx = kind_index(signal.kind);
+        totals[idx] += 1;
+        if signal.used {
+            used_counts[idx] += 1;
+        }
+        let key = (signal.piece_ref.as_str(), signal.kind);
+        if !distinct.contains(&key) {
+            distinct.push(key);
+        }
+    }
+
+    let mut rates = [0.0f64; 7];
+    let mut kind_rates = Vec::new();
+    for (idx, kind) in KIND_ORDER.iter().enumerate() {
+        if totals[idx] > 0 {
+            let use_rate = used_counts[idx] as f64 / totals[idx] as f64;
+            rates[idx] = use_rate;
+            kind_rates.push(KindUseRate {
+                kind: *kind,
+                use_rate,
+                support_n: totals[idx],
+            });
+        }
+    }
+
+    let mut pieces = Vec::new();
+    for (piece_ref, kind) in distinct {
+        let idx = kind_index(kind);
+        if rates[idx] > policy.threshold {
+            // The rate is a ratio of counts and the reference was checked
+            // above, so construction cannot fail here; skip defensively
+            // rather than panic if that ever stops holding.
+            if let Ok(piece) = PredictedPiece::new(
+                piece_ref.to_string(),
+                kind,
+                rates[idx],
+                totals[idx],
+                Grade::Learned,
+                VerificationState::NeedsReview,
+            ) {
+                pieces.push(piece);
+            }
+        }
+    }
+
+    PrefetchPlan {
+        pieces,
+        kind_rates,
+        stamp: policy.stamp.clone(),
+        threshold: policy.threshold,
+        shadow: policy.shadow,
+        serveable: !policy.shadow,
     }
 }
 
@@ -422,6 +707,31 @@ mod tests {
             pieces,
         )
         .expect("test capsule is valid")
+    }
+
+    fn signal(piece_ref: &str, kind: PieceKind, used: bool, at_ms: i64) -> TurnSignal {
+        TurnSignal::new(piece_ref.to_string(), kind, used, at_ms).expect("test signal is valid")
+    }
+
+    fn plan_policy(threshold: f64, shadow: bool) -> PrefetchPolicy {
+        PrefetchPolicy::new(threshold, shadow, stamp()).expect("test policy is valid")
+    }
+
+    /// SymbolSlice: 3 used of 4 (0.75). TestRef: 1 of 2 (0.5).
+    /// Fact: 1 of 4 (0.25). Against a 0.5 threshold only symbols select.
+    fn planning_history() -> Vec<TurnSignal> {
+        vec![
+            signal("sym-a", PieceKind::SymbolSlice, true, 30),
+            signal("fact-1", PieceKind::Fact, true, 10),
+            signal("sym-a", PieceKind::SymbolSlice, true, 20),
+            signal("test-1", PieceKind::TestRef, true, 40),
+            signal("sym-b", PieceKind::SymbolSlice, false, 50),
+            signal("fact-2", PieceKind::Fact, false, 60),
+            signal("fact-3", PieceKind::Fact, false, 70),
+            signal("fact-4", PieceKind::Fact, false, 80),
+            signal("test-2", PieceKind::TestRef, false, 90),
+            signal("sym-a", PieceKind::SymbolSlice, true, 15),
+        ]
     }
 
     #[test]
@@ -591,5 +901,133 @@ mod tests {
         let report = c.reconcile(2, 1, 1).expect("counts fit the capsule");
         assert_eq!(report.predicted, 3);
         assert_eq!(report.unaccounted, 0);
+    }
+
+    #[test]
+    fn planner_selects_kinds_strictly_above_threshold() {
+        let plan = plan_prefetch(&planning_history(), &plan_policy(0.5, false));
+        // Rates are reported for every kind present, in declaration order,
+        // including kinds that contribute no pieces.
+        assert_eq!(
+            plan.kind_rates,
+            vec![
+                KindUseRate {
+                    kind: PieceKind::SymbolSlice,
+                    use_rate: 0.75,
+                    support_n: 4,
+                },
+                KindUseRate {
+                    kind: PieceKind::TestRef,
+                    use_rate: 0.5,
+                    support_n: 2,
+                },
+                KindUseRate {
+                    kind: PieceKind::Fact,
+                    use_rate: 0.25,
+                    support_n: 4,
+                },
+            ]
+        );
+        // Only SymbolSlice is strictly above 0.5: TestRef sits exactly on
+        // the threshold and Fact below it, so neither selects. Every
+        // distinct symbol reference is emitted once (sym-a has three
+        // signals), in first-seen order, carrying the kind rate.
+        let refs: Vec<&str> = plan
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(refs, vec!["sym-a", "sym-b"]);
+        for piece in &plan.pieces {
+            assert_eq!(piece.kind, PieceKind::SymbolSlice);
+            assert_eq!(piece.p_use, 0.75);
+            assert_eq!(piece.support_n, 4);
+            assert_eq!(piece.grade, Grade::Learned);
+            assert_eq!(piece.verification, VerificationState::NeedsReview);
+        }
+        assert_eq!(plan.stamp, stamp());
+        assert_eq!(plan.threshold, 0.5);
+        assert!(!plan.shadow);
+        assert!(plan.serveable);
+        assert!(plan.is_serveable());
+        assert_eq!(plan.serveable_pieces().len(), 2);
+    }
+
+    #[test]
+    fn shadow_plan_computes_pieces_but_is_never_serveable() {
+        let plan = plan_prefetch(&planning_history(), &plan_policy(0.5, true));
+        // The selection is computed in full for observation...
+        assert_eq!(plan.pieces.len(), 2);
+        assert_eq!(plan.kind_rates.len(), 3);
+        // ...but nothing about it may be served, now or as a capsule.
+        assert!(plan.shadow);
+        assert!(!plan.serveable);
+        assert!(!plan.is_serveable());
+        assert!(plan.serveable_pieces().is_empty());
+        assert_eq!(
+            plan.into_capsule("c-shadow".to_string(), 1_700_000_000, 1_700_000_600),
+            Err(CapsuleError::NotServeable)
+        );
+    }
+
+    #[test]
+    fn empty_history_yields_an_empty_plan() {
+        let plan = plan_prefetch(&[], &plan_policy(0.5, false));
+        assert!(plan.pieces.is_empty());
+        assert!(plan.kind_rates.is_empty());
+        assert!(plan.serveable_pieces().is_empty());
+        assert_eq!(plan.stamp, stamp());
+        assert_eq!(plan.threshold, 0.5);
+    }
+
+    #[test]
+    fn plan_materialises_into_a_capsule_carrying_its_stamp() {
+        let plan = plan_prefetch(&planning_history(), &plan_policy(0.5, false));
+        let capsule = plan
+            .into_capsule("c-planned".to_string(), 1_700_000_000, 1_700_000_600)
+            .expect("a non-shadow plan materialises");
+        assert_eq!(capsule.stamp, stamp());
+        assert_eq!(capsule.pieces.len(), 2);
+        // NeedsReview pieces pass the capsule gate flagged, as in slice 1.
+        assert_eq!(capsule.serveable_pieces(1_700_000_100).len(), 2);
+    }
+
+    #[test]
+    fn planner_skips_empty_ref_signals_and_inputs_validate() {
+        let history = vec![
+            TurnSignal {
+                piece_ref: "  ".to_string(),
+                kind: PieceKind::Fact,
+                used: true,
+                at_ms: 1,
+            },
+            signal("fact-9", PieceKind::Fact, false, 2),
+        ];
+        let plan = plan_prefetch(&history, &plan_policy(0.0, false));
+        // The empty reference feeds nothing, so the Fact rate rests on the
+        // one real signal; a zero rate is not strictly above a zero
+        // threshold, so nothing selects.
+        assert_eq!(
+            plan.kind_rates,
+            vec![KindUseRate {
+                kind: PieceKind::Fact,
+                use_rate: 0.0,
+                support_n: 1,
+            }]
+        );
+        assert!(plan.pieces.is_empty());
+
+        assert_eq!(
+            TurnSignal::new(" ".to_string(), PieceKind::Fact, true, 1),
+            Err(PieceError::EmptyRef)
+        );
+        for bad in [-0.1, 1.1, f64::NAN] {
+            assert!(matches!(
+                PrefetchPolicy::new(bad, false, stamp()),
+                Err(PolicyError::ThresholdOutOfRange(_))
+            ));
+        }
+        assert!(PrefetchPolicy::new(0.0, false, stamp()).is_ok());
+        assert!(PrefetchPolicy::new(1.0, false, stamp()).is_ok());
     }
 }
