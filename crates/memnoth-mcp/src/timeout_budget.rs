@@ -20,6 +20,14 @@
 //!
 //! All deadline arithmetic saturates at `i64` bounds rather than wrapping,
 //! so a start near the maximum cannot wrap a deadline into the past.
+//!
+//! [`TimeoutBudget::remaining_ms`] and [`TimeoutBudget::exhausted`] are the
+//! elapsed-time view of the same deadlines: they evaluate
+//! [`TimeoutBudget::deadline_for`] with a start of `0`, so `elapsed_ms` is
+//! measured from the operation start (for [`Phase::Call`] it includes the
+//! connect time). Remaining time is floored at `0`; a negative
+//! `elapsed_ms` is treated as `0` rather than credited back as extra
+//! allowance, and `exhausted` is exactly "no time remains".
 
 /// Phase of a bounded operation, in sequential order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,5 +112,145 @@ impl TimeoutBudget {
         let phase_deadline = started_ms.saturating_add(offset_ms);
         let total_deadline = started_ms.saturating_add(self.total_ms);
         phase_deadline.min(total_deadline)
+    }
+
+    /// Time left in `phase` after `elapsed_ms` since the operation start.
+    ///
+    /// This is `deadline_for(phase, 0) - elapsed_ms`, floored at `0` and
+    /// computed with saturating subtraction, so it never returns a negative
+    /// value and never wraps. `elapsed_ms` shares the origin of
+    /// [`deadline_for`](Self::deadline_for)'s `started_ms`: it is measured
+    /// from the operation start, so for [`Phase::Call`] it includes any
+    /// time already spent connecting.
+    ///
+    /// A negative `elapsed_ms` is clamped to `0`: time cannot be un-spent,
+    /// so a negative value yields the phase's full (total-capped)
+    /// allowance rather than credit beyond it.
+    ///
+    /// Delegating to [`deadline_for`](Self::deadline_for) means the
+    /// `total_ms` cap applies here too. Callers should
+    /// [`validate`](Self::validate) first; the floor and cap keep an
+    /// unvalidated budget from returning a negative remainder.
+    pub fn remaining_ms(&self, phase: Phase, elapsed_ms: i64) -> i64 {
+        let elapsed_ms = elapsed_ms.max(0);
+        self.deadline_for(phase, 0)
+            .saturating_sub(elapsed_ms)
+            .max(0)
+    }
+
+    /// Whether `phase` has no time left after `elapsed_ms` since the
+    /// operation start.
+    ///
+    /// This is exactly `remaining_ms(phase, elapsed_ms) == 0`: true at or
+    /// past the phase deadline (capped by `total_ms`), and false one
+    /// millisecond before a positive deadline. A negative `elapsed_ms` is
+    /// treated as `0`, as in [`remaining_ms`](Self::remaining_ms).
+    pub fn exhausted(&self, phase: Phase, elapsed_ms: i64) -> bool {
+        self.remaining_ms(phase, elapsed_ms) == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // connect deadline offset 1000, call deadline offset 3000, total cap 5000.
+    const BUDGET: TimeoutBudget = TimeoutBudget {
+        connect_ms: 1_000,
+        call_ms: 2_000,
+        total_ms: 5_000,
+    };
+
+    #[test]
+    fn remaining_connect_mid_flight() {
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, 0), 1_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, 400), 600);
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, 999), 1);
+    }
+
+    #[test]
+    fn remaining_call_mid_flight_includes_connect_elapsed() {
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 0), 3_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 400), 2_600);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 1_500), 1_500);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 2_999), 1);
+    }
+
+    #[test]
+    fn remaining_floors_at_zero_at_and_past_deadline() {
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, 1_000), 0);
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, 1_500), 0);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 3_000), 0);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, 5_000), 0);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, i64::MAX), 0);
+    }
+
+    #[test]
+    fn exhausted_at_and_past_deadline_only() {
+        assert!(!BUDGET.exhausted(Phase::Connect, 0));
+        assert!(!BUDGET.exhausted(Phase::Connect, 999));
+        assert!(BUDGET.exhausted(Phase::Connect, 1_000));
+        assert!(BUDGET.exhausted(Phase::Connect, 1_001));
+
+        assert!(!BUDGET.exhausted(Phase::Call, 0));
+        assert!(!BUDGET.exhausted(Phase::Call, 2_999));
+        assert!(BUDGET.exhausted(Phase::Call, 3_000));
+        assert!(BUDGET.exhausted(Phase::Call, 3_001));
+    }
+
+    #[test]
+    fn negative_elapsed_is_treated_as_zero_not_credited() {
+        // Pinned behaviour: a negative elapsed yields the full allowance,
+        // never more than it.
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, -1), 1_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, -500), 1_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Connect, i64::MIN), 1_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, -1), 3_000);
+        assert_eq!(BUDGET.remaining_ms(Phase::Call, -500), 3_000);
+
+        assert!(!BUDGET.exhausted(Phase::Connect, -500));
+        assert!(!BUDGET.exhausted(Phase::Call, -500));
+        assert!(!BUDGET.exhausted(Phase::Call, i64::MIN));
+    }
+
+    #[test]
+    fn remaining_inherits_total_cap_from_deadline_for() {
+        // Unvalidated shape (total below connect + call): the call
+        // remainder is still capped by the total, as deadline_for does.
+        let budget = TimeoutBudget {
+            connect_ms: 1_000,
+            call_ms: 2_000,
+            total_ms: 2_000,
+        };
+        assert_eq!(budget.remaining_ms(Phase::Call, 0), 2_000);
+        assert_eq!(budget.remaining_ms(Phase::Call, 1_500), 500);
+        assert!(!budget.exhausted(Phase::Call, 1_999));
+        assert!(budget.exhausted(Phase::Call, 2_000));
+    }
+
+    #[test]
+    fn remaining_saturates_instead_of_wrapping() {
+        let budget = TimeoutBudget {
+            connect_ms: i64::MAX,
+            call_ms: i64::MAX,
+            total_ms: i64::MAX,
+        };
+        assert_eq!(budget.remaining_ms(Phase::Connect, 0), i64::MAX);
+        assert_eq!(budget.remaining_ms(Phase::Call, 0), i64::MAX);
+        assert_eq!(budget.remaining_ms(Phase::Call, 1), i64::MAX - 1);
+        assert!(!budget.exhausted(Phase::Call, 1));
+    }
+
+    #[test]
+    fn remaining_and_exhausted_agree() {
+        for elapsed_ms in [-500, 0, 400, 999, 1_000, 2_999, 3_000, 9_999] {
+            for phase in [Phase::Connect, Phase::Call] {
+                assert_eq!(
+                    BUDGET.exhausted(phase, elapsed_ms),
+                    BUDGET.remaining_ms(phase, elapsed_ms) == 0,
+                    "{phase:?} at {elapsed_ms}ms",
+                );
+            }
+        }
     }
 }
