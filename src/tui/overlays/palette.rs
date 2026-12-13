@@ -1,8 +1,8 @@
 //! Command palette overlay: beautiful dropdown of all slash commands with fuzzy search.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
@@ -45,6 +45,9 @@ pub struct PaletteOverlay {
     palette: Palette,
     selected: usize,
     list_state: ListState,
+    /// The list rect the last render drew, so a click can name its row.
+    /// Empty until the first frame, like the areas the models overlay keeps.
+    list_area: Rect,
 }
 
 impl PaletteOverlay {
@@ -57,6 +60,7 @@ impl PaletteOverlay {
             palette,
             selected: 0,
             list_state: ListState::default(),
+            list_area: Rect::default(),
         }
     }
 
@@ -324,6 +328,70 @@ impl Overlay for PaletteOverlay {
         }
     }
 
+    /// A pasted query is filter text, not a set of key presses: control
+    /// characters are stripped and the selection restarts at the first
+    /// match, exactly as typing the same words would leave it. The host
+    /// offers the paste only to the top overlay, so nothing reaches the
+    /// prompt behind it.
+    fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let mut filter = self.palette.filter().to_string();
+        filter.extend(text.chars().filter(|ch| !ch.is_control()));
+        self.palette.set_filter(filter);
+        self.list_state.select(Some(0));
+        true
+    }
+
+    /// The wheel moves the selection three rows, like a flick; a click on
+    /// a row selects it and a click on the selected row runs it, which is
+    /// Enter's job done with the pointer. Rows are counted from the list
+    /// the last frame drew (`list_area` plus the list state's scroll
+    /// offset), so a click below the last row selects nothing.
+    fn handle_mouse(&mut self, mouse: MouseEvent, app: &mut App) -> OverlayAction {
+        if !self.visible {
+            return OverlayAction::None;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                for _ in 0..3 {
+                    self.palette.select_previous();
+                }
+                self.list_state.select(Some(self.palette.selected_index()));
+                OverlayAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                for _ in 0..3 {
+                    self.palette.select_next();
+                }
+                self.list_state.select(Some(self.palette.selected_index()));
+                OverlayAction::None
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self
+                    .list_area
+                    .contains(Position::new(mouse.column, mouse.row))
+                {
+                    return OverlayAction::None;
+                }
+                let target = self.list_state.offset() + (mouse.row - self.list_area.y) as usize;
+                if target >= self.palette.filtered_items().len() {
+                    return OverlayAction::None;
+                }
+                if target == self.palette.selected_index() {
+                    self.complete_selected(app, true);
+                    OverlayAction::Close
+                } else {
+                    self.palette.select(target);
+                    self.list_state.select(Some(self.palette.selected_index()));
+                    OverlayAction::None
+                }
+            }
+            _ => OverlayAction::None,
+        }
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect, _app: &App) {
         if !self.visible {
             return;
@@ -437,9 +505,12 @@ impl Overlay for PaletteOverlay {
 
         // Items list
         let list_area = chunks[3];
+        self.list_area = list_area;
         // An empty filter is an answer, not a blank panel: the palette stays on
         // screen and says so, so a keystroke is never swallowed by an invisible
-        // modal.
+        // modal. The remedy line states what Enter actually does with no
+        // match (`complete_selected` keeps `/{typed}` editable and does not
+        // submit), so the screen cannot promise a run the code refuses.
         if items.is_empty() {
             let empty = Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -448,7 +519,7 @@ impl Overlay for PaletteOverlay {
                 )),
                 Line::from(Span::styled(
                     format!(
-                        " \"{}\" · enter runs it as a slash command",
+                        " \"{}\" · enter puts it in the prompt to fix",
                         self.palette.filter()
                     ),
                     Style::default().fg(t.muted),
@@ -485,6 +556,30 @@ impl Overlay for PaletteOverlay {
         frame.render_widget(footer, footer_area);
     }
 
+    fn help_text(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("/palette", "Every command, filtered as you type"),
+            ("type", "filter the list"),
+            ("paste", "append to the filter"),
+            ("↑↓", "move through commands"),
+            ("PgUp/PgDn", "move ten at a time"),
+            ("Home/End", "first or last command"),
+            (
+                "Enter",
+                "run the selected command; with no match, put the typed text in the prompt to fix",
+            ),
+            (
+                "Tab",
+                "put the selected command in the prompt without running it",
+            ),
+            (
+                "wheel / click",
+                "scroll, pick a row, click the selected row to run it",
+            ),
+            ("esc", "clear the filter, then close"),
+        ]
+    }
+
     fn kind(&self) -> OverlayKind {
         OverlayKind::Palette
     }
@@ -492,10 +587,21 @@ impl Overlay for PaletteOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     #[test]
@@ -739,5 +845,148 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Help's Overlays tab skips overlays whose `help_text()` is empty, so
+    /// the palette must report its own keys or stay invisible there.
+    #[test]
+    fn the_palette_reports_its_keys_for_help() {
+        let rows = PaletteOverlay::new().help_text();
+        assert!(!rows.is_empty(), "help must list the palette");
+        for key in ["Enter", "Tab", "esc"] {
+            assert!(
+                rows.iter().any(|(row_key, _)| *row_key == key),
+                "help row for {key} is missing"
+            );
+        }
+        let enter = rows
+            .iter()
+            .find(|(row_key, _)| *row_key == "Enter")
+            .map(|(_, text)| *text)
+            .unwrap();
+        assert!(
+            enter.contains("put the typed text in the prompt to fix"),
+            "the Enter row must state the no-match behaviour: {enter}"
+        );
+    }
+
+    /// The empty state must not promise a run: with no match, Enter leaves
+    /// the typed text editable in the prompt (`pending_submit == false`).
+    #[test]
+    fn the_empty_state_says_enter_puts_the_text_in_the_prompt() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        palette.palette.set_filter("zzz".to_string());
+        assert!(palette.palette.filtered_items().is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test terminal");
+        terminal
+            .draw(|frame| palette.render(frame, frame.area(), &app))
+            .expect("draw must not fail");
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("enter puts it in the prompt to fix"),
+            "the empty state must state what Enter does:\n{text}"
+        );
+        assert!(
+            !text.contains("enter runs it"),
+            "the empty state must not promise a run:\n{text}"
+        );
+    }
+
+    #[test]
+    fn paste_appends_to_the_filter_without_touching_the_prompt() {
+        let app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        // A paste offered while hidden is not the palette's to take.
+        assert!(
+            !palette.handle_paste("vault"),
+            "a hidden palette takes nothing"
+        );
+
+        palette.show();
+        assert!(
+            palette.handle_paste("vault\r\n"),
+            "the open palette takes the paste"
+        );
+        assert_eq!(
+            palette.palette.filter(),
+            "vault",
+            "control chars are stripped"
+        );
+        assert!(app.input.is_empty(), "the prompt must stay untouched");
+        assert!(!palette.palette.filtered_items().is_empty());
+    }
+
+    #[test]
+    fn wheel_and_click_reach_the_list() {
+        let mut app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        // Pretend a frame was drawn at a known rect.
+        palette.list_area = Rect::new(0, 0, 80, 10);
+
+        let action = palette.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 5), &mut app);
+        assert!(matches!(action, OverlayAction::None));
+        assert_eq!(
+            palette.palette.selected_index(),
+            3,
+            "the wheel moves three rows"
+        );
+
+        let action = palette.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 1),
+            &mut app,
+        );
+        assert!(matches!(action, OverlayAction::None));
+        assert_eq!(
+            palette.palette.selected_index(),
+            1,
+            "a click selects its row"
+        );
+
+        // A click below the last row selects nothing: with one item in the
+        // list, row 5 of the drawn area has no row under it.
+        palette.palette.set_items(vec![PaletteItem {
+            command: "/help".to_string(),
+            description: "show help".to_string(),
+        }]);
+        let action = palette.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 5),
+            &mut app,
+        );
+        assert!(matches!(action, OverlayAction::None));
+        assert_eq!(palette.palette.selected_index(), 0);
+        assert!(app.input.is_empty(), "a click below the list runs nothing");
+    }
+
+    /// A click on the row already selected is Enter with the pointer: the
+    /// command lands in the prompt and runs, and the palette closes.
+    #[test]
+    fn clicking_the_selected_row_runs_it() {
+        let mut app = App::new("s", false);
+        let mut palette = PaletteOverlay::new();
+        palette.show();
+        palette.palette.set_filter("help".to_string());
+        palette.list_area = Rect::new(0, 0, 80, 10);
+
+        let action = palette.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 0),
+            &mut app,
+        );
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(app.input, "/help");
+        assert!(app.pending_submit);
     }
 }
