@@ -43,6 +43,13 @@ pub fn stream_summary(chunks: usize, bytes: usize) -> String {
     format!("stream chunks={chunks} bytes={bytes}")
 }
 
+/// Average payload size per chunk for a finished stream. Pure integer
+/// division: no I/O, clock, or floats. A stream with no chunks carries no
+/// bytes per chunk, so it is defined to be zero rather than dividing by zero.
+pub fn bytes_per_chunk(chunks: usize, bytes: usize) -> usize {
+    if chunks == 0 { 0 } else { bytes / chunks }
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -847,6 +854,29 @@ mod tests {
         let summary = stream_summary(3, 4096);
         assert_eq!(summary, "stream chunks=3 bytes=4096");
         assert!(!summary.contains('\n'), "summary must be a single line");
+    }
+
+    #[test]
+    fn bytes_per_chunk_is_exact_across_cases() {
+        // (chunks, bytes, expected)
+        let cases = [
+            (0, 0, 0),                   // zero chunks: defined as zero, no divide by zero
+            (0, 4096, 0),                // zero chunks ignores the byte count
+            (1, 17, 17),                 // division by one
+            (4, 4096, 1024),             // exact division
+            (4, 4095, 1023),             // truncation: 4095 / 4 = 1023.75
+            (3, 10, 3),                  // truncation: 10 / 3 = 3.33
+            (2, 1, 0),                   // truncation all the way to zero
+            (usize::MAX, usize::MAX, 1), // large values
+            (1_000_000, 999_999, 0),     // large values, truncating to zero
+        ];
+        for (chunks, bytes, expected) in cases {
+            assert_eq!(
+                bytes_per_chunk(chunks, bytes),
+                expected,
+                "chunks={chunks} bytes={bytes}"
+            );
+        }
     }
 
     #[test]

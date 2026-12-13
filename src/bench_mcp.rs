@@ -887,6 +887,19 @@ pub fn render_gate_pairs(indices: &[usize]) -> String {
         .join("\n")
 }
 
+/// Every real gate rendered as `<index>: <label>` lines, in declaration order.
+///
+/// Pure composition: this delegates entirely to [`gate_count`] and
+/// [`render_gate_pairs`], feeding it every declaration index in `0..gate_count()`,
+/// so the full list can never disagree with the canonical gate set about which
+/// gates exist or how they are labelled. No I/O, no clock, and no invented
+/// labels — every line comes from the real [`GATE_NAMES`] constant via
+/// [`gate_label`]. With the five current gates this renders one line per gate,
+/// from `0: handshake` through `4: config_parity`.
+pub fn render_all_gates() -> String {
+    render_gate_pairs(&(0..gate_count()).collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1657,6 +1670,48 @@ mod tests {
                     assert_eq!(gate_label(index), Some(label), "invented label: {line}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn render_all_gates_matches_exact_table() {
+        // The helper has no input, so the table has one row; it is still a
+        // table so the full rendered list is pinned as a literal that can only
+        // change by a deliberate edit. Every label is pinned to its index.
+        let cases: [(&str, &str); 1] = [(
+            "all gates in declaration order",
+            "0: handshake\n1: tools_list_stability\n2: call_latency\n3: read_only_denial\n4: config_parity",
+        )];
+        for (label, expected) in cases {
+            let rendered = render_all_gates();
+            assert_eq!(rendered, expected, "scenario: {label}");
+            assert!(!rendered.contains('\r'), "carriage return: {label}");
+            assert_eq!(rendered.lines().count(), 5, "line count: {label}");
+        }
+    }
+
+    #[test]
+    fn render_all_gates_agrees_with_gate_names() {
+        // Composition invariants: the full rendering is exactly
+        // render_gate_pairs over every declaration index in 0..gate_count(),
+        // its line count equals gate_names().len(), and each line's label is
+        // the real gate name at that declaration index.
+        let rendered = render_all_gates();
+        let names = gate_names();
+        let all_indices: Vec<usize> = (0..gate_count()).collect();
+
+        assert_eq!(rendered, render_gate_pairs(&all_indices));
+        assert_eq!(rendered.lines().count(), names.len());
+        assert_eq!(rendered.lines().count(), gate_count());
+        assert_eq!(rendered.lines().count(), GATE_NAMES.len());
+
+        for (line, name) in rendered.lines().zip(names.iter()) {
+            let (index_text, label) = line.split_once(": ").expect("formatted line");
+            let index: usize = index_text.parse().expect("decimal index");
+            assert_eq!(label, *name, "label at index {index}");
+            assert_eq!(index, gate_index(name).expect("real gate"));
+            assert_eq!(gate_label(index), Some(*name));
+            assert!(GATE_NAMES.contains(&label), "invented label: {line}");
         }
     }
 }
