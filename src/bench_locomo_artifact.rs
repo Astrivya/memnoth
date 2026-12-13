@@ -921,3 +921,115 @@ fn find_competitor_adjective(text: &str) -> Option<&'static str> {
     }
     None
 }
+
+/// Render the one-line LoCoMo artifact summary from its real item-row counts
+/// and provenance labels. Pure and self-contained: no I/O, clock, fixture or
+/// invented score; the failed-row count saturates instead of underflowing.
+///
+/// Callers derive `rows` from `artifact.rows.len()` and `passed` from the
+/// number of rows whose `pass` flag is set. The two labels are the artifact's
+/// `status` and `score_kind`; there is no precision field to report.
+pub fn render_locomo_artifact_summary(
+    rows: usize,
+    passed: usize,
+    status: MeasurementStatus,
+    score_kind: ScoreKind,
+) -> String {
+    let failed = rows.saturating_sub(passed);
+    format!(
+        "locomo rows={rows} passed={passed} failed={failed} status={} score_kind={}",
+        status.as_str(),
+        score_kind.as_str()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_locomo_artifact_summary_exact_cases() {
+        let cases = [
+            // zero
+            (
+                0,
+                0,
+                MeasurementStatus::Full,
+                ScoreKind::Official,
+                "locomo rows=0 passed=0 failed=0 status=full score_kind=official".to_string(),
+            ),
+            // mixed, every real label combination appears in this table
+            (
+                20,
+                19,
+                MeasurementStatus::Full,
+                ScoreKind::Official,
+                "locomo rows=20 passed=19 failed=1 status=full score_kind=official".to_string(),
+            ),
+            (
+                3,
+                0,
+                MeasurementStatus::Subset,
+                ScoreKind::DerivedDiagnostic,
+                "locomo rows=3 passed=0 failed=3 status=subset score_kind=derived_diagnostic"
+                    .to_string(),
+            ),
+            (
+                1,
+                1,
+                MeasurementStatus::Subset,
+                ScoreKind::Official,
+                "locomo rows=1 passed=1 failed=0 status=subset score_kind=official".to_string(),
+            ),
+            (
+                1,
+                0,
+                MeasurementStatus::Full,
+                ScoreKind::DerivedDiagnostic,
+                "locomo rows=1 passed=0 failed=1 status=full score_kind=derived_diagnostic"
+                    .to_string(),
+            ),
+            // overflow at usize::MAX: equal maxima leave zero failed rows
+            (
+                usize::MAX,
+                usize::MAX,
+                MeasurementStatus::Full,
+                ScoreKind::Official,
+                format!(
+                    "locomo rows={} passed={} failed=0 status=full score_kind=official",
+                    usize::MAX,
+                    usize::MAX
+                ),
+            ),
+            // saturation: passed > rows would underflow, failed stays zero
+            (
+                3,
+                usize::MAX,
+                MeasurementStatus::Subset,
+                ScoreKind::DerivedDiagnostic,
+                format!(
+                    "locomo rows=3 passed={} failed=0 status=subset score_kind=derived_diagnostic",
+                    usize::MAX
+                ),
+            ),
+        ];
+        for (rows, passed, status, score_kind, expected) in cases {
+            assert_eq!(
+                render_locomo_artifact_summary(rows, passed, status, score_kind),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn render_locomo_artifact_summary_is_single_line() {
+        let text =
+            render_locomo_artifact_summary(12, 9, MeasurementStatus::Full, ScoreKind::Official);
+        assert_eq!(
+            text,
+            "locomo rows=12 passed=9 failed=3 status=full score_kind=official"
+        );
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
+    }
+}

@@ -257,6 +257,15 @@ pub fn alias_prefix_index(prefix: &str) -> Option<usize> {
         .position(|candidate| *candidate == prefix)
 }
 
+/// The presence label for an exact prefix in `alias_prefixes()` — `"present"`
+/// when `alias_prefix_index` finds it, `"absent"` otherwise. Pure composition
+/// of that index: no I/O, no clock, and no label beyond these two literals.
+pub fn alias_prefix_label(prefix: &str) -> &'static str {
+    alias_prefix_index(prefix)
+        .map(|_| "present")
+        .unwrap_or("absent")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1530,5 +1539,71 @@ mod tests {
             .filter(|prefix| has_alias_prefix(prefix))
             .count();
         assert_eq!(indexed, alias_prefix_count());
+    }
+
+    #[test]
+    fn alias_prefix_label_matches_exact_membership_table() {
+        // (candidate, expected label) — "present" for the five real leading
+        // segments, "absent" for unknown strings, blank input, case variants
+        // and full alias keys. Pure composition of alias_prefix_index.
+        let cases: [(&str, &str); 11] = [
+            ("add", "present"),
+            ("create", "present"),
+            ("recall", "present"),
+            ("retain", "present"),
+            ("search", "present"),
+            ("", "absent"),
+            ("   ", "absent"),
+            ("forget", "absent"),
+            ("mem", "absent"),
+            ("ADD", "absent"),
+            ("add_memory", "absent"), // a full alias key, not a leading segment
+        ];
+        for (candidate, expected) in cases {
+            assert_eq!(
+                alias_prefix_label(candidate),
+                expected,
+                "alias_prefix_label({candidate:?}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_prefix_label_rejects_every_case_variant() {
+        // Case variants of real prefixes are "absent" — matching is exact.
+        let cases: [&str; 5] = ["ADD", "Create", "RECALL", "ReTaIn", "SEARCH"];
+        for prefix in cases {
+            assert_eq!(
+                alias_prefix_label(prefix),
+                "absent",
+                "alias_prefix_label({prefix:?}) must be absent for a case variant"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_prefix_label_agrees_with_index_and_has_alias_prefix() {
+        let prefixes = alias_prefixes();
+        for prefix in &prefixes {
+            assert_eq!(alias_prefix_label(prefix), "present");
+            assert_eq!(
+                alias_prefix_label(prefix) == "present",
+                alias_prefix_index(prefix).is_some(),
+                "alias_prefix_label({prefix}) disagrees with alias_prefix_index"
+            );
+            assert_eq!(
+                alias_prefix_label(prefix) == "present",
+                has_alias_prefix(prefix),
+                "alias_prefix_label({prefix}) disagrees with has_alias_prefix"
+            );
+        }
+        // Only the two literals are ever returned.
+        let produced: Vec<&str> = prefixes.iter().map(|p| alias_prefix_label(p)).collect();
+        assert!(produced.iter().all(|label| *label == "present"));
+        // Every string the index rejects is "absent".
+        for prefix in ["", "   ", "forget", "mem", "kg", "ADD", "add_memory"] {
+            assert_eq!(alias_prefix_index(prefix), None);
+            assert_eq!(alias_prefix_label(prefix), "absent");
+        }
     }
 }
