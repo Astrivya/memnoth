@@ -379,6 +379,19 @@ pub fn visible_tool_pairs(tools: &[String]) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// The number of `(index, name)` pairs in `tools`, derived from the same slice.
+///
+/// Pure composition over `tools`: this is [`visible_tool_pairs`]`(...).len()`,
+/// so there is exactly one pair per element — a blank is counted, whitespace is
+/// a name in its own right, and a repeat is counted once per occurrence. No
+/// I/O, no clock, no filtering, de-duplication, normalization or reordering. It
+/// agrees with [`visible_tool_count`], the element count the pairs are built
+/// from.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_pair_count(tools: &[String]) -> usize {
+    visible_tool_pairs(tools).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1363,6 +1376,62 @@ mod tests {
                 (0..tools.len()).collect::<Vec<_>>(),
                 "{label}: indices are in original order"
             );
+        }
+    }
+
+    #[test]
+    fn visible_pair_count_is_the_number_of_pairs_in_order() {
+        // (label, input, expected) — the number of (index, name) pairs, one per
+        // element: nothing for an empty slice, one for a single element, and one
+        // per occurrence afterwards. Blanks, whitespace and repeats are real
+        // names and each contributes a pair; no filtering, dedup or normalization.
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty literal", vec![], 0),
+            ("empty owned", Vec::new(), 0),
+            ("single", vec!["only".into()], 1),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                3,
+            ),
+            ("duplicates", vec!["x".into(), "x".into(), "x".into()], 3),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                5,
+            ),
+            (
+                "blanks are counted too",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                4,
+            ),
+            ("all blanks", vec!["".into(), "".into()], 2),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                3,
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                3,
+            ),
+            (
+                "unicode duplicates keep their positions",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                3,
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_pair_count(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: the count is exactly the length of the
+            // pair vector, which is one per element, and it agrees with both
+            // visible_tool_count (element count) and tools.len() — nothing is
+            // invented, trimmed, reordered or deduplicated.
+            assert_eq!(got, visible_tool_pairs(tools).len(), "{label}: pair count");
+            assert_eq!(got, visible_tool_count(tools), "{label}: count parity");
+            assert_eq!(got, tools.len(), "{label}: width");
         }
     }
 }

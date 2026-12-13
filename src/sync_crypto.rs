@@ -254,6 +254,43 @@ pub fn content_hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+/// Render a key *identifier* as a trimmed, loggable label.
+///
+/// Pure and display-only: it takes an identifier, never key bytes or a recovery
+/// phrase, performs no I/O and reads no clock. A missing, empty or
+/// whitespace-only id becomes `none`; any other id is returned with leading and
+/// trailing whitespace trimmed off. Trimming uses [`str::trim`], so Unicode
+/// whitespace such as the ideographic space is treated as blank.
+pub fn crypto_key_label(key_id: Option<&str>) -> &str {
+    key_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("none")
+}
+
+/// Render a single-line, loggable summary of the local sync-crypto state.
+///
+/// This is display-only: it takes a key *identifier*, never a key or recovery
+/// phrase, so no key material can reach a log through this function. The boolean
+/// is lowercase (`true`/`false`). A missing, empty or whitespace-only id renders
+/// as `none`; a present id is trimmed before rendering so the line stays clean.
+pub fn render_sync_crypto_state(encrypted: bool, key_id: Option<&str>) -> String {
+    format!(
+        "crypto encrypted={encrypted} key={}",
+        crypto_key_label(key_id)
+    )
+}
+
+/// Render the encryption state as a loggable label.
+///
+/// Pure and display-only: the label comes from the real boolean and nothing
+/// else — no I/O, no clock, no key material. `true` renders as `encrypted` and
+/// `false` as `plaintext`; these are the only two labels. It is driven by the
+/// same boolean that [`render_sync_crypto_state`] reports as `true`/`false`.
+pub fn encrypted_label(encrypted: bool) -> &'static str {
+    if encrypted { "encrypted" } else { "plaintext" }
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -717,5 +754,112 @@ mod tests {
         );
         let opened = Manifest::open(&key, &first).expect("open");
         assert_eq!(opened.generation, 1);
+    }
+
+    /// Exact output of the state renderer for every id shape.
+    #[test]
+    fn render_sync_crypto_state_exact_cases() {
+        assert_eq!(
+            render_sync_crypto_state(true, Some("key-7")),
+            "crypto encrypted=true key=key-7"
+        );
+        assert_eq!(
+            render_sync_crypto_state(false, Some("k")),
+            "crypto encrypted=false key=k"
+        );
+        assert_eq!(
+            render_sync_crypto_state(true, None),
+            "crypto encrypted=true key=none"
+        );
+        assert_eq!(
+            render_sync_crypto_state(false, None),
+            "crypto encrypted=false key=none"
+        );
+        assert_eq!(
+            render_sync_crypto_state(true, Some("")),
+            "crypto encrypted=true key=none"
+        );
+        assert_eq!(
+            render_sync_crypto_state(false, Some("   ")),
+            "crypto encrypted=false key=none"
+        );
+        assert_eq!(
+            render_sync_crypto_state(true, Some("  key-7  ")),
+            "crypto encrypted=true key=key-7"
+        );
+    }
+
+    /// Exact, table-driven semantics for `crypto_key_label`: a trimmed,
+    /// non-blank identifier or `none`, across None/empty/whitespace/padded/
+    /// normal/Unicode id shapes.
+    #[test]
+    fn crypto_key_label_exact_cases() {
+        let cases: &[(Option<&str>, &str)] = &[
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("   "), "none"),
+            (Some("\t\n"), "none"),
+            (Some("\u{3000}"), "none"), // ideographic space is Unicode whitespace
+            (Some("key-7"), "key-7"),
+            (Some("  key-7  "), "key-7"),
+            (Some("\tkey-7\n"), "key-7"),
+            (Some("clé-🔑"), "clé-🔑"),
+            (Some("  鍵-七  "), "鍵-七"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(crypto_key_label(*input), *expected, "input={input:?}");
+        }
+    }
+
+    /// The label is the same primitive the renderer builds its line from.
+    #[test]
+    fn render_sync_crypto_state_uses_crypto_key_label() {
+        for (key_id, expected) in [(Some("  key-7  "), "key-7"), (None, "none")] {
+            let rendered = render_sync_crypto_state(true, key_id);
+            assert_eq!(rendered, format!("crypto encrypted=true key={expected}"));
+            assert_eq!(crypto_key_label(key_id), expected);
+        }
+    }
+
+    /// The renderer always emits one line and never includes key material.
+    #[test]
+    fn render_sync_crypto_state_is_single_line_and_key_free() {
+        let rendered = render_sync_crypto_state(true, Some("abc123"));
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(rendered.matches("crypto").count(), 1);
+        // The function's signature admits only an identifier, never key bytes;
+        // nothing beyond that identifier is interpolated into the line.
+        assert!(!rendered.contains("phrase"));
+        assert!(!rendered.contains("secret"));
+    }
+
+    /// Exact, table-driven semantics for `encrypted_label`: the existing
+    /// `encrypted`/`plaintext` labels and no others, for both boolean values.
+    #[test]
+    fn encrypted_label_exact_cases() {
+        let cases: &[(bool, &str)] = &[(true, "encrypted"), (false, "plaintext")];
+        for (encrypted, expected) in cases {
+            assert_eq!(
+                encrypted_label(*encrypted),
+                *expected,
+                "encrypted={encrypted}"
+            );
+        }
+    }
+
+    /// The label and the renderer derive from the same real boolean:
+    /// `encrypted` pairs with `encrypted=true`, `plaintext` with `false`.
+    #[test]
+    fn encrypted_label_agrees_with_render_sync_crypto_state() {
+        let cases: &[(bool, &str, &str)] =
+            &[(true, "encrypted", "true"), (false, "plaintext", "false")];
+        for (encrypted, label, rendered_bool) in cases {
+            assert_eq!(encrypted_label(*encrypted), *label);
+            assert_eq!(
+                render_sync_crypto_state(*encrypted, Some("key-7")),
+                format!("crypto encrypted={rendered_bool} key=key-7")
+            );
+        }
     }
 }

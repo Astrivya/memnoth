@@ -950,6 +950,19 @@ pub fn gate_index_set(indices: &[usize]) -> Vec<usize> {
     seen
 }
 
+/// Every real gate declaration index as a fresh, owned vector, in order.
+///
+/// Pure composition: this delegates entirely to [`gate_count`] and collects
+/// `0..gate_count()`, so the full index list can never disagree with the
+/// canonical gate set about how many gates exist or their declaration order.
+/// No I/O, no clock, and no duplicated gate list — the range is derived from
+/// [`gate_count`] alone. Each call allocates a new vector, so mutating the
+/// returned value cannot change a later call's result. With the five current
+/// gates this is `[0, 1, 2, 3, 4]`.
+pub fn gate_index_list() -> Vec<usize> {
+    (0..gate_count()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1935,5 +1948,67 @@ mod tests {
                 .collect();
             assert_eq!(set, keys, "indices: {indices:?}");
         }
+    }
+
+    #[test]
+    fn gate_index_list_matches_exact_table() {
+        // The helper has no input, so the table has one row; it pins the full
+        // index list as a literal that can only change by a deliberate edit.
+        // Every agreement invariant is checked inside that row.
+        let cases: [(&str, Vec<usize>); 1] =
+            [("all gates in declaration order", vec![0, 1, 2, 3, 4])];
+        for (scenario, expected) in cases {
+            let list = gate_index_list();
+            assert_eq!(list, expected, "scenario: {scenario}");
+            assert_eq!(list.len(), 5, "index count: {scenario}");
+            // Exact pin: the composition helper, the count and the constant all
+            // agree on the same number of gates.
+            assert_eq!(list.len(), gate_count(), "scenario: {scenario}");
+            assert_eq!(list.len(), GATE_NAMES.len(), "scenario: {scenario}");
+            // No invented index: each entry is in range and sits at its own
+            // declaration position.
+            for (position, index) in list.iter().enumerate() {
+                assert_eq!(*index, position, "index at position {position}");
+                assert!(gate_label(*index).is_some(), "invented index: {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn gate_index_list_agrees_with_all_gate_labels_and_gate_index_set() {
+        // Composition invariants: the index list maps position-for-position to
+        // all_gate_labels via gate_label/gate_index, is a fixed point of the
+        // distinct-index set gate_index_set (every index is real and distinct,
+        // so none is skipped or collapsed), and matches every other count
+        // surface. No index can be invented or omitted.
+        let list = gate_index_list();
+        let labels = all_gate_labels();
+        let set = gate_index_set(&list);
+
+        assert_eq!(list.len(), labels.len(), "length vs all_gate_labels");
+        assert_eq!(list.len(), gate_count());
+        assert_eq!(list.len(), all_gate_count());
+        assert_eq!(list.len(), GATE_NAMES.len());
+        assert_eq!(list, (0..gate_count()).collect::<Vec<_>>());
+        assert_eq!(set, list, "disagrees with gate_index_set");
+
+        for (position, (index, label)) in list.iter().zip(labels.iter()).enumerate() {
+            assert_eq!(*index, position, "index at position {position}");
+            assert_eq!(gate_label(*index), Some(*label), "index {index}");
+            assert_eq!(gate_index(label), Some(*index), "label {label}");
+            assert_eq!(*label, GATE_NAMES[*index], "label at index {index}");
+        }
+        // One past the last index is out of range.
+        assert_eq!(gate_label(list.len()), None);
+
+        // A fresh vector each call: mutating one result cannot affect another.
+        let first = gate_index_list();
+        let second = gate_index_list();
+        assert_eq!(first, second);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = usize::MAX;
+        assert_eq!(second[0], 0);
+        assert_eq!(gate_index_list()[0], 0);
     }
 }
