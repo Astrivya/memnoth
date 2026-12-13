@@ -1,0 +1,1291 @@
+//! Breaking-change oracle, slice 1: a pure core over surface snapshots.
+//!
+//! The inputs are plain structs this file owns: an exported surface per
+//! revision (verbatim symbol strings paired with signature hashes) and
+//! consumer snapshots (one cohort's recorded usages of those symbols, each
+//! usage carrying a witness string such as `src/app.rs:88`). Nothing here
+//! touches a store, a clock or the network, so the same inputs always
+//! produce the same report and every list comes out sorted.
+//!
+//! Three things happen, in order. [`diff_surfaces`] classifies each symbol
+//! identity as added, removed, changed or unchanged; an identity declared
+//! more than once on either side is skipped with a reason rather than
+//! guessed at. [`oracle_report`] then replays the breaking deltas
+//! (removed and signature-changed) against every consumer snapshot and
+//! issues one verdict per witnessed usage group: broken, warning, or
+//! unknown. Finally the report counts both levels and predicts a version
+//! bump from the worst delta present.
+//!
+//! Two honesty rules are structural, not presentational:
+//!
+//! - Empty is not safe. A consumer cohort whose index is missing or whose
+//!   package identity does not match yields `Unknown` verdicts, never an
+//!   absence of rows, and a gate outcome of `Unknown`, not `Clear`.
+//! - Accounting reconciles. `offered + skipped == total` over distinct
+//!   symbol identities, by construction, on every report.
+//!
+//! A rename is not inferred: the old identity leaves as `removed` and the
+//! new one arrives as `added`, no guessed match in between. Body-only
+//! edits are likewise out of scope for this slice — a signature hash that
+//! did not change reads as unchanged, so an empty diff predicts no bump.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Deterministic hash of a normalised signature string (FNV-1a, 64-bit).
+///
+/// Callers normalise a declaration signature (parameter names excluded,
+/// parameter and return types included) however their indexer does and
+/// store the result here; only equality of the hash is ever tested, so the
+/// exact normalisation stays an indexer concern, per language.
+pub fn hash_signature(normalised: &str) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in normalised.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// One exported symbol in a surface snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExportedSymbol {
+    /// Verbatim symbol string: the join key across snapshots and against
+    /// consumer usages. Stored raw, never re-derived from a display name.
+    pub symbol: String,
+    /// Declaration kind (`function`, `method`, `class`, ...), as reported
+    /// by the indexer that produced the snapshot.
+    pub kind: String,
+    /// Hash of the normalised declaration signature; see [`hash_signature`].
+    pub signature_hash: u64,
+}
+
+impl ExportedSymbol {
+    /// One exported symbol from its parts.
+    pub fn new(symbol: impl Into<String>, kind: impl Into<String>, signature_hash: u64) -> Self {
+        Self {
+            symbol: symbol.into(),
+            kind: kind.into(),
+            signature_hash,
+        }
+    }
+}
+
+/// The exported surface of one revision: every symbol a consumer may
+/// legitimately name, with the hash of its signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSurface {
+    /// Caller-supplied revision label, carried into the report verbatim.
+    pub revision: String,
+    /// Monotonic snapshot generation, when the caller tracks one.
+    pub generation: u64,
+    /// Exported symbols, sorted by verbatim symbol string. Duplicates are
+    /// kept, not dropped: a repeated identity is ambiguous, and the diff
+    /// must be able to skip it with a reason instead of guessing.
+    pub symbols: Vec<ExportedSymbol>,
+}
+
+impl ExportedSurface {
+    /// Build a surface from parts, applying the canonical sort so input
+    /// order cannot leak into a report.
+    pub fn new(
+        revision: impl Into<String>,
+        generation: u64,
+        mut symbols: Vec<ExportedSymbol>,
+    ) -> Self {
+        symbols.sort();
+        Self {
+            revision: revision.into(),
+            generation,
+            symbols,
+        }
+    }
+
+    /// An empty surface: a revision that exported nothing.
+    pub fn empty(revision: impl Into<String>) -> Self {
+        Self::new(revision, 0, Vec::new())
+    }
+
+    /// Number of exported symbol rows, duplicates included.
+    pub fn len(&self) -> usize {
+        self.symbols.len()
+    }
+
+    /// Whether this surface exported nothing.
+    pub fn is_empty(&self) -> bool {
+        self.symbols.is_empty()
+    }
+}
+
+/// One identity present on both sides whose signature hash or kind differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedSymbol {
+    /// The verbatim symbol string both sides share.
+    pub symbol: String,
+    /// The declaration as it stood in the base surface.
+    pub before: ExportedSymbol,
+    /// The declaration as it stands in the head surface.
+    pub after: ExportedSymbol,
+}
+
+impl ChangedSymbol {
+    /// Whether the signature hash itself moved (as opposed to only the
+    /// recorded kind string).
+    pub fn signature_changed(&self) -> bool {
+        self.before.signature_hash != self.after.signature_hash
+    }
+}
+
+/// Why an identity was not offered for classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The verbatim symbol is declared more than once on one side, and
+    /// nothing in the snapshot says which declaration the other side's
+    /// row corresponds to.
+    AmbiguousSymbol,
+}
+
+/// One identity counted in `total` but in no classification bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedSymbol {
+    /// The ambiguous verbatim symbol string.
+    pub symbol: String,
+    /// Why it was skipped.
+    pub reason: SkipReason,
+    /// Declarations carrying this symbol in the base surface.
+    pub base_count: usize,
+    /// Declarations carrying this symbol in the head surface.
+    pub head_count: usize,
+}
+
+/// The classification of two surfaces, identity by identity.
+///
+/// `added`, `removed`, `changed` and `unchanged` hold verbatim symbol
+/// strings (or the rows behind them), each bucket sorted; `skipped`
+/// holds the identities that could not be classified. Every distinct
+/// identity in the union of both surfaces lands in exactly one bucket,
+/// so `added + removed + changed + unchanged + skipped` is the total.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceDiff {
+    /// Symbols only in the head surface, sorted.
+    pub added: Vec<ExportedSymbol>,
+    /// Symbols only in the base surface, sorted.
+    pub removed: Vec<ExportedSymbol>,
+    /// Symbols on both sides with a differing signature hash or kind.
+    pub changed: Vec<ChangedSymbol>,
+    /// Symbol strings identical on both sides, sorted.
+    pub unchanged: Vec<String>,
+    /// Identities declared more than once on a side, with their reason.
+    pub skipped: Vec<SkippedSymbol>,
+}
+
+impl SurfaceDiff {
+    /// Identities classified into exactly one bucket.
+    pub fn offered(&self) -> usize {
+        self.added.len() + self.removed.len() + self.changed.len() + self.unchanged.len()
+    }
+
+    /// Distinct identities in the union of both surfaces.
+    /// Always `offered() + skipped.len()`.
+    pub fn total(&self) -> usize {
+        self.offered() + self.skipped.len()
+    }
+
+    /// The breaking deltas: removed symbols first, then signature-changed
+    /// ones, each in sorted order.
+    pub fn breaking(&self) -> Vec<BreakingDelta> {
+        let removed: Vec<BreakingDelta> = self
+            .removed
+            .iter()
+            .map(|symbol| BreakingDelta {
+                symbol: symbol.symbol.clone(),
+                kind: DeltaKind::Removed,
+            })
+            .collect();
+        let changed: Vec<BreakingDelta> = self
+            .changed
+            .iter()
+            .map(|entry| BreakingDelta {
+                symbol: entry.symbol.clone(),
+                kind: DeltaKind::Changed,
+            })
+            .collect();
+        let mut breaking = removed;
+        breaking.extend(changed);
+        breaking
+    }
+}
+
+/// How one symbol identity moved between two surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeltaKind {
+    /// Present in the head surface only.
+    Added,
+    /// Present in the base surface only.
+    Removed,
+    /// Present on both sides; signature hash or kind differs.
+    Changed,
+}
+
+impl DeltaKind {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeltaKind::Added => "added",
+            DeltaKind::Removed => "removed",
+            DeltaKind::Changed => "signature-changed",
+        }
+    }
+}
+
+/// One breaking delta: a removed or signature-changed symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakingDelta {
+    /// The verbatim symbol string that broke.
+    pub symbol: String,
+    /// Whether it was removed or changed.
+    pub kind: DeltaKind,
+}
+
+/// Group one surface's rows by verbatim symbol string.
+fn group_by_symbol(symbols: &[ExportedSymbol]) -> BTreeMap<&str, Vec<&ExportedSymbol>> {
+    let mut groups: BTreeMap<&str, Vec<&ExportedSymbol>> = BTreeMap::new();
+    for symbol in symbols {
+        groups
+            .entry(symbol.symbol.as_str())
+            .or_default()
+            .push(symbol);
+    }
+    groups
+}
+
+/// Classify two surfaces identity by identity, joining on the verbatim
+/// symbol string. Pure: sorted output, no I/O, no guessed matches.
+pub fn diff_surfaces(base: &ExportedSurface, head: &ExportedSurface) -> SurfaceDiff {
+    let base_groups = group_by_symbol(&base.symbols);
+    let head_groups = group_by_symbol(&head.symbols);
+    let identities: BTreeSet<&str> = base_groups
+        .keys()
+        .chain(head_groups.keys())
+        .copied()
+        .collect();
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut skipped = Vec::new();
+
+    for symbol in identities {
+        let before: &[&ExportedSymbol] = base_groups.get(symbol).map_or(&[], Vec::as_slice);
+        let after: &[&ExportedSymbol] = head_groups.get(symbol).map_or(&[], Vec::as_slice);
+
+        if before.len() > 1 || after.len() > 1 {
+            skipped.push(SkippedSymbol {
+                symbol: symbol.to_string(),
+                reason: SkipReason::AmbiguousSymbol,
+                base_count: before.len(),
+                head_count: after.len(),
+            });
+            continue;
+        }
+
+        match (before.first(), after.first()) {
+            (Some(before_row), Some(after_row)) => {
+                if before_row.signature_hash != after_row.signature_hash
+                    || before_row.kind != after_row.kind
+                {
+                    changed.push(ChangedSymbol {
+                        symbol: symbol.to_string(),
+                        before: (*before_row).clone(),
+                        after: (*after_row).clone(),
+                    });
+                } else {
+                    unchanged.push(symbol.to_string());
+                }
+            }
+            (Some(before_row), None) => removed.push((*before_row).clone()),
+            (None, Some(after_row)) => added.push((*after_row).clone()),
+            (None, None) => {}
+        }
+    }
+
+    SurfaceDiff {
+        added,
+        removed,
+        changed,
+        unchanged,
+        skipped,
+    }
+}
+
+/// How a consumer's edge to a symbol was established.
+///
+/// Relevance (which deltas break which edge kinds) and confidence are
+/// kept apart on purpose: the delta kind decides whether a usage breaks
+/// or merely warns, the confidence decides whether that verdict may be
+/// stated at full strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Confidence {
+    /// The edge was resolved to this exact symbol.
+    Exact,
+    /// Name-level evidence only; never promoted to a certain break.
+    Likely,
+}
+
+impl Confidence {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Confidence::Exact => "exact",
+            Confidence::Likely => "likely",
+        }
+    }
+}
+
+/// The labelled relation a consumer usage has to its target symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgeKind {
+    /// The consumer calls the target.
+    Calls,
+    /// The consumer mentions the target by name.
+    References,
+    /// The consumer uses the target as a type.
+    TypeUses,
+    /// The consumer implements or satisfies the target.
+    Implements,
+    /// The consumer imports the target's module or file.
+    Imports,
+    /// The consumer routes to the target as a handler.
+    Routes,
+    /// The consumer names the target in configuration.
+    Config,
+}
+
+impl EdgeKind {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EdgeKind::Calls => "calls",
+            EdgeKind::References => "references",
+            EdgeKind::TypeUses => "type_uses",
+            EdgeKind::Implements => "implements",
+            EdgeKind::Imports => "imports",
+            EdgeKind::Routes => "routes",
+            EdgeKind::Config => "config",
+        }
+    }
+}
+
+/// Whether one breaking-delta kind breaks, warns on, or is silent for
+/// one edge kind, at exact confidence. Likely-confidence usages are
+/// downgraded one step by the caller.
+///
+/// | delta    | broken on                                    | warning on          |
+/// |----------|----------------------------------------------|---------------------|
+/// | removed  | calls, references, type_uses, implements,    | imports, config     |
+/// |          | routes                                       |                     |
+/// | changed  | calls, type_uses, implements                 | everything else     |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relevance {
+    Broken,
+    Warning,
+    Silent,
+}
+
+fn relevance(delta: DeltaKind, edge: EdgeKind) -> Relevance {
+    match delta {
+        DeltaKind::Removed => match edge {
+            EdgeKind::Calls
+            | EdgeKind::References
+            | EdgeKind::TypeUses
+            | EdgeKind::Implements
+            | EdgeKind::Routes => Relevance::Broken,
+            EdgeKind::Imports | EdgeKind::Config => Relevance::Warning,
+        },
+        DeltaKind::Changed => match edge {
+            EdgeKind::Calls | EdgeKind::TypeUses | EdgeKind::Implements => Relevance::Broken,
+            EdgeKind::References | EdgeKind::Imports | EdgeKind::Routes | EdgeKind::Config => {
+                Relevance::Warning
+            }
+        },
+        DeltaKind::Added => Relevance::Silent,
+    }
+}
+
+/// Why a consumer cohort could not be verdicted at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownReason {
+    /// The cohort has no usable index over its usages.
+    MissingIndex,
+    /// The cohort's index joins on a package identity that does not
+    /// match the surface's, so its usages cannot be joined by symbol
+    /// string.
+    PackageMismatch,
+}
+
+impl UnknownReason {
+    /// Stable snake_case label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UnknownReason::MissingIndex => "no-index",
+            UnknownReason::PackageMismatch => "package-mismatch",
+        }
+    }
+}
+
+/// Whether a consumer cohort's usages may be joined against the surface
+/// at all. Anything other than `Indexed` means every breaking delta is
+/// `Unknown` for that cohort — never silently safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexStatus {
+    /// Usages are joined by verbatim symbol string.
+    Indexed,
+    /// No usable index exists for this cohort.
+    MissingIndex,
+    /// An index exists but its package identity does not match.
+    PackageMismatch,
+}
+
+impl IndexStatus {
+    /// The unknown reason this status produces, or `None` when indexed.
+    pub fn unknown_reason(&self) -> Option<UnknownReason> {
+        match self {
+            IndexStatus::Indexed => None,
+            IndexStatus::MissingIndex => Some(UnknownReason::MissingIndex),
+            IndexStatus::PackageMismatch => Some(UnknownReason::PackageMismatch),
+        }
+    }
+}
+
+/// One recorded use of a surface symbol by one consumer cohort.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConsumerUsage {
+    /// The using declaration, qualified name or cohort-local label.
+    pub consumer: String,
+    /// Verbatim symbol string of the used target.
+    pub target_symbol: String,
+    /// How the consumer relates to the target.
+    pub edge_kind: EdgeKind,
+    /// How certainly the edge was established.
+    pub confidence: Confidence,
+    /// Where the use was witnessed, e.g. `src/app.rs:88`. One usage, one
+    /// witness; the verdict groups usages and collects every witness.
+    pub witness: String,
+}
+
+impl ConsumerUsage {
+    /// One recorded use from its parts.
+    pub fn new(
+        consumer: impl Into<String>,
+        target_symbol: impl Into<String>,
+        edge_kind: EdgeKind,
+        confidence: Confidence,
+        witness: impl Into<String>,
+    ) -> Self {
+        Self {
+            consumer: consumer.into(),
+            target_symbol: target_symbol.into(),
+            edge_kind,
+            confidence,
+            witness: witness.into(),
+        }
+    }
+}
+
+/// One consumer cohort: a repository or package whose usages of the
+/// surface are replayed against a diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerSnapshot {
+    /// Cohort label carried into unknown verdicts verbatim.
+    pub cohort: String,
+    /// Whether this cohort's usages may be joined at all.
+    pub status: IndexStatus,
+    /// Recorded usages. Ignored unless `status` is `Indexed`: an
+    /// unjoinable cohort contributes unknowns, not verdicts, whatever
+    /// rows it happens to carry.
+    pub usages: Vec<ConsumerUsage>,
+}
+
+impl ConsumerSnapshot {
+    /// An indexed cohort with the given usages, canonically sorted.
+    pub fn indexed(cohort: impl Into<String>, mut usages: Vec<ConsumerUsage>) -> Self {
+        usages.sort();
+        Self {
+            cohort: cohort.into(),
+            status: IndexStatus::Indexed,
+            usages,
+        }
+    }
+
+    /// A cohort with no usable index.
+    pub fn missing_index(cohort: impl Into<String>) -> Self {
+        Self {
+            cohort: cohort.into(),
+            status: IndexStatus::MissingIndex,
+            usages: Vec::new(),
+        }
+    }
+
+    /// A cohort whose package identity does not match the surface's.
+    pub fn package_mismatch(cohort: impl Into<String>) -> Self {
+        Self {
+            cohort: cohort.into(),
+            status: IndexStatus::PackageMismatch,
+            usages: Vec::new(),
+        }
+    }
+}
+
+/// The verdict for one consumer cohort against one breaking delta.
+///
+/// Every variant carries its witness path: the sorted, deduplicated
+/// witness strings of the usages behind the verdict. `Unknown` rows have
+/// an empty path by construction — there is no witnessed usage, and
+/// claiming one would be fabrication; the `reason` says what is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumerVerdict {
+    /// The delta breaks this usage group; witnesses attached.
+    Broken {
+        /// Sorted witness strings (`path:line` or equivalent).
+        witness_path: Vec<String>,
+    },
+    /// The delta endangers this usage group but does not certainly break
+    /// it (weak edge kind for the delta, or likely-only evidence).
+    Warning {
+        /// Sorted witness strings (`path:line` or equivalent).
+        witness_path: Vec<String>,
+    },
+    /// No verdict is possible for this cohort against this delta.
+    Unknown {
+        /// Why not: missing index or package-identity mismatch.
+        reason: UnknownReason,
+        /// Always empty for unknowns in this slice.
+        witness_path: Vec<String>,
+    },
+}
+
+impl ConsumerVerdict {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConsumerVerdict::Broken { .. } => "broken",
+            ConsumerVerdict::Warning { .. } => "warning",
+            ConsumerVerdict::Unknown { .. } => "unknown",
+        }
+    }
+
+    /// The witness path behind this verdict (empty for unknowns).
+    pub fn witness_path(&self) -> &[String] {
+        match self {
+            ConsumerVerdict::Broken { witness_path }
+            | ConsumerVerdict::Warning { witness_path }
+            | ConsumerVerdict::Unknown { witness_path, .. } => witness_path,
+        }
+    }
+
+    /// Whether this verdict is an unknown.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, ConsumerVerdict::Unknown { .. })
+    }
+}
+
+/// One verdict row: a consumer cohort, a breaking delta, and the outcome.
+///
+/// Indexed cohorts produce rows with `edge_kind` and `confidence` set,
+/// one per (consumer, target, edge kind, confidence) group. Unindexed
+/// cohorts produce one row per breaking delta with both set to `None`
+/// and the cohort label in `consumer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerVerdictRow {
+    /// Using declaration, or the cohort label for unknown rows.
+    pub consumer: String,
+    /// Verbatim symbol string that broke.
+    pub target_symbol: String,
+    /// Whether the symbol was removed or signature-changed.
+    pub delta: DeltaKind,
+    /// The usage relation, when the cohort was indexed.
+    pub edge_kind: Option<EdgeKind>,
+    /// The usage confidence, when the cohort was indexed.
+    pub confidence: Option<Confidence>,
+    /// The outcome, with its witness path.
+    pub verdict: ConsumerVerdict,
+}
+
+/// The version bump a surface diff honestly predicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PredictedBump {
+    /// No delta at all.
+    None,
+    /// Only behaviour behind an unchanged signature could justify this;
+    /// this slice cannot tell body-only edits from no edit, so it never
+    /// predicts `Patch`.
+    Patch,
+    /// Additive-only: new exported symbols, nothing removed or changed.
+    Minor,
+    /// Any removed or signature-changed exported symbol, witnessed or
+    /// not: consumers outside this snapshot may exist, and removing
+    /// exported surface is major by definition.
+    Major,
+}
+
+impl PredictedBump {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PredictedBump::None => "none",
+            PredictedBump::Patch => "patch",
+            PredictedBump::Minor => "minor",
+            PredictedBump::Major => "major",
+        }
+    }
+}
+
+/// Counts at both levels of a report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OracleCounts {
+    /// Symbols only in the head surface.
+    pub added: usize,
+    /// Symbols only in the base surface.
+    pub removed: usize,
+    /// Symbols on both sides with a differing signature or kind.
+    pub changed: usize,
+    /// Symbols identical on both sides.
+    pub unchanged: usize,
+    /// Identities classified into exactly one bucket above.
+    pub offered: usize,
+    /// Identities skipped with a reason.
+    pub skipped: usize,
+    /// Distinct identities in the union of both surfaces.
+    /// Always `offered + skipped`.
+    pub total: usize,
+    /// Verdict rows that are broken.
+    pub broken: usize,
+    /// Verdict rows that are warnings.
+    pub warning: usize,
+    /// Verdict rows that are unknown.
+    pub unknown: usize,
+}
+
+impl OracleCounts {
+    /// Whether the surface-level accounting reconciles.
+    pub fn reconciles(&self) -> bool {
+        self.offered + self.skipped == self.total
+    }
+}
+
+/// What a gate may conclude from a report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// No broken verdicts, no unknowns, nothing skipped: every breaking
+    /// delta's consumers were actually traversed.
+    Clear,
+    /// At least one broken verdict. Blocking policy (which confidences
+    /// block) belongs to the caller; this core only reports the fact.
+    Broken,
+    /// No broken verdicts, but something could not be verdicted: an
+    /// unknown row, or a skipped ambiguous identity. Never clear.
+    Unknown,
+}
+
+/// The prediction report for one surface pair and consumer set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OracleReport {
+    /// Base revision label, as supplied by the caller.
+    pub from_revision: String,
+    /// Head revision label, as supplied by the caller.
+    pub to_revision: String,
+    /// Base snapshot generation.
+    pub from_generation: u64,
+    /// Head snapshot generation.
+    pub to_generation: u64,
+    /// The surface classification behind every verdict.
+    pub diff: SurfaceDiff,
+    /// One row per witnessed usage group, plus one unknown row per
+    /// (unindexed cohort, breaking delta) pair. Sorted by consumer,
+    /// then target symbol, then edge kind and confidence.
+    pub verdicts: Vec<ConsumerVerdictRow>,
+    /// Worst delta present, as a version-bump prediction.
+    pub predicted_bump: PredictedBump,
+    /// Counts at surface and verdict level.
+    pub counts: OracleCounts,
+}
+
+impl OracleReport {
+    /// Whether any verdict row is broken.
+    pub fn has_breaks(&self) -> bool {
+        self.counts.broken > 0
+    }
+
+    /// Whether anything in scope could not be verdicted: an unknown
+    /// verdict row, or a surface identity skipped as ambiguous.
+    pub fn has_unknowns(&self) -> bool {
+        self.counts.unknown > 0 || !self.diff.skipped.is_empty()
+    }
+
+    /// The gate conclusion. `Clear` requires every breaking delta's
+    /// consumers actually traversed: no breaks, no unknowns, no skips.
+    pub fn gate_outcome(&self) -> GateOutcome {
+        if self.has_breaks() {
+            GateOutcome::Broken
+        } else if self.has_unknowns() {
+            GateOutcome::Unknown
+        } else {
+            GateOutcome::Clear
+        }
+    }
+
+    /// Whether the surface accounting reconciles
+    /// (`offered + skipped == total`). True by construction; exposed so
+    /// renderers can assert it instead of assuming it.
+    pub fn reconciles(&self) -> bool {
+        self.counts.reconciles()
+    }
+}
+
+/// Group key for merging usages into one verdict row.
+type UsageGroup = (String, String, EdgeKind, Confidence);
+
+/// Replay the breaking deltas of `base` -> `head` against every consumer
+/// snapshot, and predict the version bump.
+///
+/// Indexed cohorts: usages are grouped by (consumer, target symbol, edge
+/// kind, confidence) and every witness in the group is collected, sorted
+/// and deduplicated. A group targeting a removed or changed symbol
+/// becomes a `Broken` or `Warning` row by the relevance table above,
+/// with likely-confidence broken groups downgraded to `Warning`. Groups
+/// targeting added, unchanged or unknown symbols produce no row — the
+/// diff did not break them.
+///
+/// Unindexed cohorts (missing index, package mismatch): one `Unknown`
+/// row per breaking delta, usages ignored entirely. With no breaking
+/// deltas there is nothing to be unknown about, so an unindexed cohort
+/// against an additive-only diff contributes no rows.
+///
+/// Pure: same inputs, same report, regardless of input ordering.
+pub fn oracle_report(
+    base: &ExportedSurface,
+    head: &ExportedSurface,
+    consumers: &[ConsumerSnapshot],
+) -> OracleReport {
+    let diff = diff_surfaces(base, head);
+    let breaking: BTreeMap<String, DeltaKind> = diff
+        .breaking()
+        .into_iter()
+        .map(|delta| (delta.symbol, delta.kind))
+        .collect();
+
+    let mut verdicts: Vec<ConsumerVerdictRow> = Vec::new();
+    for cohort in consumers {
+        match cohort.status.unknown_reason() {
+            Some(reason) => {
+                for delta in diff.breaking() {
+                    verdicts.push(ConsumerVerdictRow {
+                        consumer: cohort.cohort.clone(),
+                        target_symbol: delta.symbol,
+                        delta: delta.kind,
+                        edge_kind: None,
+                        confidence: None,
+                        verdict: ConsumerVerdict::Unknown {
+                            reason,
+                            witness_path: Vec::new(),
+                        },
+                    });
+                }
+            }
+            None => {
+                let mut groups: BTreeMap<UsageGroup, BTreeSet<String>> = BTreeMap::new();
+                for usage in &cohort.usages {
+                    let key = (
+                        usage.consumer.clone(),
+                        usage.target_symbol.clone(),
+                        usage.edge_kind,
+                        usage.confidence,
+                    );
+                    groups.entry(key).or_default().insert(usage.witness.clone());
+                }
+                for ((consumer, target, edge_kind, confidence), witnesses) in groups {
+                    let Some(delta_kind) = breaking.get(target.as_str()).copied() else {
+                        continue;
+                    };
+                    let witness_path: Vec<String> = witnesses.into_iter().collect();
+                    let verdict = match (relevance(delta_kind, edge_kind), confidence) {
+                        (Relevance::Broken, Confidence::Exact) => {
+                            ConsumerVerdict::Broken { witness_path }
+                        }
+                        (Relevance::Broken, Confidence::Likely) | (Relevance::Warning, _) => {
+                            ConsumerVerdict::Warning { witness_path }
+                        }
+                        (Relevance::Silent, _) => continue,
+                    };
+                    verdicts.push(ConsumerVerdictRow {
+                        consumer,
+                        target_symbol: target,
+                        delta: delta_kind,
+                        edge_kind: Some(edge_kind),
+                        confidence: Some(confidence),
+                        verdict,
+                    });
+                }
+            }
+        }
+    }
+    verdicts.sort_by(|a, b| {
+        a.consumer
+            .cmp(&b.consumer)
+            .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+            .then_with(|| a.edge_kind.cmp(&b.edge_kind))
+            .then_with(|| a.confidence.cmp(&b.confidence))
+            .then_with(|| a.delta.cmp(&b.delta))
+    });
+
+    let predicted_bump = if !diff.removed.is_empty() || !diff.changed.is_empty() {
+        PredictedBump::Major
+    } else if !diff.added.is_empty() {
+        PredictedBump::Minor
+    } else {
+        PredictedBump::None
+    };
+
+    let counts = OracleCounts {
+        added: diff.added.len(),
+        removed: diff.removed.len(),
+        changed: diff.changed.len(),
+        unchanged: diff.unchanged.len(),
+        offered: diff.offered(),
+        skipped: diff.skipped.len(),
+        total: diff.total(),
+        broken: verdicts
+            .iter()
+            .filter(|row| matches!(row.verdict, ConsumerVerdict::Broken { .. }))
+            .count(),
+        warning: verdicts
+            .iter()
+            .filter(|row| matches!(row.verdict, ConsumerVerdict::Warning { .. }))
+            .count(),
+        unknown: verdicts
+            .iter()
+            .filter(|row| row.verdict.is_unknown())
+            .count(),
+    };
+
+    OracleReport {
+        from_revision: base.revision.clone(),
+        to_revision: head.revision.clone(),
+        from_generation: base.generation,
+        to_generation: head.generation,
+        diff,
+        verdicts,
+        predicted_bump,
+        counts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sym(symbol: &str, kind: &str, hash: u64) -> ExportedSymbol {
+        ExportedSymbol::new(symbol, kind, hash)
+    }
+
+    fn usage(
+        consumer: &str,
+        target: &str,
+        edge: EdgeKind,
+        confidence: Confidence,
+        witness: &str,
+    ) -> ConsumerUsage {
+        ConsumerUsage::new(consumer, target, edge, confidence, witness)
+    }
+
+    /// Base surface: `old()` removed downstream, `render()` re-signed,
+    /// `stable()` untouched. Head adds `extra()`.
+    fn base() -> ExportedSurface {
+        ExportedSurface::new(
+            "v1",
+            1,
+            vec![
+                sym("lib::stable", "function", 10),
+                sym("lib::old", "function", 20),
+                sym("lib::render", "function", 30),
+            ],
+        )
+    }
+
+    fn head() -> ExportedSurface {
+        ExportedSurface::new(
+            "v2",
+            2,
+            vec![
+                sym("lib::extra", "function", 40),
+                sym("lib::render", "function", 31),
+                sym("lib::stable", "function", 10),
+            ],
+        )
+    }
+
+    #[test]
+    fn signature_hash_is_stable_and_discriminating() {
+        assert_eq!(hash_signature(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(hash_signature("fn f(i32)"), hash_signature("fn f(i32)"));
+        assert_ne!(hash_signature("fn f(i32)"), hash_signature("fn f(i64)"));
+    }
+
+    #[test]
+    fn diff_classifies_added_removed_changed_and_unchanged_sorted() {
+        let diff = diff_surfaces(&base(), &head());
+
+        let added: Vec<&str> = diff.added.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(added, ["lib::extra"]);
+        let removed: Vec<&str> = diff.removed.iter().map(|s| s.symbol.as_str()).collect();
+        assert_eq!(removed, ["lib::old"]);
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.changed[0].symbol, "lib::render");
+        assert!(diff.changed[0].signature_changed());
+        assert_eq!(diff.changed[0].before.signature_hash, 30);
+        assert_eq!(diff.changed[0].after.signature_hash, 31);
+        assert_eq!(diff.unchanged, ["lib::stable"]);
+        assert!(diff.skipped.is_empty());
+        assert_eq!(diff.offered(), 4);
+        assert_eq!(diff.total(), 4);
+
+        let breaking = diff.breaking();
+        assert_eq!(breaking.len(), 2);
+        assert_eq!(breaking[0].symbol, "lib::old");
+        assert_eq!(breaking[0].kind, DeltaKind::Removed);
+        assert_eq!(breaking[1].symbol, "lib::render");
+        assert_eq!(breaking[1].kind, DeltaKind::Changed);
+        assert_eq!(breaking[1].kind.as_str(), "signature-changed");
+    }
+
+    #[test]
+    fn kind_only_change_counts_as_changed_not_unchanged() {
+        let before = ExportedSurface::new("v1", 1, vec![sym("lib::f", "function", 7)]);
+        let after = ExportedSurface::new("v2", 1, vec![sym("lib::f", "method", 7)]);
+        let diff = diff_surfaces(&before, &after);
+        assert_eq!(diff.changed.len(), 1);
+        assert!(!diff.changed[0].signature_changed());
+        assert!(diff.unchanged.is_empty());
+    }
+
+    #[test]
+    fn duplicate_symbol_is_skipped_and_accounting_reconciles() {
+        let before = ExportedSurface::new(
+            "v1",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::dup", "function", 2),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+        let after = ExportedSurface::new(
+            "v2",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+
+        let report = oracle_report(&before, &after, &[]);
+
+        assert_eq!(report.diff.skipped.len(), 1);
+        let skipped = &report.diff.skipped[0];
+        assert_eq!(skipped.symbol, "lib::dup");
+        assert_eq!(skipped.reason, SkipReason::AmbiguousSymbol);
+        assert_eq!(skipped.base_count, 2);
+        assert_eq!(skipped.head_count, 1);
+        // The ambiguous identity is in no classification bucket.
+        assert!(report.diff.added.is_empty());
+        assert!(report.diff.removed.is_empty());
+        assert!(report.diff.changed.is_empty());
+        assert_eq!(report.diff.unchanged, ["lib::ok"]);
+        assert_eq!(report.counts.offered, 1);
+        assert_eq!(report.counts.skipped, 1);
+        assert_eq!(report.counts.total, 2);
+        assert!(report.reconciles());
+        // A skip means something could not be verdicted: never clear.
+        assert!(report.has_unknowns());
+        assert_eq!(report.gate_outcome(), GateOutcome::Unknown);
+    }
+
+    #[test]
+    fn removed_symbol_exact_call_breaks_with_merged_witness_path() {
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![
+                usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:88",
+                ),
+                usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:41",
+                ),
+                // Duplicate witness collapses; the path stays sorted.
+                usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:88",
+                ),
+                // Usages of untouched or not-yet-existing symbols: no row.
+                usage(
+                    "app::main",
+                    "lib::stable",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:9",
+                ),
+                usage(
+                    "app::main",
+                    "lib::extra",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:12",
+                ),
+            ],
+        )];
+
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        assert_eq!(report.verdicts.len(), 1);
+        let row = &report.verdicts[0];
+        assert_eq!(row.consumer, "app::main");
+        assert_eq!(row.target_symbol, "lib::old");
+        assert_eq!(row.delta, DeltaKind::Removed);
+        assert_eq!(row.edge_kind, Some(EdgeKind::Calls));
+        assert_eq!(row.confidence, Some(Confidence::Exact));
+        assert_eq!(row.verdict.as_str(), "broken");
+        assert_eq!(
+            row.verdict.witness_path(),
+            ["src/main.rs:41", "src/main.rs:88"]
+        );
+        assert_eq!(report.counts.broken, 1);
+        assert_eq!(report.counts.warning, 0);
+        assert_eq!(report.counts.unknown, 0);
+        assert_eq!(report.gate_outcome(), GateOutcome::Broken);
+        assert_eq!(report.predicted_bump, PredictedBump::Major);
+        assert!(report.reconciles());
+    }
+
+    #[test]
+    fn changed_symbol_breaks_calls_but_only_warns_on_references() {
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![
+                usage(
+                    "app::view",
+                    "lib::render",
+                    EdgeKind::References,
+                    Confidence::Exact,
+                    "src/view.rs:7",
+                ),
+                usage(
+                    "app::screen",
+                    "lib::render",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/screen.rs:19",
+                ),
+            ],
+        )];
+
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        assert_eq!(report.verdicts.len(), 2);
+        let broken = &report.verdicts[0];
+        assert_eq!(broken.consumer, "app::screen");
+        assert_eq!(broken.delta, DeltaKind::Changed);
+        assert!(matches!(broken.verdict, ConsumerVerdict::Broken { .. }));
+        let warning = &report.verdicts[1];
+        assert_eq!(warning.consumer, "app::view");
+        assert_eq!(warning.verdict.as_str(), "warning");
+        assert_eq!(warning.verdict.witness_path(), ["src/view.rs:7"]);
+        assert_eq!(report.counts.broken, 1);
+        assert_eq!(report.counts.warning, 1);
+    }
+
+    #[test]
+    fn likely_evidence_downgrades_a_break_to_a_warning() {
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![usage(
+                "app::legacy",
+                "lib::old",
+                EdgeKind::Calls,
+                Confidence::Likely,
+                "src/legacy.rs:41",
+            )],
+        )];
+
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        assert_eq!(report.verdicts.len(), 1);
+        assert_eq!(report.verdicts[0].verdict.as_str(), "warning");
+        assert_eq!(report.verdicts[0].confidence, Some(Confidence::Likely));
+        assert_eq!(report.counts.broken, 0);
+        // The surface delta alone still predicts major.
+        assert_eq!(report.predicted_bump, PredictedBump::Major);
+    }
+
+    #[test]
+    fn missing_index_is_unknown_per_breaking_delta_not_safe() {
+        // Even carrying a usage row, an unindexed cohort must not produce
+        // a broken verdict: its usages cannot be joined, so they are
+        // ignored and every breaking delta reads unknown.
+        let mut ghost = ConsumerSnapshot::missing_index("cohort-c");
+        ghost.usages = vec![usage(
+            "cohort-c::run",
+            "lib::old",
+            EdgeKind::Calls,
+            Confidence::Exact,
+            "elsewhere/run.rs:3",
+        )];
+        let consumers = vec![ghost];
+
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        assert_eq!(report.verdicts.len(), 2);
+        assert_eq!(report.counts.broken, 0);
+        assert_eq!(report.counts.unknown, 2);
+        for row in &report.verdicts {
+            assert_eq!(row.consumer, "cohort-c");
+            assert_eq!(row.edge_kind, None);
+            assert_eq!(row.confidence, None);
+            assert!(row.verdict.witness_path().is_empty());
+            match &row.verdict {
+                ConsumerVerdict::Unknown { reason, .. } => {
+                    assert_eq!(*reason, UnknownReason::MissingIndex);
+                    assert_eq!(reason.as_str(), "no-index");
+                }
+                other => panic!("expected unknown, got {other:?}"),
+            }
+        }
+        let targets: Vec<&str> = report
+            .verdicts
+            .iter()
+            .map(|row| row.target_symbol.as_str())
+            .collect();
+        assert_eq!(targets, ["lib::old", "lib::render"]);
+        assert_eq!(report.gate_outcome(), GateOutcome::Unknown);
+        assert!(!report.has_breaks());
+    }
+
+    #[test]
+    fn package_mismatch_is_unknown_with_its_own_reason() {
+        let consumers = vec![ConsumerSnapshot::package_mismatch("cohort-d")];
+        let report = oracle_report(&base(), &head(), &consumers);
+
+        assert_eq!(report.counts.unknown, 2);
+        assert!(report.verdicts.iter().all(|row| matches!(
+            &row.verdict,
+            ConsumerVerdict::Unknown {
+                reason: UnknownReason::PackageMismatch,
+                ..
+            }
+        )));
+        assert_eq!(report.gate_outcome(), GateOutcome::Unknown);
+    }
+
+    #[test]
+    fn additive_only_predicts_minor_and_needs_no_verdicts() {
+        let before = ExportedSurface::new("v1", 1, vec![sym("lib::stable", "function", 10)]);
+        let after = ExportedSurface::new(
+            "v2",
+            1,
+            vec![
+                sym("lib::stable", "function", 10),
+                sym("lib::extra", "function", 40),
+            ],
+        );
+        // An unindexed cohort against an additive-only diff has nothing
+        // breaking to be unknown about.
+        let consumers = vec![
+            ConsumerSnapshot::indexed(
+                "app",
+                vec![usage(
+                    "app::main",
+                    "lib::extra",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:5",
+                )],
+            ),
+            ConsumerSnapshot::missing_index("cohort-c"),
+        ];
+
+        let report = oracle_report(&before, &after, &consumers);
+
+        assert!(report.verdicts.is_empty());
+        assert_eq!(report.predicted_bump, PredictedBump::Minor);
+        assert_eq!(report.predicted_bump.as_str(), "minor");
+        assert_eq!(report.gate_outcome(), GateOutcome::Clear);
+        assert!(report.reconciles());
+        assert_eq!(report.from_revision, "v1");
+        assert_eq!(report.to_revision, "v2");
+        assert_eq!((report.from_generation, report.to_generation), (1, 1));
+    }
+
+    #[test]
+    fn identical_surfaces_predict_no_bump_and_clear() {
+        let report = oracle_report(&base(), &base(), &[]);
+
+        assert_eq!(report.predicted_bump, PredictedBump::None);
+        assert_eq!(report.counts.total, 3);
+        assert_eq!(report.counts.offered, 3);
+        assert_eq!(report.counts.skipped, 0);
+        assert_eq!(report.gate_outcome(), GateOutcome::Clear);
+        assert!(report.reconciles());
+    }
+
+    #[test]
+    fn removed_without_consumers_still_predicts_major() {
+        // Consumers outside this snapshot may exist; removing exported
+        // surface is major whether or not this cohort list witnessed it.
+        let report = oracle_report(&base(), &head(), &[]);
+
+        assert!(report.verdicts.is_empty());
+        assert_eq!(report.predicted_bump, PredictedBump::Major);
+        assert_eq!(report.counts.removed, 1);
+        assert_eq!(report.counts.changed, 1);
+    }
+
+    #[test]
+    fn report_is_independent_of_input_ordering() {
+        let consumers = |usages: Vec<ConsumerUsage>| vec![ConsumerSnapshot::indexed("app", usages)];
+        let usages = vec![
+            usage(
+                "app::main",
+                "lib::old",
+                EdgeKind::Calls,
+                Confidence::Exact,
+                "src/main.rs:88",
+            ),
+            usage(
+                "app::view",
+                "lib::render",
+                EdgeKind::References,
+                Confidence::Exact,
+                "src/view.rs:7",
+            ),
+        ];
+
+        let first = oracle_report(&base(), &head(), &consumers(usages.clone()));
+        let mut reversed = usages;
+        reversed.reverse();
+        let second = oracle_report(&base(), &head(), &consumers(reversed));
+
+        assert_eq!(first, second);
+    }
+}
