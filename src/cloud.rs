@@ -210,3 +210,49 @@ fn billing(ctx: &AppContext, _args: &BillingArgs) -> Result<Outcome> {
 
     Ok(Outcome::new("cloud.billing", text, data))
 }
+
+/// Render the compact cloud status line.
+///
+/// Pure: the caller decides what "configured" and "signed in" mean and passes
+/// the two booleans in. Rust's `bool` formatting is lowercase, so the output is
+/// exactly `cloud configured=<bool> signed_in=<bool>`.
+pub fn render_cloud_status_text(configured: bool, signed_in: bool) -> String {
+    format!("cloud configured={configured} signed_in={signed_in}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_reports_configured_and_signed_in() {
+        assert_eq!(
+            render_cloud_status_text(true, true),
+            "cloud configured=true signed_in=true"
+        );
+    }
+
+    #[test]
+    fn status_text_reports_configured_but_signed_out() {
+        assert_eq!(
+            render_cloud_status_text(true, false),
+            "cloud configured=true signed_in=false"
+        );
+    }
+
+    #[test]
+    fn status_text_reports_unconfigured_but_signed_in() {
+        assert_eq!(
+            render_cloud_status_text(false, true),
+            "cloud configured=false signed_in=true"
+        );
+    }
+
+    #[test]
+    fn status_text_reports_unconfigured_and_signed_out() {
+        assert_eq!(
+            render_cloud_status_text(false, false),
+            "cloud configured=false signed_in=false"
+        );
+    }
+}

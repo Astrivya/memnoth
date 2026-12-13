@@ -1341,6 +1341,23 @@ fn lifecycle_call_id(call_id: &str, round: usize, call_index: usize) -> String {
     }
 }
 
+/// One-line rendering of a provider and its mode for logs and status lines.
+///
+/// The shape is always `provider <name> mode=<mode>`, so a consumer can split
+/// on the fixed label without guessing. A blank field (empty or whitespace) is
+/// spelled `none` rather than left as an empty slot: an unnamed provider or an
+/// unchosen mode is a real state, and printing it keeps the line unambiguous.
+/// Pure: no config, no environment, no I/O.
+pub fn render_provider_mode_text(name: &str, mode: &str) -> String {
+    let name = name.trim();
+    let mode = mode.trim();
+    format!(
+        "provider {} mode={}",
+        if name.is_empty() { "none" } else { name },
+        if mode.is_empty() { "none" } else { mode },
+    )
+}
+
 /// Coerce one tool call's arguments into the object every tool expects.
 ///
 /// Returns `(input, malformed)`. An object passes through; `null` becomes
@@ -7067,6 +7084,46 @@ mod tests {
         assert_eq!(lifecycle_call_id("", 0, 0), "missing-0-0");
         assert_eq!(lifecycle_call_id("", 0, 1), "missing-0-1");
         assert_ne!(lifecycle_call_id("", 0, 0), lifecycle_call_id("", 1, 0));
+    }
+
+    #[test]
+    fn render_provider_mode_text_renders_exact_lines() {
+        assert_eq!(
+            render_provider_mode_text("primary", "fast"),
+            "provider primary mode=fast"
+        );
+        assert_eq!(
+            render_provider_mode_text("secondary", "careful"),
+            "provider secondary mode=careful"
+        );
+        assert_eq!(render_provider_mode_text("", ""), "provider none mode=none");
+        assert_eq!(
+            render_provider_mode_text("primary", ""),
+            "provider primary mode=none"
+        );
+        assert_eq!(
+            render_provider_mode_text("", "fast"),
+            "provider none mode=fast"
+        );
+    }
+
+    #[test]
+    fn render_provider_mode_text_treats_whitespace_as_blank() {
+        assert_eq!(
+            render_provider_mode_text("   ", "\t"),
+            "provider none mode=none"
+        );
+        assert_eq!(
+            render_provider_mode_text(" primary ", " fast "),
+            "provider primary mode=fast"
+        );
+    }
+
+    #[test]
+    fn render_provider_mode_text_is_a_single_line() {
+        let line = render_provider_mode_text("primary", "fast");
+        assert!(!line.contains('\n'), "a status line must not wrap");
+        assert_eq!(line.lines().count(), 1);
     }
 
     fn fabricated_history() -> Vec<Exchange> {
