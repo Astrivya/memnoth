@@ -27,7 +27,10 @@
 //! * continuity between symbol versions is fail-closed: exactly one
 //!   matching successor resolves, none is unknown, and more than one is an
 //!   ambiguity the answer refuses on — candidate identities are listed,
-//!   never merged by guesswork;
+//!   never merged by guesswork; and a claimed chain of continuations is
+//!   checked link by link, reporting the first step that breaks the
+//!   generation sequence or the matching predicate rather than smoothing
+//!   over it;
 //! * a past-versus-past diff classifies each changed symbol and carries a
 //!   verdict evaluated at the later endpoint, so a deletion or a rename is
 //!   visible as the break it is rather than invisible.
@@ -755,6 +758,140 @@ pub fn resolve_continuity(
         ),
         _ => ContinuityResolution::Ambiguous(surviving.into_iter().collect()),
     }
+}
+
+/// One version in a claimed chain of symbol continuations.
+///
+/// The event carries the minted [`SymbolVersion`] itself rather than a
+/// copy of its generation, so the generation the chain check reads and
+/// the version the matching predicate reads can never disagree: there is
+/// one source for both.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ContinuityEvent {
+    /// The symbol version minted at this step of the chain.
+    pub version: SymbolVersion,
+}
+
+impl ContinuityEvent {
+    /// Wrap one minted version as a chain event.
+    pub fn new(version: SymbolVersion) -> Self {
+        Self { version }
+    }
+
+    /// The generation that minted this event's version.
+    pub fn generation(&self) -> u64 {
+        self.version.generation
+    }
+}
+
+/// Verdict on one claimed chain of continuations, from
+/// [`check_continuity`].
+///
+/// `Ok` when every step advanced exactly one generation and continued
+/// its predecessor. Otherwise the first failing step is reported — never
+/// a later one, and never smoothed over: later steps may be consistent
+/// among themselves and still not repair the break before them. In every
+/// failure variant, `index` is the position of the later event of the
+/// failing pair, i.e. the first event that breaks the relation to the
+/// event before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuityReport {
+    /// Every step advanced one generation and continued its predecessor.
+    /// An empty or single-event chain is vacuously `Ok`.
+    Ok,
+    /// A step jumped ahead by more than one generation, leaving the
+    /// generations between unclaimed.
+    Gap {
+        /// Position of the later event of the failing pair.
+        index: usize,
+        /// The generation exactly one step on from the predecessor.
+        expected_generation: u64,
+        /// The generation the later event actually carries.
+        found_generation: u64,
+    },
+    /// A step did not advance at all: its generation is the predecessor's
+    /// generation again, or an earlier one.
+    OutOfOrder {
+        /// Position of the later event of the failing pair.
+        index: usize,
+        /// The predecessor event's generation.
+        previous_generation: u64,
+        /// The generation the later event actually carries.
+        found_generation: u64,
+    },
+    /// Generations were consecutive, but the later version does not
+    /// continue its predecessor under the matching predicate in
+    /// [`SymbolVersion::continues`].
+    BrokenLink {
+        /// Position of the later event of the failing pair.
+        index: usize,
+    },
+}
+
+impl ContinuityReport {
+    /// Whether the chain held at every step.
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    /// Position of the first failing event, when the chain broke.
+    pub fn failure_index(&self) -> Option<usize> {
+        match self {
+            Self::Ok => None,
+            Self::Gap { index, .. } | Self::OutOfOrder { index, .. } => Some(*index),
+            Self::BrokenLink { index } => Some(*index),
+        }
+    }
+}
+
+/// Check a claimed chain of continuations, link by link.
+///
+/// Each adjacent pair must, in this order:
+///
+/// * advance: the later event's generation is greater than its
+///   predecessor's — a repeat or a step backwards is
+///   [`ContinuityReport::OutOfOrder`];
+/// * advance by exactly one generation, with no generation skipped —
+///   a larger jump is [`ContinuityReport::Gap`], naming the generation
+///   that was expected; and
+/// * continue: the later version continues the earlier under the same
+///   predicate [`resolve_continuity`] uses
+///   ([`SymbolVersion::continues`]), reused here rather than
+///   re-derived — a consecutive pair that matches neither hash is
+///   [`ContinuityReport::BrokenLink`].
+///
+/// Generation faults outrank a broken link at the same step, because the
+/// sequence must be walkable before its links mean anything. Only the
+/// first failing step is reported. The starting generation is
+/// unconstrained — a chain may begin at any generation — and an empty or
+/// single-event chain has no step to fail, so it is `Ok`.
+pub fn check_continuity(events: &[ContinuityEvent]) -> ContinuityReport {
+    for (window, pair) in events.windows(2).enumerate() {
+        let (previous, current) = (&pair[0], &pair[1]);
+        let index = window + 1;
+        let previous_generation = previous.generation();
+        let found_generation = current.generation();
+        if found_generation <= previous_generation {
+            return ContinuityReport::OutOfOrder {
+                index,
+                previous_generation,
+                found_generation,
+            };
+        }
+        if let Some(expected_generation) = previous_generation.checked_add(1) {
+            if found_generation != expected_generation {
+                return ContinuityReport::Gap {
+                    index,
+                    expected_generation,
+                    found_generation,
+                };
+            }
+        }
+        if !current.version.continues(&previous.version) {
+            return ContinuityReport::BrokenLink { index };
+        }
+    }
+    ContinuityReport::Ok
 }
 
 /// One ambiguous-continuity refusal on an answer: the subject that could
@@ -1765,5 +1902,270 @@ mod tests {
             assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
             assert!(!plan_is_servable(&plan));
         }
+    }
+
+    fn continuity_event(version: SymbolVersion) -> ContinuityEvent {
+        ContinuityEvent::new(version)
+    }
+
+    #[test]
+    fn continuity_clean_sequence_is_ok() {
+        // The starting generation is unconstrained; each step advances
+        // exactly one generation and continues its predecessor, by
+        // signature match first and then by body match alone.
+        let events = [
+            continuity_event(version(
+                "v7",
+                7,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v8",
+                8,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+            continuity_event(version(
+                "v9",
+                9,
+                "collect",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-b",
+                "body-b",
+            )),
+        ];
+
+        let report = check_continuity(&events);
+        assert_eq!(report, ContinuityReport::Ok);
+        assert!(report.is_ok());
+        assert_eq!(report.failure_index(), None);
+        // The event's generation is its version's generation, read once.
+        assert_eq!(events[1].generation(), 8);
+        assert_eq!(events[1].generation(), events[1].version.generation);
+    }
+
+    #[test]
+    fn continuity_gap_is_reported_at_the_first_gap_index() {
+        let events = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v2",
+                2,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+            continuity_event(version(
+                "v4",
+                4,
+                "charge",
+                None,
+                "src/pay.rs",
+                15,
+                "sig-a",
+                "body-c",
+            )),
+            continuity_event(version(
+                "v5",
+                5,
+                "charge",
+                None,
+                "src/pay.rs",
+                18,
+                "sig-a",
+                "body-d",
+            )),
+        ];
+
+        // Generation 3 was never claimed; the consistent 4-to-5 step after
+        // the gap does not repair it, and the gap is at the later event.
+        let report = check_continuity(&events);
+        assert_eq!(
+            report,
+            ContinuityReport::Gap {
+                index: 2,
+                expected_generation: 3,
+                found_generation: 4,
+            }
+        );
+        assert!(!report.is_ok());
+        assert_eq!(report.failure_index(), Some(2));
+    }
+
+    #[test]
+    fn continuity_out_of_order_and_duplicate_generations_are_detected() {
+        let decreasing = [
+            continuity_event(version(
+                "v5",
+                5,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v4",
+                4,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+        ];
+        let report = check_continuity(&decreasing);
+        assert_eq!(
+            report,
+            ContinuityReport::OutOfOrder {
+                index: 1,
+                previous_generation: 5,
+                found_generation: 4,
+            }
+        );
+        assert_eq!(report.failure_index(), Some(1));
+
+        // Repeating a generation is not advancing by one, so it is out of
+        // order rather than a gap.
+        let duplicate = [
+            continuity_event(version(
+                "v5",
+                5,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v5b",
+                5,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+        ];
+        assert_eq!(
+            check_continuity(&duplicate),
+            ContinuityReport::OutOfOrder {
+                index: 1,
+                previous_generation: 5,
+                found_generation: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn continuity_empty_and_single_event_sequences_are_ok() {
+        let report = check_continuity(&[]);
+        assert_eq!(report, ContinuityReport::Ok);
+        assert!(report.is_ok());
+        assert_eq!(report.failure_index(), None);
+
+        let single = [continuity_event(version(
+            "v1",
+            1,
+            "charge",
+            None,
+            "src/pay.rs",
+            10,
+            "sig-a",
+            "body-a",
+        ))];
+        assert_eq!(check_continuity(&single), ContinuityReport::Ok);
+    }
+
+    #[test]
+    fn continuity_broken_link_is_detected_when_generations_are_consecutive() {
+        // Consecutive generations whose hashes match neither clause of the
+        // shared predicate: the link, not the sequence, is broken.
+        let events = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v2",
+                2,
+                "charge",
+                Some("Billing"),
+                "src/pay.rs",
+                12,
+                "sig-z",
+                "body-z",
+            )),
+        ];
+        let report = check_continuity(&events);
+        assert_eq!(report, ContinuityReport::BrokenLink { index: 1 });
+        assert!(!report.is_ok());
+        assert_eq!(report.failure_index(), Some(1));
+
+        // At a step with both faults, the generation fault is reported:
+        // the sequence must be walkable before its links mean anything.
+        let gapped = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v3",
+                3,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-z",
+                "body-z",
+            )),
+        ];
+        assert_eq!(
+            check_continuity(&gapped),
+            ContinuityReport::Gap {
+                index: 1,
+                expected_generation: 2,
+                found_generation: 3,
+            }
+        );
     }
 }
