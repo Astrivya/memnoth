@@ -110,6 +110,25 @@ pub fn aggressive_policy() -> RecoveryPolicy {
     }
 }
 
+/// A stable, human-readable summary of the two retry presets: one line
+/// each, naming the retry budget and the backoff base in milliseconds.
+///
+/// Pure and derived from [`conservative_policy`] and
+/// [`aggressive_policy`] themselves, so the text cannot drift from the
+/// policies it describes — changing a preset's retries or base changes
+/// this output without a second edit.
+pub fn render_presets_text() -> String {
+    let conservative = conservative_policy();
+    let aggressive = aggressive_policy();
+    format!(
+        "conservative retries={} base_ms={}\naggressive retries={} base_ms={}",
+        conservative.max_retries,
+        conservative.backoff_base.as_millis(),
+        aggressive.max_retries,
+        aggressive.backoff_base.as_millis(),
+    )
+}
+
 /// What the server said about itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfo {
@@ -1958,6 +1977,16 @@ mod tests {
         assert_eq!(aggressive.backoff_base, Duration::from_millis(250));
         assert!(aggressive.max_retries > default.max_retries);
         assert!(aggressive.backoff_base < default.backoff_base);
+    }
+
+    #[test]
+    fn render_presets_text_is_a_stable_two_line_summary() {
+        // Exact string: the retries and the base in ms, read from the
+        // presets themselves (conservative 2 / 4s, aggressive 10 / 250ms).
+        assert_eq!(
+            render_presets_text(),
+            "conservative retries=2 base_ms=4000\naggressive retries=10 base_ms=250"
+        );
     }
 
     #[test]

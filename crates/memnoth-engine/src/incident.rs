@@ -1511,6 +1511,23 @@ pub fn packet_summary(packet: &IncidentPacket) -> PacketSummary {
     summary
 }
 
+/// Render a [`PacketSummary`] as deterministic plain text: one header line
+/// with the action and hypothesis totals, then one line with the four
+/// lifecycle-state counts. Pure formatting over the summary's fields — it
+/// counts nothing, reads no clock, and touches no packet. Rendering layers
+/// can use this instead of reformatting the counts themselves.
+pub fn render_packet_summary_text(summary: &PacketSummary) -> String {
+    format!(
+        "packet actions={} hypotheses={}\ndraft={} approved={} executed={} refused={}",
+        summary.action_count,
+        summary.hypothesis_count,
+        summary.draft_count,
+        summary.approved_count,
+        summary.executed_count,
+        summary.refused_count,
+    )
+}
+
 /// One lifecycle transition on a contained action, for
 /// [`transition_action`]: the pure counterpart of the mutating helpers
 /// [`approve_action`], [`refuse_action`], and [`execute_action`]. Each
@@ -2330,6 +2347,65 @@ mod tests {
         assert_eq!(summary.draft_count + summary.approved_count, 0);
         assert_eq!(summary.executed_count + summary.refused_count, 0);
         assert_eq!(summary.oldest_expiry_ms, None);
+    }
+
+    #[test]
+    fn render_packet_summary_text_is_exact_for_an_all_draft_packet() {
+        let packet = build_packet(
+            bundle(),
+            vec![hypothesis()],
+            vec![w1_proposed(), w2_proposed()],
+            fixer(),
+        )
+        .unwrap();
+        let text = render_packet_summary_text(&packet_summary(&packet));
+        assert_eq!(
+            text,
+            "packet actions=2 hypotheses=1\ndraft=2 approved=0 executed=0 refused=0"
+        );
+    }
+
+    #[test]
+    fn render_packet_summary_text_is_exact_across_every_state() {
+        let mut packet = build_packet(
+            bundle(),
+            vec![hypothesis()],
+            vec![w1_proposed(), w2_proposed(), w2_proposed(), w2_proposed()],
+            fixer(),
+        )
+        .unwrap();
+        // act-1 (W1) stays Draft; the three W2 actions take the other states.
+        approve_action(
+            &mut packet,
+            "payments-incident-act-2-w2",
+            commander(),
+            NOW,
+            EXPIRY,
+        )
+        .unwrap();
+        execute_action(&mut packet, "payments-incident-act-2-w2", NOW + 1).unwrap();
+        refuse_action(
+            &mut packet,
+            "payments-incident-act-3-w2",
+            RefusalReason::RejectedByCommander,
+            "blast too wide",
+            NOW,
+        )
+        .unwrap();
+        approve_action(
+            &mut packet,
+            "payments-incident-act-4-w2",
+            commander(),
+            NOW,
+            EXPIRY,
+        )
+        .unwrap();
+
+        let text = render_packet_summary_text(&packet_summary(&packet));
+        assert_eq!(
+            text,
+            "packet actions=4 hypotheses=1\ndraft=1 approved=1 executed=1 refused=1"
+        );
     }
 
     fn packet_for_transitions() -> IncidentPacket {
