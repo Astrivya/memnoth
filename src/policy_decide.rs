@@ -752,6 +752,19 @@ pub fn minimum_for_tier(tier: &str) -> Option<&'static str> {
     Tier::from_label(tier).ok().map(Tier::as_str)
 }
 
+/// The four tier labels in declaration order, as a fresh vector per call.
+///
+/// Every label comes from [`Tier::ALL`] through [`Tier::as_str`], so the words
+/// keep one home and none is invented here. The result is a new allocation on
+/// every call: a caller who mutates one vector cannot change what another
+/// caller sees. The order is the label order `T0`, `T1`, `T2`, `T3` — not the
+/// strictness order used by [`Tier::strictest`].
+///
+/// Pure: no I/O, no clock, no state.
+pub fn tier_order() -> Vec<&'static str> {
+    Tier::ALL.into_iter().map(Tier::as_str).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1543,5 +1556,61 @@ mod tests {
             }
             assert_eq!(Some(minimum), minimum_for_tier(label), "pure: tier={label}");
         }
+    }
+
+    #[test]
+    fn tier_order_lists_the_four_labels_in_declaration_order() {
+        // Exact list, pinned by position: no new label and no reordering.
+        let expected: [&str; 4] = ["T0", "T1", "T2", "T3"];
+        assert_eq!(tier_order(), expected);
+        for (index, (label, tier)) in tier_order().into_iter().zip(Tier::ALL).enumerate() {
+            assert_eq!(label, tier.as_str(), "position {index}");
+            assert_eq!(label, expected[index], "position {index}");
+        }
+    }
+
+    #[test]
+    fn tier_order_returns_a_fresh_vector_each_call() {
+        let first = tier_order();
+        let second = tier_order();
+        assert_eq!(first, second, "equal contents");
+        assert_ne!(first.as_ptr(), second.as_ptr(), "distinct backing storage");
+        let mut mutated = tier_order();
+        mutated[0] = "changed";
+        assert_ne!(mutated, first, "mutating one result leaves another intact");
+        assert_eq!(first, ["T0", "T1", "T2", "T3"], "first unchanged");
+        assert_eq!(tier_order(), ["T0", "T1", "T2", "T3"], "next call fresh");
+    }
+
+    #[test]
+    fn tier_order_agrees_with_tier_matrix_and_allowed_tiers() {
+        let order = tier_order();
+        // tier_matrix is outcomes outer, tiers inner: each outcome group's
+        // tier labels are exactly tier_order().
+        let matrix = tier_matrix();
+        assert_eq!(matrix.len(), 3 * order.len(), "three outcome groups");
+        for group in matrix.chunks(order.len()) {
+            let tiers: Vec<&str> = group.iter().map(|(_, tier)| *tier).collect();
+            assert_eq!(tiers, order, "matrix tier group");
+        }
+        // Table: each minimum admits exactly the suffix of tier_order whose
+        // labels meet that minimum, in the same declaration order.
+        let cases: [(&str, &[&str]); 4] = [
+            ("T0", &["T0", "T1", "T2", "T3"]),
+            ("T1", &["T1", "T2", "T3"]),
+            ("T2", &["T2", "T3"]),
+            ("T3", &["T3"]),
+        ];
+        for (minimum, expected) in cases {
+            let admitted = allowed_tiers(minimum);
+            assert_eq!(admitted, expected, "minimum={minimum}");
+            let from_order: Vec<&str> = order
+                .iter()
+                .copied()
+                .filter(|label| tier_allows(*label, minimum) == Ok(true))
+                .collect();
+            assert_eq!(admitted, from_order, "minimum={minimum} via tier_order");
+        }
+        assert_eq!(allowed_tiers("T0"), order, "lowest minimum admits all");
     }
 }

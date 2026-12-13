@@ -72,6 +72,22 @@ pub fn render_alias_summary() -> String {
     )
 }
 
+/// The alias table as an owned vector, in declaration order. Every call builds
+/// a fresh vector from the real table in `aliases()` — no I/O, no clock, and no
+/// pairs that are not already in the table. For callers that need to iterate or
+/// hand out the pairs without borrowing the static table.
+pub fn alias_pairs() -> Vec<(&'static str, &'static str)> {
+    aliases().to_vec()
+}
+
+/// The native target labels as an owned vector, in declaration order. Every call
+/// builds a fresh vector from the real `NATIVE_TARGETS` table — no I/O, no clock,
+/// and no targets that are not already declared above. For callers that need to
+/// iterate or hand out the labels without borrowing the static slice.
+pub fn native_targets() -> Vec<&'static str> {
+    NATIVE_TARGETS.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +186,105 @@ mod tests {
         // A known entry, read from the table rather than named twice.
         let (rival, native) = aliases()[0];
         assert_eq!(resolve(rival), Some(native));
+    }
+
+    #[test]
+    fn alias_pairs_pins_all_current_pairs_in_declaration_order() {
+        assert_eq!(
+            alias_pairs(),
+            vec![
+                ("add_memory", "mem_add_fact"),
+                ("create_entities", "mem_add_fact"),
+                ("recall", "mem_search"),
+                ("retain", "mem_ingest"),
+                ("search_memory", "mem_search"),
+                ("search_nodes", "mem_search"),
+            ]
+        );
+    }
+
+    #[test]
+    fn alias_pairs_matches_the_live_table_with_no_invented_entries() {
+        assert_eq!(alias_pairs(), aliases().to_vec());
+        assert_eq!(alias_pairs().len(), aliases().len());
+    }
+
+    #[test]
+    fn alias_pairs_is_a_fresh_vector_each_call() {
+        let mut first = alias_pairs();
+        let second = alias_pairs();
+        assert_eq!(first, second);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = ("mutated", "mutated");
+        assert_ne!(first, second);
+        assert_eq!(second, alias_pairs());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), aliases().len());
+    }
+
+    #[test]
+    fn alias_pairs_agrees_with_resolve() {
+        for (rival, native) in alias_pairs() {
+            assert_eq!(
+                resolve(rival),
+                Some(native),
+                "resolve({rival}) disagrees with alias_pairs"
+            );
+        }
+    }
+
+    #[test]
+    fn native_targets_pins_all_current_labels_in_declaration_order() {
+        assert_eq!(
+            native_targets(),
+            vec!["mem_ingest", "mem_search", "mem_add_fact"]
+        );
+    }
+
+    #[test]
+    fn native_targets_matches_the_live_table_with_no_invented_entries() {
+        assert_eq!(native_targets(), NATIVE_TARGETS.to_vec());
+        assert_eq!(native_targets().len(), NATIVE_TARGETS.len());
+        for target in native_targets() {
+            assert!(
+                NATIVE_TARGETS.contains(&target),
+                "{target} is not a declared native target"
+            );
+        }
+    }
+
+    #[test]
+    fn native_targets_is_a_fresh_vector_each_call() {
+        let mut first = native_targets();
+        let second = native_targets();
+        assert_eq!(first, second);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, native_targets());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), NATIVE_TARGETS.len());
+    }
+
+    #[test]
+    fn native_targets_agrees_with_render_alias_summary() {
+        // The summary's target count must be derivable from the live vector.
+        let summary = render_alias_summary();
+        assert_eq!(
+            summary,
+            format!(
+                "compat targets={} aliases={}",
+                native_targets().len(),
+                alias_pairs().len()
+            )
+        );
+        assert_eq!(native_targets().len(), 3);
+        assert!(summary.contains("targets=3"));
     }
 }
