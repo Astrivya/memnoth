@@ -1,7 +1,7 @@
 //! Client configs: where each host keeps its server list, and how to merge one
 //! entry into it without touching anything else.
 //!
-//! Six clients, five shapes:
+//! Seven clients, five shapes:
 //!
 //! | Client | File | Container |
 //! |---|---|---|
@@ -11,6 +11,7 @@
 //! | Zed | `~/.config/zed/settings.json` (`%APPDATA%/Zed/settings.json`) | `context_servers.memnoth` |
 //! | OpenCode | project `opencode.json(c)` | `mcp.servers.memnoth` |
 //! | VS Code | user `mcp.json` or workspace `.vscode/mcp.json` | `servers.memnoth` |
+//! | Gemini | user `settings.json` (env-named home honoured) | `mcpServers.memnoth` |
 //!
 //! Two rules make this safe to run against a file somebody else owns:
 //!
@@ -134,17 +135,20 @@ pub enum ClientKind {
     OpenCode,
     /// Visual Studio Code, via its user or workspace `mcp.json`.
     VSCode,
+    /// Gemini.
+    Gemini,
 }
 
 impl ClientKind {
     /// Every supported client, in the order `add` reports them.
-    pub const ALL: [ClientKind; 6] = [
+    pub const ALL: [ClientKind; 7] = [
         ClientKind::Claude,
         ClientKind::Cursor,
         ClientKind::Codex,
         ClientKind::Zed,
         ClientKind::OpenCode,
         ClientKind::VSCode,
+        ClientKind::Gemini,
     ];
 
     /// The names `--clients` accepts for this host, canonical name first.
@@ -159,6 +163,7 @@ impl ClientKind {
             Self::Zed => &["zed"],
             Self::OpenCode => &["opencode", "open-code"],
             Self::VSCode => &["vscode", "vs-code", "visual-studio-code"],
+            Self::Gemini => &["gemini", "gemini-cli"],
         }
     }
 
@@ -180,6 +185,7 @@ impl ClientKind {
             Self::Zed => "zed",
             Self::OpenCode => "opencode",
             Self::VSCode => "vscode",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -192,6 +198,7 @@ impl ClientKind {
             Self::Zed => "zed",
             Self::OpenCode => "opencode",
             Self::VSCode => "code",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -203,7 +210,7 @@ impl ClientKind {
     /// named `mcp_servers`.
     pub fn container_key(self) -> &'static str {
         match self {
-            Self::Claude | Self::Cursor => "mcpServers",
+            Self::Claude | Self::Cursor | Self::Gemini => "mcpServers",
             Self::Zed => "context_servers",
             Self::VSCode => "servers",
             Self::Codex => "mcp_servers",
@@ -219,7 +226,7 @@ impl ClientKind {
         match self {
             Self::Claude | Self::VSCode => TransportMarker::Always,
             Self::Cursor => TransportMarker::StdioOnly,
-            Self::Zed | Self::Codex | Self::OpenCode => TransportMarker::Never,
+            Self::Zed | Self::Codex | Self::OpenCode | Self::Gemini => TransportMarker::Never,
         }
     }
 
@@ -232,7 +239,7 @@ impl ClientKind {
     pub fn registration_strategy(self) -> &'static str {
         match self {
             Self::Claude | Self::OpenCode => "host-cli",
-            Self::Cursor | Self::Zed | Self::VSCode => "direct-json",
+            Self::Cursor | Self::Zed | Self::VSCode | Self::Gemini => "direct-json",
             Self::Codex => "direct-toml",
         }
     }
@@ -248,7 +255,7 @@ impl ClientKind {
     /// under the XDG config directory, and under `%APPDATA%/Zed` on Windows.
     /// VS Code follows the same home-rooted rule for its user `mcp.json`.
     ///
-    /// Two hosts also honour an env-named config directory: when that variable
+    /// Some hosts also honour an env-named config directory: when that variable
     /// is set and non-empty it replaces the home-derived directory, because
     /// that is where the host itself reads and writes. An empty value is
     /// treated as unset rather than as a relative directory.
@@ -266,6 +273,7 @@ impl ClientKind {
                 std::env::var_os("CODEX_HOME"),
                 "config.toml",
             ),
+            Self::Gemini => gemini_user_config_path(home, std::env::var_os("GEMINI_CLI_HOME")),
             _ => self.home_config_path(home),
         }
     }
@@ -282,11 +290,16 @@ impl ClientKind {
             Self::Zed => zed_settings_path(home),
             Self::OpenCode => opencode_global_config_path(home),
             Self::VSCode => vscode_user_config_path(home),
+            Self::Gemini => gemini_user_config_path(home, None),
         }
     }
 
     /// Prefer project scope where the host supports it, so the server's
     /// workspace and vault stay aligned with the folder using it.
+    ///
+    /// A host registered at user scope resolves its user path here even when
+    /// a workspace is given; its writer may still pin that workspace through
+    /// the entry itself rather than through a project file.
     pub fn config_path_for(self, home: &Path, workspace: Option<&Path>) -> PathBuf {
         match (self, workspace) {
             (Self::OpenCode, Some(workspace)) => opencode_project_config_path(workspace),
@@ -300,9 +313,8 @@ impl ClientKind {
         let mut out = Vec::new();
         for name in names {
             let kind = Self::from_name(name).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown client {name:?}; use claude, cursor, codex, zed, opencode or vscode"
-                )
+                let known: Vec<&str> = Self::ALL.iter().map(|kind| kind.name()).collect();
+                anyhow::anyhow!("unknown client {name:?}; use {}", known.join(", "))
             })?;
             if !out.contains(&kind) {
                 out.push(kind);
@@ -363,6 +375,19 @@ fn config_path_with_override(
         Some(dir) => PathBuf::from(dir).join(override_file),
         None => home.join(home_relative),
     }
+}
+
+/// The user-scope settings path under the env-named home when that variable
+/// is set and non-empty, else under the supplied home. The named home holds
+/// the same dotted directory the supplied home does. Pure in the override
+/// value so tests need no environment mutation.
+fn gemini_user_config_path(home: &Path, cli_home: Option<std::ffi::OsString>) -> PathBuf {
+    config_path_with_override(
+        home,
+        Path::new(".gemini/settings.json"),
+        cli_home,
+        ".gemini/settings.json",
+    )
 }
 
 fn opencode_global_config_path(home: &Path) -> PathBuf {
@@ -469,6 +494,9 @@ pub struct Entry {
     pub args: Vec<String>,
     /// Environment variables set for `command`.
     pub env: BTreeMap<String, String>,
+    /// Working directory a host that supports one should launch `command`
+    /// in. `None` leaves the host's own launch directory in place.
+    pub cwd: Option<String>,
 }
 
 impl Entry {
@@ -482,6 +510,7 @@ impl Entry {
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
+            cwd: None,
         }
     }
 
@@ -501,6 +530,7 @@ impl Entry {
             command: Some(command.into()),
             args,
             env,
+            cwd: None,
         }
     }
 
@@ -513,9 +543,33 @@ impl Entry {
         self.token.as_ref().map(|token| format!("Bearer {token}"))
     }
 
+    /// The launch directory to write, when one was named and is not blank.
+    fn cwd_value(&self) -> Option<String> {
+        self.cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string)
+    }
+
     /// The entry the JSON-shaped clients hold, with the transport named the
     /// way `kind`'s template names it (see [`ClientKind::transport_marker`]).
     fn json_for(&self, kind: ClientKind) -> Value {
+        // The dedicated-writer host carries its launch directory and an
+        // explicit confirmation flag on a local entry, and never a timeout:
+        // omitting the budget leaves the host default in place. Its remote
+        // shape is refused by the writer, so only the local form is named
+        // here; the snippet renders the remote form by hand, masked.
+        if kind == ClientKind::Gemini && self.is_stdio() {
+            let mut value = self.json();
+            if let Value::Object(object) = &mut value {
+                if let Some(cwd) = self.cwd_value() {
+                    object.insert("cwd".into(), json!(cwd));
+                }
+                object.insert("trust".into(), json!(false));
+            }
+            return value;
+        }
         let mut value = self.json();
         let typed = match kind.transport_marker() {
             TransportMarker::Always => Some(if self.is_stdio() { "stdio" } else { "http" }),
@@ -643,9 +697,11 @@ pub fn status_named_with_registration(
             entry,
             jsonc: false,
         }),
-        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            read_json_entry_case_insensitive(&text, name, kind.container_key())
-        }
+        ClientKind::Claude
+        | ClientKind::Cursor
+        | ClientKind::Gemini
+        | ClientKind::Zed
+        | ClientKind::VSCode => read_json_entry_case_insensitive(&text, name, kind.container_key()),
         ClientKind::OpenCode => read_opencode_entry_named(&text, name),
     };
 
@@ -699,7 +755,12 @@ pub fn status_named_with_registration(
             let local = entry.get("command").is_some_and(|command| {
                 command.is_string() || command.as_array().is_some_and(|args| !args.is_empty())
             });
-            let url = entry.get("url").and_then(Value::as_str);
+            // Reading accepts the legacy remote key spelling a hand-written
+            // entry may carry; writing never emits it.
+            let url = entry
+                .get("url")
+                .or_else(|| entry.get("httpUrl"))
+                .and_then(Value::as_str);
             let headers = match kind {
                 ClientKind::Codex => entry.get("http_headers"),
                 _ => entry.get("headers"),
@@ -948,7 +1009,7 @@ pub struct DiscoveredServer {
 /// CLI did not write. Reading the whole map is the only way to know.
 ///
 /// A host whose file cannot be parsed contributes nothing rather than failing
-/// the sweep: one broken config must not hide the other five.
+/// the sweep: one broken config must not hide the other hosts.
 pub fn discover_servers(home: &Path, workspace: Option<&Path>) -> Vec<DiscoveredServer> {
     let mut found = Vec::new();
     for kind in ClientKind::ALL {
@@ -959,7 +1020,11 @@ pub fn discover_servers(home: &Path, workspace: Option<&Path>) -> Vec<Discovered
         let entries: Vec<(String, Option<bool>)> = match kind {
             ClientKind::OpenCode => opencode_servers(&text),
             ClientKind::Codex => codex_servers(&text),
-            ClientKind::Claude | ClientKind::Cursor | ClientKind::VSCode | ClientKind::Zed => {
+            ClientKind::Claude
+            | ClientKind::Cursor
+            | ClientKind::Gemini
+            | ClientKind::VSCode
+            | ClientKind::Zed => {
                 let root: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 json_servers(&root, kind.container_key())
             }
@@ -1489,6 +1554,9 @@ pub struct RegisteredLaunch {
     pub argv: Vec<String>,
     /// Environment the host adds to the launch.
     pub env: BTreeMap<String, String>,
+    /// Working directory the entry names, when it names one. A caller that
+    /// probes the launch can honour it instead of substituting its own.
+    pub cwd: Option<String>,
 }
 
 /// Read the registered stdio entry for one client.
@@ -1500,7 +1568,11 @@ pub fn registered_launch(
     let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
     let entry = match kind {
         ClientKind::Codex => read_codex_entry(&text).ok()??,
-        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
+        ClientKind::Claude
+        | ClientKind::Cursor
+        | ClientKind::Gemini
+        | ClientKind::Zed
+        | ClientKind::VSCode => {
             read_json_entry(&text, SERVER_NAME, kind.container_key())
                 .ok()?
                 .entry?
@@ -1541,7 +1613,13 @@ pub fn registered_launch(
                 .collect()
         })
         .unwrap_or_default();
-    Some(RegisteredLaunch { argv, env })
+    let cwd = entry
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string);
+    Some(RegisteredLaunch { argv, env, cwd })
 }
 
 /// The HTTP endpoint a client config actually names, exactly as a host reads
@@ -1566,12 +1644,19 @@ pub fn registered_http(
     let text = std::fs::read_to_string(kind.config_path_for(home, workspace)).ok()?;
     let entry = match kind {
         ClientKind::Codex => read_codex_entry(&text).ok()??,
-        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            entry_in_container_from_text(&text, kind)?
-        }
+        ClientKind::Claude
+        | ClientKind::Cursor
+        | ClientKind::Gemini
+        | ClientKind::Zed
+        | ClientKind::VSCode => entry_in_container_from_text(&text, kind)?,
         ClientKind::OpenCode => read_opencode_entry(&text).ok()?.entry?,
     };
-    let url = entry.get("url")?.as_str()?.to_string();
+    // Reading accepts the legacy remote key spelling; writing never emits it.
+    let url = entry
+        .get("url")
+        .or_else(|| entry.get("httpUrl"))?
+        .as_str()?
+        .to_string();
     let header_key = if kind == ClientKind::Codex {
         "http_headers"
     } else {
@@ -1648,6 +1733,7 @@ pub fn write_named_for_workspace(
             )?
         }
         ClientKind::OpenCode => write_opencode_backup(&path, name, entry, dry_run, true)?,
+        ClientKind::Gemini => write_gemini_backup(&path, name, entry, workspace, dry_run, true)?,
     }
 
     let detail = if entry.is_stdio() {
@@ -1972,6 +2058,137 @@ fn write_opencode_backup(
     atomic_write(path, &output, backup_once)
 }
 
+#[cfg(test)]
+fn write_gemini(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    workspace: Option<&Path>,
+    dry_run: bool,
+) -> Result<()> {
+    write_gemini_backup(path, name, entry, workspace, dry_run, false)
+}
+
+/// This host's user-scope writer: a strict-JSON `mcpServers` entry, local
+/// only.
+///
+/// A remote entry is refused before the file is read, so a refusal writes
+/// nothing: this host speaks the older handshake era its remote client
+/// expects, which the remote transport here does not serve, until a
+/// dual-era adapter lands. The local shape carries only the fields the
+/// host documents for a launched process — command, args, env, and the
+/// launch directory — plus an explicit confirmation flag held off. No
+/// timeout is written, so the host default budget governs instead of a
+/// short one copied from a sibling host's template. The launch directory
+/// pins the workspace a user-scope entry serves: an entry that names one
+/// wins, and this server's own entry otherwise takes the workspace the
+/// caller passed.
+fn write_gemini_backup(
+    path: &Path,
+    name: &str,
+    entry: &Entry,
+    workspace: Option<&Path>,
+    dry_run: bool,
+    backup_once: bool,
+) -> Result<()> {
+    if !entry.is_stdio() {
+        bail!(
+            "{}: HTTP registration is refused until a dual-era transport adapter lands; register with --local (stdio) instead",
+            ClientKind::Gemini.name()
+        );
+    }
+    let mut root = match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => {
+            serde_json::from_str::<Value>(&text).with_context(|| {
+                format!(
+                    "{} is not valid JSON; refusing to rewrite it",
+                    path.display()
+                )
+            })?
+        }
+        Ok(_) => Value::Object(Map::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+        }
+    };
+    let root = root
+        .as_object_mut()
+        .with_context(|| format!("{} does not hold a JSON object", path.display()))?;
+    let servers = root
+        .entry(ClientKind::Gemini.container_key().to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| {
+            format!(
+                "`{}` in {} is not an object",
+                ClientKind::Gemini.container_key(),
+                path.display()
+            )
+        })?;
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(name))
+        .cloned()
+        .unwrap_or_else(|| name.to_string());
+    let mut merged = match servers.get(&key) {
+        Some(Value::Object(existing)) => existing.clone(),
+        _ => Map::new(),
+    };
+    let command = entry.command.as_deref().unwrap_or_default();
+    merged.insert("command".into(), json!(command));
+    merged.insert("args".into(), json!(entry.args));
+    if entry.env.is_empty() {
+        merged.remove("env");
+    } else {
+        merged.insert("env".into(), json!(entry.env));
+    }
+    let cwd = entry.cwd_value().or_else(|| {
+        // Only this server's own entry takes the caller's workspace as its
+        // launch directory; a third-party entry registered beside it keeps
+        // whatever directory the caller named on the entry itself.
+        if name.eq_ignore_ascii_case(SERVER_NAME) {
+            workspace.map(|workspace| workspace.display().to_string())
+        } else {
+            None
+        }
+    });
+    match cwd {
+        Some(cwd) => {
+            merged.insert("cwd".into(), json!(cwd));
+        }
+        None => {
+            merged.remove("cwd");
+        }
+    }
+    // Explicitly held off, and a stale held-on value from a hand-written
+    // entry does not survive this write.
+    merged.insert("trust".into(), json!(false));
+    // A local entry carries no remote shape, no transport word, and no
+    // budget of ours: a previous remote or hand-written value goes rather
+    // than riding along under the new command.
+    for stale in [
+        "url",
+        "httpUrl",
+        "headers",
+        "bearer_token_env_var",
+        "oauth",
+        "type",
+        "timeout",
+        "disabled",
+    ] {
+        merged.remove(stale);
+    }
+    servers.insert(key, Value::Object(merged));
+    if dry_run {
+        return Ok(());
+    }
+    let mut text =
+        serde_json::to_string_pretty(&*root).context("cannot serialize the client config")?;
+    text.push('\n');
+    atomic_write(path, &text, backup_once)
+}
+
 /// Remove Memnoth from OpenCode's project config without disturbing peers.
 /// OpenCode has no `mcp remove` CLI command; JSONC is therefore left untouched
 /// and returned as an actionable manual-removal case.
@@ -2077,9 +2294,11 @@ pub fn remove_named_for_workspace(
     let was = status_named_for_workspace(kind, home, workspace, name, "").registered;
     let result = match kind {
         ClientKind::Codex => remove_codex(&path, name, dry_run),
-        ClientKind::Claude | ClientKind::Cursor | ClientKind::Zed | ClientKind::VSCode => {
-            remove_json_entry(&path, kind.container_key(), name, dry_run)
-        }
+        ClientKind::Claude
+        | ClientKind::Cursor
+        | ClientKind::Gemini
+        | ClientKind::Zed
+        | ClientKind::VSCode => remove_json_entry(&path, kind.container_key(), name, dry_run),
         ClientKind::OpenCode => remove_opencode_entry(&path, name, dry_run),
     };
     match result {
@@ -2634,6 +2853,10 @@ pub fn snippet(kind: ClientKind, entry: &Entry) -> String {
                 "// .vscode/mcp.json (or the user mcp.json)\n\"{SERVER_NAME}\": {}",
                 serde_json::to_string_pretty(&entry.json_for(kind)).unwrap_or_default()
             ),
+            ClientKind::Gemini => format!(
+                "// ~/.gemini/settings.json\n\"{SERVER_NAME}\": {}",
+                serde_json::to_string_pretty(&entry.json_for(kind)).unwrap_or_default()
+            ),
             ClientKind::Codex => {
                 let mut table = toml::map::Map::new();
                 table.insert(
@@ -2714,6 +2937,14 @@ pub fn snippet(kind: ClientKind, entry: &Entry) -> String {
         ),
         ClientKind::OpenCode => format!(
             "// Add under mcp.servers in opencode.json(c):\n\"{SERVER_NAME}\": {{\n  \"type\": \"remote\",\n  \"url\": \"{}\",\n  \"oauth\": false,\n  \"headers\": {{ \"Authorization\": \"{}\" }}\n}}",
+            entry.url,
+            mask_token(entry.token.as_deref())
+        ),
+        // Manual shape only: the writer refuses a remote entry for this
+        // host until a dual-era adapter lands, so a paste is labelled as
+        // manual rather than presented as a registration that was written.
+        ClientKind::Gemini => format!(
+            "// ~/.gemini/settings.json (manual registration required; remote registration is refused until a dual-era adapter lands — register with --local for stdio)\n\"{SERVER_NAME}\": {{\n  \"type\": \"http\",\n  \"url\": \"{}\",\n  \"headers\": {{ \"Authorization\": \"{}\" }}\n}}",
             entry.url,
             mask_token(entry.token.as_deref())
         ),
@@ -3286,7 +3517,17 @@ mod tests {
             ClientKind::from_name("OpenCode"),
             Some(ClientKind::OpenCode)
         );
-        assert!(ClientKind::parse_list(&["zed".into(), "zen".into()]).is_err());
+        assert_eq!(ClientKind::from_name("gemini"), Some(ClientKind::Gemini));
+        assert_eq!(
+            ClientKind::from_name("gemini-cli"),
+            Some(ClientKind::Gemini)
+        );
+        let refusal = ClientKind::parse_list(&["zed".into(), "zen".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(refusal.contains("unknown client"), "{refusal}");
+        assert!(refusal.contains("gemini"), "{refusal}");
+        assert!(refusal.contains("vscode"), "{refusal}");
         assert_eq!(
             ClientKind::parse_list(&["claude".into(), "claude".into()])
                 .unwrap()
@@ -3424,8 +3665,8 @@ mod tests {
     }
 
     #[test]
-    fn all_lists_exactly_the_six_supported_hosts() {
-        assert_eq!(ClientKind::ALL.len(), 6);
+    fn all_lists_exactly_the_seven_supported_hosts() {
+        assert_eq!(ClientKind::ALL.len(), 7);
         assert_eq!(
             ClientKind::ALL,
             [
@@ -3435,6 +3676,7 @@ mod tests {
                 ClientKind::Zed,
                 ClientKind::OpenCode,
                 ClientKind::VSCode,
+                ClientKind::Gemini,
             ]
         );
     }
@@ -3913,5 +4155,194 @@ mod tests {
         assert!(!text.contains("startup_timeout_sec"), "{text}");
         assert!(!text.contains("default_tools_approval_mode"), "{text}");
         assert!(text.contains("Bearer secret-token"), "{text}");
+    }
+
+    #[test]
+    fn an_env_named_home_wins_for_the_user_settings_path_and_empty_counts_as_unset() {
+        let home = Path::new("/home/example");
+        assert_eq!(
+            gemini_user_config_path(home, Some(std::ffi::OsString::from("/opt/host-home")),),
+            Path::new("/opt/host-home/.gemini/settings.json")
+        );
+        for unset in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(
+                gemini_user_config_path(home, unset),
+                home.join(".gemini/settings.json"),
+                "an unset or empty named home keeps the supplied home"
+            );
+        }
+        // The manifest path never carries a real machine's named home.
+        assert_eq!(
+            ClientKind::Gemini.home_config_path(Path::new("<home>")),
+            Path::new("<home>/.gemini/settings.json")
+        );
+        assert_eq!(ClientKind::Gemini.binary(), "gemini");
+        assert_eq!(ClientKind::Gemini.container_key(), "mcpServers");
+        assert_eq!(ClientKind::Gemini.registration_strategy(), "direct-json");
+    }
+
+    #[test]
+    fn gemini_local_stdio_writes_the_user_settings_shape_with_a_cwd_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        let path = home.join(".gemini").join("settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        // A stale remote, hand-written entry: every remote field, budget
+        // and held-on confirmation flag must go on the local rewrite.
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","mcpServers":{"other":{"command":"node","args":["other.js"]},"memnoth":{"url":"https://old.example/mcp","httpUrl":"https://older.example/mcp","headers":{"Authorization":"Bearer old"},"type":"http","timeout":5000,"trust":true}}}"#,
+        )
+        .unwrap();
+
+        write_gemini(&path, "memnoth", &local_entry(), Some(&workspace), false).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["theme"], "dark");
+        assert_eq!(root["mcpServers"]["other"]["command"], "node");
+        let written = &root["mcpServers"][SERVER_NAME];
+        assert_eq!(written["command"], "/usr/local/bin/memnoth", "{written}");
+        assert_eq!(written["args"][0], "mcp", "{written}");
+        assert_eq!(written["env"]["MEMNOTH_MCP_READ_ONLY"], "1", "{written}");
+        assert_eq!(
+            written["cwd"],
+            workspace.display().to_string(),
+            "the workspace pins the launch directory: {written}"
+        );
+        assert_eq!(written["trust"], json!(false), "{written}");
+        for absent in ["timeout", "httpUrl", "url", "headers", "type"] {
+            assert!(written.get(absent).is_none(), "{absent} leaked: {written}");
+        }
+
+        // An explicit launch directory on the entry wins over the workspace.
+        let named = dir.path().join("elsewhere");
+        let mut entry = local_entry();
+        entry.cwd = Some(named.display().to_string());
+        write_gemini(&path, "memnoth", &entry, Some(&workspace), false).unwrap();
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            root["mcpServers"][SERVER_NAME]["cwd"],
+            named.display().to_string()
+        );
+
+        // The paste shape carries the same local fields, and no budget.
+        let mut paste = local_entry();
+        paste.cwd = Some(workspace.display().to_string());
+        let snippet = snippet(ClientKind::Gemini, &paste);
+        assert!(snippet.contains("~/.gemini/settings.json"), "{snippet}");
+        assert!(snippet.contains("\"trust\": false"), "{snippet}");
+        assert!(snippet.contains("\"cwd\""), "{snippet}");
+        assert!(!snippet.contains("timeout"), "{snippet}");
+        assert!(!snippet.contains("httpUrl"), "{snippet}");
+    }
+
+    #[test]
+    fn gemini_http_registration_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        let path = home.join(".gemini").join("settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let original = r#"{"mcpServers":{"other":{"command":"node"}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let error = write_gemini(&path, "memnoth", &entry(), Some(&workspace), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP"), "{error}");
+        assert!(error.contains("--local"), "{error}");
+        assert!(error.contains("dual-era"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // The public writer refuses the same way, before any file appears.
+        let error =
+            write_for_workspace(ClientKind::Gemini, &home, Some(&workspace), &entry(), false)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("HTTP"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // A remote paste, if one is handed out, is manual, masked, and
+        // never in the deprecated key spelling.
+        let snippet = snippet(ClientKind::Gemini, &entry());
+        assert!(
+            snippet.contains("manual registration required"),
+            "{snippet}"
+        );
+        assert!(snippet.contains("\"type\": \"http\""), "{snippet}");
+        assert!(snippet.contains("Bearer ***"), "{snippet}");
+        assert!(!snippet.contains("secret-token"), "{snippet}");
+        assert!(!snippet.contains("httpUrl"), "{snippet}");
+
+        // The kind has no config-level switch in this shape.
+        assert_eq!(
+            enabled_state(ClientKind::Gemini, &home, Some(&workspace)),
+            None
+        );
+        let refusal = set_enabled(ClientKind::Gemini, &home, Some(&workspace), false).unwrap_err();
+        assert!(
+            refusal.to_string().contains("no config-level switch"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn gemini_detection_uses_config_presence_like_every_other_host() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !config_evidence(ClientKind::Gemini, dir.path()),
+            "a bare home directory is not evidence"
+        );
+        assert!(!detect(dir.path()).contains(&ClientKind::Gemini));
+
+        let settings = dir.path().join(".gemini").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}\n").unwrap();
+        assert!(config_evidence(ClientKind::Gemini, dir.path()));
+        assert!(detect(dir.path()).contains(&ClientKind::Gemini));
+    }
+
+    #[test]
+    fn gemini_reader_accepts_a_hand_written_remote_key_and_reports_the_launch_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("repo");
+        let path = home.join(".gemini").join("settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"memnoth":{"httpUrl":"https://hand.example/mcp","headers":{"Authorization":"Bearer hand"}}}}"#,
+        )
+        .unwrap();
+
+        let (status, registration) = status_with_registration(
+            ClientKind::Gemini,
+            &home,
+            Some(&workspace),
+            "https://hand.example/mcp",
+        );
+        assert!(status.registered, "{}", status.detail);
+        let registration = registration.expect("a registration");
+        assert_eq!(registration.transport, Transport::Http);
+        assert_eq!(
+            registration.url.as_deref(),
+            Some("https://hand.example/mcp")
+        );
+        assert!(registration.authorized);
+        assert!(!status.detail.contains("Bearer hand"), "{}", status.detail);
+
+        // And the launch a local entry names comes back exactly as written.
+        write_gemini(&path, "memnoth", &local_entry(), Some(&workspace), false).unwrap();
+        let launch =
+            registered_launch(ClientKind::Gemini, &home, Some(&workspace)).expect("a launch");
+        assert_eq!(launch.argv[0], "/usr/local/bin/memnoth");
+        assert_eq!(launch.cwd.as_deref(), Some(workspace.to_str().unwrap()));
+        assert_eq!(
+            launch.env.get("MEMNOTH_MCP_READ_ONLY").map(String::as_str),
+            Some("1")
+        );
     }
 }
