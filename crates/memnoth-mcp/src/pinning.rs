@@ -19,9 +19,12 @@
 //! one and reports every added, removed, or changed tool as [`Drift`].
 //! [`PinSet::block_before_context`] is the same check named for its call
 //! site: drift must be refused before the new definitions enter a model's
-//! context, so a non-empty result means "do not serve this surface". This
-//! module is the pure core only — it performs no I/O and wires no
-//! enforcement; connecting, storing, and refusing live elsewhere.
+//! context, so a non-empty result means "do not serve this surface".
+//! [`publish_gate`] layers a [`PublishMode`] policy over that drift:
+//! report-only always allows, block-on-drift refuses any drift, and
+//! block-on-new-tools-only refuses only an added tool. This module is the
+//! pure core only — it performs no I/O and wires no enforcement;
+//! connecting, storing, and refusing live elsewhere.
 //!
 //! Binding a pin set to a server's identity (launch command, endpoint,
 //! `serverInfo`) is likewise the caller's concern: this module hashes
@@ -212,6 +215,90 @@ impl PinSet {
     /// retained; this helper only reports — refusing is the caller's job.
     pub fn block_before_context(&self, current_tools_list: &Value) -> Vec<Drift> {
         self.verify(current_tools_list)
+    }
+
+    /// Merge `other` into a copy of this set. Tools pinned by only one side
+    /// are kept; when both sides pin the same tool, `other`'s pin wins, so
+    /// a later approval can supersede an earlier one. Neither input is
+    /// modified, and an empty set is the identity on either side.
+    pub fn union(&self, other: &Self) -> Self {
+        let mut pins = self.pins.clone();
+        pins.extend(
+            other
+                .pins
+                .iter()
+                .map(|(name, hash)| (name.clone(), hash.clone())),
+        );
+        Self { pins }
+    }
+}
+
+/// How [`publish_gate`] treats drift between a pin set and the current
+/// surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishMode {
+    /// Always allow publication; drift is reported on the decision only.
+    ReportOnly,
+    /// Refuse publication when the drift list is non-empty — any added,
+    /// removed, or changed tool blocks.
+    BlockOnDrift,
+    /// Refuse publication only when the surface adds a tool. A changed or
+    /// removed tool alone does not block, but is still reported on the
+    /// decision.
+    BlockOnNewToolsOnly,
+}
+
+/// The outcome of [`publish_gate`]. Both variants carry the full drift list
+/// (`PinSet::verify` of the current surface), so an allowed decision still
+/// shows the drift that was tolerated and a refused one shows everything
+/// that diverged, not only the entries that blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecision {
+    /// The surface may be published.
+    Allow {
+        /// Every added, removed, or changed tool; empty when clean.
+        drift: Vec<Drift>,
+    },
+    /// The surface must not be published.
+    Refuse {
+        /// Every added, removed, or changed tool.
+        drift: Vec<Drift>,
+    },
+}
+
+impl GateDecision {
+    /// The full drift list carried by this decision, allowed or refused.
+    pub fn drift(&self) -> &[Drift] {
+        match self {
+            GateDecision::Allow { drift } | GateDecision::Refuse { drift } => drift,
+        }
+    }
+
+    /// Whether this decision allows publication.
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, GateDecision::Allow { .. })
+    }
+}
+
+/// Decide whether `current` may be published against `pins` under `mode`.
+///
+/// `ReportOnly` always allows. `BlockOnDrift` refuses whenever the drift is
+/// non-empty. `BlockOnNewToolsOnly` refuses only when a tool was added
+/// (a drift entry with no expected pin); changed and removed tools alone
+/// allow. Against an empty pin set every current tool is new, so
+/// `ReportOnly` allows and lists them, while both blocking modes refuse.
+/// The decision always carries the full [`PinSet::verify`] drift list.
+pub fn publish_gate(pins: &PinSet, current: &Value, mode: PublishMode) -> GateDecision {
+    let drift = pins.verify(current);
+    let blocked = match mode {
+        PublishMode::ReportOnly => false,
+        PublishMode::BlockOnDrift => !drift.is_empty(),
+        PublishMode::BlockOnNewToolsOnly => drift.iter().any(|entry| entry.expected.is_none()),
+    };
+    if blocked {
+        GateDecision::Refuse { drift }
+    } else {
+        GateDecision::Allow { drift }
     }
 }
 
@@ -598,5 +685,263 @@ mod tests {
             pins.get("mem_add_fact"),
             Some(pin_hash_v1(&second).as_str())
         );
+    }
+
+    fn changed_definition() -> Value {
+        let mut changed = definition();
+        changed["description"] = json!("Record one fact. Or several.");
+        changed
+    }
+
+    fn other_definition() -> Value {
+        let mut other = definition();
+        other["name"] = json!("mem_search");
+        other
+    }
+
+    #[test]
+    fn report_only_allows_clean_and_drifted_surfaces_with_drift_attached() {
+        let pins = PinSet::from_tools_list(&tools_list(vec![definition()]));
+
+        let clean = publish_gate(
+            &pins,
+            &tools_list(vec![definition()]),
+            PublishMode::ReportOnly,
+        );
+        assert_eq!(clean, GateDecision::Allow { drift: Vec::new() });
+        assert!(clean.is_allowed());
+        assert!(clean.drift().is_empty());
+
+        let changed = changed_definition();
+        let drifted = publish_gate(
+            &pins,
+            &tools_list(vec![changed.clone()]),
+            PublishMode::ReportOnly,
+        );
+        assert_eq!(
+            drifted,
+            GateDecision::Allow {
+                drift: vec![Drift {
+                    tool: "mem_add_fact".to_string(),
+                    expected: Some(pin_hash_v1(&definition())),
+                    actual: Some(pin_hash_v1(&changed)),
+                }],
+            },
+            "report-only allows a changed tool and attaches its drift"
+        );
+        assert!(drifted.is_allowed());
+
+        // Added and removed tools are reported too, never refused.
+        let mixed = publish_gate(
+            &pins,
+            &tools_list(vec![other_definition()]),
+            PublishMode::ReportOnly,
+        );
+        assert!(mixed.is_allowed());
+        assert_eq!(
+            mixed.drift(),
+            pins.verify(&tools_list(vec![other_definition()]))
+                .as_slice()
+        );
+        assert_eq!(mixed.drift().len(), 2, "one removal plus one addition");
+    }
+
+    #[test]
+    fn block_on_drift_refuses_any_drift_and_allows_a_clean_surface() {
+        let pins = PinSet::from_tools_list(&tools_list(vec![definition(), other_definition()]));
+
+        let clean = publish_gate(
+            &pins,
+            &tools_list(vec![definition(), other_definition()]),
+            PublishMode::BlockOnDrift,
+        );
+        assert_eq!(clean, GateDecision::Allow { drift: Vec::new() });
+
+        let changed = changed_definition();
+        let refused = publish_gate(
+            &pins,
+            &tools_list(vec![changed.clone(), other_definition()]),
+            PublishMode::BlockOnDrift,
+        );
+        assert_eq!(
+            refused,
+            GateDecision::Refuse {
+                drift: vec![Drift {
+                    tool: "mem_add_fact".to_string(),
+                    expected: Some(pin_hash_v1(&definition())),
+                    actual: Some(pin_hash_v1(&changed)),
+                }],
+            },
+            "a changed tool blocks under block-on-drift"
+        );
+        assert!(!refused.is_allowed());
+
+        // A removal alone also blocks.
+        let removed = publish_gate(
+            &pins,
+            &tools_list(vec![definition()]),
+            PublishMode::BlockOnDrift,
+        );
+        assert!(matches!(removed, GateDecision::Refuse { .. }));
+        assert_eq!(removed.drift().len(), 1);
+        assert_eq!(removed.drift()[0].tool, "mem_search");
+        assert_eq!(removed.drift()[0].actual, None);
+
+        // An addition alone also blocks.
+        let mut added = definition();
+        added["name"] = json!("mem_forget");
+        let added_list = tools_list(vec![definition(), other_definition(), added]);
+        let refused_added = publish_gate(&pins, &added_list, PublishMode::BlockOnDrift);
+        assert!(matches!(refused_added, GateDecision::Refuse { .. }));
+        assert_eq!(refused_added.drift(), pins.verify(&added_list).as_slice());
+    }
+
+    #[test]
+    fn block_on_new_tools_only_refuses_added_tools_but_allows_changed_or_removed() {
+        let pins = PinSet::from_tools_list(&tools_list(vec![definition(), other_definition()]));
+
+        // Changed alone: allowed, drift still attached.
+        let changed = changed_definition();
+        let changed_list = tools_list(vec![changed, other_definition()]);
+        let allowed_changed = publish_gate(&pins, &changed_list, PublishMode::BlockOnNewToolsOnly);
+        assert!(
+            allowed_changed.is_allowed(),
+            "a changed tool does not block"
+        );
+        assert_eq!(
+            allowed_changed.drift(),
+            pins.verify(&changed_list).as_slice(),
+            "the tolerated drift is still reported"
+        );
+
+        // Removed alone: allowed, drift still attached.
+        let removed_list = tools_list(vec![definition()]);
+        let allowed_removed = publish_gate(&pins, &removed_list, PublishMode::BlockOnNewToolsOnly);
+        assert!(
+            allowed_removed.is_allowed(),
+            "a removed tool does not block"
+        );
+        assert_eq!(allowed_removed.drift().len(), 1);
+        assert_eq!(allowed_removed.drift()[0].tool, "mem_search");
+
+        // Clean surface: allowed with no drift.
+        let clean_list = tools_list(vec![definition(), other_definition()]);
+        assert_eq!(
+            publish_gate(&pins, &clean_list, PublishMode::BlockOnNewToolsOnly),
+            GateDecision::Allow { drift: Vec::new() }
+        );
+
+        // Added alone: refused, carrying the added entry.
+        let mut added = definition();
+        added["name"] = json!("mem_forget");
+        let added_list = tools_list(vec![definition(), other_definition(), added]);
+        let refused_added = publish_gate(&pins, &added_list, PublishMode::BlockOnNewToolsOnly);
+        assert!(!refused_added.is_allowed(), "an added tool blocks");
+        assert_eq!(refused_added.drift().len(), 1);
+        assert_eq!(refused_added.drift()[0].tool, "mem_forget");
+        assert_eq!(refused_added.drift()[0].expected, None);
+        assert!(refused_added.drift()[0].actual.is_some());
+
+        // Added alongside a change: refused, carrying the full drift list.
+        let mixed_list = tools_list(vec![changed_definition(), other_definition(), {
+            let mut added = definition();
+            added["name"] = json!("mem_forget");
+            added
+        }]);
+        let refused_mixed = publish_gate(&pins, &mixed_list, PublishMode::BlockOnNewToolsOnly);
+        assert!(matches!(refused_mixed, GateDecision::Refuse { .. }));
+        assert_eq!(
+            refused_mixed.drift(),
+            pins.verify(&mixed_list).as_slice(),
+            "a refusal carries every drift entry, not only the added tool"
+        );
+        assert_eq!(refused_mixed.drift().len(), 2);
+    }
+
+    #[test]
+    fn empty_pins_report_every_tool_as_new_under_each_mode() {
+        let pins = PinSet::new();
+        let current = tools_list(vec![definition(), other_definition()]);
+        let expected_drift = pins.verify(&current);
+        assert_eq!(expected_drift.len(), 2, "every current tool is new");
+        assert!(expected_drift.iter().all(|entry| entry.expected.is_none()));
+
+        // Report-only: allows and lists the all-new surface.
+        assert_eq!(
+            publish_gate(&pins, &current, PublishMode::ReportOnly),
+            GateDecision::Allow {
+                drift: expected_drift.clone(),
+            }
+        );
+
+        // Block-on-drift: any drift blocks, and all-new is drift.
+        assert_eq!(
+            publish_gate(&pins, &current, PublishMode::BlockOnDrift),
+            GateDecision::Refuse {
+                drift: expected_drift.clone(),
+            }
+        );
+
+        // Block-on-new-tools-only: every tool is added, so it refuses too.
+        assert_eq!(
+            publish_gate(&pins, &current, PublishMode::BlockOnNewToolsOnly),
+            GateDecision::Refuse {
+                drift: expected_drift,
+            }
+        );
+
+        // Empty pins against an empty surface drift nowhere: every mode allows.
+        let empty_current = tools_list(vec![]);
+        for mode in [
+            PublishMode::ReportOnly,
+            PublishMode::BlockOnDrift,
+            PublishMode::BlockOnNewToolsOnly,
+        ] {
+            assert_eq!(
+                publish_gate(&pins, &empty_current, mode),
+                GateDecision::Allow { drift: Vec::new() },
+                "{mode:?} allows an empty surface against empty pins"
+            );
+        }
+    }
+
+    #[test]
+    fn union_merges_disjoint_pins_and_other_wins_on_conflict() {
+        let base = PinSet::from_tools_list(&tools_list(vec![definition()]));
+        let extra = PinSet::from_tools_list(&tools_list(vec![other_definition()]));
+
+        let merged = base.union(&extra);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged.get("mem_add_fact"),
+            Some(pin_hash_v1(&definition()).as_str())
+        );
+        assert_eq!(
+            merged.get("mem_search"),
+            Some(pin_hash_v1(&other_definition()).as_str())
+        );
+        // Neither input is modified.
+        assert_eq!(base.len(), 1);
+        assert_eq!(extra.len(), 1);
+
+        // On a conflicting tool, the other side's pin wins.
+        let revised = PinSet::from_tools_list(&tools_list(vec![changed_definition()]));
+        let overridden = base.union(&revised);
+        assert_eq!(overridden.len(), 1);
+        assert_eq!(
+            overridden.get("mem_add_fact"),
+            Some(pin_hash_v1(&changed_definition()).as_str()),
+            "the later pin supersedes the earlier one for the same tool"
+        );
+        assert_eq!(
+            base.get("mem_add_fact"),
+            Some(pin_hash_v1(&definition()).as_str()),
+            "the base set keeps its own pin"
+        );
+
+        // Empty is the identity on either side.
+        assert_eq!(base.union(&PinSet::new()), base);
+        assert_eq!(PinSet::new().union(&base), base);
+        assert!(PinSet::new().union(&PinSet::new()).is_empty());
     }
 }
