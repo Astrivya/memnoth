@@ -115,7 +115,10 @@ vt100 = "0.15"
 # Windows TUI sets the console output code page to UTF-8 so status glyphs and
 # punctuation render correctly in conhost as well as ConPTY.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Console",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 [workspace]
 resolver = "3"
 members = [
