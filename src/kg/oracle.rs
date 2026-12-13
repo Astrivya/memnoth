@@ -26,7 +26,9 @@
 //! [`render_report_text`] then renders a report and a supplied outcome as
 //! deterministic plain text: verdict counts, every broken, warning and
 //! unknown row in report order, and a final gate line carrying the exit
-//! code.
+//! code. [`worst_verdict`] is the policy-free summary of a report: broken
+//! if any row is broken, else unknown if anything could not be verdicted,
+//! else clear.
 //!
 //! Two honesty rules are structural, not presentational:
 //!
@@ -716,6 +718,18 @@ impl GateOutcome {
         }
     }
 
+    /// Severity rank: `Clear` 0, `Unknown` 1, `Broken` 2.
+    ///
+    /// Higher is worse, so outcomes can be ordered or maximised without
+    /// re-deriving the precedence [`worst_verdict`] applies.
+    pub fn severity_rank(&self) -> u8 {
+        match self {
+            GateOutcome::Clear => 0,
+            GateOutcome::Unknown => 1,
+            GateOutcome::Broken => 2,
+        }
+    }
+
     /// Whether this outcome is the pass.
     pub fn is_pass(&self) -> bool {
         matches!(self, GateOutcome::Clear)
@@ -1008,6 +1022,36 @@ pub fn gate_decision(report: &OracleReport, policy: &GatePolicy) -> GateOutcome 
         return GateOutcome::Broken;
     }
     if has_unknown && !policy.allow_unknown {
+        return GateOutcome::Unknown;
+    }
+    GateOutcome::Clear
+}
+
+/// The worst outcome present in a report, with no policy applied. Pure.
+///
+/// Precedence, matching [`gate_decision`] under its default policy:
+///
+/// 1. `Broken`: any broken verdict row.
+/// 2. `Unknown`: no broken row, but an unknown verdict row — or a skipped
+///    ambiguous surface identity (`report.diff.skipped` non-empty) — is
+///    present.
+/// 3. `Clear`: everything else, including a warnings-only report.
+///
+/// Rows are read directly, not via the precomputed counts, so a
+/// hand-built report is judged by the verdicts it actually carries.
+/// Unlike [`gate_decision`], no threshold or allowance can soften the
+/// result: a warning never raises it, and an unknown never passes.
+pub fn worst_verdict(report: &OracleReport) -> GateOutcome {
+    let has_broken = report
+        .verdicts
+        .iter()
+        .any(|row| matches!(row.verdict, ConsumerVerdict::Broken { .. }));
+    if has_broken {
+        return GateOutcome::Broken;
+    }
+    let has_unknown = !report.diff.skipped.is_empty()
+        || report.verdicts.iter().any(|row| row.verdict.is_unknown());
+    if has_unknown {
         return GateOutcome::Unknown;
     }
     GateOutcome::Clear
@@ -1877,5 +1921,99 @@ mod tests {
             .find("- lib::render (signature-changed)")
             .expect("broken render row");
         assert!(render_at < old_at, "{}", text);
+    }
+
+    #[test]
+    fn worst_verdict_empty_report_is_clear() {
+        let report = oracle_report(&base(), &base(), &[]);
+        assert!(report.verdicts.is_empty());
+        assert!(report.diff.skipped.is_empty());
+
+        assert_eq!(worst_verdict(&report), GateOutcome::Clear);
+    }
+
+    #[test]
+    fn worst_verdict_warning_only_report_is_clear() {
+        let report = warning_only_report();
+        assert_eq!(report.counts.broken, 0);
+        assert_eq!(report.counts.warning, 1);
+        assert_eq!(report.counts.unknown, 0);
+
+        // Policy-free: warnings alone never raise the worst verdict.
+        assert_eq!(worst_verdict(&report), GateOutcome::Clear);
+    }
+
+    #[test]
+    fn worst_verdict_broken_row_is_broken() {
+        let report = broken_report();
+        assert_eq!(report.counts.broken, 1);
+
+        assert_eq!(worst_verdict(&report), GateOutcome::Broken);
+    }
+
+    #[test]
+    fn worst_verdict_unknown_row_is_unknown() {
+        let report = unknown_report();
+        assert_eq!(report.counts.broken, 0);
+        assert_eq!(report.counts.unknown, 2);
+
+        assert_eq!(worst_verdict(&report), GateOutcome::Unknown);
+    }
+
+    #[test]
+    fn worst_verdict_skipped_identity_is_unknown() {
+        let before = ExportedSurface::new(
+            "v1",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::dup", "function", 2),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+        let after = ExportedSurface::new(
+            "v2",
+            1,
+            vec![
+                sym("lib::dup", "function", 1),
+                sym("lib::ok", "function", 3),
+            ],
+        );
+        let report = oracle_report(&before, &after, &[]);
+        assert_eq!(report.diff.skipped.len(), 1);
+        assert!(report.verdicts.is_empty());
+
+        assert_eq!(worst_verdict(&report), GateOutcome::Unknown);
+    }
+
+    #[test]
+    fn worst_verdict_broken_outranks_unknown() {
+        let consumers = vec![
+            ConsumerSnapshot::indexed(
+                "app",
+                vec![usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:88",
+                )],
+            ),
+            ConsumerSnapshot::missing_index("cohort-c"),
+        ];
+        let report = oracle_report(&base(), &head(), &consumers);
+        assert_eq!(report.counts.broken, 1);
+        assert!(report.counts.unknown > 0);
+
+        assert_eq!(worst_verdict(&report), GateOutcome::Broken);
+    }
+
+    #[test]
+    fn severity_rank_orders_clear_unknown_broken() {
+        assert_eq!(GateOutcome::Clear.severity_rank(), 0);
+        assert_eq!(GateOutcome::Unknown.severity_rank(), 1);
+        assert_eq!(GateOutcome::Broken.severity_rank(), 2);
+        assert!(GateOutcome::Clear.severity_rank() < GateOutcome::Unknown.severity_rank());
+        assert!(GateOutcome::Unknown.severity_rank() < GateOutcome::Broken.severity_rank());
     }
 }
