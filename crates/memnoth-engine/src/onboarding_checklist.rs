@@ -60,6 +60,13 @@ impl ChecklistState {
             ChecklistState::Blocked => "blocked",
         }
     }
+
+    /// Human-readable label for the state: `pending`, `done`, `skipped`,
+    /// or `blocked`. Delegates to [`Self::as_str`] so the label cannot
+    /// drift from the name used by [`fmt::Display`] and rendering.
+    pub fn label(&self) -> &'static str {
+        self.as_str()
+    }
 }
 
 impl fmt::Display for ChecklistState {
@@ -92,6 +99,11 @@ impl ChecklistItem {
             state: ChecklistState::Pending,
             blocked_reason: None,
         }
+    }
+
+    /// `<id>: <label>` for display, independent of state or block reason.
+    pub fn display_label(&self) -> String {
+        format!("{}: {}", self.id, self.label)
     }
 }
 
@@ -342,10 +354,10 @@ pub fn render_checklist_text(checklist: &OnboardingChecklist) -> String {
         .iter()
         .map(|item| {
             let mut line = format!("{} {}: {}", item.state, item.id, item.label);
-            if item.state == ChecklistState::Blocked {
-                if let Some(reason) = item.blocked_reason.as_deref() {
-                    line.push_str(&format!(" ({reason})"));
-                }
+            if item.state == ChecklistState::Blocked
+                && let Some(reason) = item.blocked_reason.as_deref()
+            {
+                line.push_str(&format!(" ({reason})"));
             }
             line
         })
@@ -635,5 +647,43 @@ mod tests {
             );
             assert_eq!(checklist.count_with_state(state), 0, "state {state}");
         }
+    }
+
+    #[test]
+    fn state_label_covers_all_four_states() {
+        assert_eq!(ChecklistState::Pending.label(), "pending");
+        assert_eq!(ChecklistState::Done.label(), "done");
+        assert_eq!(ChecklistState::Skipped.label(), "skipped");
+        assert_eq!(ChecklistState::Blocked.label(), "blocked");
+    }
+
+    #[test]
+    fn state_label_matches_as_str_and_display() {
+        for state in [
+            ChecklistState::Pending,
+            ChecklistState::Done,
+            ChecklistState::Skipped,
+            ChecklistState::Blocked,
+        ] {
+            assert_eq!(state.label(), state.as_str(), "state {state}");
+            assert_eq!(state.label(), state.to_string(), "state {state}");
+        }
+    }
+
+    #[test]
+    fn display_label_formats_id_and_label() {
+        let item = ChecklistItem::new("run-doctor", "Run doctor");
+        assert_eq!(item.display_label(), "run-doctor: Run doctor");
+    }
+
+    #[test]
+    fn display_label_ignores_state_and_block_reason() {
+        let mut item = ChecklistItem::new("index-repo", "Index a repo");
+        let expected = "index-repo: Index a repo";
+        assert_eq!(item.display_label(), expected);
+
+        item.state = ChecklistState::Blocked;
+        item.blocked_reason = Some("waiting for access".to_string());
+        assert_eq!(item.display_label(), expected);
     }
 }

@@ -34,6 +34,11 @@
 //!   last sighting is older than a caller-supplied maximum age from
 //!   `Proposed` to `Expired` and returns their ids, in input order.
 //!   Decided and already-expired packets are never reported or touched.
+//! * **Age bucket.** [`age_bucket`] classifies a proposal's
+//!   `last_seen_at_ms` into [`AgeBucket::Fresh`], [`AgeBucket::Aging`] or
+//!   [`AgeBucket::Stale`] against caller-supplied thresholds. It is a
+//!   read-only classification of age: the proposal's state is irrelevant and
+//!   nothing is changed.
 //! * **Tick report text.** [`render_tick_report_text`] renders one
 //!   [`TickReport`] as plain lines: the created and updated ids (or
 //!   `none`), the counted outcomes, and one line per futility suggestion.
@@ -927,6 +932,65 @@ pub fn expire_stale(
     stale
 }
 
+/// How old a proposal's last sighting is, bucketed against two caller-supplied
+/// thresholds. A classification only: it changes nothing, and a proposal's
+/// [`ProposalState`] is irrelevant, so open, decided and expired packets all
+/// bucket the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgeBucket {
+    /// Recent: `age <= fresh_ms`.
+    Fresh,
+    /// Between the thresholds: `fresh_ms < age < stale_ms`.
+    Aging,
+    /// Old: `age >= stale_ms`.
+    Stale,
+}
+
+impl AgeBucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgeBucket::Fresh => "fresh",
+            AgeBucket::Aging => "aging",
+            AgeBucket::Stale => "stale",
+        }
+    }
+}
+
+impl fmt::Display for AgeBucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classify a proposal's `last_seen_at_ms` into an [`AgeBucket`] relative to
+/// `now_ms`, using two caller-supplied thresholds in milliseconds.
+///
+/// Age is `now_ms - last_seen_at_ms`, computed with saturating subtraction:
+/// a last sighting in the future yields age 0, and a subtraction that would
+/// overflow yields the saturated bound, never a wrapped negative value. A
+/// proposal is [`AgeBucket::Fresh`] when `age <= fresh_ms`,
+/// [`AgeBucket::Stale`] when `age >= stale_ms`, and [`AgeBucket::Aging`] in
+/// between. Both boundaries are inclusive, so `age == fresh_ms` is Fresh and
+/// `age == stale_ms` is Stale.
+///
+/// This is a pure read of `last_seen_at_ms`: the proposal's state is
+/// irrelevant, and nothing here is changed or decided.
+pub fn age_bucket(
+    proposal: &WatchProposal,
+    now_ms: i64,
+    fresh_ms: i64,
+    stale_ms: i64,
+) -> AgeBucket {
+    let age_ms = now_ms.saturating_sub(proposal.last_seen_at_ms);
+    if age_ms <= fresh_ms {
+        AgeBucket::Fresh
+    } else if age_ms >= stale_ms {
+        AgeBucket::Stale
+    } else {
+        AgeBucket::Aging
+    }
+}
+
 /// The proposals of one kind, borrowed from the caller's list in input
 /// order. No proposal is changed, decided or executed: this is a read-only
 /// view, and repeated ids keep their relative positions. An empty vector
@@ -1762,5 +1826,125 @@ mod tests {
             assert!(proposals_by_kind(&proposals, kind).is_empty());
         }
         assert!(count_by_kind(&proposals).is_empty());
+    }
+
+    #[test]
+    fn age_bucket_boundaries_are_inclusive() {
+        let now_ms = 10_000;
+        let fresh_ms = 1_000;
+        let stale_ms = 5_000;
+        // age == fresh_ms is Fresh; one ms older is Aging.
+        let at_fresh = proposal("p-fresh", ProposalKind::GraphDrift, &["n:1"], "aaa", 9_000);
+        assert_eq!(
+            age_bucket(&at_fresh, now_ms, fresh_ms, stale_ms),
+            AgeBucket::Fresh
+        );
+        let past_fresh = proposal(
+            "p-past-fresh",
+            ProposalKind::GraphDrift,
+            &["n:2"],
+            "aaa",
+            8_999,
+        );
+        assert_eq!(
+            age_bucket(&past_fresh, now_ms, fresh_ms, stale_ms),
+            AgeBucket::Aging
+        );
+        // age == stale_ms - 1 is Aging; age == stale_ms is Stale.
+        let before_stale = proposal(
+            "p-before-stale",
+            ProposalKind::GraphDrift,
+            &["n:3"],
+            "aaa",
+            5_001,
+        );
+        assert_eq!(
+            age_bucket(&before_stale, now_ms, fresh_ms, stale_ms),
+            AgeBucket::Aging
+        );
+        let at_stale = proposal("p-stale", ProposalKind::GraphDrift, &["n:4"], "aaa", 5_000);
+        assert_eq!(
+            age_bucket(&at_stale, now_ms, fresh_ms, stale_ms),
+            AgeBucket::Stale
+        );
+    }
+
+    #[test]
+    fn age_bucket_saturates_subtraction() {
+        // A last sighting in the future saturates age to 0, never negative.
+        let future = proposal(
+            "p-future",
+            ProposalKind::ToolFailure,
+            &["tool:x"],
+            "aaa",
+            10_500,
+        );
+        assert_eq!(age_bucket(&future, 10_000, 0, 1_000), AgeBucket::Fresh);
+        // A subtraction that would underflow saturates to the bound, so an
+        // effectively ancient packet is Stale rather than wrapping to Fresh.
+        let mut extreme = proposal(
+            "p-extreme",
+            ProposalKind::ToolFailure,
+            &["tool:y"],
+            "aaa",
+            0,
+        );
+        extreme.last_seen_at_ms = i64::MIN;
+        assert_eq!(age_bucket(&extreme, i64::MAX, 0, 1_000), AgeBucket::Stale);
+    }
+
+    #[test]
+    fn age_bucket_ignores_proposal_state() {
+        let now_ms = 10_000;
+        let fresh_ms = 1_000;
+        let stale_ms = 5_000;
+        let mut open = proposal(
+            "p-open",
+            ProposalKind::CostAnomaly,
+            &["acct:1"],
+            "aaa",
+            5_000,
+        );
+        let mut accepted = proposal(
+            "p-acc",
+            ProposalKind::CostAnomaly,
+            &["acct:2"],
+            "aaa",
+            5_000,
+        );
+        let mut dismissed = proposal(
+            "p-dis",
+            ProposalKind::CostAnomaly,
+            &["acct:3"],
+            "aaa",
+            5_000,
+        );
+        let mut expired = proposal(
+            "p-exp",
+            ProposalKind::CostAnomaly,
+            &["acct:4"],
+            "aaa",
+            5_000,
+        );
+        assert!(accepted.accept());
+        assert!(dismissed.dismiss());
+        expired.state = ProposalState::Expired;
+        // Every state buckets identically on last_seen_at_ms alone.
+        for packet in [&open, &accepted, &dismissed, &expired] {
+            assert_eq!(
+                age_bucket(packet, now_ms, fresh_ms, stale_ms),
+                AgeBucket::Stale
+            );
+        }
+        // Advancing the sighting moves every state to Fresh alike.
+        for packet in [&mut open, &mut accepted, &mut dismissed, &mut expired] {
+            packet.last_seen_at_ms = 9_500;
+        }
+        for packet in [&open, &accepted, &dismissed, &expired] {
+            assert_eq!(
+                age_bucket(packet, now_ms, fresh_ms, stale_ms),
+                AgeBucket::Fresh
+            );
+        }
     }
 }
