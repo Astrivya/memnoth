@@ -4386,6 +4386,52 @@ fn entity_json(entity: &Entity) -> Value {
     })
 }
 
+/// Render a one-line vault summary: `vault <path> facts=<n> receipts=<n>`,
+/// with no trailing newline.
+///
+/// `<path>` is the vault path via [`Path::display`], and the two counts are
+/// taken as given. Pure: no I/O and no state read, so identical arguments
+/// render identically.
+pub fn render_vault_summary_text(path: &Path, facts: usize, receipts: usize) -> String {
+    format!(
+        "vault {} facts={} receipts={}",
+        path.display(),
+        facts,
+        receipts
+    )
+}
+
+#[cfg(test)]
+mod vault_summary_tests {
+    use super::*;
+
+    #[test]
+    fn renders_an_absolute_path_with_counts() {
+        let path = Path::new("/home/user/.memnoth/vault.db");
+        assert_eq!(
+            render_vault_summary_text(path, 3, 2),
+            "vault /home/user/.memnoth/vault.db facts=3 receipts=2"
+        );
+    }
+
+    #[test]
+    fn renders_a_relative_path_with_counts() {
+        let path = Path::new("vault.db");
+        assert_eq!(
+            render_vault_summary_text(path, 1, 4),
+            "vault vault.db facts=1 receipts=4"
+        );
+    }
+
+    #[test]
+    fn renders_zero_counts_on_one_line() {
+        let path = Path::new("vault.db");
+        let rendered = render_vault_summary_text(path, 0, 0);
+        assert_eq!(rendered, "vault vault.db facts=0 receipts=0");
+        assert!(!rendered.contains('\n'), "summary must be a single line");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

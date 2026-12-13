@@ -506,3 +506,106 @@ fn wilson_interval(correct: usize, n: usize, z: f64) -> (f64, f64) {
     let margin = z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt() / denom;
     ((centre - margin).max(0.0), (centre + margin).min(1.0))
 }
+
+/// A compact description of the finite values in a sample.
+///
+/// Only finite numbers contribute; `NaN` and both infinities are ignored. When
+/// no finite value is present the summary is zeroed (`count == 0`, all fields
+/// `0.0`). This is a plain descriptive statistic, kept separate from the
+/// calibration arithmetic above: it reads no provenance and makes no claim
+/// about any stratum.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CalibrationSummary {
+    /// Number of finite samples that contributed.
+    pub count: usize,
+    /// Smallest finite sample, or `0.0` when none contributed.
+    pub min: f64,
+    /// Largest finite sample, or `0.0` when none contributed.
+    pub max: f64,
+    /// Arithmetic mean of the finite samples, or `0.0` when none contributed.
+    pub mean: f64,
+}
+
+/// Summarize the finite values in `samples`, ignoring `NaN` and infinities.
+///
+/// Pure and total: an empty slice (or one holding only non-finite values)
+/// returns a zeroed [`CalibrationSummary`] with `count == 0` and never panics.
+pub fn calibration_summary(samples: &[f64]) -> CalibrationSummary {
+    let mut count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+
+    for &value in samples {
+        if !value.is_finite() {
+            continue;
+        }
+        count += 1;
+        sum += value;
+        min = min.min(value);
+        max = max.max(value);
+    }
+
+    if count == 0 {
+        return CalibrationSummary {
+            count: 0,
+            min: 0.0,
+            max: 0.0,
+            mean: 0.0,
+        };
+    }
+
+    CalibrationSummary {
+        count,
+        min,
+        max,
+        mean: sum / count as f64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_summary_empty_is_zeroed() {
+        let summary = calibration_summary(&[]);
+        assert_eq!(
+            summary,
+            CalibrationSummary {
+                count: 0,
+                min: 0.0,
+                max: 0.0,
+                mean: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn calibration_summary_all_non_finite_is_zeroed() {
+        let summary = calibration_summary(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        assert_eq!(summary.count, 0);
+        assert_eq!(summary.min, 0.0);
+        assert_eq!(summary.max, 0.0);
+        assert_eq!(summary.mean, 0.0);
+    }
+
+    #[test]
+    fn calibration_summary_mixed_finite_and_non_finite() {
+        let summary =
+            calibration_summary(&[f64::NAN, 2.0, f64::INFINITY, 4.0, f64::NEG_INFINITY, 6.0]);
+        assert_eq!(summary.count, 3);
+        assert_eq!(summary.min, 2.0);
+        assert_eq!(summary.max, 6.0);
+        assert!((summary.mean - 4.0).abs() < 1e-12, "{}", summary.mean);
+    }
+
+    #[test]
+    fn calibration_summary_single_finite_value() {
+        let summary = calibration_summary(&[-3.0]);
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.min, -3.0);
+        assert_eq!(summary.max, -3.0);
+        assert_eq!(summary.mean, -3.0);
+    }
+}
