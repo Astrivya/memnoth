@@ -110,6 +110,23 @@ pub fn render_audit_status(records: usize, failures: usize) -> String {
     format!("audit: {}", audit_status_label(records, failures))
 }
 
+/// Three-way failure label for an audit pass.
+///
+/// Pure: no I/O and no clock, and no new classification. Maps the three
+/// states of `audit_status_label` onto the `pass` / `warn` / `fail` labels:
+/// `clean` — including an empty trail with `records == 0` — is `pass`,
+/// `degraded` is `warn`, and `failed` is `fail`. Composing the one classifier
+/// keeps the two vocabularies from disagreeing at any boundary.
+pub fn audit_failure_label(records: usize, failures: usize) -> &'static str {
+    match audit_status_label(records, failures) {
+        "clean" => "pass",
+        "degraded" => "warn",
+        // `audit_status_label` can only return "failed" here; the catch-all
+        // keeps the match exhaustive over `&str` without a second literal.
+        _ => "fail",
+    }
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -470,6 +487,68 @@ mod tests {
                 rendered,
                 format!("audit: {}", audit_status_label(records, failures)),
                 "renderer must compose audit_status_label"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_failure_label_matches_exact_boundary_table() {
+        // (records, failures, expected label). Cases straddle every
+        // pass/warn/fail boundary: empty trails, zero failures, one short of
+        // all-fail, all-fail, stray failures beyond the record count and
+        // overflow-sized counts. `records == 0` is pass even when failures
+        // would otherwise reach or exceed it.
+        let cases: &[(usize, usize, &str)] = &[
+            (0, 0, "pass"),                   // empty trail
+            (0, 9, "pass"),                   // empty trail: records 0 passes despite failures
+            (1, 0, "pass"),                   // single success
+            (usize::MAX, 0, "pass"),          // huge record count, no failures
+            (12, 3, "warn"),                  // failures below records
+            (3, 1, "warn"),                   // mixed
+            (11, 10, "warn"),                 // one short of all-fail
+            (usize::MAX, 1, "warn"),          // huge count, one failure
+            (1, 1, "fail"),                   // all fail, single record
+            (7, 7, "fail"),                   // all fail
+            (4, 9, "fail"),                   // failures beyond records
+            (usize::MAX, usize::MAX, "fail"), // both overflow-sized
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_failure_label(records, failures),
+                expected,
+                "records={records} failures={failures}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_failure_label_is_the_status_vocabulary_mapping() {
+        // The three labels are a pure relabelling of `audit_status_label`, so
+        // the mapping must hold for every status the classifier can produce.
+        let cases: &[(usize, usize)] = &[
+            (0, 0),
+            (0, 9),
+            (1, 0),
+            (12, 3),
+            (3, 1),
+            (11, 10),
+            (1, 1),
+            (7, 7),
+            (4, 9),
+            (usize::MAX, 0),
+            (usize::MAX, 1),
+            (usize::MAX, usize::MAX),
+        ];
+        for &(records, failures) in cases {
+            let expected = match audit_status_label(records, failures) {
+                "clean" => "pass",
+                "degraded" => "warn",
+                _ => "fail",
+            };
+            assert_eq!(
+                audit_failure_label(records, failures),
+                expected,
+                "records={records} failures={failures}"
             );
         }
     }

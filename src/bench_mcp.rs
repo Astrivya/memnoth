@@ -2448,13 +2448,20 @@ mod tests {
             assert_eq!(count, expected, "indices: {indices:?}");
             // Composition invariant: the count is exactly the length of the
             // label set, so the two helpers can never disagree.
-            assert_eq!(count, gate_label_set(&indices).len(), "indices: {indices:?}");
+            assert_eq!(
+                count,
+                gate_label_set(&indices).len(),
+                "indices: {indices:?}"
+            );
             // Bounded by the distinct in-range labels and the canonical count.
             assert!(
                 count <= gate_label_sequence(&indices).len(),
                 "count exceeds sequence: {indices:?}"
             );
-            assert!(count <= gate_count(), "count exceeds gate_count: {indices:?}");
+            assert!(
+                count <= gate_count(),
+                "count exceeds gate_count: {indices:?}"
+            );
         }
     }
 
