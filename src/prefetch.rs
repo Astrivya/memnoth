@@ -1,5 +1,5 @@
 //! Predictive context prefetch: the pure capsule and planning core
-//! (F81 slices 1-2).
+//! (F81 slices 1-3).
 //!
 //! A prefetch capsule is a derived, expiring, generation-stamped bundle of
 //! *predicted* context pieces for the next prompt: pointers to symbols,
@@ -8,8 +8,10 @@
 //! Slice 1 defines the core types and the two gates every capsule must
 //! pass. Slice 2 adds the pure planner ([`plan_prefetch`]): from observed
 //! turn signals it computes per-kind use rates and selects the pieces a
-//! capsule would carry. There is no store and no verb wired to either
-//! slice yet.
+//! capsule would carry. Slice 3 adds [`plan_prefetch_by_ref`]: the same
+//! per-kind rates for reporting, but selection per `(kind, piece_ref)` —
+//! a reference is emitted only on its own rate and its own support. There
+//! is no store and no verb wired to any slice yet.
 //!
 //! Three rules shape the core:
 //!
@@ -408,7 +410,7 @@ impl CapsuleReport {
 /// A turn signal records that a piece of a given [`PieceKind`] was used (or
 /// offered and not used) at `at_ms`. Signals mirror [`PredictedPiece`]
 /// references: `piece_ref` and `kind` name the same target a predicted
-/// piece would point at. The planner in this slice uses only the kind and
+/// piece would point at. The planners use the kind, the reference and
 /// the `used` flag; `at_ms` is carried so a later slice can weight recent
 /// turns without changing this input's shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -465,8 +467,10 @@ impl Error for PolicyError {}
 /// How the planner turns history into a plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrefetchPolicy {
-    /// A kind's use rate must be strictly above this to select its pieces.
-    /// A rate exactly equal to the threshold is not selected.
+    /// The relevant use rate must be strictly above this to select a
+    /// piece: the kind's rate for `plan_prefetch`, a reference's own rate
+    /// for `plan_prefetch_by_ref`. A rate exactly equal to the threshold
+    /// is not selected.
     pub threshold: f64,
     /// Shadow mode: compute the plan for observation only; the plan is
     /// never serveable while this is set.
@@ -591,30 +595,36 @@ fn kind_index(kind: PieceKind) -> usize {
     }
 }
 
-/// Plan the next prefetch from observed turn history. Pure: no clock, no
-/// I/O, no mutation of the inputs.
-///
-/// Rates are per kind, not per piece (the slice 2 baseline): for each
-/// [`PieceKind`], `use_rate` is `used / support_n` over the signals of
-/// that kind. Every distinct `(piece_ref, kind)` seen for a kind whose
-/// rate is strictly above `policy.threshold` is emitted once, in
-/// first-seen order, with `p_use` set to that kind's rate and `support_n`
-/// set to the kind's signal count — the evidence behind the rate.
-/// Emitted pieces are [`Grade::Learned`] and
-/// [`VerificationState::NeedsReview`]: the planner has observed use, but
-/// has not rechecked the pieces' evidence, so it claims no verification.
-///
-/// Signals with an empty `piece_ref` are skipped entirely: they cannot
-/// name a piece, so they feed neither the rates nor the output. `at_ms`
-/// does not weight the rates in this slice. The policy's generation stamp
-/// passes through to the plan unchanged.
-///
-/// In shadow mode the selection is still computed in full (for observation
-/// and receipts) but the plan is never serveable.
-pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> PrefetchPlan {
+/// Signal tally for one distinct `(piece_ref, kind)` pair.
+#[derive(Debug, Clone, Copy)]
+struct RefTally<'a> {
+    piece_ref: &'a str,
+    kind: PieceKind,
+    support_n: u64,
+    used_n: u64,
+}
+
+impl RefTally<'_> {
+    fn use_rate(&self) -> f64 {
+        // A tally exists only after a non-empty signal, so support_n > 0.
+        self.used_n as f64 / self.support_n as f64
+    }
+}
+
+/// Everything one pass over the history tallies: per-kind totals and
+/// rates, and the per-reference tallies in first-seen order. Shared by
+/// both planners so their kind rates can never drift apart.
+struct HistoryTally<'a> {
+    totals: [u64; 7],
+    rates: [f64; 7],
+    kind_rates: Vec<KindUseRate>,
+    refs: Vec<RefTally<'a>>,
+}
+
+fn tally_history(history: &[TurnSignal]) -> HistoryTally<'_> {
     let mut totals = [0u64; 7];
     let mut used_counts = [0u64; 7];
-    let mut distinct: Vec<(&str, PieceKind)> = Vec::new();
+    let mut refs: Vec<RefTally<'_>> = Vec::new();
     for signal in history {
         if signal.piece_ref.trim().is_empty() {
             continue;
@@ -624,9 +634,21 @@ pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> Prefetc
         if signal.used {
             used_counts[idx] += 1;
         }
-        let key = (signal.piece_ref.as_str(), signal.kind);
-        if !distinct.contains(&key) {
-            distinct.push(key);
+        if let Some(tally) = refs
+            .iter_mut()
+            .find(|tally| tally.piece_ref == signal.piece_ref.as_str() && tally.kind == signal.kind)
+        {
+            tally.support_n += 1;
+            if signal.used {
+                tally.used_n += 1;
+            }
+        } else {
+            refs.push(RefTally {
+                piece_ref: signal.piece_ref.as_str(),
+                kind: signal.kind,
+                support_n: 1,
+                used_n: u64::from(signal.used),
+            });
         }
     }
 
@@ -644,26 +666,21 @@ pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> Prefetc
         }
     }
 
-    let mut pieces = Vec::new();
-    for (piece_ref, kind) in distinct {
-        let idx = kind_index(kind);
-        if rates[idx] > policy.threshold {
-            // The rate is a ratio of counts and the reference was checked
-            // above, so construction cannot fail here; skip defensively
-            // rather than panic if that ever stops holding.
-            if let Ok(piece) = PredictedPiece::new(
-                piece_ref.to_string(),
-                kind,
-                rates[idx],
-                totals[idx],
-                Grade::Learned,
-                VerificationState::NeedsReview,
-            ) {
-                pieces.push(piece);
-            }
-        }
+    HistoryTally {
+        totals,
+        rates,
+        kind_rates,
+        refs,
     }
+}
 
+/// Assemble a plan from selected pieces. The shadow rule lives here so
+/// both planners inherit exactly the same serving semantics.
+fn plan_from_pieces(
+    pieces: Vec<PredictedPiece>,
+    kind_rates: Vec<KindUseRate>,
+    policy: &PrefetchPolicy,
+) -> PrefetchPlan {
     PrefetchPlan {
         pieces,
         kind_rates,
@@ -672,6 +689,106 @@ pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> Prefetc
         shadow: policy.shadow,
         serveable: !policy.shadow,
     }
+}
+
+/// Plan the next prefetch from observed turn history. Pure: no clock, no
+/// I/O, no mutation of the inputs.
+///
+/// Rates are per kind, not per piece (the slice 2 baseline): for each
+/// [`PieceKind`], `use_rate` is `used / support_n` over the signals of
+/// that kind. Every distinct `(piece_ref, kind)` seen for a kind whose
+/// rate is strictly above `policy.threshold` is emitted once, in
+/// first-seen order, with `p_use` set to that kind's rate and `support_n`
+/// set to the kind's signal count — the evidence behind the rate.
+/// Emitted pieces are [`Grade::Learned`] and
+/// [`VerificationState::NeedsReview`]: the planner has observed use, but
+/// has not rechecked the pieces' evidence, so it claims no verification.
+///
+/// Signals with an empty `piece_ref` are skipped entirely: they cannot
+/// name a piece, so they feed neither the rates nor the output. `at_ms`
+/// does not weight the rates. The policy's generation stamp passes
+/// through to the plan unchanged.
+///
+/// In shadow mode the selection is still computed in full (for observation
+/// and receipts) but the plan is never serveable.
+pub fn plan_prefetch(history: &[TurnSignal], policy: &PrefetchPolicy) -> PrefetchPlan {
+    let tally = tally_history(history);
+
+    let mut pieces = Vec::new();
+    for reference in &tally.refs {
+        let idx = kind_index(reference.kind);
+        if tally.rates[idx] > policy.threshold {
+            // The rate is a ratio of counts and the reference was checked
+            // above, so construction cannot fail here; skip defensively
+            // rather than panic if that ever stops holding.
+            if let Ok(piece) = PredictedPiece::new(
+                reference.piece_ref.to_string(),
+                reference.kind,
+                tally.rates[idx],
+                tally.totals[idx],
+                Grade::Learned,
+                VerificationState::NeedsReview,
+            ) {
+                pieces.push(piece);
+            }
+        }
+    }
+
+    plan_from_pieces(pieces, tally.kind_rates, policy)
+}
+
+/// Plan the next prefetch, selecting per reference instead of per kind.
+///
+/// The plan's `kind_rates` are computed exactly as in [`plan_prefetch`]:
+/// per [`PieceKind`], `used / support_n` over that kind's signals,
+/// reported for every kind present whether or not it selects anything.
+/// Selection differs. A distinct `(piece_ref, kind)` is emitted only
+/// when its *own* use rate — `used / support_n` over the signals for
+/// that exact pair — is strictly above `policy.threshold` **and** its
+/// own `support_n` is at least `min_support`. A cold reference inside a
+/// hot kind therefore does not ride the kind's rate in, and a hot but
+/// rarely seen reference does not pass on a thin history.
+///
+/// An emitted piece carries its per-reference rate as `p_use` and its
+/// per-reference `support_n` — the evidence behind that rate — and is
+/// [`Grade::Learned`] / [`VerificationState::NeedsReview`] as in
+/// [`plan_prefetch`]. Pieces are emitted once per `(piece_ref, kind)`,
+/// in first-seen history order. Signals with an empty `piece_ref` are
+/// skipped entirely, feeding neither the kind rates nor the
+/// per-reference tallies; `at_ms` does not weight the rates. The
+/// policy's generation stamp passes through unchanged.
+///
+/// Shadow semantics are inherited from the shared plan construction:
+/// in shadow mode the selection is still computed in full, but the
+/// plan is never serveable.
+pub fn plan_prefetch_by_ref(
+    history: &[TurnSignal],
+    policy: &PrefetchPolicy,
+    min_support: usize,
+) -> PrefetchPlan {
+    let tally = tally_history(history);
+    let min_support = min_support as u64;
+
+    let mut pieces = Vec::new();
+    for reference in &tally.refs {
+        let use_rate = reference.use_rate();
+        if use_rate > policy.threshold && reference.support_n >= min_support {
+            // As in `plan_prefetch`, construction cannot fail here; skip
+            // defensively rather than panic if that ever stops holding.
+            if let Ok(piece) = PredictedPiece::new(
+                reference.piece_ref.to_string(),
+                reference.kind,
+                use_rate,
+                reference.support_n,
+                Grade::Learned,
+                VerificationState::NeedsReview,
+            ) {
+                pieces.push(piece);
+            }
+        }
+    }
+
+    plan_from_pieces(pieces, tally.kind_rates, policy)
 }
 
 #[cfg(test)]
@@ -1029,5 +1146,195 @@ mod tests {
         }
         assert!(PrefetchPolicy::new(0.0, false, stamp()).is_ok());
         assert!(PrefetchPolicy::new(1.0, false, stamp()).is_ok());
+    }
+
+    #[test]
+    fn by_ref_excludes_cold_ref_of_a_hot_kind_unlike_per_kind_plan() {
+        // sym-hot is used 4 of 4; sym-cold 1 of 4. The SymbolSlice kind
+        // rate is therefore 5/8 = 0.625, strictly above a 0.5 threshold.
+        let history = vec![
+            signal("sym-hot", PieceKind::SymbolSlice, true, 1),
+            signal("sym-cold", PieceKind::SymbolSlice, true, 2),
+            signal("sym-hot", PieceKind::SymbolSlice, true, 3),
+            signal("sym-cold", PieceKind::SymbolSlice, false, 4),
+            signal("sym-hot", PieceKind::SymbolSlice, true, 5),
+            signal("sym-cold", PieceKind::SymbolSlice, false, 6),
+            signal("sym-hot", PieceKind::SymbolSlice, true, 7),
+            signal("sym-cold", PieceKind::SymbolSlice, false, 8),
+        ];
+        let policy = plan_policy(0.5, false);
+
+        // Slice 2 contrast: the hot kind rate carries *every* distinct
+        // symbol reference in, cold one included, at the kind rate.
+        let per_kind = plan_prefetch(&history, &policy);
+        let per_kind_refs: Vec<&str> = per_kind
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(per_kind_refs, vec!["sym-hot", "sym-cold"]);
+        assert!(per_kind.pieces.iter().all(|piece| piece.p_use == 0.625));
+
+        // Per-ref selection: sym-cold's own rate (0.25) is not above the
+        // threshold, so it is excluded despite its support being enough.
+        // Only sym-hot is emitted, carrying its own rate and support.
+        let by_ref = plan_prefetch_by_ref(&history, &policy, 2);
+        assert_eq!(
+            by_ref.kind_rates,
+            vec![KindUseRate {
+                kind: PieceKind::SymbolSlice,
+                use_rate: 0.625,
+                support_n: 8,
+            }]
+        );
+        assert_eq!(by_ref.kind_rates, per_kind.kind_rates);
+        assert_eq!(by_ref.pieces.len(), 1);
+        let piece = &by_ref.pieces[0];
+        assert_eq!(piece.piece_ref, "sym-hot");
+        assert_eq!(piece.kind, PieceKind::SymbolSlice);
+        assert_eq!(piece.p_use, 1.0);
+        assert_eq!(piece.support_n, 4);
+        assert_eq!(piece.grade, Grade::Learned);
+        assert_eq!(piece.verification, VerificationState::NeedsReview);
+        assert_eq!(by_ref.stamp, stamp());
+        assert_eq!(by_ref.threshold, 0.5);
+        assert!(by_ref.is_serveable());
+        assert_eq!(by_ref.serveable_pieces().len(), 1);
+    }
+
+    #[test]
+    fn by_ref_min_support_gates_a_rare_ref() {
+        // rare-hot: 2 of 2 used (rate 1.0, support 2).
+        // common: 3 of 4 used (rate 0.75, support 4).
+        let history = vec![
+            signal("rare-hot", PieceKind::Fact, true, 1),
+            signal("common", PieceKind::Fact, true, 2),
+            signal("rare-hot", PieceKind::Fact, true, 3),
+            signal("common", PieceKind::Fact, true, 4),
+            signal("common", PieceKind::Fact, false, 5),
+            signal("common", PieceKind::Fact, true, 6),
+        ];
+        let policy = plan_policy(0.5, false);
+
+        // At min_support 4 the rare ref's perfect rate does not pass on
+        // thin evidence; common passes at exactly the minimum.
+        let gated = plan_prefetch_by_ref(&history, &policy, 4);
+        assert_eq!(
+            gated.kind_rates,
+            vec![KindUseRate {
+                kind: PieceKind::Fact,
+                use_rate: 5.0 / 6.0,
+                support_n: 6,
+            }]
+        );
+        let gated_refs: Vec<&str> = gated
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(gated_refs, vec!["common"]);
+        assert_eq!(gated.pieces[0].p_use, 0.75);
+        assert_eq!(gated.pieces[0].support_n, 4);
+
+        // The same history at min_support 2 (rare-hot's exact support)
+        // admits both, in first-seen order, at their own rates.
+        let admitted = plan_prefetch_by_ref(&history, &policy, 2);
+        let admitted_refs: Vec<&str> = admitted
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(admitted_refs, vec!["rare-hot", "common"]);
+        assert_eq!(admitted.pieces[0].p_use, 1.0);
+        assert_eq!(admitted.pieces[0].support_n, 2);
+        assert_eq!(admitted.pieces[1].p_use, 0.75);
+        assert_eq!(admitted.pieces[1].support_n, 4);
+    }
+
+    #[test]
+    fn by_ref_excludes_rate_exactly_at_threshold() {
+        // exact: 1 of 2 used (0.5, on the threshold). above: 2 of 2 (1.0).
+        let history = vec![
+            signal("exact", PieceKind::Fact, true, 1),
+            signal("above", PieceKind::Fact, true, 2),
+            signal("exact", PieceKind::Fact, false, 3),
+            signal("above", PieceKind::Fact, true, 4),
+        ];
+        let plan = plan_prefetch_by_ref(&history, &plan_policy(0.5, false), 1);
+        assert_eq!(
+            plan.kind_rates,
+            vec![KindUseRate {
+                kind: PieceKind::Fact,
+                use_rate: 0.75,
+                support_n: 4,
+            }]
+        );
+        let refs: Vec<&str> = plan
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(refs, vec!["above"]);
+        assert_eq!(plan.pieces[0].p_use, 1.0);
+        assert_eq!(plan.pieces[0].support_n, 2);
+    }
+
+    #[test]
+    fn by_ref_shadow_plan_is_never_serveable() {
+        // hot: 2 of 2 used. cold: 0 of 1.
+        let history = vec![
+            signal("hot", PieceKind::SymbolSlice, true, 1),
+            signal("cold", PieceKind::SymbolSlice, false, 2),
+            signal("hot", PieceKind::SymbolSlice, true, 3),
+        ];
+        let plan = plan_prefetch_by_ref(&history, &plan_policy(0.5, true), 1);
+        // The per-ref selection is computed in full for observation...
+        assert_eq!(plan.pieces.len(), 1);
+        assert_eq!(plan.pieces[0].piece_ref, "hot");
+        assert_eq!(plan.pieces[0].p_use, 1.0);
+        // ...but nothing about it may be served, now or as a capsule.
+        assert!(plan.shadow);
+        assert!(!plan.serveable);
+        assert!(!plan.is_serveable());
+        assert!(plan.serveable_pieces().is_empty());
+        assert_eq!(
+            plan.into_capsule("c-by-ref-shadow".to_string(), 1_700_000_000, 1_700_000_600),
+            Err(CapsuleError::NotServeable)
+        );
+    }
+
+    #[test]
+    fn by_ref_preserves_first_seen_order_deterministically() {
+        // First appearances are z-first, a-second, m-third; later repeats
+        // are interleaved so grouping or sorting would reorder them.
+        // z-first: 3 of 3. a-second: 2 of 3. m-third: 3 of 4.
+        let history = vec![
+            signal("z-first", PieceKind::SymbolSlice, true, 1),
+            signal("a-second", PieceKind::Fact, true, 2),
+            signal("m-third", PieceKind::SymbolSlice, true, 3),
+            signal("m-third", PieceKind::SymbolSlice, true, 4),
+            signal("z-first", PieceKind::SymbolSlice, true, 5),
+            signal("a-second", PieceKind::Fact, true, 6),
+            signal("a-second", PieceKind::Fact, false, 7),
+            signal("m-third", PieceKind::SymbolSlice, false, 8),
+            signal("z-first", PieceKind::SymbolSlice, true, 9),
+            signal("m-third", PieceKind::SymbolSlice, true, 10),
+        ];
+        let policy = plan_policy(0.5, false);
+        let plan = plan_prefetch_by_ref(&history, &policy, 3);
+
+        let refs: Vec<&str> = plan
+            .pieces
+            .iter()
+            .map(|piece| piece.piece_ref.as_str())
+            .collect();
+        assert_eq!(refs, vec!["z-first", "a-second", "m-third"]);
+        let p_uses: Vec<f64> = plan.pieces.iter().map(|piece| piece.p_use).collect();
+        assert_eq!(p_uses, vec![1.0, 2.0 / 3.0, 0.75]);
+        let supports: Vec<u64> = plan.pieces.iter().map(|piece| piece.support_n).collect();
+        assert_eq!(supports, vec![3, 3, 4]);
+
+        // Pure and deterministic: the same inputs reproduce the plan.
+        assert_eq!(plan, plan_prefetch_by_ref(&history, &policy, 3));
     }
 }

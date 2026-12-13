@@ -3,8 +3,9 @@
 //! Pure arithmetic over serialized schema byte counts: no transport, no
 //! I/O, and no profile-registry lookup. A caller measures each tool's
 //! serialized schema, builds [`ToolCost`] values with [`ToolCost::new`],
-//! aggregates one profile with [`profile_costs`], and compares the total
-//! against a caller-supplied limit with [`check_budget`].
+//! aggregates one profile with [`profile_costs`], sums a tool set with
+//! [`total_estimate`], and compares that total against a caller-supplied
+//! budget with [`check_budget`].
 //!
 //! Every estimate in this module uses the single estimator named by
 //! [`ESTIMATOR_ID`]: `ceil(schema_bytes / 4)`. Estimates from different
@@ -115,30 +116,56 @@ pub fn profile_costs(tools: &[ToolCost]) -> ProfileCosts {
     costs
 }
 
-/// Whether a profile's total estimated tokens fit a caller's limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BudgetStatus {
-    /// Total estimate is at or under the limit.
-    Within,
-    /// Total estimate exceeds the limit.
-    Over,
+/// Sum the per-tool estimates in `tools` under [`ESTIMATOR_ID`].
+///
+/// This is the same per-tool sum [`profile_costs`] reports as
+/// `total_est_tokens_div4`, without the rest of the aggregate. The sum
+/// saturates at `u64::MAX` instead of overflowing on absurd inputs,
+/// and an empty slice sums to zero.
+pub fn total_estimate(tools: &[ToolCost]) -> u64 {
+    tools
+        .iter()
+        .fold(0u64, |sum, tool| sum.saturating_add(tool.est_tokens_div4))
 }
 
-impl BudgetStatus {
-    /// True when the total fit the limit ([`BudgetStatus::Within`]).
+/// Whether a set of estimates fits a caller's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BudgetVerdict {
+    /// Total estimate is at or under the budget.
+    Within,
+    /// Total estimate exceeds the budget by `over_by`
+    /// (in the same [`ESTIMATOR_ID`] units as the estimates).
+    Over {
+        /// `total_estimate(tools) - budget`, always positive.
+        over_by: u64,
+    },
+}
+
+impl BudgetVerdict {
+    /// True when the total fit the budget ([`BudgetVerdict::Within`]).
     pub fn is_within(self) -> bool {
-        matches!(self, BudgetStatus::Within)
+        matches!(self, BudgetVerdict::Within)
     }
 }
 
-/// Compare a profile's total estimated tokens against
-/// `limit_est_tokens_div4` (in the same [`ESTIMATOR_ID`] units).
-/// A total exactly at the limit is [`BudgetStatus::Within`].
-pub fn check_budget(costs: &ProfileCosts, limit_est_tokens_div4: u64) -> BudgetStatus {
-    if costs.total_est_tokens_div4 <= limit_est_tokens_div4 {
-        BudgetStatus::Within
+/// Legacy name for [`BudgetVerdict`], kept so imports written against
+/// the earlier budget-status shape keep resolving. New code should
+/// name [`BudgetVerdict`] directly.
+pub type BudgetStatus = BudgetVerdict;
+
+/// Compare the [`total_estimate`] of `tools` against
+/// `budget_est_tokens_div4` (in the same [`ESTIMATOR_ID`] units as the
+/// per-tool estimates). A total exactly at the budget is
+/// [`BudgetVerdict::Within`]; a total over it reports the excess as
+/// [`BudgetVerdict::Over`] with `over_by` set.
+pub fn check_budget(tools: &[ToolCost], budget_est_tokens_div4: u64) -> BudgetVerdict {
+    let total = total_estimate(tools);
+    if total <= budget_est_tokens_div4 {
+        BudgetVerdict::Within
     } else {
-        BudgetStatus::Over
+        BudgetVerdict::Over {
+            over_by: total - budget_est_tokens_div4,
+        }
     }
 }
 
@@ -236,15 +263,57 @@ mod tests {
     }
 
     #[test]
-    fn budget_boundary_is_within() {
-        let costs = profile_costs(&[ToolCost::new("alpha", 400), ToolCost::new("beta", 801)]);
-        assert_eq!(costs.total_est_tokens_div4, 301);
-        assert_eq!(check_budget(&costs, 302), BudgetStatus::Within);
-        assert_eq!(check_budget(&costs, 301), BudgetStatus::Within);
-        assert_eq!(check_budget(&costs, 300), BudgetStatus::Over);
-        assert!(check_budget(&costs, 301).is_within());
-        assert!(!check_budget(&costs, 300).is_within());
-        // An empty profile fits even a zero limit.
-        assert_eq!(check_budget(&profile_costs(&[]), 0), BudgetStatus::Within);
+    fn total_estimate_sums_per_tool_estimates() {
+        let tools = [
+            ToolCost::new("alpha", 400),
+            ToolCost::new("beta", 801),
+            ToolCost::new("gamma", 39),
+        ];
+        // 100 + 201 + 10 per-tool ceiling estimates.
+        assert_eq!(total_estimate(&tools), 311);
+        assert_eq!(total_estimate(&[]), 0);
+    }
+
+    #[test]
+    fn total_estimate_saturates_instead_of_overflowing() {
+        let tools = [
+            ToolCost::new("a", u64::MAX),
+            ToolCost::new("b", u64::MAX),
+            ToolCost::new("c", u64::MAX),
+            ToolCost::new("d", u64::MAX),
+            ToolCost::new("e", u64::MAX),
+        ];
+        assert_eq!(total_estimate(&tools), u64::MAX);
+    }
+
+    #[test]
+    fn budget_within_and_exactly_at_are_within() {
+        let tools = [ToolCost::new("alpha", 400), ToolCost::new("beta", 801)];
+        assert_eq!(total_estimate(&tools), 301);
+        assert_eq!(check_budget(&tools, 302), BudgetVerdict::Within);
+        // Exactly at the budget still fits.
+        assert_eq!(check_budget(&tools, 301), BudgetVerdict::Within);
+        assert!(check_budget(&tools, 301).is_within());
+        // The legacy alias name resolves to the same verdict.
+        assert_eq!(check_budget(&tools, 301), BudgetStatus::Within);
+    }
+
+    #[test]
+    fn budget_over_reports_by_how_much() {
+        let tools = [ToolCost::new("alpha", 400), ToolCost::new("beta", 801)];
+        assert_eq!(
+            check_budget(&tools, 300),
+            BudgetVerdict::Over { over_by: 1 }
+        );
+        assert_eq!(
+            check_budget(&tools, 1),
+            BudgetVerdict::Over { over_by: 300 }
+        );
+        assert!(!check_budget(&tools, 300).is_within());
+    }
+
+    #[test]
+    fn empty_estimate_list_fits_even_a_zero_budget() {
+        assert_eq!(check_budget(&[], 0), BudgetVerdict::Within);
     }
 }
