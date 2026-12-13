@@ -1018,6 +1018,68 @@ memnoth brief
 
 ---
 
+## IMPORT
+
+### `memnoth import supermemory probe`
+
+Probe an external memory export: shapes and counts, nothing written
+
+**Examples:**
+
+```bash
+memnoth import supermemory probe --from-file export.json
+```
+
+**Optional arguments:**
+
+- `--from_file` (string) — External export JSON file to read (default: "")
+- `--api_base` (string) — Base URL of the external API (probe only) (default: "")
+- `--external_namespace` (string) — External namespace to read over the API (not the vault namespace) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth import supermemory dry-run`
+
+Preview an external memory import with a reconciled receipt; nothing written
+
+**Examples:**
+
+```bash
+memnoth import supermemory dry-run --from-file export.json
+```
+
+**Optional arguments:**
+
+- `--from_file` (string) — External export JSON file to read (default: "")
+- `--api_base` (string) — Base URL of the external API (probe only) (default: "")
+- `--external_namespace` (string) — External namespace to read over the API (not the vault namespace) (default: "")
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth import supermemory apply`
+
+Import an external memory export as review proposals in the vault
+
+**Examples:**
+
+```bash
+memnoth import supermemory apply --from-file export.json
+```
+
+**Optional arguments:**
+
+- `--from_file` (string) — External export JSON file to read (default: "")
+- `--api_base` (string) — Base URL of the external API (probe only) (default: "")
+- `--external_namespace` (string) — External namespace to read over the API (not the vault namespace) (default: "")
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
 ## KEYMAP
 
 ### `memnoth keymap`
@@ -1217,6 +1279,31 @@ memnoth kg search open_vault --limit 50
 - `--limit` (integer) — Maximum symbols (default: 20)
 
 **Overlay:** `Picker` | **Danger:** `Safe` | **Auth:** `None`
+
+---
+
+### `memnoth kg semdiff`
+
+Structural diff between two git revisions: symbols added, removed or changed
+
+Snapshots two git revisions (a branch, tag, or sha) by indexing each from a temporary worktree, then reports the symbols added, removed or changed between them, with how each symbol's mentions moved. Changed means the stored declaration shape differs (kind, exported, or position). Uncommitted changes are in neither snapshot.
+
+**Examples:**
+
+```bash
+memnoth kg semdiff main HEAD
+```
+
+```bash
+memnoth kg semdiff v1.0 v1.1
+```
+
+**Required arguments:**
+
+- `--base` (string) — Base revision: a branch, tag, or sha
+- `--head` (string) — Head revision: a branch, tag, or sha
+
+**Overlay:** `None` | **Danger:** `Safe` | **Auth:** `None`
 
 ---
 
@@ -1805,6 +1892,8 @@ memnoth update --check
 - `--channel` (string) — Release channel to check/use (default: "")
 - `--version` (string) — Specific version to install (e.g. 0.2.0) (default: "")
 - `--no-verify` (bool) — Install without verifying the release signature (default: false)
+- `--list` (bool) — List the versions this release host advertises, without installing (default: false)
+- `--history` (bool) — Show the updates recorded on this machine, without installing (default: false)
 
 **Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
 

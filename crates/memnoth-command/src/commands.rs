@@ -606,6 +606,46 @@ pub fn build_p0_registry() -> RegistryBuilder {
         })
         .unwrap();
 
+    builder = builder
+        .command(CommandSpec {
+            id: "kg.semdiff".into(),
+            cli_path: vec!["kg".into(), "semdiff".into()],
+            slash: SlashSpec {
+                name: "semdiff".into(),
+                palette: Some("kg semdiff <base> <head>".into()),
+                description:
+                    "Structural diff between two git revisions: symbols added, removed or changed"
+                        .into(),
+                long_description: Some("Snapshots two git revisions (a branch, tag, or sha) by indexing each from a temporary worktree, then reports the symbols added, removed or changed between them, with how each symbol's mentions moved. Changed means the stored declaration shape differs (kind, exported, or position). Uncommitted changes are in neither snapshot.".into()),
+                params: vec![
+                    ParamSpec::string("base", "Base revision: a branch, tag, or sha")
+                        .positional(0),
+                    ParamSpec::string("head", "Head revision: a branch, tag, or sha")
+                        .positional(1),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["kg".into()],
+                aliases: vec![],
+                hidden: false,
+                deprecated: None,
+                examples: vec![
+                    "kg semdiff main HEAD".into(),
+                    "kg semdiff v1.0 v1.1".into(),
+                ],
+            },
+            handler: "kg_semdiff".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: Some(3600),
+            min_version: None,
+            tags: vec!["kg".into(), "semdiff".into(), "diff".into()],
+            related: vec!["kg.index".into(), "kg.impact".into()],
+        })
+        .unwrap();
+
     // ── Mcp commands ────────────────────────────────────────────────
 
     builder = builder
@@ -1869,6 +1909,14 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     ParamSpec::bool(
                         "no-verify",
                         "Install without verifying the release signature",
+                    ),
+                    ParamSpec::bool(
+                        "list",
+                        "List the versions this release host advertises, without installing",
+                    ),
+                    ParamSpec::bool(
+                        "history",
+                        "Show the updates recorded on this machine, without installing",
                     ),
                 ],
                 overlay: OverlayType::None,
@@ -4840,6 +4888,99 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 &["cd"],
             );
             spec.slash.palette = Some("pwd".into());
+            spec
+        },
+        {
+            // The middle path word is the external service's own name, kept
+            // only as the parsed verb argument; the row ids stay generic.
+            let external_params = || {
+                vec![
+                    ParamSpec::string_opt("from_file", "External export JSON file to read", ""),
+                    ParamSpec::string_opt(
+                        "api_base",
+                        "Base URL of the external API (probe only)",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "external_namespace",
+                        "External namespace to read over the API (not the vault namespace)",
+                        "",
+                    ),
+                ]
+            };
+            let mut spec = cloud_spec(
+                "import.external.probe",
+                &["import", "supermemory", "probe"],
+                "Probe an external memory export: shapes and counts, nothing written",
+                external_params(),
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "import supermemory probe --from-file export.json",
+                &["import.external.dry_run", "import.external.apply"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let external_params = || {
+                vec![
+                    ParamSpec::string_opt("from_file", "External export JSON file to read", ""),
+                    ParamSpec::string_opt(
+                        "api_base",
+                        "Base URL of the external API (probe only)",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "external_namespace",
+                        "External namespace to read over the API (not the vault namespace)",
+                        "",
+                    ),
+                ]
+            };
+            let mut spec = cloud_spec(
+                "import.external.dry_run",
+                &["import", "supermemory", "dry-run"],
+                "Preview an external memory import with a reconciled receipt; nothing written",
+                external_params(),
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "import supermemory dry-run --from-file export.json",
+                &["import.external.probe", "import.external.apply"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let external_params = || {
+                vec![
+                    ParamSpec::string_opt("from_file", "External export JSON file to read", ""),
+                    ParamSpec::string_opt(
+                        "api_base",
+                        "Base URL of the external API (probe only)",
+                        "",
+                    ),
+                    ParamSpec::string_opt(
+                        "external_namespace",
+                        "External namespace to read over the API (not the vault namespace)",
+                        "",
+                    ),
+                ]
+            };
+            let mut spec = cloud_spec(
+                "import.external.apply",
+                &["import", "supermemory", "apply"],
+                "Import an external memory export as review proposals in the vault",
+                external_params(),
+                DangerLevel::LocalWrite,
+                AuthLevel::None,
+                "import supermemory apply --from-file export.json",
+                &[
+                    "import.external.probe",
+                    "import.external.dry_run",
+                    "vault.proposals",
+                ],
+            );
+            spec.slash.hidden = true;
             spec
         },
     ];

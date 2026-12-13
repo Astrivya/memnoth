@@ -1,5 +1,5 @@
 {
-  "command_count": 181,
+  "command_count": 185,
   "commands": [
     {
       "cli_path": [
@@ -1105,6 +1105,85 @@
         "kg"
       ],
       "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "kg",
+        "semdiff"
+      ],
+      "handler": "kg_semdiff",
+      "id": "kg.semdiff",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "kg.index",
+        "kg.impact"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "kg"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Structural diff between two git revisions: symbols added, removed or changed",
+        "examples": [
+          "kg semdiff main HEAD",
+          "kg semdiff v1.0 v1.1"
+        ],
+        "hidden": false,
+        "long_description": "Snapshots two git revisions (a branch, tag, or sha) by indexing each from a temporary worktree, then reports the symbols added, removed or changed between them, with how each symbol's mentions moved. Changed means the stored declaration shape differs (kind, exported, or position). Uncommitted changes are in neither snapshot.",
+        "name": "semdiff",
+        "overlay": "none",
+        "palette": "kg semdiff <base> <head>",
+        "params": [
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Base revision: a branch, tag, or sha",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "base",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 0,
+            "positional": true,
+            "required": true,
+            "short": null
+          },
+          {
+            "default": null,
+            "deprecated": null,
+            "description": "Head revision: a branch, tag, or sha",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "head",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": 1,
+            "positional": true,
+            "required": true,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "kg",
+        "semdiff",
+        "diff"
+      ],
+      "timeout_secs": 3600
     },
     {
       "cli_path": [
@@ -3381,6 +3460,38 @@
             "hidden": false,
             "long": null,
             "name": "no-verify",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "List the versions this release host advertises, without installing",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "list",
+            "param_type": {
+              "type": "boolean"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": false,
+            "deprecated": null,
+            "description": "Show the updates recorded on this machine, without installing",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "history",
             "param_type": {
               "type": "boolean"
             },
@@ -11629,6 +11740,292 @@
       "streaming": false,
       "tags": [
         "pwd"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "import",
+        "supermemory",
+        "probe"
+      ],
+      "handler": "import_external_probe",
+      "id": "import.external.probe",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "import.external.dry_run",
+        "import.external.apply"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "import"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Probe an external memory export: shapes and counts, nothing written",
+        "examples": [
+          "import supermemory probe --from-file export.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "probe",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External export JSON file to read",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "from_file",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Base URL of the external API (probe only)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "api_base",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External namespace to read over the API (not the vault namespace)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "external_namespace",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "import"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "import",
+        "supermemory",
+        "dry-run"
+      ],
+      "handler": "import_external_dry_run",
+      "id": "import.external.dry_run",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "import.external.probe",
+        "import.external.apply"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "import"
+        ],
+        "danger": "safe",
+        "deprecated": null,
+        "description": "Preview an external memory import with a reconciled receipt; nothing written",
+        "examples": [
+          "import supermemory dry-run --from-file export.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "dry-run",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External export JSON file to read",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "from_file",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Base URL of the external API (probe only)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "api_base",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External namespace to read over the API (not the vault namespace)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "external_namespace",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "import"
+      ],
+      "timeout_secs": null
+    },
+    {
+      "cli_path": [
+        "import",
+        "supermemory",
+        "apply"
+      ],
+      "handler": "import_external_apply",
+      "id": "import.external.apply",
+      "json_output": true,
+      "min_version": null,
+      "related": [
+        "import.external.probe",
+        "import.external.dry_run",
+        "vault.proposals"
+      ],
+      "slash": {
+        "aliases": [],
+        "auth": "none",
+        "categories": [
+          "import"
+        ],
+        "danger": "local_write",
+        "deprecated": null,
+        "description": "Import an external memory export as review proposals in the vault",
+        "examples": [
+          "import supermemory apply --from-file export.json"
+        ],
+        "hidden": true,
+        "long_description": null,
+        "name": "apply",
+        "overlay": "none",
+        "palette": null,
+        "params": [
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External export JSON file to read",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "from_file",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "Base URL of the external API (probe only)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "api_base",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          },
+          {
+            "default": "",
+            "deprecated": null,
+            "description": "External namespace to read over the API (not the vault namespace)",
+            "env": null,
+            "hidden": false,
+            "long": null,
+            "name": "external_namespace",
+            "param_type": {
+              "completions": null,
+              "pattern": null,
+              "type": "string"
+            },
+            "position": null,
+            "positional": false,
+            "required": false,
+            "short": null
+          }
+        ],
+        "profile": null
+      },
+      "streaming": false,
+      "tags": [
+        "import"
       ],
       "timeout_secs": null
     }
