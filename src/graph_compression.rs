@@ -35,7 +35,7 @@
 //! by the caller (`<store path> + ".compact"` by convention, see
 //! [`sidecar_path`]). The original `graph.db` bytes are never modified.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use memnoth_codegraph::Store as ExistingStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -347,6 +347,17 @@ pub fn bucket_counts(summaries: &[CompressionSummary]) -> BucketCounts {
         }
     }
     counts
+}
+
+/// Render a [`BucketCounts`] as one stable, single-line report.
+///
+/// Pure: it reads only the counts' fields and performs no I/O and no clock
+/// read. The layout is `buckets none=<n> partial=<p> full=<f>`.
+pub fn render_bucket_counts(counts: &BucketCounts) -> String {
+    format!(
+        "buckets none={} partial={} full={}",
+        counts.none, counts.partial, counts.full
+    )
 }
 
 /// Runtime feature flag and strictness knobs for the compact experiment.
@@ -1554,6 +1565,47 @@ mod tests {
             let counts = bucket_counts(summaries);
             assert_eq!(counts, expected);
             assert_eq!(counts.none + counts.partial + counts.full, summaries.len());
+        }
+    }
+
+    #[test]
+    fn render_bucket_counts_formats_all_cases() {
+        let cases: [(BucketCounts, &str); 4] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                "buckets none=0 partial=0 full=0",
+            ),
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                "buckets none=1 partial=2 full=3",
+            ),
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 9,
+                },
+                "buckets none=0 partial=0 full=9",
+            ),
+            (
+                BucketCounts {
+                    none: u64::MAX as usize,
+                    partial: 0,
+                    full: 0,
+                },
+                "buckets none=18446744073709551615 partial=0 full=0",
+            ),
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(render_bucket_counts(&counts), expected);
         }
     }
 }

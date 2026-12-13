@@ -1199,6 +1199,17 @@ pub fn connect_has_target(target: &str) -> bool {
     connect_target_label(target) != "none"
 }
 
+/// Exact equality of two connect targets after blank-safe normalisation.
+///
+/// Both sides pass through [`connect_target_label`] first, so padding is
+/// trimmed and a blank (empty or whitespace-only) target compares equal to
+/// the literal sentinel `none`. The comparison is byte-for-byte exact after
+/// that: no case folding and no Unicode normalisation. Pure: no I/O, no
+/// clock, no context.
+pub fn connect_target_eq(target: &str, expected: &str) -> bool {
+    connect_target_label(target) == connect_target_label(expected)
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -1958,6 +1969,56 @@ mod tests {
                 connect_has_target(input),
                 connect_target_label(input) != "none",
                 "connect_has_target({input:?}) must compose connect_target_label"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_target_eq_exact_cases() {
+        // (target, expected, expected_bool) — expected values are literal
+        // booleans, not borrowed from either helper, so a drift in the label
+        // normalisation cannot hide here.
+        let cases: &[(&str, &str, bool)] = &[
+            // real: exact match, and a different real target
+            ("provider-a", "provider-a", true),
+            ("gateway.example", "gateway.example", true),
+            ("provider-a", "gateway.example", false),
+            // blank: empty, spaces and mixed ASCII whitespace all normalise to `none`
+            ("", "", true),
+            ("", "   ", true),
+            (" ", "\t\n", true),
+            ("", "none", true), // blank equals the literal sentinel
+            // padded real targets compare equal to their bare spelling
+            ("  provider-a  ", "provider-a", true),
+            ("\tprovider-a\t", "provider-a", true),
+            ("  provider-a  ", "\tprovider-a\t", true),
+            ("  provider-a  ", "provider-b", false),
+            // literal sentinel and its padding
+            ("none", "none", true),
+            ("  none  ", "none", true),
+            ("none", "provider-a", false),
+            // unicode: whitespace padding is trimmed, content is byte-exact
+            ("\u{3000}provider\u{3000}", "provider", true),
+            ("\u{3000}", "none", true),
+            ("\u{3000}", "", true),
+            ("café", "café", true),
+            ("café", "Café", false), // no case folding
+            ("网关", "网关", true),
+            ("网关", "网关2", false),
+            ("Provider-A", "provider-a", false), // no case folding
+        ];
+        for &(target, expected, want) in cases {
+            assert_eq!(
+                connect_target_eq(target, expected),
+                want,
+                "connect_target_eq({target:?}, {expected:?})"
+            );
+            // Exact composition of the label helper: equality of the two
+            // blank-safe labels, with no third spelling of a target.
+            assert_eq!(
+                connect_target_eq(target, expected),
+                connect_target_label(target) == connect_target_label(expected),
+                "connect_target_eq({target:?}, {expected:?}) must compose connect_target_label"
             );
         }
     }

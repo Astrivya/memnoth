@@ -528,6 +528,33 @@ pub fn verdict_labels() -> Vec<&'static str> {
     vec![Verdict::Win.as_str(), Verdict::NoWin.as_str()]
 }
 
+/// Exact position of a verdict label in [`verdict_labels`].
+///
+/// Returns `Some(0)` for `"win"` and `Some(1)` for `"no-win"` — the index each
+/// label occupies in [`verdict_labels`] — and `None` for any other string.
+/// Matching is exact and case-sensitive: a blank label, a case variant such as
+/// `"WIN"` or `"No-Win"`, and unknown labels all return `None`. The position is
+/// derived from [`verdict_labels`] itself, so this helper can never disagree
+/// with that list, even if the verdict vocabulary changes later. Pure and
+/// deterministic: no clock, randomness, floats or I/O.
+pub fn verdict_index(label: &str) -> Option<usize> {
+    verdict_labels()
+        .iter()
+        .position(|candidate| *candidate == label)
+}
+
+/// The verdict label at a position in [`verdict_labels`].
+///
+/// Defined purely by composition as `verdict_labels().get(index).copied()`:
+/// element `0` is `"win"` and element `1` is `"no-win"`, matching the order in
+/// [`verdict_labels`]. Any index past the end — including [`usize::MAX`] —
+/// returns `None`. Because the label is drawn from [`verdict_labels`] itself,
+/// it can never disagree with that list, even if the verdict vocabulary
+/// changes later. Pure and deterministic: no clock, randomness, floats or I/O.
+pub fn verdict_label_at(index: usize) -> Option<&'static str> {
+    verdict_labels().get(index).copied()
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -1060,5 +1087,76 @@ mod tests {
             vec!["win", "no-win"],
             "mutation leaked into a later call"
         );
+    }
+
+    #[test]
+    fn verdict_index_table_driven() {
+        let cases: &[(&str, &str, Option<usize>)] = &[
+            ("win is at index zero", "win", Some(0)),
+            ("no-win is at index one", "no-win", Some(1)),
+            ("unknown label", "draw", None),
+            ("blank label", "", None),
+            ("uppercase win", "WIN", None),
+            ("titlecase win", "Win", None),
+            ("uppercase no-win", "NO-WIN", None),
+            ("titlecase no-win", "No-Win", None),
+            ("leading whitespace", " win", None),
+            ("trailing whitespace", "no-win ", None),
+        ];
+        for (name, label, expected) in cases {
+            assert_eq!(
+                verdict_index(label),
+                *expected,
+                "case '{name}' ({label:?}) returned a different index"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_index_agrees_with_verdict_labels() {
+        let labels = verdict_labels();
+        for (index, label) in labels.iter().enumerate() {
+            assert_eq!(
+                verdict_index(label),
+                Some(index),
+                "label {label:?} at index {index} disagreed with verdict_labels()"
+            );
+        }
+        // A label absent from the list must have no index.
+        assert_eq!(verdict_index("not-a-verdict"), None);
+        assert_eq!(verdict_index("no_win"), None);
+    }
+
+    #[test]
+    fn verdict_label_at_table_driven() {
+        let cases: &[(&str, usize, Option<&'static str>)] = &[
+            ("win is the first verdict label", 0, Some("win")),
+            ("no-win is the second verdict label", 1, Some("no-win")),
+            ("one past the last label", 2, None),
+            ("far out of range", 99, None),
+            ("usize::MAX is out of range", usize::MAX, None),
+        ];
+        for (name, index, expected) in cases {
+            assert_eq!(
+                verdict_label_at(*index),
+                *expected,
+                "case '{name}' (index {index}) returned a different label"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_label_at_agrees_with_verdict_labels() {
+        let labels = verdict_labels();
+        for (index, label) in labels.iter().enumerate() {
+            assert_eq!(
+                verdict_label_at(index),
+                Some(*label),
+                "index {index} disagreed with verdict_labels()"
+            );
+        }
+        // Positions outside the list have no label, including the extreme.
+        assert_eq!(verdict_label_at(labels.len()), None);
+        assert_eq!(verdict_label_at(usize::MAX), None);
     }
 }
