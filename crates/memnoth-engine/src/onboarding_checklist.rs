@@ -19,6 +19,10 @@
 //! (`Done`, `Skipped` and `Blocked` items are passed over), and
 //! `first_blocked` is the first `Blocked` item in order.
 //!
+//! Rendering: [`render_checklist_text`] formats one line per item in
+//! order, with a `progress: <done>/<total>` footer, and no trailing
+//! newline.
+//!
 //! `Done` is terminal for per-item transitions: every transition
 //! attempted on a done item is refused and the item is left unchanged.
 //! Unknown ids are refused. [`OnboardingChecklist::reset`] is the sole
@@ -282,6 +286,31 @@ pub fn default_checklist() -> OnboardingChecklist {
     ])
 }
 
+/// Render `checklist` as plain text: one line per item in order,
+/// `<state> <id>: <label>`, followed by a `progress: <done>/<total>`
+/// footer from [`OnboardingChecklist::progress`]. A `Blocked` item
+/// with a recorded reason appends ` (<blocked_reason>)`. Lines are
+/// joined with `\n` and there is no trailing newline, so an empty
+/// checklist renders as exactly `progress: 0/0`.
+pub fn render_checklist_text(checklist: &OnboardingChecklist) -> String {
+    let mut lines: Vec<String> = checklist
+        .items
+        .iter()
+        .map(|item| {
+            let mut line = format!("{} {}: {}", item.state, item.id, item.label);
+            if item.state == ChecklistState::Blocked {
+                if let Some(reason) = item.blocked_reason.as_deref() {
+                    line.push_str(&format!(" ({reason})"));
+                }
+            }
+            line
+        })
+        .collect();
+    let (done, total) = checklist.progress();
+    lines.push(format!("progress: {done}/{total}"));
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +408,37 @@ mod tests {
         assert_eq!(checklist.progress(), (0, 0));
         assert_eq!(checklist.next_pending(), None);
         assert_eq!(checklist.first_blocked(), None);
+    }
+
+    #[test]
+    fn render_default_checklist_exact_text() {
+        let checklist = default_checklist();
+        assert_eq!(
+            render_checklist_text(&checklist),
+            "pending connect-model-key: Connect a model key\n\
+             pending index-repo: Index a repo\n\
+             pending register-mcp-host: Register an MCP host\n\
+             pending run-doctor: Run doctor\n\
+             progress: 0/4"
+        );
+    }
+
+    #[test]
+    fn render_blocked_item_line_includes_reason() {
+        let mut checklist = default_checklist();
+        checklist.block("index-repo", "waiting for access").unwrap();
+
+        let rendered = render_checklist_text(&checklist);
+
+        assert_eq!(
+            rendered.lines().nth(1),
+            Some("blocked index-repo: Index a repo (waiting for access)")
+        );
+    }
+
+    #[test]
+    fn render_empty_checklist_is_progress_footer_only() {
+        let checklist = OnboardingChecklist::new(vec![]);
+        assert_eq!(render_checklist_text(&checklist), "progress: 0/0");
     }
 }

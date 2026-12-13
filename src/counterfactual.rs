@@ -1038,6 +1038,43 @@ pub fn detect_conflicts(
     conflicts
 }
 
+/// Render branch conflicts as deterministic plain text.
+///
+/// One line per conflict, in slice order (this function never re-sorts):
+///
+/// ```text
+/// <id> <kind label> a=<content_hash_hex|none> b=<content_hash_hex|none>
+/// ```
+///
+/// Kind labels are the stable snake-case names of
+/// [`BranchConflictKind`] (`same_id_different_content` and
+/// `blocked_vs_edited`). Each side renders its live content hash as
+/// lowercase hex via [`ContentHash::to_hex`], or `none` when that side
+/// has no live hash. Lines are joined by `\n` with no trailing newline;
+/// an empty slice renders exactly `no conflicts`. Pure: no I/O, no clock.
+pub fn render_conflicts_text(conflicts: &[BranchConflict]) -> String {
+    if conflicts.is_empty() {
+        return "no conflicts".to_string();
+    }
+    conflicts
+        .iter()
+        .map(|conflict| {
+            let label = match conflict.kind {
+                BranchConflictKind::SameIdDifferentContent => "same_id_different_content",
+                BranchConflictKind::BlockedVsEdited => "blocked_vs_edited",
+            };
+            let a = conflict
+                .a_hash
+                .map_or_else(|| "none".to_string(), |hash| hash.to_hex());
+            let b = conflict
+                .b_hash
+                .map_or_else(|| "none".to_string(), |hash| hash.to_hex());
+            format!("{} {} a={} b={}", conflict.id, label, a, b)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2046,5 +2083,44 @@ mod tests {
         let text = render_branch_state_text(&state);
         assert_eq!(text.lines().last(), Some("offered=3 applied=2 skipped=1"));
         assert!(text.ends_with("offered=3 applied=2 skipped=1\n"));
+    }
+
+    #[test]
+    fn render_conflicts_text_empty_is_exact_no_conflicts() {
+        assert_eq!(render_conflicts_text(&[]), "no conflicts");
+    }
+
+    #[test]
+    fn render_conflicts_text_mixed_kinds_is_exact_in_slice_order() {
+        // Slice order is deliberately not id order: the renderer emits
+        // conflicts in the order given, never re-sorting.
+        let conflicts = vec![
+            BranchConflict {
+                id: "svc.port".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("9090")),
+                b_hash: Some(ContentHash::from_text("7070")),
+            },
+            BranchConflict {
+                id: "a".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: None,
+                b_hash: Some(ContentHash::from_text("9")),
+            },
+            BranchConflict {
+                id: "svc.host".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: Some(ContentHash::from_text("2")),
+                b_hash: None,
+            },
+        ];
+        let expected = format!(
+            "svc.port same_id_different_content a={} b={}\na blocked_vs_edited a=none b={}\nsvc.host blocked_vs_edited a={} b=none",
+            ContentHash::from_text("9090").to_hex(),
+            ContentHash::from_text("7070").to_hex(),
+            ContentHash::from_text("9").to_hex(),
+            ContentHash::from_text("2").to_hex(),
+        );
+        assert_eq!(render_conflicts_text(&conflicts), expected);
     }
 }
