@@ -59,6 +59,27 @@ impl std::fmt::Display for ChangeClass {
     }
 }
 
+/// Every [`ChangeClass`] in declaration order, paired with its canonical
+/// wire label.
+///
+/// This is a pure view of the class surface with no I/O, clocks or storage
+/// access. Each label comes from [`ChangeClass::as_str`], so a label and
+/// its class cannot drift apart. The order is the [`ChangeClass`]
+/// declaration order, matching [`summarize_classes`].
+pub fn class_labels() -> Vec<(&'static str, ChangeClass)> {
+    [
+        ChangeClass::AddedSymbol,
+        ChangeClass::RemovedSymbol,
+        ChangeClass::SignatureChanged,
+        ChangeClass::MovedSymbol,
+        ChangeClass::DocOnlyChanged,
+    ]
+    .iter()
+    .copied()
+    .map(|class| (class.as_str(), class))
+    .collect()
+}
+
 /// One before/after observation of a symbol, as a code graph reports it.
 ///
 /// All-`None` with `moved: false` is the no-change observation. Callers
@@ -199,6 +220,26 @@ mod tests {
             after_doc_hash: Some("doc".to_string()),
             ..ChangeObservation::default()
         }
+    }
+
+    #[test]
+    fn class_labels_match_as_str_and_cover_every_class() {
+        let labels = class_labels();
+
+        assert_eq!(labels.len(), 5);
+        for (label, class) in &labels {
+            assert_eq!(*label, class.as_str());
+        }
+        assert_eq!(
+            labels.iter().map(|(_, class)| *class).collect::<Vec<_>>(),
+            vec![
+                ChangeClass::AddedSymbol,
+                ChangeClass::RemovedSymbol,
+                ChangeClass::SignatureChanged,
+                ChangeClass::MovedSymbol,
+                ChangeClass::DocOnlyChanged,
+            ]
+        );
     }
 
     #[test]

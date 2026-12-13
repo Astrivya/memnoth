@@ -37,8 +37,11 @@ pub fn is_stale(base: f64, age_ms: i64, half_life_ms: i64, floor: f64) -> bool {
 /// One entry after decay, with its staleness against the caller's floor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecayedEntry {
+    /// Identifier of the decayed entry, carried through unchanged.
     pub id: String,
+    /// Decayed weight after applying [`decay_weight`].
     pub weight: f64,
+    /// Whether the decayed weight is below the caller's stale floor.
     pub stale: bool,
 }
 
@@ -83,6 +86,49 @@ pub fn render_decayed_text(entries: &[DecayedEntry]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Render only the stale entries as text, one line per entry in slice order.
+///
+/// Each line uses the same format as [`render_decayed_text`]:
+/// `<id> weight=<weight at 6 decimal places> stale=true`. Lines are joined
+/// by `\n` with no trailing newline, and an empty stale set (including an
+/// empty slice) renders as `no stale entries`. Pure.
+pub fn render_stale_text(entries: &[DecayedEntry]) -> String {
+    let lines: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.stale)
+        .map(|entry| {
+            format!(
+                "{} weight={:.6} stale={}",
+                entry.id, entry.weight, entry.stale
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return "no stale entries".to_string();
+    }
+    lines.join("\n")
+}
+
+/// Render a full decay report: a summary header followed by every entry.
+///
+/// The header is `entries=<total> stale=<stale count>`; when there are
+/// entries it is followed by a newline and the lines from
+/// [`render_decayed_text`] in slice order. An empty slice renders as just
+/// `entries=0 stale=0` with no trailing newline. Pure.
+pub fn render_decay_report_text(entries: &[DecayedEntry]) -> String {
+    let header = format!(
+        "entries={} stale={}",
+        entries.len(),
+        entries.iter().filter(|entry| entry.stale).count()
+    );
+    let body = render_decayed_text(entries);
+    if body.is_empty() {
+        header
+    } else {
+        format!("{}\n{}", header, body)
+    }
 }
 
 #[cfg(test)]
@@ -247,5 +293,87 @@ mod tests {
             render_decayed_text(&entries),
             "below_floor weight=1.000000 stale=true"
         );
+    }
+
+    #[test]
+    fn render_stale_text_populated_exact_filters_non_stale() {
+        let entries = vec![
+            DecayedEntry {
+                id: "zero".to_string(),
+                weight: 8.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "below_floor".to_string(),
+                weight: 1.0,
+                stale: true,
+            },
+            DecayedEntry {
+                id: "one".to_string(),
+                weight: 4.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "older".to_string(),
+                weight: 0.5,
+                stale: true,
+            },
+        ];
+        assert_eq!(
+            render_stale_text(&entries),
+            "below_floor weight=1.000000 stale=true\nolder weight=0.500000 stale=true"
+        );
+    }
+
+    #[test]
+    fn render_stale_text_none_stale_is_placeholder() {
+        let entries = vec![
+            DecayedEntry {
+                id: "zero".to_string(),
+                weight: 8.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "one".to_string(),
+                weight: 4.0,
+                stale: false,
+            },
+        ];
+        assert_eq!(render_stale_text(&entries), "no stale entries");
+    }
+
+    #[test]
+    fn render_stale_text_empty_is_placeholder() {
+        assert_eq!(render_stale_text(&[]), "no stale entries");
+    }
+
+    #[test]
+    fn render_decay_report_text_mixed_is_exact() {
+        let entries = vec![
+            DecayedEntry {
+                id: "fresh".to_string(),
+                weight: 8.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "edge".to_string(),
+                weight: 2.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "old".to_string(),
+                weight: 1.0,
+                stale: true,
+            },
+        ];
+        assert_eq!(
+            render_decay_report_text(&entries),
+            "entries=3 stale=1\nfresh weight=8.000000 stale=false\nedge weight=2.000000 stale=false\nold weight=1.000000 stale=true"
+        );
+    }
+
+    #[test]
+    fn render_decay_report_text_empty_is_header_only() {
+        assert_eq!(render_decay_report_text(&[]), "entries=0 stale=0");
     }
 }
