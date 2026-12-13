@@ -1,0 +1,573 @@
+//! Per-repo world model, slice 1: the pure statistical core.
+//!
+//! A world model is a maintained, calibrated probabilistic view over stable
+//! subsystems, derived from the repo's own outcome history and recomputable
+//! from it. This module is only that core: an append-only outcome ledger, an
+//! empirical-Bayes rate estimator, Wilson intervals, a prediction type, and
+//! backtest scoring. It performs no IO, reads no clock, and has no
+//! dependencies beyond `std`, so every function is deterministic in its
+//! inputs. Mining history, persistence, and surfaces build on these types in
+//! later slices.
+//!
+//! Timestamps are milliseconds since the epoch, matching the rest of the
+//! engine.
+
+/// Z-score for a two-sided 95% Wilson interval.
+pub const DEFAULT_Z_95: f64 = 1.96;
+
+/// What happened to a change after it landed.
+///
+/// `None` means the change was observed through its horizon with no adverse
+/// outcome recorded; it still counts as a trial in rate estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutcomeKind {
+    /// The change was reverted (or fix-forwarded) within the horizon.
+    Revert,
+    /// The change drew extra review rounds or equivalent review friction.
+    ReviewFriction,
+    /// Parallel work collided with this change (overlapping edits or claims).
+    Collision,
+    /// No adverse outcome was observed.
+    None,
+}
+
+impl OutcomeKind {
+    /// Stable lowercase name for receipts and storage.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutcomeKind::Revert => "revert",
+            OutcomeKind::ReviewFriction => "review-friction",
+            OutcomeKind::Collision => "collision",
+            OutcomeKind::None => "none",
+        }
+    }
+
+    /// Whether this outcome counts against a change.
+    pub fn is_adverse(self) -> bool {
+        !matches!(self, OutcomeKind::None)
+    }
+
+    /// All outcome kinds, in declaration order.
+    pub fn all() -> [OutcomeKind; 4] {
+        [
+            OutcomeKind::Revert,
+            OutcomeKind::ReviewFriction,
+            OutcomeKind::Collision,
+            OutcomeKind::None,
+        ]
+    }
+}
+
+/// One observed outcome for one change, against one subsystem.
+///
+/// `change_ref` is the caller's stable reference to the change (a commit,
+/// a review, a session-local id). `observed_at` is when the outcome was
+/// known, in milliseconds since the epoch; backtests must only train on
+/// entries with `observed_at` at or before the prediction time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeEntry {
+    /// Reference to the change this outcome belongs to.
+    pub change_ref: String,
+    /// Stable subsystem the outcome was attributed to.
+    pub subsystem_id: String,
+    /// What happened.
+    pub kind: OutcomeKind,
+    /// When the outcome was observed, ms since the epoch.
+    pub observed_at: i64,
+}
+
+impl OutcomeEntry {
+    /// Build an entry from its parts.
+    pub fn new(
+        change_ref: impl Into<String>,
+        subsystem_id: impl Into<String>,
+        kind: OutcomeKind,
+        observed_at: i64,
+    ) -> Self {
+        Self {
+            change_ref: change_ref.into(),
+            subsystem_id: subsystem_id.into(),
+            kind,
+            observed_at,
+        }
+    }
+}
+
+/// Append-only collection of [`OutcomeEntry`] rows: the training corpus.
+///
+/// Entries are never edited or removed here; corrections are new entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutcomeLedger {
+    entries: Vec<OutcomeEntry>,
+}
+
+impl OutcomeLedger {
+    /// An empty ledger.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Append one entry.
+    pub fn record(&mut self, entry: OutcomeEntry) {
+        self.entries.push(entry);
+    }
+
+    /// All entries, in record order.
+    pub fn entries(&self) -> &[OutcomeEntry] {
+        &self.entries
+    }
+
+    /// Number of entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the ledger holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Entries observed at or before `through_ms`, in record order.
+    ///
+    /// This is the no-lookahead cut a backtest applies at each origin: a
+    /// prediction made at `through_ms` may train only on these rows.
+    pub fn observed_through(&self, through_ms: i64) -> impl Iterator<Item = &OutcomeEntry> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.observed_at <= through_ms)
+    }
+
+    /// `(events, trials)` for one subsystem and outcome kind, considering
+    /// only entries observed at or before `through_ms`.
+    ///
+    /// Trials are every entry for the subsystem (including `None` outcomes);
+    /// events are those whose kind equals `kind`.
+    pub fn counts_through(
+        &self,
+        subsystem_id: &str,
+        kind: OutcomeKind,
+        through_ms: i64,
+    ) -> (u64, u64) {
+        let mut events: u64 = 0;
+        let mut trials: u64 = 0;
+        for entry in self.observed_through(through_ms) {
+            if entry.subsystem_id == subsystem_id {
+                trials += 1;
+                if entry.kind == kind {
+                    events += 1;
+                }
+            }
+        }
+        (events, trials)
+    }
+}
+
+/// Beta prior for an empirical-Bayes rate: `alpha` prior successes against
+/// `beta` prior failures, typically centred on the repo-wide base rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BetaPrior {
+    /// Prior success weight.
+    pub alpha: f64,
+    /// Prior failure weight.
+    pub beta: f64,
+}
+
+impl BetaPrior {
+    /// Prior centred on `mean` with total pseudo-count `strength`, so
+    /// `alpha = mean * strength` and `beta = (1 - mean) * strength`.
+    ///
+    /// `mean` is clamped into `(0, 1)` and a non-positive or non-finite
+    /// `strength` falls back to 1, so the result is always a usable prior.
+    pub fn from_mean_strength(mean: f64, strength: f64) -> Self {
+        let mean = sanitize_rate(mean).clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
+        let strength = if strength.is_finite() && strength > 0.0 {
+            strength
+        } else {
+            1.0
+        };
+        Self {
+            alpha: (mean * strength).max(f64::MIN_POSITIVE),
+            beta: ((1.0 - mean) * strength).max(f64::MIN_POSITIVE),
+        }
+    }
+
+    /// Total prior pseudo-count (`alpha + beta`).
+    pub fn strength(&self) -> f64 {
+        sanitize_weight(self.alpha) + sanitize_weight(self.beta)
+    }
+
+    /// Posterior mean after observing `successes` events in `trials` trials:
+    /// `(alpha + k) / (alpha + beta + n)`, clamped to `[0, 1]`.
+    pub fn posterior_mean(&self, successes: u64, trials: u64) -> f64 {
+        empirical_bayes_rate(*self, successes, trials)
+    }
+}
+
+/// Empirical-Bayes rate: the posterior mean of a Beta(`alpha`, `beta`)
+/// prior after `successes` events in `trials` trials.
+///
+/// With no data the result is the prior mean; as trials grow it converges
+/// to the observed rate. `successes` above `trials` is clamped to
+/// `trials`, and the result is always finite and within `[0, 1]`.
+pub fn empirical_bayes_rate(prior: BetaPrior, successes: u64, trials: u64) -> f64 {
+    let alpha = sanitize_weight(prior.alpha);
+    let beta = sanitize_weight(prior.beta);
+    let k = successes.min(trials) as f64;
+    let n = trials as f64;
+    ((alpha + k) / (alpha + beta + n)).clamp(0.0, 1.0)
+}
+
+/// A probability interval `[low, high]`, always within `[0, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Interval {
+    /// Lower bound.
+    pub low: f64,
+    /// Upper bound.
+    pub high: f64,
+}
+
+impl Interval {
+    /// Width (`high - low`).
+    pub fn width(&self) -> f64 {
+        (self.high - self.low).clamp(0.0, 1.0)
+    }
+
+    /// Whether `value` lies inside the interval, bounds included.
+    pub fn contains(&self, value: f64) -> bool {
+        value >= self.low && value <= self.high
+    }
+}
+
+/// Wilson score interval for `successes` events in `trials` trials at the
+/// given `z` (use [`DEFAULT_Z_95`] for 95%).
+///
+/// With no trials the interval is the whole `[0, 1]`: nothing observed,
+/// nothing ruled out. A non-finite or negative `z` falls back to
+/// [`DEFAULT_Z_95`]; `successes` above `trials` is clamped to `trials`.
+pub fn wilson_interval(successes: u64, trials: u64, z: f64) -> Interval {
+    if trials == 0 {
+        return Interval {
+            low: 0.0,
+            high: 1.0,
+        };
+    }
+    let z = if z.is_finite() && z >= 0.0 {
+        z
+    } else {
+        DEFAULT_Z_95
+    };
+    let n = trials as f64;
+    let p = successes.min(trials) as f64 / n;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let centre = (p + z2 / (2.0 * n)) / denom;
+    let half = z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt() / denom;
+    let low = (centre - half).clamp(0.0, 1.0);
+    let high = (centre + half).clamp(0.0, 1.0);
+    Interval {
+        low,
+        high: high.max(low),
+    }
+}
+
+/// Wilson interval at the default 95% level ([`DEFAULT_Z_95`]).
+pub fn wilson_interval_95(successes: u64, trials: u64) -> Interval {
+    wilson_interval(successes, trials, DEFAULT_Z_95)
+}
+
+/// One probabilistic belief about one subsystem, with its support.
+///
+/// `probability` is the empirical-Bayes posterior mean from the
+/// training counts at prediction time; `interval` is the Wilson interval
+/// over those same raw counts, so a point estimate never travels without
+/// the uncertainty its support (`n`) implies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prediction {
+    /// Stable subsystem the prediction is about.
+    pub subsystem_id: String,
+    /// Predicted probability, within `[0, 1]`.
+    pub probability: f64,
+    /// Wilson interval over the training counts.
+    pub interval: Interval,
+    /// Supporting trials behind the estimate.
+    pub n: u64,
+}
+
+impl Prediction {
+    /// Predict from counts: `successes` events in `trials` trials, shrunk
+    /// toward `prior` by empirical Bayes.
+    pub fn from_counts(
+        subsystem_id: impl Into<String>,
+        prior: BetaPrior,
+        successes: u64,
+        trials: u64,
+    ) -> Self {
+        Self {
+            subsystem_id: subsystem_id.into(),
+            probability: empirical_bayes_rate(prior, successes, trials),
+            interval: wilson_interval_95(successes, trials),
+            n: trials,
+        }
+    }
+}
+
+/// Rolling-origin backtest outcome: mean Brier score and log loss of the
+/// model against the same scores for a constant repo-base-rate baseline.
+///
+/// Lower is better for both scores. A result with `n == 0` scored nothing
+/// and its score fields are `0.0` placeholders, not achievements.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BacktestResult {
+    /// Scored predictions.
+    pub n: u64,
+    /// Mean Brier score of the predictions.
+    pub brier: f64,
+    /// Mean log loss of the predictions.
+    pub log_loss: f64,
+    /// Mean Brier score of the constant baseline rate.
+    pub baseline_brier: f64,
+    /// Mean log loss of the constant baseline rate.
+    pub baseline_log_loss: f64,
+}
+
+impl BacktestResult {
+    /// Score `(predicted_probability, realised)` pairs against a constant
+    /// baseline of `baseline_rate` for every pair.
+    ///
+    /// Probabilities are clamped to `[0, 1]`; log loss clamps them further
+    /// away from 0 and 1 so a confident miss stays finite.
+    pub fn from_scored(scored: &[(f64, bool)], baseline_rate: f64) -> Self {
+        let baseline_rate = sanitize_rate(baseline_rate);
+        if scored.is_empty() {
+            return Self {
+                n: 0,
+                brier: 0.0,
+                log_loss: 0.0,
+                baseline_brier: 0.0,
+                baseline_log_loss: 0.0,
+            };
+        }
+        let n = scored.len() as f64;
+        let mut brier = 0.0;
+        let mut log_loss = 0.0;
+        let mut baseline_brier = 0.0;
+        let mut baseline_log_loss = 0.0;
+        for &(probability, realised) in scored {
+            let p = sanitize_rate(probability);
+            let y = if realised { 1.0 } else { 0.0 };
+            brier += (p - y) * (p - y);
+            log_loss -= y * p.clamp(1e-15, 1.0).ln() + (1.0 - y) * (1.0 - p).clamp(1e-15, 1.0).ln();
+            baseline_brier += (baseline_rate - y) * (baseline_rate - y);
+            baseline_log_loss -= y * baseline_rate.clamp(1e-15, 1.0).ln()
+                + (1.0 - y) * (1.0 - baseline_rate).clamp(1e-15, 1.0).ln();
+        }
+        Self {
+            n: scored.len() as u64,
+            brier: brier / n,
+            log_loss: log_loss / n,
+            baseline_brier: baseline_brier / n,
+            baseline_log_loss: baseline_log_loss / n,
+        }
+    }
+
+    /// Whether the model beats the baseline on Brier score.
+    pub fn beats_baseline(&self) -> bool {
+        self.n > 0 && self.brier < self.baseline_brier
+    }
+}
+
+/// Clamp to `[0, 1]`, mapping non-finite input to `0.5`.
+fn sanitize_rate(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+/// Clamp a prior weight to a finite positive value, defaulting to 1.
+fn sanitize_weight(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prior() -> BetaPrior {
+        BetaPrior::from_mean_strength(0.2, 10.0)
+    }
+
+    #[test]
+    fn outcome_kind_names_are_stable_and_adversity_is_explicit() {
+        assert_eq!(OutcomeKind::Revert.as_str(), "revert");
+        assert_eq!(OutcomeKind::ReviewFriction.as_str(), "review-friction");
+        assert_eq!(OutcomeKind::Collision.as_str(), "collision");
+        assert_eq!(OutcomeKind::None.as_str(), "none");
+        assert!(OutcomeKind::Revert.is_adverse());
+        assert!(OutcomeKind::ReviewFriction.is_adverse());
+        assert!(OutcomeKind::Collision.is_adverse());
+        assert!(!OutcomeKind::None.is_adverse());
+        assert_eq!(OutcomeKind::all().len(), 4);
+    }
+
+    #[test]
+    fn ledger_counts_events_over_all_trials_and_respects_the_cutoff() {
+        let mut ledger = OutcomeLedger::new();
+        assert!(ledger.is_empty());
+        ledger.record(OutcomeEntry::new("c1", "auth", OutcomeKind::Revert, 100));
+        ledger.record(OutcomeEntry::new("c2", "auth", OutcomeKind::None, 200));
+        ledger.record(OutcomeEntry::new("c3", "auth", OutcomeKind::Collision, 300));
+        ledger.record(OutcomeEntry::new("c4", "billing", OutcomeKind::Revert, 200));
+        assert_eq!(ledger.len(), 4);
+
+        // At t=250 the collision at t=300 is in the future and must not count.
+        assert_eq!(
+            ledger.counts_through("auth", OutcomeKind::Revert, 250),
+            (1, 2)
+        );
+        assert_eq!(
+            ledger.counts_through("auth", OutcomeKind::Collision, 250),
+            (0, 2)
+        );
+        assert_eq!(
+            ledger.counts_through("auth", OutcomeKind::Revert, 300),
+            (1, 3)
+        );
+        assert_eq!(
+            ledger.counts_through("billing", OutcomeKind::Revert, 300),
+            (1, 1)
+        );
+        assert_eq!(ledger.observed_through(200).count(), 3);
+    }
+
+    #[test]
+    fn empirical_bayes_returns_prior_mean_without_data_and_shrinks_small_samples() {
+        let p = prior();
+        assert_eq!(p.alpha, 2.0);
+        assert_eq!(p.beta, 8.0);
+        assert_eq!(p.strength(), 10.0);
+        // No trials: exactly the prior mean.
+        assert!((empirical_bayes_rate(p, 0, 0) - 0.2).abs() < 1e-12);
+        // One trial in one: pulled from 1.0 toward the prior.
+        let one = empirical_bayes_rate(p, 1, 1);
+        assert!((one - 3.0 / 11.0).abs() < 1e-12, "one={one}");
+        // Large sample: essentially the observed rate.
+        let large = empirical_bayes_rate(p, 90, 100);
+        assert!(large > 0.8 && large < 0.85, "large={large}");
+        // Monotonic in successes, bounded, and over-counted successes clamp.
+        assert!(empirical_bayes_rate(p, 2, 10) < empirical_bayes_rate(p, 8, 10));
+        assert!((empirical_bayes_rate(p, 50, 10) - empirical_bayes_rate(p, 10, 10)).abs() < 1e-12);
+        for (k, n) in [(0u64, 0u64), (0, 5), (5, 5), (3, 7)] {
+            let r = empirical_bayes_rate(p, k, n);
+            assert!((0.0..=1.0).contains(&r) && r.is_finite());
+        }
+        assert!((p.posterior_mean(1, 1) - one).abs() < 1e-12);
+    }
+
+    #[test]
+    fn prior_construction_sanitizes_degenerate_inputs() {
+        let p = BetaPrior::from_mean_strength(2.0, 0.0);
+        assert!(p.alpha > 0.0 && p.beta > 0.0 && p.strength().is_finite());
+        let rate = empirical_bayes_rate(p, 0, 0);
+        assert!((0.0..=1.0).contains(&rate) && rate.is_finite());
+        let bad = BetaPrior {
+            alpha: f64::NAN,
+            beta: -3.0,
+        };
+        let rate = empirical_bayes_rate(bad, 1, 2);
+        assert!((0.0..=1.0).contains(&rate) && rate.is_finite());
+    }
+
+    #[test]
+    fn wilson_interval_matches_known_values_and_edge_cases() {
+        // 5 of 10 at 95%: the textbook Wilson interval is about [0.237, 0.763].
+        let iv = wilson_interval_95(5, 10);
+        assert!((iv.low - 0.2366).abs() < 1e-3, "low={}", iv.low);
+        assert!((iv.high - 0.7634).abs() < 1e-3, "high={}", iv.high);
+        assert!(iv.contains(0.5));
+        assert!((iv.width() - (iv.high - iv.low)).abs() < 1e-12);
+
+        // No data: everything is possible.
+        assert_eq!(
+            wilson_interval_95(0, 0),
+            Interval {
+                low: 0.0,
+                high: 1.0
+            }
+        );
+        // Boundary counts still touch their boundary.
+        assert_eq!(wilson_interval_95(0, 10).low, 0.0);
+        assert_eq!(wilson_interval_95(10, 10).high, 1.0);
+        // More data at the same rate narrows the interval.
+        assert!(wilson_interval_95(50, 100).width() < wilson_interval_95(5, 10).width());
+        // Over-counted successes clamp rather than escaping [0, 1].
+        let clamped = wilson_interval_95(99, 10);
+        assert!(clamped.low >= 0.0 && clamped.high <= 1.0 && clamped.low <= clamped.high);
+        // Degenerate z falls back instead of producing NaN.
+        let fallback = wilson_interval(5, 10, f64::NAN);
+        assert!(fallback.low.is_finite() && fallback.high.is_finite());
+    }
+
+    #[test]
+    fn prediction_carries_probability_interval_and_support() {
+        let pred = Prediction::from_counts("auth", prior(), 1, 10);
+        assert_eq!(pred.subsystem_id, "auth");
+        assert_eq!(pred.n, 10);
+        // (2 + 1) / (10 + 10) with the prior above.
+        assert!((pred.probability - 0.15).abs() < 1e-12);
+        assert_eq!(pred.interval, wilson_interval_95(1, 10));
+        assert!(pred.interval.low <= pred.interval.high);
+
+        // No support: prior mean, widest interval, n = 0 said out loud.
+        let cold = Prediction::from_counts("new-area", prior(), 0, 0);
+        assert_eq!(cold.n, 0);
+        assert!((cold.probability - 0.2).abs() < 1e-12);
+        assert_eq!(cold.interval.width(), 1.0);
+    }
+
+    #[test]
+    fn backtest_scores_perfect_and_baseline_predictions() {
+        let perfect: Vec<(f64, bool)> = (0..10).map(|i| (f64::from(i % 2), i % 2 == 1)).collect();
+        let result = BacktestResult::from_scored(&perfect, 0.5);
+        assert_eq!(result.n, 10);
+        assert!(result.brier.abs() < 1e-12, "brier={}", result.brier);
+        assert!(result.log_loss.abs() < 1e-9, "log_loss={}", result.log_loss);
+        assert!((result.baseline_brier - 0.25).abs() < 1e-12);
+        assert!(result.beats_baseline());
+
+        // A confident wrong prediction keeps log loss finite.
+        let wrong = BacktestResult::from_scored(&[(1.0, false), (0.0, true)], 0.5);
+        assert!(wrong.log_loss.is_finite() && wrong.log_loss > 1.0);
+        assert!(wrong.brier > wrong.baseline_brier);
+        assert!(!wrong.beats_baseline());
+
+        // Nothing scored is reported as nothing scored.
+        let empty = BacktestResult::from_scored(&[], 0.5);
+        assert_eq!(empty.n, 0);
+        assert!(!empty.beats_baseline());
+    }
+
+    #[test]
+    fn ledger_counts_feed_prediction_end_to_end() {
+        let mut ledger = OutcomeLedger::new();
+        for i in 0..10 {
+            let kind = if i < 2 {
+                OutcomeKind::Revert
+            } else {
+                OutcomeKind::None
+            };
+            ledger.record(OutcomeEntry::new(format!("c{i}"), "auth", kind, 100 + i));
+        }
+        let (events, trials) = ledger.counts_through("auth", OutcomeKind::Revert, 1_000);
+        let pred = Prediction::from_counts("auth", prior(), events, trials);
+        assert_eq!(pred.n, 10);
+        assert!((pred.probability - 0.2).abs() < 1e-12);
+    }
+}
