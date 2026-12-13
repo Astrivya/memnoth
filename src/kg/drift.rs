@@ -669,6 +669,50 @@ pub fn render_summary_text(summary: &AlarmSummary) -> String {
     out
 }
 
+/// Clones of the open alarms, oldest first.
+///
+/// Only alarms in [`AlarmState::Open`] are kept; acked, suppressed and
+/// resolved alarms are filtered out. The clones are sorted by
+/// `(opened_at_ms, kind label, subject)` — open time first, then the
+/// detector's stable [`AlarmKind::label`], then subject — so alarms
+/// opened at the same instant order deterministically by label and
+/// subject rather than by input position. The sort is stable, so
+/// alarms equal on all three keys keep their input order. The input
+/// slice is never mutated.
+pub fn open_alarms(alarms: &[Alarm]) -> Vec<Alarm> {
+    let mut open: Vec<Alarm> = alarms
+        .iter()
+        .filter(|alarm| alarm.state() == AlarmState::Open)
+        .cloned()
+        .collect();
+    open.sort_by(|a, b| {
+        a.opened_at_ms()
+            .cmp(&b.opened_at_ms())
+            .then_with(|| a.kind().label().cmp(b.kind().label()))
+            .then_with(|| a.subject().cmp(b.subject()))
+    });
+    open
+}
+
+/// Age in milliseconds of the oldest open alarm at `now_ms`: `now_ms`
+/// minus the earliest `opened_at_ms` among open alarms.
+///
+/// Returns `None` when no alarm is open, including an empty batch;
+/// acked, suppressed and resolved alarms never count, however early
+/// they opened. The subtraction saturates at the `i64` extremes
+/// instead of overflowing, and is returned as-is when `now_ms`
+/// precedes the earliest open time (a negative age), so a
+/// caller-supplied clock skew stays visible rather than being
+/// clamped away.
+pub fn oldest_open_age_ms(alarms: &[Alarm], now_ms: i64) -> Option<i64> {
+    alarms
+        .iter()
+        .filter(|alarm| alarm.state() == AlarmState::Open)
+        .map(Alarm::opened_at_ms)
+        .min()
+        .map(|opened_at_ms| now_ms.saturating_sub(opened_at_ms))
+}
+
 // ---------------------------------------------------------------------------
 // Detectors: pure snapshot diffs returning open alarm drafts.
 //
@@ -2217,6 +2261,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn open_alarms_filters_to_open_state_only() {
+        let open_early = alarm(AlarmKind::UndeclaredEdge, "auth", 100);
+        let open_late = alarm(AlarmKind::CycleIntroduced, "billing", 300);
+        let acked = alarm(AlarmKind::ForbiddenEdge, "auth", 50)
+            .ack(Ack::new("kim", "seen", 60).expect("valid ack"))
+            .expect("acks");
+        let suppressed = alarm(AlarmKind::StaleIndex, "core", 10)
+            .suppress(Suppress::new("kim", "wait", 20, 500).expect("valid suppression"))
+            .expect("suppresses");
+        let resolved = alarm(AlarmKind::MissingDeclared, "core", 5)
+            .resolve(Resolve::new("kim", "fixed", 15).expect("valid resolve"))
+            .expect("resolves");
+        // Shuffled input: only the two open alarms survive, cloned
+        // exactly as supplied and ordered by open time.
+        let alarms = vec![
+            open_late.clone(),
+            acked,
+            open_early.clone(),
+            suppressed,
+            resolved,
+        ];
+
+        let open = open_alarms(&alarms);
+        assert_eq!(open, vec![open_early, open_late]);
+        assert!(
+            open.iter().all(|alarm| alarm.state() == AlarmState::Open),
+            "no acked, suppressed or resolved alarm passes the filter"
+        );
+        assert_eq!(alarms.len(), 5, "input slice is untouched");
+        assert!(open_alarms(&[]).is_empty());
+    }
+
+    #[test]
+    fn open_alarms_sorts_by_opened_then_kind_label_then_subject() {
+        let alarms = vec![
+            // Latest open time sorts last, whatever its label or subject.
+            alarm(AlarmKind::CycleIntroduced, "aaa", 200),
+            alarm(AlarmKind::UndeclaredEdge, "alpha", 100),
+            alarm(AlarmKind::ForbiddenEdge, "beta", 100),
+            alarm(AlarmKind::CycleIntroduced, "zeta", 100),
+            alarm(AlarmKind::ForbiddenEdge, "alpha", 100),
+        ];
+
+        let open = open_alarms(&alarms);
+        let keys: Vec<(i64, &str, &str)> = open
+            .iter()
+            .map(|alarm| (alarm.opened_at_ms(), alarm.kind().label(), alarm.subject()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (100, "cycle_introduced", "zeta"),
+                (100, "forbidden_edge", "alpha"),
+                (100, "forbidden_edge", "beta"),
+                // `undeclared_edge` is first in declaration order but
+                // last by label, so this tie proves the sort key is
+                // the label, not the variant.
+                (100, "undeclared_edge", "alpha"),
+                (200, "cycle_introduced", "aaa"),
+            ]
+            .as_slice(),
+            "sorted by (opened_at_ms, kind label, subject)"
+        );
+
+        // Every sort key is distinct here, so reversing the input
+        // yields identical output: order comes from the keys, not
+        // from input position.
+        let mut reversed = alarms.clone();
+        reversed.reverse();
+        assert_eq!(open_alarms(&reversed), open);
+    }
+
+    #[test]
+    fn oldest_open_age_ms_uses_earliest_open_and_ignores_other_states() {
+        let acked = alarm(AlarmKind::UndeclaredEdge, "auth", 0)
+            .ack(Ack::new("kim", "seen", 10).expect("valid ack"))
+            .expect("acks");
+        let suppressed = alarm(AlarmKind::StaleIndex, "core", 10)
+            .suppress(Suppress::new("kim", "wait", 20, 5_000).expect("valid suppression"))
+            .expect("suppresses");
+        let resolved = alarm(AlarmKind::MissingDeclared, "core", 20)
+            .resolve(Resolve::new("kim", "fixed", 30).expect("valid resolve"))
+            .expect("resolves");
+        let alarms = vec![
+            acked,
+            alarm(AlarmKind::UndeclaredEdge, "billing", 3_000),
+            resolved,
+            alarm(AlarmKind::ForbiddenEdge, "auth", 1_000),
+            suppressed,
+        ];
+
+        // The earlier acked, suppressed and resolved alarms do not
+        // count; the earliest open alarm opened at 1_000.
+        assert_eq!(oldest_open_age_ms(&alarms, 5_000), Some(4_000));
+        assert_eq!(oldest_open_age_ms(&alarms, 1_000), Some(0));
+        assert_eq!(
+            oldest_open_age_ms(&alarms, 400),
+            Some(-600),
+            "now before the earliest open time reads negative, unclamped"
+        );
+
+        // The subtraction saturates instead of overflowing.
+        let extreme = vec![alarm(AlarmKind::UndeclaredEdge, "auth", i64::MIN)];
+        assert_eq!(oldest_open_age_ms(&extreme, i64::MAX), Some(i64::MAX));
+    }
+
+    #[test]
+    fn oldest_open_age_ms_is_none_when_nothing_is_open() {
+        assert_eq!(oldest_open_age_ms(&[], 5_000), None);
+
+        let acked = alarm(AlarmKind::UndeclaredEdge, "auth", 0)
+            .ack(Ack::new("kim", "seen", 10).expect("valid ack"))
+            .expect("acks");
+        let suppressed = alarm(AlarmKind::StaleIndex, "core", 0)
+            .suppress(Suppress::new("kim", "wait", 10, 5_000).expect("valid suppression"))
+            .expect("suppresses");
+        let resolved = alarm(AlarmKind::MissingDeclared, "core", 0)
+            .resolve(Resolve::new("kim", "fixed", 10).expect("valid resolve"))
+            .expect("resolves");
+        let closed = vec![acked, suppressed, resolved];
+
+        assert_eq!(oldest_open_age_ms(&closed, 5_000), None);
+        assert!(open_alarms(&closed).is_empty());
     }
 
     #[test]
