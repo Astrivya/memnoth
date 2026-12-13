@@ -30,6 +30,10 @@
 //! cap) and closes the bar; [`FindBar::apply_recalled`] installs a
 //! recalled query, recomputing matches with the cursor at the end,
 //! while a `None` recalled value leaves the bar untouched.
+//! [`FindBar::status_text`] renders the match position for display:
+//! empty when closed, `"no matches"` when open with no current match
+//! (including an empty query, whose `matches` are empty), and
+//! `"{current} of {total}"` when a match is current.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -168,6 +172,36 @@ impl FindBar {
         };
         self.selected = Some(index);
         Some(self.matches[index])
+    }
+
+    /// Text summarising the current match, for display beside the query.
+    ///
+    /// A closed bar yields an empty string, whatever its query,
+    /// matches and selection: there is nothing to report while the
+    /// bar is off screen. An open bar with a current match yields
+    /// `"{selected + 1} of {total}"` — the 1-based position of the
+    /// selected index within `matches` over the total match count.
+    ///
+    /// An open bar with no current match yields `"no matches"`. That
+    /// is the state after a search that matched nothing, and also
+    /// the state of an open bar with an empty query:
+    /// [`FindBar::set_query`] leaves `matches` empty (and `selected`
+    /// `None`) for an empty query, so an empty query reports
+    /// `"no matches"` rather than a search result. Through the
+    /// constructor and search methods a non-empty `matches` always
+    /// carries a valid `selected`; a manually assembled bar with
+    /// matches but no valid selection likewise reports
+    /// `"no matches"` instead of inventing a position.
+    pub fn status_text(&self) -> String {
+        if !self.open {
+            return String::new();
+        }
+        match self.selected {
+            Some(index) if index < self.matches.len() => {
+                format!("{} of {}", index + 1, self.matches.len())
+            }
+            _ => "no matches".to_string(),
+        }
     }
 
     /// Close the bar, preserving everything else.
@@ -715,5 +749,87 @@ mod tests {
         let returned = bar.apply_recalled(None, &["beta only line"]);
         assert_eq!(returned, Some(2));
         assert_eq!(bar, before);
+    }
+
+    #[test]
+    fn status_text_is_empty_when_closed() {
+        // The default bar is closed.
+        assert_eq!(FindBar::default().status_text(), "");
+        let lines = ["foo a", "bar", "foo b"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        bar.close();
+        // Closing preserves matches and selection, but a closed bar
+        // still reports nothing.
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected, Some(0));
+        assert_eq!(bar.status_text(), "");
+    }
+
+    #[test]
+    fn status_text_reports_no_matches_when_open_without_matches() {
+        let lines = ["alpha", "beta"];
+        let mut bar = FindBar::open_with("zzz");
+        // Open, but no search has run yet.
+        assert_eq!(bar.status_text(), "no matches");
+        bar.set_query("zzz", &lines);
+        assert!(bar.matches.is_empty());
+        assert_eq!(bar.status_text(), "no matches");
+    }
+
+    #[test]
+    fn status_text_reports_no_matches_for_open_empty_query() {
+        let lines = ["alpha", "beta"];
+        let mut bar = FindBar::open_with("");
+        assert_eq!(bar.status_text(), "no matches");
+        // An empty query leaves `matches` empty, so the open bar
+        // reports `no matches` rather than a position.
+        bar.set_query("", &lines);
+        assert!(bar.matches.is_empty());
+        assert_eq!(bar.status_text(), "no matches");
+    }
+
+    #[test]
+    fn status_text_reports_first_of_n_matches() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.matches, vec![0, 2, 4]);
+        assert_eq!(bar.status_text(), "1 of 3");
+    }
+
+    #[test]
+    fn status_text_increments_after_next_match() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.status_text(), "1 of 3");
+        assert_eq!(bar.next_match(), Some(2));
+        assert_eq!(bar.status_text(), "2 of 3");
+        assert_eq!(bar.next_match(), Some(4));
+        assert_eq!(bar.status_text(), "3 of 3");
+    }
+
+    #[test]
+    fn status_text_shows_last_after_prev_match_wraps() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.status_text(), "1 of 3");
+        // Stepping back from the first match wraps to the last.
+        assert_eq!(bar.prev_match(), Some(4));
+        assert_eq!(bar.status_text(), "3 of 3");
+    }
+
+    #[test]
+    fn status_text_reports_no_matches_without_a_valid_selection() {
+        // Manually assembled states the search methods never produce:
+        // a position is only reported for a selection that indexes
+        // into `matches`.
+        let mut bar = FindBar::open_with("foo");
+        bar.matches = vec![0, 2];
+        assert_eq!(bar.status_text(), "no matches");
+        bar.selected = Some(99);
+        assert_eq!(bar.status_text(), "no matches");
     }
 }
