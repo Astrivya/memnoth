@@ -9,11 +9,19 @@
 //!
 //! Integrity is a SHA-256 content hash over the canonical form of every
 //! field except `content_hash` itself. That is tamper evidence only: anyone
-//! can recompute the hash, so this slice carries **no signing keys and no
-//! approval binding**. Named-human approval, signatures and the
-//! claims/evidence/as-of envelope fields land in later slices; until then a
-//! verified packet proves "these bytes are internally unchanged", never
-//! "a trusted party endorsed these bytes".
+//! can recompute the hash, so a content hash alone never proves a trusted
+//! party endorsed these bytes. This module also carries caller-supplied
+//! signing types ([`SignatureEnvelope`], [`sign_packet`],
+//! [`verify_signature`]): the envelope travels *alongside* a packet and
+//! never changes its bytes or hash, and this crate holds **no signing
+//! keys** — the caller supplies the actual signing/verifying operations as
+//! closures. An unsigned packet verifies as [`SigVerdict::Unsigned`], so
+//! packets minted before signing existed stay valid, merely unendorsed.
+//! With a real signature check behind the verifier closure, a `Valid`
+//! verdict proves the holder of `key_id` endorsed these bytes; a
+//! content-hash-only pass proves only "these bytes are internally
+//! unchanged". Named-human approval and the claims/evidence/as-of
+//! envelope fields still land in later slices.
 //!
 //! The caller supplies an already-redacted payload. As defence in depth,
 //! [`build_share_packet`] and [`SharePacket::verify`] also reject payloads
@@ -173,6 +181,13 @@ pub enum SharePacketError {
     },
     /// The input was not a parseable share packet JSON document.
     InvalidJson(String),
+    /// The signer closure returned no signature (key unavailable or refused).
+    SigningFailed,
+    /// The signer closure returned an empty or non-hex signature. The
+    /// returned text is never echoed into the error.
+    InvalidSignatureHex,
+    /// The key identifier was empty (after trimming whitespace).
+    EmptyKeyId,
 }
 
 impl fmt::Display for SharePacketError {
@@ -205,6 +220,15 @@ impl fmt::Display for SharePacketError {
             ),
             SharePacketError::InvalidJson(message) => {
                 write!(f, "invalid share packet JSON: {message}")
+            }
+            SharePacketError::SigningFailed => {
+                write!(f, "signing failed: signer returned no signature")
+            }
+            SharePacketError::InvalidSignatureHex => {
+                write!(f, "signer returned an empty or non-hex signature")
+            }
+            SharePacketError::EmptyKeyId => {
+                write!(f, "signature key_id must not be empty")
             }
         }
     }
@@ -346,6 +370,192 @@ pub fn build_share_packet(
     accounting: ShareAccounting,
 ) -> Result<SharePacket, SharePacketError> {
     SharePacket::mint(kind, payload, source_receipt_hashes, accounting)
+}
+
+/// The only signature algorithm named by a [`SignatureEnvelope`] in this
+/// slice. The value is part of the wire shape: a caller-supplied signer /
+/// verifier closure must implement exactly this algorithm.
+pub const SIGNATURE_ALG_ED25519: &str = "ed25519";
+
+/// A detached signature over one packet's [`signature_preimage`].
+///
+/// The envelope travels *alongside* a packet, never inside it: signing a
+/// packet does not change its bytes, its `content_hash`, or its canonical
+/// form, and a packet with no envelope is simply an unsigned packet (see
+/// [`SigVerdict::Unsigned`]). This type carries no key material — `key_id`
+/// names the signer's key so a verifier can look it up in its own trust
+/// store, and the secret half of the key stays with the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureEnvelope {
+    /// Always [`SIGNATURE_ALG_ED25519`] for envelopes minted here.
+    pub alg: String,
+    /// Identifier of the signing key, as the verifier's trust store knows it.
+    pub key_id: String,
+    /// The signature over [`signature_preimage`], hex-encoded (lowercase).
+    pub signature_hex: String,
+    /// Signing time as Unix epoch milliseconds.
+    pub signed_at_ms: i64,
+}
+
+/// The outcome of [`verify_signature`].
+///
+/// `Unsigned` is not a failure: it is the back-compatible verdict for a
+/// packet with no envelope, and it carries no endorsement. `UnknownKey`
+/// is kept distinct from `Invalid` because "the verifier has never heard
+/// of this key" is a statement about the trust store, not proof that the
+/// signature is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SigVerdict {
+    /// No envelope was supplied; the packet is unendorsed but may still
+    /// pass its own content-hash checks.
+    Unsigned,
+    /// The envelope is well-formed, the packet itself verifies, and the
+    /// verifier recognised `key_id` and accepted the signature.
+    Valid,
+    /// The envelope is malformed (unknown `alg`, empty/non-hex signature),
+    /// or the packet failed its own checks, or the verifier recognised
+    /// the key and rejected the signature.
+    Invalid,
+    /// The verifier does not know `key_id` (or the envelope names no key).
+    UnknownKey,
+}
+
+impl SigVerdict {
+    /// The stable wire name of this verdict.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SigVerdict::Unsigned => "unsigned",
+            SigVerdict::Valid => "valid",
+            SigVerdict::Invalid => "invalid",
+            SigVerdict::UnknownKey => "unknown_key",
+        }
+    }
+}
+
+impl fmt::Display for SigVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The exact bytes a signature covers for `packet`: the stored
+/// `content_hash` (as text), a `\n` separator, then the canonical JSON of
+/// the whole packet including that hash.
+///
+/// Binding both the stored hash string and the full canonical form means
+/// a signature stops matching whether a field is edited in place (the
+/// canonical form changes) or the edit is re-sealed with a fresh content
+/// hash (both halves change). This construction is part of the signing
+/// format: changing it afterwards would invalidate every existing
+/// signature, so a caller implementing a real signer/verifier must
+/// reproduce it exactly — which is why it is public.
+pub fn signature_preimage(packet: &SharePacket) -> Vec<u8> {
+    let mut preimage = Vec::with_capacity(packet.content_hash.len() + 1 + 128);
+    preimage.extend_from_slice(packet.content_hash.as_bytes());
+    preimage.push(b'\n');
+    preimage.extend_from_slice(packet.to_canonical_json().as_bytes());
+    preimage
+}
+
+/// Sign `packet` under `key_id`, returning a detached [`SignatureEnvelope`].
+///
+/// `signer_fn` is caller-supplied: it receives the [`signature_preimage`]
+/// bytes and returns the hex-encoded signature, or `None` when it cannot
+/// sign (no key loaded, user refused, …), which becomes
+/// [`SharePacketError::SigningFailed`]. This crate never sees key material.
+///
+/// Only a packet that passes [`SharePacket::verify`] can be signed —
+/// signing a tampered packet would bless bytes its own hash rejects. The
+/// packet is borrowed and never modified, so its `content_hash` and
+/// canonical form are identical before and after signing.
+pub fn sign_packet<F>(
+    packet: &SharePacket,
+    key_id: &str,
+    signer_fn: F,
+) -> Result<SignatureEnvelope, SharePacketError>
+where
+    F: Fn(&[u8]) -> Option<String>,
+{
+    packet.verify()?;
+    let key_id = key_id.trim();
+    if key_id.is_empty() {
+        return Err(SharePacketError::EmptyKeyId);
+    }
+    let signature_hex =
+        signer_fn(&signature_preimage(packet)).ok_or(SharePacketError::SigningFailed)?;
+    let signature_hex = signature_hex.trim().to_ascii_lowercase();
+    if signature_hex.is_empty() || hex::decode(&signature_hex).is_err() {
+        return Err(SharePacketError::InvalidSignatureHex);
+    }
+    Ok(SignatureEnvelope {
+        alg: SIGNATURE_ALG_ED25519.to_string(),
+        key_id: key_id.to_string(),
+        signature_hex,
+        signed_at_ms: unix_now_ms(),
+    })
+}
+
+/// Verify `envelope` over `packet` using a caller-supplied verifier.
+///
+/// `envelope` is `Option<&SignatureEnvelope>` so the unsigned case is
+/// expressible in the same call: `None` yields [`SigVerdict::Unsigned`]
+/// without consulting the verifier at all, keeping packets minted before
+/// signing existed verifiable (and honestly labelled unendorsed).
+///
+/// `verifier_fn` receives the [`signature_preimage`] bytes, the
+/// envelope's `key_id`, and its `signature_hex`, and returns:
+///
+/// - `Some(true)` — the key is recognised and the signature accepts;
+/// - `Some(false)` — the key is recognised and the signature rejects
+///   ([`SigVerdict::Invalid`]);
+/// - `None` — the key is not in the verifier's trust store
+///   ([`SigVerdict::UnknownKey`]).
+///
+/// An envelope naming an algorithm other than [`SIGNATURE_ALG_ED25519`],
+/// or carrying an empty/non-hex signature, is [`SigVerdict::Invalid`]
+/// without calling the verifier; an empty `key_id` is
+/// [`SigVerdict::UnknownKey`]. A packet that fails its own
+/// [`SharePacket::verify`] is also `Invalid`: a signature over bytes that
+/// no longer match their content hash must never read as `Valid`.
+pub fn verify_signature<F>(
+    packet: &SharePacket,
+    envelope: Option<&SignatureEnvelope>,
+    verifier_fn: F,
+) -> SigVerdict
+where
+    F: Fn(&[u8], &str, &str) -> Option<bool>,
+{
+    let Some(envelope) = envelope else {
+        return SigVerdict::Unsigned;
+    };
+    if envelope.alg != SIGNATURE_ALG_ED25519 {
+        return SigVerdict::Invalid;
+    }
+    let key_id = envelope.key_id.trim();
+    if key_id.is_empty() {
+        return SigVerdict::UnknownKey;
+    }
+    let signature_hex = envelope.signature_hex.trim();
+    if signature_hex.is_empty() || hex::decode(signature_hex).is_err() {
+        return SigVerdict::Invalid;
+    }
+    if packet.verify().is_err() {
+        return SigVerdict::Invalid;
+    }
+    match verifier_fn(&signature_preimage(packet), key_id, signature_hex) {
+        Some(true) => SigVerdict::Valid,
+        Some(false) => SigVerdict::Invalid,
+        None => SigVerdict::UnknownKey,
+    }
+}
+
+/// Current Unix epoch time in milliseconds (`0` if the system clock is
+/// set before the epoch).
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// SHA-256 (hex) of the canonical JSON of `packet` with `content_hash`
@@ -658,5 +868,206 @@ mod tests {
         );
         assert_eq!(SharePacketKind::Forget.to_string(), "forget");
         assert!("nope".parse::<SharePacketKind>().is_err());
+    }
+
+    // Deterministic test double ONLY — not a real signature scheme and not
+    // key material anyone should reuse. The "signature" is the hex SHA-256
+    // of a fixed public test string plus the preimage, so anyone can forge
+    // it; it merely stands in for a caller-supplied signing closure so the
+    // sign/verify plumbing can be exercised offline. Its 64-hex-char length
+    // is the double's, not an ed25519 signature's.
+    const TEST_KEY_ID: &str = "test-key-1";
+
+    fn fake_sign(preimage: &[u8]) -> Option<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"test-double-not-a-real-key:");
+        hasher.update(preimage);
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    fn fake_verify(preimage: &[u8], key_id: &str, signature_hex: &str) -> Option<bool> {
+        if key_id != TEST_KEY_ID {
+            return None; // this double's trust store knows only TEST_KEY_ID
+        }
+        let expected = fake_sign(preimage)?;
+        Some(expected.eq_ignore_ascii_case(signature_hex.trim()))
+    }
+
+    #[test]
+    fn sign_then_verify_round_trip_and_envelope_shape() {
+        let packet = sample_packet();
+        let before = packet.clone();
+
+        let envelope = sign_packet(&packet, TEST_KEY_ID, fake_sign).unwrap();
+
+        // Signing borrows the packet: bytes and content hash are untouched.
+        assert_eq!(packet, before);
+        packet.verify().unwrap();
+
+        assert_eq!(envelope.alg, SIGNATURE_ALG_ED25519);
+        assert_eq!(envelope.alg, "ed25519");
+        assert_eq!(envelope.key_id, TEST_KEY_ID);
+        assert!(
+            envelope.signed_at_ms > 0,
+            "signed_at_ms={}",
+            envelope.signed_at_ms
+        );
+        assert_eq!(envelope.signature_hex.len(), 64); // the double's SHA-256 hex
+        assert!(hex::decode(&envelope.signature_hex).is_ok());
+
+        // Wire shape is exactly the four named fields.
+        let value = serde_json::to_value(&envelope).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        assert_eq!(object["alg"], json!("ed25519"));
+        assert_eq!(object["key_id"], json!(TEST_KEY_ID));
+        assert_eq!(object["signature_hex"], json!(envelope.signature_hex));
+        assert!(object["signed_at_ms"].is_number());
+        let round_tripped: SignatureEnvelope = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, envelope);
+
+        assert_eq!(
+            verify_signature(&packet, Some(&envelope), fake_verify),
+            SigVerdict::Valid
+        );
+        assert_eq!(SigVerdict::Valid.to_string(), "valid");
+    }
+
+    #[test]
+    fn signature_preimage_binds_content_hash_and_canonical_packet() {
+        let packet = sample_packet();
+        let preimage = signature_preimage(&packet);
+        assert!(preimage.starts_with(packet.content_hash.as_bytes()));
+        assert!(String::from_utf8_lossy(&preimage).contains(&packet.to_canonical_json()));
+
+        let mut tampered = packet.clone();
+        tampered.payload = json!({"claim": "charge has 900 callers"});
+        assert_ne!(signature_preimage(&tampered), preimage);
+    }
+
+    #[test]
+    fn unsigned_packet_verifies_as_unsigned_without_consulting_verifier() {
+        let packet = sample_packet();
+        assert_eq!(
+            verify_signature(&packet, None, fake_verify),
+            SigVerdict::Unsigned
+        );
+        assert_eq!(SigVerdict::Unsigned.as_str(), "unsigned");
+
+        // The back-compatible path must not call the verifier at all.
+        assert_eq!(
+            verify_signature(&packet, None, |_, _, _| panic!(
+                "unsigned path consulted the verifier"
+            )),
+            SigVerdict::Unsigned
+        );
+    }
+
+    #[test]
+    fn tampered_or_swapped_signature_is_invalid() {
+        let packet = sample_packet();
+        let envelope = sign_packet(&packet, TEST_KEY_ID, fake_sign).unwrap();
+
+        // Payload edited after signing: its own checks fail, and in any
+        // case the signature no longer covers these bytes.
+        let mut tampered = packet.clone();
+        tampered.payload = json!({"claim": "charge has 900 callers"});
+        assert_eq!(
+            verify_signature(&tampered, Some(&envelope), fake_verify),
+            SigVerdict::Invalid
+        );
+
+        // Even re-sealed with a fresh self-consistent content hash, the old
+        // signature does not cover the new bytes.
+        let mut rehashed = tampered.clone();
+        rehashed.content_hash = compute_content_hash(&rehashed);
+        assert!(rehashed.hash_matches());
+        assert_eq!(
+            verify_signature(&rehashed, Some(&envelope), fake_verify),
+            SigVerdict::Invalid
+        );
+
+        // An envelope minted for a different packet does not transfer.
+        let other = build_share_packet(
+            SharePacketKind::Impact,
+            json!({"claim": "charge has 3 callers"}),
+            vec!["aa11bb22".to_string()],
+            sample_accounting(),
+        )
+        .unwrap();
+        let other_envelope = sign_packet(&other, TEST_KEY_ID, fake_sign).unwrap();
+        assert_eq!(
+            verify_signature(&packet, Some(&other_envelope), fake_verify),
+            SigVerdict::Invalid
+        );
+    }
+
+    #[test]
+    fn unknown_key_is_distinct_from_invalid_signature() {
+        let packet = sample_packet();
+
+        // Signed under a key this verifier's trust store has never heard of.
+        let unknown_envelope = sign_packet(&packet, "no-such-key", fake_sign).unwrap();
+        assert_eq!(
+            verify_signature(&packet, Some(&unknown_envelope), fake_verify),
+            SigVerdict::UnknownKey
+        );
+
+        // Known key, wrong (but well-formed hex) signature bytes.
+        let mut wrong_signature = sign_packet(&packet, TEST_KEY_ID, fake_sign).unwrap();
+        wrong_signature.signature_hex = "00".repeat(32);
+        assert_eq!(
+            verify_signature(&packet, Some(&wrong_signature), fake_verify),
+            SigVerdict::Invalid
+        );
+    }
+
+    #[test]
+    fn signer_failures_and_malformed_envelopes_are_named() {
+        let packet = sample_packet();
+
+        // Signer refuses / returns garbage / names no key.
+        assert!(matches!(
+            sign_packet(&packet, TEST_KEY_ID, |_| None),
+            Err(SharePacketError::SigningFailed)
+        ));
+        assert!(matches!(
+            sign_packet(&packet, TEST_KEY_ID, |_| Some("not-hex!".to_string())),
+            Err(SharePacketError::InvalidSignatureHex)
+        ));
+        assert!(matches!(
+            sign_packet(&packet, "  ", fake_sign),
+            Err(SharePacketError::EmptyKeyId)
+        ));
+
+        // A tampered packet cannot be signed at all.
+        let mut tampered = packet.clone();
+        tampered.payload = json!({"claim": "charge has 900 callers"});
+        assert!(sign_packet(&tampered, TEST_KEY_ID, fake_sign).is_err());
+
+        // Malformed envelopes verify as Invalid/UnknownKey, never Valid
+        // and never a panic, without reaching the verifier's decision.
+        let valid = sign_packet(&packet, TEST_KEY_ID, fake_sign).unwrap();
+
+        let mut wrong_alg = valid.clone();
+        wrong_alg.alg = "rsa".to_string();
+        assert_eq!(
+            verify_signature(&packet, Some(&wrong_alg), fake_verify),
+            SigVerdict::Invalid
+        );
+
+        let mut bad_hex = valid.clone();
+        bad_hex.signature_hex = "zz".to_string();
+        assert_eq!(
+            verify_signature(&packet, Some(&bad_hex), fake_verify),
+            SigVerdict::Invalid
+        );
+
+        let mut no_key = valid;
+        no_key.key_id = String::new();
+        assert_eq!(
+            verify_signature(&packet, Some(&no_key), fake_verify),
+            SigVerdict::UnknownKey
+        );
     }
 }

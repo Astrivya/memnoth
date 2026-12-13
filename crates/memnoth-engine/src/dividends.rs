@@ -18,6 +18,7 @@
 //! - history is append-only: transitions return new entries and never
 //!   mutate the entry they were handed.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -587,6 +588,125 @@ impl DividendStatement {
     }
 }
 
+/// One cross-principal reuse handed to [`build_statement`]. Mirrors the
+/// [`DividendEntry`] fields the builder needs, plus the inputs the
+/// points formula requires: the policy base value for the source kind,
+/// a freshness factor already derived from the source's decay, and the
+/// reusing principal, from whom self-reuse is derived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DividendReuseEvent {
+    /// Opaque asset key the reuse drew on.
+    pub asset_id: String,
+    /// Author principal key.
+    pub author: String,
+    /// Verifier principal key, when one verified the asset.
+    pub verifier: Option<String>,
+    /// Maintainer/curator-of-record key, when one is named.
+    pub maintainer: Option<String>,
+    /// Reusing project's pool key.
+    pub project_pool: String,
+    /// Principal key that reused the source.
+    pub reuser: String,
+    /// Outcome evidence for this reuse.
+    pub outcome: OutcomeKind,
+    /// Reuse instant, in milliseconds since the epoch.
+    pub at_ms: i64,
+    /// Policy table base value for the source kind, in micro-points.
+    pub base_micro: i64,
+    /// Freshness in thousandths (1000 fresh, 0 expired/superseded).
+    pub freshness_milli: i64,
+    /// Whether this reuse's source is known superseded at build time.
+    pub superseded: bool,
+}
+
+/// Build one period's statement from `reuse_events`.
+///
+/// Each event becomes exactly one entry, in slice order, including
+/// zero-point reuses (self-reuse, a not-recorded outcome, expired
+/// freshness). Points come from [`verified_reuse_points_micro`] with
+/// the event's base, outcome, and freshness; the reuse rank is the
+/// event's 1-based ordinal among events for the same `asset_id` in
+/// `reuse_events`, and self-reuse is `reuser == author`. The split is
+/// the one [`DividendEntry::issue`] computes, so fallen shares land
+/// in the project pool and every entry's split balances.
+///
+/// Vesting is evaluated at `period_end_ms`: an entry still pending
+/// then stays pending, one whose window has elapsed is vested.
+/// `opening_micro` is the policy pool balance carried into the
+/// period; per-event points are priced from policy base values, never
+/// rescaled to fit that pool.
+///
+/// An event is superseded when its own `superseded` flag is set or its
+/// `asset_id` appears in `policy_superseded_ids`. Supersession is
+/// evaluated as of `period_end_ms`, the only instant the flag and the
+/// policy list supply: a superseded entry still pending then claws
+/// back in full to the pool, and one already vested then is impaired,
+/// capped at the vested total for its asset within this statement
+/// (including itself). Clawed amounts return to the pool through the
+/// closing identity, `opening + issued - clawbacks - impairments`.
+pub fn build_statement(
+    period: &str,
+    policy_hash: &str,
+    opening_micro: i64,
+    period_end_ms: i64,
+    reuse_events: &[DividendReuseEvent],
+    policy_superseded_ids: &[&str],
+) -> Result<DividendStatement, DividendError> {
+    let mut statement = DividendStatement::try_new(period, policy_hash, opening_micro)?;
+    let mut reuse_rank_by_asset: HashMap<&str, u64> = HashMap::new();
+    let mut superseded = Vec::with_capacity(reuse_events.len());
+    for event in reuse_events {
+        let rank_count = reuse_rank_by_asset
+            .entry(event.asset_id.as_str())
+            .or_insert(0);
+        *rank_count += 1;
+        let reuse_rank = *rank_count;
+        let vrp_micro = verified_reuse_points_micro(
+            event.base_micro,
+            event.outcome,
+            event.freshness_milli,
+            reuse_rank,
+            event.reuser == event.author,
+        );
+        let entry = DividendEntry::issue(DividendIssuance {
+            asset_id: event.asset_id.clone(),
+            author: event.author.clone(),
+            verifier: event.verifier.clone(),
+            maintainer: event.maintainer.clone(),
+            project_pool: event.project_pool.clone(),
+            outcome: event.outcome,
+            vrp_micro,
+            issued_at_ms: event.at_ms,
+        })
+        .vest(period_end_ms);
+        superseded
+            .push(event.superseded || policy_superseded_ids.contains(&event.asset_id.as_str()));
+        statement.entries.push(entry);
+    }
+
+    let mut lifetime_vested_by_asset: HashMap<String, i64> = HashMap::new();
+    for entry in &statement.entries {
+        if entry.state == VestingState::Vested {
+            let lifetime = lifetime_vested_by_asset
+                .entry(entry.asset_id.clone())
+                .or_insert(0);
+            *lifetime = lifetime.saturating_add(entry.vrp_micro);
+        }
+    }
+    for (entry, is_superseded) in statement.entries.iter_mut().zip(superseded.iter()) {
+        if !*is_superseded {
+            continue;
+        }
+        let lifetime_vested_micro = lifetime_vested_by_asset
+            .get(entry.asset_id.as_str())
+            .copied()
+            .unwrap_or(0);
+        let outcome = claw_back_on_supersede(entry, period_end_ms, lifetime_vested_micro);
+        *entry = outcome.entry;
+    }
+    Ok(statement)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +993,203 @@ mod tests {
         assert!(empty.entries.is_empty());
         assert_eq!(empty.closing_micro(), 42);
         assert!(empty.reconciles());
+    }
+
+    fn reuse_event(asset_id: &str, at_ms: i64) -> DividendReuseEvent {
+        DividendReuseEvent {
+            asset_id: asset_id.to_string(),
+            author: "author-a".to_string(),
+            verifier: Some("verifier-b".to_string()),
+            maintainer: Some("maintainer-c".to_string()),
+            project_pool: "project-pool-1".to_string(),
+            reuser: "reuser-d".to_string(),
+            outcome: OutcomeKind::CitedInAnswer,
+            at_ms,
+            base_micro: 10 * MICRO_PER_VRP,
+            freshness_milli: 1_000,
+            superseded: false,
+        }
+    }
+
+    #[test]
+    fn built_statement_from_single_event() {
+        let pool_micro = 10 * MICRO_PER_VRP;
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            pool_micro,
+            T0 + 10 * DAY_MS,
+            &[reuse_event("asset-1", T0)],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(statement.format, DIVIDEND_FORMAT);
+        assert_eq!(statement.period, "2026-12");
+        assert_eq!(statement.policy_hash, "policy-hash-1");
+        assert_eq!(statement.opening_micro, pool_micro);
+        assert_eq!(statement.entries.len(), 1);
+
+        let entry = &statement.entries[0];
+        assert_eq!(entry.asset_id, "asset-1");
+        assert_eq!(entry.author, "author-a");
+        assert_eq!(entry.verifier.as_deref(), Some("verifier-b"));
+        assert_eq!(entry.maintainer.as_deref(), Some("maintainer-c"));
+        assert_eq!(entry.project_pool, "project-pool-1");
+        assert_eq!(entry.outcome, OutcomeKind::CitedInAnswer);
+        assert_eq!(entry.issued_at_ms, T0);
+        assert_eq!(entry.vest_at_ms, T0 + VESTING_MS);
+        assert_eq!(entry.vrp_micro, pool_micro);
+        assert_eq!(entry.split.author_micro, 5 * MICRO_PER_VRP);
+        assert_eq!(entry.split.verifier_micro, 2 * MICRO_PER_VRP);
+        assert_eq!(entry.split.maintainer_micro, 3 * MICRO_PER_VRP / 2);
+        assert_eq!(entry.split.project_pool_micro, 3 * MICRO_PER_VRP / 2);
+        assert_eq!(entry.split.total_micro(), pool_micro);
+
+        // Inside the vesting window at period end, the entry is pending.
+        assert_eq!(entry.state, VestingState::Pending);
+        assert_eq!(statement.issued_micro(), pool_micro);
+        assert_eq!(statement.pending_micro(), pool_micro);
+        assert_eq!(statement.clawbacks_micro(), 0);
+        assert_eq!(statement.closing_micro(), 2 * pool_micro);
+        assert!(statement.splits_balance());
+        assert!(statement.reconciles());
+    }
+
+    #[test]
+    fn built_statement_superseded_claws_back_to_pool() {
+        let pool_micro = 10 * MICRO_PER_VRP;
+        let mut event = reuse_event("asset-1", T0);
+        event.superseded = true;
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            pool_micro,
+            T0 + 10 * DAY_MS,
+            &[event],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(statement.entries.len(), 1);
+        assert_eq!(statement.entries[0].state, VestingState::ClawedBack);
+        assert_eq!(statement.entries[0].vrp_micro, pool_micro);
+        assert_eq!(statement.issued_micro(), pool_micro);
+        assert_eq!(statement.clawbacks_micro(), pool_micro);
+        assert_eq!(statement.pending_micro(), 0);
+        assert_eq!(statement.vested_micro(), 0);
+        assert_eq!(statement.impairments_micro(), 0);
+        // Clawed to the pool: the closing balance is the opening pool
+        // again, and nothing stays allocated to any recipient.
+        assert_eq!(statement.closing_micro(), pool_micro);
+        assert_eq!(
+            statement.pending_micro() + statement.vested_micro() + statement.clawbacks_micro(),
+            pool_micro
+        );
+        assert!(statement.splits_balance());
+        assert!(statement.reconciles());
+    }
+
+    #[test]
+    fn built_statement_policy_superseded_ids_claw_back() {
+        let pool_micro = 10 * MICRO_PER_VRP;
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            pool_micro,
+            T0 + 10 * DAY_MS,
+            &[reuse_event("asset-1", T0)],
+            &["asset-1"],
+        )
+        .unwrap();
+        assert_eq!(statement.entries[0].state, VestingState::ClawedBack);
+        assert_eq!(statement.clawbacks_micro(), pool_micro);
+        assert_eq!(statement.closing_micro(), pool_micro);
+        assert!(statement.reconciles());
+
+        // An id that names a different asset supersedes nothing.
+        let untouched = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            pool_micro,
+            T0 + 10 * DAY_MS,
+            &[reuse_event("asset-1", T0)],
+            &["asset-9"],
+        )
+        .unwrap();
+        assert_eq!(untouched.entries[0].state, VestingState::Pending);
+        assert_eq!(untouched.clawbacks_micro(), 0);
+        assert!(untouched.reconciles());
+    }
+
+    #[test]
+    fn built_statement_conservation_against_policy_pool() {
+        // Four reuses of one asset rank 1..=4, so diminishing returns
+        // price a 10-point base at 10, 7.07, 5.77 and 5 points. The
+        // policy pool funds exactly that total.
+        let expected_vrp_micro = [10_000_000_i64, 7_070_000, 5_770_000, 5_000_000];
+        let pool_micro: i64 = expected_vrp_micro.iter().sum();
+        let events = [
+            reuse_event("asset-1", T0),
+            reuse_event("asset-1", T0),
+            reuse_event("asset-1", T0),
+            reuse_event("asset-1", T0),
+        ];
+        let statement = build_statement(
+            "2026-12",
+            "policy-hash-1",
+            pool_micro,
+            T0 + VESTING_MS,
+            &events,
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(statement.entries.len(), expected_vrp_micro.len());
+        let issued_vrp_micro: Vec<i64> = statement
+            .entries
+            .iter()
+            .map(|entry| entry.vrp_micro)
+            .collect();
+        assert_eq!(issued_vrp_micro, expected_vrp_micro);
+        assert!(
+            statement
+                .entries
+                .iter()
+                .all(|entry| entry.state == VestingState::Vested)
+        );
+
+        // Conservation: every micro of the policy pool is allocated
+        // exactly once across the entries' splits, and thus issued.
+        let allocated_micro: i128 = statement
+            .entries
+            .iter()
+            .map(|entry| {
+                entry.split.author_micro as i128
+                    + entry.split.verifier_micro as i128
+                    + entry.split.maintainer_micro as i128
+                    + entry.split.project_pool_micro as i128
+            })
+            .sum();
+        assert_eq!(allocated_micro, pool_micro as i128);
+        assert_eq!(statement.issued_micro(), pool_micro);
+        assert_eq!(statement.vested_micro(), pool_micro);
+        assert_eq!(statement.clawbacks_micro(), 0);
+        assert_eq!(statement.impairments_micro(), 0);
+        assert_eq!(statement.closing_micro(), 2 * pool_micro);
+        assert!(statement.splits_balance());
+        assert!(statement.reconciles());
+    }
+
+    #[test]
+    fn build_statement_rejects_invalid_period_and_negative_pool() {
+        assert!(matches!(
+            build_statement("2026-13", "policy-hash-1", 0, T0, &[], &[]),
+            Err(DividendError::InvalidPeriod(_))
+        ));
+        assert_eq!(
+            build_statement("2026-12", "policy-hash-1", -1, T0, &[], &[]),
+            Err(DividendError::NegativeOpening(-1))
+        );
     }
 }
