@@ -693,6 +693,26 @@ pub fn state_total(counts: &StateCounts) -> usize {
         .saturating_add(counts.active)
 }
 
+/// A one-line summary of a table of team headcounts.
+///
+/// Pure: no I/O, no clock, no state. The five numbers come from one
+/// [`state_counts`] tally and one [`state_total`] — the two sources of truth —
+/// so the line cannot disagree with either: the four state counts are printed
+/// verbatim and `total` is the row count they partition. No state label is
+/// re-derived here. Safe for every input, `usize::MAX` included, because both
+/// delegates are total and the counters use saturating arithmetic.
+pub fn state_rows_summary(rows: &[(usize, usize)]) -> String {
+    let counts = state_counts(rows);
+    format!(
+        "total={} empty={} blocked={} ready={} active={}",
+        state_total(&counts),
+        counts.empty,
+        counts.blocked,
+        counts.ready,
+        counts.active
+    )
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -1454,6 +1474,86 @@ mod tests {
             state_total(&counts),
             counts.empty + counts.blocked + counts.ready + counts.active
         );
+    }
+
+    #[test]
+    fn state_rows_summary_is_exact_for_empty_mixed_each_state_and_usize_max() {
+        // (rows, expected line) — total first, then the four disjoint state
+        // counts in the same order as StateCounts. Every number comes from
+        // state_counts/state_total, so the line renders exactly those tallies.
+        let cases: [(&[(usize, usize)], &str); 7] = [
+            (&[], "total=0 empty=0 blocked=0 ready=0 active=0"), // empty table
+            (&[(0, 0)], "total=1 empty=1 blocked=0 ready=0 active=0"), // empty state
+            (&[(5, 5)], "total=1 empty=0 blocked=1 ready=0 active=0"), // blocked state
+            (&[(1, 0)], "total=1 empty=0 blocked=0 ready=1 active=0"), // ready state
+            (&[(5, 2)], "total=1 empty=0 blocked=0 ready=0 active=1"), // active state
+            (
+                &[
+                    (0usize, 0usize),
+                    (0, 7),
+                    (1, 0),
+                    (10, 0),
+                    (5, 2),
+                    (usize::MAX, 1),
+                    (5, 5),
+                    (1, usize::MAX),
+                    (5, 6),
+                ],
+                "total=9 empty=2 blocked=3 ready=2 active=2",
+            ), // mixed: every state, with repeats
+            (
+                &[
+                    (0usize, usize::MAX),
+                    (usize::MAX, 0),
+                    (usize::MAX, 1),
+                    (usize::MAX, usize::MAX),
+                    (usize::MAX, usize::MAX - 1),
+                ],
+                "total=5 empty=1 blocked=1 ready=1 active=2",
+            ), // usize::MAX rows: no overflow, exact partition
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(state_rows_summary(rows), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn state_rows_summary_composes_state_counts_and_state_total() {
+        // The summary adds no arithmetic or labels: for every table it must
+        // print exactly the tally from state_counts and that tally's total,
+        // on one line with no trailing newline.
+        let cases: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(0, 0)],
+            &[(5, 5), (1, 0), (5, 2)],
+            &[(usize::MAX, usize::MAX)],
+            &[
+                (0usize, 0usize),
+                (0, 7),
+                (1, 0),
+                (10, 0),
+                (5, 2),
+                (usize::MAX, 1),
+                (5, 5),
+                (1, usize::MAX),
+                (5, 6),
+            ],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let expected = format!(
+                "total={} empty={} blocked={} ready={} active={}",
+                state_total(&counts),
+                counts.empty,
+                counts.blocked,
+                counts.ready,
+                counts.active
+            );
+            let text = state_rows_summary(rows);
+            assert_eq!(text, expected, "rows={rows:?}");
+            assert_eq!(text.lines().count(), 1, "exactly one line: {text}");
+            assert!(!text.contains('\n'), "{text}");
+        }
     }
 
     #[test]

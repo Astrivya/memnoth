@@ -302,6 +302,22 @@ pub fn zero_count(summaries: &[CompressionSummary]) -> usize {
         .count()
 }
 
+/// Classify a [`CompressionSummary`]'s saving ratio into a stable bucket.
+///
+/// Pure: it reads only the summary's `ratio_percent` field, performs no I/O
+/// and no clock read, and uses only comparisons — no arithmetic. A ratio of
+/// zero is `none`, anything below 100 is `partial`, and 100 or more is `full`.
+/// Values above 100 are therefore clamped to `full`.
+pub fn ratio_bucket(summary: &CompressionSummary) -> &'static str {
+    if summary.ratio_percent == 0 {
+        "none"
+    } else if summary.ratio_percent < 100 {
+        "partial"
+    } else {
+        "full"
+    }
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1424,6 +1440,27 @@ mod tests {
                 zero_count(summaries),
                 summary_count(summaries) - nonempty_count(summaries)
             );
+        }
+    }
+
+    #[test]
+    fn ratio_bucket_buckets_all_cases() {
+        let cases: [(u64, &str); 6] = [
+            (0, "none"),
+            (1, "partial"),
+            (50, "partial"),
+            (99, "partial"),
+            (100, "full"),
+            (101, "full"), // >100 clamped to full
+        ];
+        for (ratio_percent, expected) in cases {
+            let summary = CompressionSummary {
+                before: 1_000,
+                after: 0,
+                saved: 1_000,
+                ratio_percent,
+            };
+            assert_eq!(ratio_bucket(&summary), expected);
         }
     }
 }
