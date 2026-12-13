@@ -645,6 +645,14 @@ fn apply(snapshot: &mut Snapshot, event: &Event) {
     }
 }
 
+/// Render a single-line event sync summary: `events queued=<q> sent=<s>`.
+///
+/// Pure: the result depends only on the two counts. There is no trailing
+/// newline so callers decide how to frame the line.
+pub fn render_event_sync(queued: usize, sent: usize) -> String {
+    format!("events queued={queued} sent={sent}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +686,28 @@ mod tests {
             log.append(tampered),
             Err(AppendError::InvalidId { .. })
         ));
+    }
+
+    #[test]
+    fn render_event_sync_exact_cases() {
+        let cases = [
+            (0, 0, "events queued=0 sent=0"),
+            (1, 0, "events queued=1 sent=0"),
+            (3, 1, "events queued=3 sent=1"),
+            (5, 5, "events queued=5 sent=5"),
+            (12, 7, "events queued=12 sent=7"),
+            (1000, 999, "events queued=1000 sent=999"),
+        ];
+        for (queued, sent, expected) in cases {
+            assert_eq!(render_event_sync(queued, sent), expected);
+        }
+    }
+
+    #[test]
+    fn render_event_sync_is_one_line_without_trailing_newline() {
+        let rendered = render_event_sync(4, 2);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(rendered.lines().count(), 1);
     }
 }

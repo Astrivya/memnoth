@@ -436,6 +436,11 @@ pub fn detect_overlapping_forks(nodes: &[DecisionNode]) -> Vec<(DecisionId, Deci
     pairs
 }
 
+/// Render the single-line lineage summary for a set of nodes and edges.
+pub fn render_lineage_summary(nodes: usize, edges: usize) -> String {
+    format!("lineage nodes={nodes} edges={edges}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +606,22 @@ mod tests {
         assert!(!decision.covers(20));
         assert_eq!(decision.decided_at, 10);
         assert_eq!(decision.state, DecisionState::Accepted);
+    }
+
+    #[test]
+    fn render_lineage_summary_exact_cases() {
+        assert_eq!(render_lineage_summary(0, 0), "lineage nodes=0 edges=0");
+        assert_eq!(render_lineage_summary(5, 4), "lineage nodes=5 edges=4");
+        assert_eq!(render_lineage_summary(1, 0), "lineage nodes=1 edges=0");
+        assert_eq!(render_lineage_summary(0, 1), "lineage nodes=0 edges=1");
+        assert_eq!(render_lineage_summary(12, 9), "lineage nodes=12 edges=9");
+    }
+
+    #[test]
+    fn render_lineage_summary_is_single_line() {
+        let text = render_lineage_summary(12, 9);
+        assert_eq!(text, "lineage nodes=12 edges=9");
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
     }
 }
