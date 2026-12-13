@@ -476,6 +476,14 @@ fn next_manifest_version(generation: u64) -> u64 {
     generation.saturating_add(1).max(1)
 }
 
+/// Render a single-line human-readable summary of a manifest version and size.
+///
+/// Pure: no I/O, no clock, no state. The output is exactly
+/// `manifest version=<v> bytes=<b>` with no trailing newline.
+fn render_manifest_line(version: u64, bytes: u64) -> String {
+    format!("manifest version={version} bytes={bytes}")
+}
+
 fn prepare_upload(
     paths: &SyncPaths,
     state: &SyncState,
@@ -1388,6 +1396,31 @@ mod tests {
             )
             .unwrap();
         engine.checkpoint().unwrap();
+    }
+
+    #[test]
+    fn render_manifest_line_formats_exact_cases() {
+        assert_eq!(render_manifest_line(0, 0), "manifest version=0 bytes=0");
+        assert_eq!(
+            render_manifest_line(1, 4096),
+            "manifest version=1 bytes=4096"
+        );
+        assert_eq!(
+            render_manifest_line(42, 1_048_576),
+            "manifest version=42 bytes=1048576"
+        );
+        assert_eq!(
+            render_manifest_line(u64::MAX, u64::MAX),
+            "manifest version=18446744073709551615 bytes=18446744073709551615"
+        );
+    }
+
+    #[test]
+    fn render_manifest_line_is_a_single_line_without_a_trailing_newline() {
+        let line = render_manifest_line(7, 9);
+        assert_eq!(line, "manifest version=7 bytes=9");
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
     }
 
     #[test]

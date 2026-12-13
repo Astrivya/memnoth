@@ -749,6 +749,17 @@ fn render_row(project: &ProjectInfo) -> String {
     )
 }
 
+/// A compact inventory of project names: a `projects=<n>` count header, then
+/// one name per line in the order supplied. Names are copied verbatim — no
+/// sorting, trimming or decoration — so the caller's order is the record.
+/// An empty slice is just the zero header, with no trailing names or newline.
+pub fn render_project_inventory(names: &[String]) -> String {
+    let mut lines = Vec::with_capacity(names.len() + 1);
+    lines.push(format!("projects={}", names.len()));
+    lines.extend(names.iter().cloned());
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,5 +851,23 @@ mod tests {
         assert_eq!(value["visibility"], json!("org"));
         assert_eq!(value["repos"], json!(2));
         assert_eq!(value["member_count"], json!(4));
+    }
+
+    #[test]
+    fn project_inventory_lists_mixed_names_in_input_order_after_the_count() {
+        let names = vec![
+            "alpha".to_string(),
+            "Project Two".to_string(),
+            "zürich-ops".to_string(),
+        ];
+        assert_eq!(
+            render_project_inventory(&names),
+            "projects=3\nalpha\nProject Two\nzürich-ops"
+        );
+    }
+
+    #[test]
+    fn project_inventory_of_no_names_is_only_the_zero_header() {
+        assert_eq!(render_project_inventory(&[]), "projects=0");
     }
 }
