@@ -18,8 +18,9 @@
 //! absent on both sides is no change, whatever its hashes say.
 //!
 //! [`classify_changes`] applies [`classify_change`] to a batch while
-//! keeping each result paired with its original index, and
-//! [`summarize_classes`] reduces such pairs to per-class counts.
+//! keeping each result paired with its original index,
+//! [`summarize_classes`] reduces such pairs to per-class counts, and
+//! [`render_change_summary`] renders pairs as a plain-text summary.
 
 /// The class of a single graph change to one symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -148,6 +149,31 @@ pub fn summarize_classes(pairs: &[(usize, ChangeClass)]) -> Vec<(ChangeClass, us
         .collect()
 }
 
+/// Render classified pairs as a plain-text summary.
+///
+/// Each pair is rendered in slice order as `<index>: <class>`, followed by
+/// one `<class>: <count>` line per class from [`summarize_classes`] (in
+/// [`ChangeClass`] declaration order, with zero counts omitted). Lines are
+/// joined by `\n` with no trailing newline. An empty slice renders as
+/// `no changes`.
+pub fn render_change_summary(pairs: &[(usize, ChangeClass)]) -> String {
+    if pairs.is_empty() {
+        return "no changes".to_string();
+    }
+    let mut rendered = String::new();
+    for (index, class) in pairs {
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        rendered.push_str(&format!("{index}: {}", class.as_str()));
+    }
+    for (class, count) in summarize_classes(pairs) {
+        rendered.push('\n');
+        rendered.push_str(&format!("{}: {count}", class.as_str()));
+    }
+    rendered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +250,37 @@ mod tests {
                 (ChangeClass::DocOnlyChanged, 1),
             ]
         );
+    }
+
+    #[test]
+    fn render_summary_lists_pairs_in_slice_order_then_counts_in_declaration_order() {
+        let pairs = vec![
+            (5, ChangeClass::MovedSymbol),
+            (0, ChangeClass::AddedSymbol),
+            (3, ChangeClass::DocOnlyChanged),
+            (1, ChangeClass::AddedSymbol),
+            (9, ChangeClass::MovedSymbol),
+            (2, ChangeClass::SignatureChanged),
+        ];
+
+        assert_eq!(
+            render_change_summary(&pairs),
+            "5: moved_symbol\n\
+             0: added_symbol\n\
+             3: doc_only_changed\n\
+             1: added_symbol\n\
+             9: moved_symbol\n\
+             2: signature_changed\n\
+             added_symbol: 2\n\
+             signature_changed: 1\n\
+             moved_symbol: 2\n\
+             doc_only_changed: 1"
+        );
+    }
+
+    #[test]
+    fn render_summary_of_empty_pairs_is_no_changes() {
+        assert_eq!(render_change_summary(&[]), "no changes");
     }
 
     #[test]

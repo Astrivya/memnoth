@@ -67,6 +67,24 @@ pub fn decay_entries(
         .collect()
 }
 
+/// Render decayed entries as text, one line per entry in slice order.
+///
+/// Each line is `<id> weight=<weight at 6 decimal places> stale=<true|false>`,
+/// lines are joined by `\n` with no trailing newline, and an empty slice
+/// renders as an empty string. Pure.
+pub fn render_decayed_text(entries: &[DecayedEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} weight={:.6} stale={}",
+                entry.id, entry.weight, entry.stale
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +199,53 @@ mod tests {
     #[test]
     fn decay_entries_empty_returns_empty() {
         assert!(decay_entries(&[], HALF_LIFE_MS, 1.0, 10_000).is_empty());
+    }
+
+    #[test]
+    fn render_decayed_text_populated_exact_powers_of_two() {
+        let entries = vec![
+            DecayedEntry {
+                id: "zero".to_string(),
+                weight: 8.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "one".to_string(),
+                weight: 4.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "two".to_string(),
+                weight: 2.0,
+                stale: false,
+            },
+            DecayedEntry {
+                id: "three".to_string(),
+                weight: 1.0,
+                stale: false,
+            },
+        ];
+        assert_eq!(
+            render_decayed_text(&entries),
+            "zero weight=8.000000 stale=false\none weight=4.000000 stale=false\ntwo weight=2.000000 stale=false\nthree weight=1.000000 stale=false"
+        );
+    }
+
+    #[test]
+    fn render_decayed_text_empty_is_empty() {
+        assert_eq!(render_decayed_text(&[]), "");
+    }
+
+    #[test]
+    fn render_decayed_text_stale_flag_line() {
+        let entries = vec![DecayedEntry {
+            id: "below_floor".to_string(),
+            weight: 1.0,
+            stale: true,
+        }];
+        assert_eq!(
+            render_decayed_text(&entries),
+            "below_floor weight=1.000000 stale=true"
+        );
     }
 }
