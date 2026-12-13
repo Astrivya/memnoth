@@ -314,6 +314,7 @@ fn checks(ctx: &AppContext) -> Result<Vec<Check>> {
     rows.push(completions_check(shell)?);
 
     rows.push(mcp_config_check(ctx)?);
+    rows.push(call_receipts_check(ctx));
     rows.push(keyring_check(ctx));
     rows.push(stale_lock_files_check(ctx));
     rows.push(telemetry_check(ctx));
@@ -594,6 +595,184 @@ fn stale_lock_files_check(ctx: &AppContext) -> Check {
         .collect::<Vec<_>>()
         .join(", ");
     warn("lock_files", format!("stale lock file(s): {detail}"), true)
+}
+
+/// Environment variable naming the call-receipt file explicitly; mirrors
+/// `call_receipt::RECEIPT_PATH_ENV` in the server crate.
+const CALL_RECEIPT_PATH_ENV: &str = "MEMNOTH_MCP_CALL_RECEIPT_PATH";
+/// The only call-receipt schema this build reads; mirrors `call_receipt::SCHEMA`.
+const CALL_RECEIPT_SCHEMA: &str = "mn-call/1";
+/// Hash of the empty predecessor; mirrors `call_receipt::GENESIS_HASH`.
+const CALL_RECEIPT_GENESIS_HASH: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The MCP call-receipt chain, verified before its head is trusted.
+///
+/// The root crate does not depend on the server crate, so its public
+/// `call_receipt::path_for_vault` / `verify_path` helpers are not reachable
+/// from here; the path rule and the checks below mirror `call_receipt.rs`
+/// (the env override when set and non-blank, else
+/// `<vault parent>/receipts/mcp-call-receipts.jsonl`) so the two cannot
+/// silently disagree about which file is the chain. A missing log is
+/// `Warn`, not `Fail`: no call recorded yet is a fact about a fresh
+/// install, and absence must not be upgraded to a broken chain — the
+/// server's own verifier likewise refuses to call a missing log verified.
+fn call_receipts_check(ctx: &AppContext) -> Check {
+    match call_receipt_path(&ctx.vault_path) {
+        Some(path) => call_receipts_check_at(&path),
+        None => warn("call receipts", "no call receipts yet".to_string(), false),
+    }
+}
+
+fn call_receipts_check_at(path: &std::path::Path) -> Check {
+    if !path.is_file() {
+        return warn("call receipts", "no call receipts yet".to_string(), false);
+    }
+    match verify_call_receipt_log(path) {
+        Ok(count) => observed(
+            "call receipts",
+            format!("{count} receipt(s) verified · {}", path.display()),
+        ),
+        Err(detail) => failed(
+            "call receipts",
+            format!("chain broken at {}: {detail}", path.display()),
+        ),
+    }
+}
+
+fn call_receipt_path(vault: &std::path::Path) -> Option<PathBuf> {
+    call_receipt_path_for(vault, std::env::var(CALL_RECEIPT_PATH_ENV).ok())
+}
+
+/// The receipt file for `vault`: the env override when set and non-blank,
+/// else `<vault parent>/receipts/mcp-call-receipts.jsonl`. Taken as a
+/// value rather than read from the environment here so tests can pin the
+/// rule without mutating process-global state.
+fn call_receipt_path_for(vault: &std::path::Path, env_value: Option<String>) -> Option<PathBuf> {
+    if let Some(explicit) = env_value {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    vault
+        .parent()
+        .map(|parent| parent.join("receipts").join("mcp-call-receipts.jsonl"))
+}
+
+/// Verify the chain at `path`, mirroring `call_receipt::verify_receipts`:
+/// schema, the exact `origin_seq` sequence from 1, predecessor links, and
+/// every `receipt_hash` recomputed over the canonical body with that
+/// field removed. Returns the receipt count, or the first bad receipt's
+/// detail, naming its `origin_seq` where one is stored.
+fn verify_call_receipt_log(path: &std::path::Path) -> std::result::Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "call receipt log {} cannot be read: {error}",
+            path.display()
+        )
+    })?;
+    let mut expected_seq: u64 = 1;
+    let mut expected_prev = CALL_RECEIPT_GENESIS_HASH.to_string();
+    let mut count = 0usize;
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut receipt: Value = serde_json::from_str(line).map_err(|_| {
+            format!(
+                "line {} of {} is not a call receipt",
+                index + 1,
+                path.display()
+            )
+        })?;
+        let Some(origin_seq) = receipt.get("origin_seq").and_then(Value::as_u64) else {
+            return Err(format!(
+                "line {} of {} is not a call receipt",
+                index + 1,
+                path.display()
+            ));
+        };
+        let schema = receipt.get("schema").and_then(Value::as_str).unwrap_or("");
+        if schema != CALL_RECEIPT_SCHEMA {
+            return Err(format!(
+                "unsupported call receipt schema {schema:?} at origin_seq {origin_seq}: \
+                 this build reads {CALL_RECEIPT_SCHEMA}"
+            ));
+        }
+        if origin_seq != expected_seq {
+            return Err(format!(
+                "chain break at origin_seq {origin_seq}: expected origin_seq {expected_seq}"
+            ));
+        }
+        let prev_hash = receipt
+            .get("prev_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if prev_hash != expected_prev {
+            return Err(format!(
+                "chain break at origin_seq {origin_seq}: prev_hash is {prev_hash} but \
+                 the predecessor's receipt_hash is {expected_prev}"
+            ));
+        }
+        let stored_hash = receipt
+            .get("receipt_hash")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let tool_name = receipt
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(object) = receipt.as_object_mut() {
+            object.remove("receipt_hash");
+        }
+        let computed = call_receipt_hash(&receipt);
+        if computed != stored_hash {
+            return Err(format!(
+                "receipt_hash mismatch at origin_seq {origin_seq} ({tool_name}): \
+                 recomputed {computed} from the stored fields, found {stored_hash}"
+            ));
+        }
+        expected_prev.clone_from(&stored_hash);
+        expected_seq += 1;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// `sha256:<hex>` over the canonical JSON text of `value`: keys sorted
+/// recursively, so key order in the stored line never changes the hash.
+fn call_receipt_hash(value: &Value) -> String {
+    use sha2::Digest;
+    let canonical = canonical_call_receipt_value(value);
+    let text = serde_json::to_string(&canonical).unwrap_or_default();
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(7 + digest.len() * 2);
+    out.push_str("sha256:");
+    for byte in digest.iter() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn canonical_call_receipt_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                sorted.insert(key.clone(), canonical_call_receipt_value(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(canonical_call_receipt_value).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 fn path_check(ctx: &AppContext, shell: Option<completion::Shell>) -> Check {
@@ -1950,6 +2129,136 @@ mod checks_tests {
         let capped = graph_check_for(&status(true, 0, true, false));
         assert_eq!(capped.state, CheckState::Warn);
         assert!(capped.detail.contains("lower bound"), "{}", capped.detail);
+    }
+
+    /// A two-receipt chain sealed outside this module (canonical JSON,
+    /// `receipt_hash` excluded, SHA-256 over the body): seq 1 from the
+    /// genesis hash, seq 2 chained to seq 1's hash.
+    fn valid_receipt_chain() -> String {
+        concat!(
+            "{\"schema\":\"mn-call/1\",\"origin_seq\":1,\"prev_hash\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"recorded_at_ms\":1000,\"tool_name\":\"mem_search\",\"definition_hash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"args_hash\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"result_hash\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"principal\":\"alice\",\"session_id\":\"session-1\",\"client\":\"test-host\",\"ok\":true,\"duration_ms\":3,\"receipt_hash\":\"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee\"}\n",
+            "{\"schema\":\"mn-call/1\",\"origin_seq\":2,\"prev_hash\":\"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee\",\"recorded_at_ms\":2000,\"tool_name\":\"now\",\"definition_hash\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"args_hash\":\"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"result_hash\":\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"principal\":null,\"session_id\":null,\"client\":null,\"ok\":true,\"duration_ms\":1,\"receipt_hash\":\"sha256:2c315d037d66e5d4b99784a732bbaf1c647205877bd84ec1233a0cafa3535465\"}\n",
+        )
+        .to_string()
+    }
+
+    fn receipt_path_for(ctx: &AppContext) -> PathBuf {
+        call_receipt_path_for(&ctx.vault_path, None).expect("a vault-relative receipt path")
+    }
+
+    fn write_receipt_chain(ctx: &AppContext, body: &str) -> PathBuf {
+        let path = receipt_path_for(ctx);
+        std::fs::create_dir_all(path.parent().expect("receipts dir")).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn call_receipt_path_prefers_a_nonblank_env_override_over_the_vault_default() {
+        let vault = PathBuf::from("home").join("vault.db");
+        let default = PathBuf::from("home")
+            .join("receipts")
+            .join("mcp-call-receipts.jsonl");
+        assert_eq!(call_receipt_path_for(&vault, None), Some(default.clone()));
+        assert_eq!(
+            call_receipt_path_for(&vault, Some("  ".to_string())),
+            Some(default),
+            "a blank override falls through to the vault-relative default"
+        );
+        let explicit = PathBuf::from("elsewhere").join("receipts.jsonl");
+        assert_eq!(
+            call_receipt_path_for(&vault, Some(format!("  {}  ", explicit.display()))),
+            Some(explicit)
+        );
+    }
+
+    #[test]
+    fn a_missing_call_receipt_log_is_a_warn_not_a_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let path = receipt_path_for(&ctx);
+        assert_eq!(
+            path,
+            dir.path()
+                .join("home")
+                .join("receipts")
+                .join("mcp-call-receipts.jsonl"),
+            "the default path is vault-relative, beside the vault file"
+        );
+        let checked = call_receipts_check_at(&path);
+        assert_eq!(checked.name, "call receipts");
+        assert_eq!(checked.state, CheckState::Warn);
+        assert_eq!(checked.detail, "no call receipts yet");
+        assert!(!checked.fixable);
+        assert_eq!(
+            next_step_for(&checked),
+            None,
+            "no command verifies or repairs this chain, so no remedy is invented"
+        );
+    }
+
+    #[test]
+    fn a_valid_call_receipt_chain_is_ok_with_its_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        write_receipt_chain(&ctx, &valid_receipt_chain());
+        let checked = call_receipts_check_at(&receipt_path_for(&ctx));
+        assert_eq!(checked.state, CheckState::Ok, "{}", checked.detail);
+        assert!(
+            checked.detail.contains("2 receipt(s) verified"),
+            "{}",
+            checked.detail
+        );
+        assert_eq!(next_step_for(&checked), None);
+    }
+
+    #[test]
+    fn a_broken_call_receipt_chain_is_fail_at_the_first_bad_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+
+        // Editing a stored field breaks that receipt's own hash.
+        let tampered = valid_receipt_chain().replacen(
+            "\"tool_name\":\"mem_search\"",
+            "\"tool_name\":\"mem_search_tampered\"",
+            1,
+        );
+        write_receipt_chain(&ctx, &tampered);
+        let checked = call_receipts_check_at(&receipt_path_for(&ctx));
+        assert_eq!(checked.state, CheckState::Fail, "{}", checked.detail);
+        assert!(
+            checked.detail.contains("origin_seq 1"),
+            "{}",
+            checked.detail
+        );
+        assert!(
+            checked.detail.contains("receipt_hash mismatch"),
+            "{}",
+            checked.detail
+        );
+        assert!(!checked.fixable);
+        assert_eq!(
+            next_step_for(&checked),
+            None,
+            "audit verify checks a different log; it cannot verify or repair \
+             this chain, so no next step is offered for it"
+        );
+
+        // Rewriting the second receipt's predecessor link breaks at seq 2.
+        let relinked = valid_receipt_chain().replacen(
+            "\"origin_seq\":2,\"prev_hash\":\"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee\"",
+            "\"origin_seq\":2,\"prev_hash\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+            1,
+        );
+        write_receipt_chain(&ctx, &relinked);
+        let checked = call_receipts_check_at(&receipt_path_for(&ctx));
+        assert_eq!(checked.state, CheckState::Fail, "{}", checked.detail);
+        assert!(
+            checked.detail.contains("origin_seq 2"),
+            "{}",
+            checked.detail
+        );
+        assert!(checked.detail.contains("prev_hash"), "{}", checked.detail);
     }
 
     #[test]
