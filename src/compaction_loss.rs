@@ -294,6 +294,39 @@ impl CompactionLossRecord {
     }
 }
 
+/// Cross-record totals: how many loss records came from each compaction path.
+///
+/// Distinct from [`LossCounts`], which partitions the messages of one record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LossPathCounts {
+    /// In-turn selection records ([`CompactionTrigger::InTurn`]).
+    pub selection: usize,
+    /// Manual `/compact` records ([`CompactionTrigger::Manual`]).
+    pub manual: usize,
+    /// Every record, including triggers outside the two paths above.
+    pub total: usize,
+}
+
+/// Pure aggregate over loss records, classified by their recorded trigger.
+///
+/// A record has no free-form `kind` field: its trigger is the explicit state
+/// and [`CompactionTrigger::as_str`] is the stable name used to classify it
+/// here. A record outside the two paths still contributes to `total`.
+pub fn loss_counts(records: &[CompactionLossRecord]) -> LossPathCounts {
+    let mut counts = LossPathCounts {
+        total: records.len(),
+        ..LossPathCounts::default()
+    };
+    for record in records {
+        match record.trigger.as_str() {
+            "in_turn" => counts.selection += 1,
+            "manual" => counts.manual += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -998,5 +1031,49 @@ mod tests {
         let stamped = append_records_to_session(&mut session, &[]).expect("appending nothing");
         assert!(stamped.is_empty());
         assert!(session.compaction_losses().is_empty());
+    }
+
+    #[test]
+    fn loss_counts_separates_selection_and_manual_records() {
+        let records = vec![
+            selection_record("sess-1", 1_700_000_000_000),
+            selection_record("sess-1", 1_700_000_100_000),
+            record_from_manual(
+                "sess-1",
+                "cli",
+                &fabricated_messages(),
+                "summary",
+                2,
+                None,
+                1_700_000_200_000,
+                false,
+            )
+            .expect("a manual compaction must yield a record"),
+        ];
+
+        let counts = loss_counts(&records);
+        assert_eq!(counts.selection, 2);
+        assert_eq!(counts.manual, 1);
+        assert_eq!(counts.total, 3);
+    }
+
+    #[test]
+    fn loss_counts_of_no_records_is_zero() {
+        let counts = loss_counts(&[]);
+        assert_eq!(counts, LossPathCounts::default());
+        assert_eq!(counts.selection, 0);
+        assert_eq!(counts.manual, 0);
+        assert_eq!(counts.total, 0);
+    }
+
+    #[test]
+    fn loss_counts_keeps_other_triggers_in_the_total_only() {
+        let mut auto = selection_record("sess-1", 1_700_000_000_000);
+        auto.trigger = CompactionTrigger::Auto;
+
+        let counts = loss_counts(&[auto]);
+        assert_eq!(counts.selection, 0);
+        assert_eq!(counts.manual, 0);
+        assert_eq!(counts.total, 1);
     }
 }

@@ -449,6 +449,29 @@ pub fn win_rate(counts: &VerdictCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// Integer no-win percentage over a [`VerdictCounts`] tally.
+///
+/// Defined purely by composition as `100 - win_rate(counts)`: the complement
+/// of the win percentage. It inherits [`win_rate`]'s overflow-safe `u128`
+/// arithmetic and clamped `0..=100` result, so the subtraction cannot
+/// underflow — even for an empty tally, where the win rate is `0` and the
+/// no-win rate is therefore `100`. Pure and deterministic: no floats, clock,
+/// randomness or I/O.
+pub fn no_win_rate(counts: &VerdictCounts) -> u32 {
+    100 - win_rate(counts)
+}
+
+/// Win-count accessor over a [`VerdictCounts`] tally.
+///
+/// Defined purely by composition as `counts.win`: the exact number of
+/// [`Verdict::Win`] reports in the tally, returned verbatim as a `usize`.
+/// There is no arithmetic, saturation, floating point, clock, randomness or
+/// I/O, so the result is exact even at [`usize::MAX`] — no overflow is possible
+/// because the value is copied, never computed. Pure and deterministic.
+pub fn win_count(counts: &VerdictCounts) -> usize {
+    counts.win
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -708,6 +731,84 @@ mod tests {
                 win_rate(counts),
                 *expected,
                 "case '{name}' produced a different rate"
+            );
+        }
+    }
+
+    #[test]
+    fn no_win_rate_table_driven() {
+        let cases: &[(&str, VerdictCounts, u32)] = &[
+            ("zero verdicts", VerdictCounts { win: 0, no_win: 0 }, 100),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, 0),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, 100),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, 40),
+            (
+                "integer truncation, one win in three",
+                VerdictCounts { win: 1, no_win: 2 },
+                67,
+            ),
+            (
+                "usize::MAX on both sides cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                50,
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            assert_eq!(
+                no_win_rate(counts),
+                *expected,
+                "case '{name}' produced a different no-win rate"
+            );
+            // Composition: the two rates are exact complements for every input.
+            assert_eq!(
+                no_win_rate(counts) + win_rate(counts),
+                100,
+                "case '{name}' rates are not complementary"
+            );
+        }
+    }
+
+    #[test]
+    fn win_count_table_driven() {
+        let cases: &[(&str, VerdictCounts, usize)] = &[
+            ("empty / zero", VerdictCounts { win: 0, no_win: 0 }, 0),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, 3),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, 0),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, 3),
+            (
+                "win at usize::MAX cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: 0,
+                },
+                usize::MAX,
+            ),
+            (
+                "both at usize::MAX cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                usize::MAX,
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            assert_eq!(
+                win_count(counts),
+                *expected,
+                "case '{name}' returned a different win count"
+            );
+            // Composition: the accessor must return the tally's `win` field
+            // verbatim, with no arithmetic or clamping.
+            assert_eq!(
+                win_count(counts),
+                counts.win,
+                "case '{name}' did not just return counts.win"
             );
         }
     }
