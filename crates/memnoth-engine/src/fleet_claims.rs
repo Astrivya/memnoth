@@ -9,8 +9,9 @@
 //!
 //! Everything here is data and predicates: no I/O, no storage, and no
 //! clock reads. Callers pass the current time (`now_ms`) to
-//! [`Claim::expire`], [`Claim::is_active`], and [`active_claims`], so
-//! the same inputs always produce the same result.
+//! [`Claim::expire`], [`Claim::is_active`], [`active_claims`], and
+//! [`render_claims_text`], so the same inputs always produce the same
+//! result.
 //!
 //! Lifecycle: a claim starts [`ClaimState::Active`] via
 //! [`Claim::claim`]. Only its holder may [`release`](Claim::release)
@@ -182,4 +183,87 @@ pub fn active_claims<'a>(claims: &'a [Claim], subject: &str, now_ms: i64) -> Vec
         .iter()
         .filter(|claim| claim.subject == subject && claim.is_active(now_ms))
         .collect()
+}
+
+/// Render claims as deterministic plain text, one line per claim in
+/// input order: `<id> holder=<holder> subject=<subject> state=<state>`.
+///
+/// Lines are joined by `\n` with no trailing newline; an empty slice
+/// renders as `no claims`.
+///
+/// The state label is derived from [`Claim::state`] without mutating
+/// anything: a released or expired claim renders as its stored state,
+/// while an [`ClaimState::Active`] claim renders as `expired` once the
+/// caller's clock reaches its `expires_at_ms` — the same boundary as
+/// [`Claim::is_active`] and [`Claim::expire`] — and as `active` strictly
+/// before it. Pure: identical inputs render identically.
+pub fn render_claims_text(claims: &[Claim], now_ms: i64) -> String {
+    if claims.is_empty() {
+        return "no claims".to_string();
+    }
+    claims
+        .iter()
+        .map(|claim| {
+            let state = match claim.state {
+                ClaimState::Active if !claim.is_active(now_ms) => ClaimState::Expired.as_str(),
+                state => state.as_str(),
+            };
+            format!(
+                "{} holder={} subject={} state={}",
+                claim.id, claim.holder, claim.subject, state
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_000;
+
+    #[test]
+    fn renders_exact_mixed_states_in_input_order() {
+        let mut released = Claim::claim("c2", "sess-b", "path:/b", 5_000);
+        assert!(released.release("sess-b").is_ok());
+        let mut expired = Claim::claim("c3", "sess-c", "path:/c", 500);
+        assert!(expired.expire(NOW));
+        let claims = vec![
+            Claim::claim("c1", "sess-a", "task-1", 2_000),
+            released,
+            expired,
+            Claim::claim("c4", "sess-d", "task-4", NOW),
+        ];
+        assert_eq!(
+            render_claims_text(&claims, NOW),
+            concat!(
+                "c1 holder=sess-a subject=task-1 state=active\n",
+                "c2 holder=sess-b subject=path:/b state=released\n",
+                "c3 holder=sess-c subject=path:/c state=expired\n",
+                "c4 holder=sess-d subject=task-4 state=expired"
+            )
+        );
+    }
+
+    #[test]
+    fn boundary_expiry_label_uses_active_semantics_without_mutating() {
+        let at_boundary = Claim::claim("b", "holder", "subject", NOW);
+        let before_boundary = Claim::claim("a", "holder", "subject", NOW + 1);
+        let claims = [at_boundary, before_boundary];
+        assert_eq!(
+            render_claims_text(&claims, NOW),
+            concat!(
+                "b holder=holder subject=subject state=expired\n",
+                "a holder=holder subject=subject state=active"
+            )
+        );
+        assert_eq!(claims[0].state, ClaimState::Active);
+        assert_eq!(claims[1].state, ClaimState::Active);
+    }
+
+    #[test]
+    fn empty_claims_render_placeholder() {
+        assert_eq!(render_claims_text(&[], NOW), "no claims");
+    }
 }

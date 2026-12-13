@@ -122,6 +122,60 @@ pub struct SearchHit {
     pub score: usize,
 }
 
+/// Build a windowed snippet of `text` around the first case-insensitive
+/// occurrence of `needle`, keeping up to `radius_chars` characters before
+/// the match and up to `radius_chars` characters after it.
+///
+/// `needle` is trimmed first; a blank needle (empty or all whitespace) and
+/// a needle that does not occur in `text` both return `None`. The window is
+/// cut on character boundaries only, so multibyte text is counted in chars
+/// and never split mid-character. A `…` marks each end that was truncated;
+/// an end that reaches the start or end of `text` gets no marker, so a
+/// match whose window covers the whole text returns `text` unchanged.
+pub fn make_snippet(text: &str, needle: &str, radius_chars: usize) -> Option<String> {
+    let needle = needle.trim();
+    if needle.is_empty() || text.is_empty() {
+        return None;
+    }
+    // Lowercase in char space, remembering which original char each
+    // lowercased char came from: lowercasing can change a char's length
+    // (and always its byte length), so byte indices into the lowercased
+    // string would not line up with `text`. The origin map translates a
+    // lowercased match back to original char indices without ever slicing
+    // `text` at a non-boundary.
+    let text_chars: Vec<char> = text.chars().collect();
+    let mut lowered: Vec<char> = Vec::with_capacity(text_chars.len());
+    let mut lowered_origin: Vec<usize> = Vec::with_capacity(text_chars.len());
+    for (index, ch) in text_chars.iter().enumerate() {
+        for lower in ch.to_lowercase() {
+            lowered.push(lower);
+            lowered_origin.push(index);
+        }
+    }
+    let needle_lowered: Vec<char> = needle.chars().flat_map(|ch| ch.to_lowercase()).collect();
+    if needle_lowered.is_empty() || needle_lowered.len() > lowered.len() {
+        return None;
+    }
+    let start_lowered = lowered
+        .windows(needle_lowered.len())
+        .position(|window| window == needle_lowered.as_slice())?;
+    let match_start = lowered_origin[start_lowered];
+    // Exclusive end in original chars: one past the original char that
+    // produced the last matched lowercased char.
+    let match_end = lowered_origin[start_lowered + needle_lowered.len() - 1] + 1;
+    let window_start = match_start.saturating_sub(radius_chars);
+    let window_end = match_end.saturating_add(radius_chars).min(text_chars.len());
+    let mut snippet = String::new();
+    if window_start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(&text_chars[window_start..window_end]);
+    if window_end < text_chars.len() {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
 /// One file handed back by `docs_read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DocsFile {
@@ -1273,6 +1327,99 @@ mod tests {
         );
         assert!(server.search("no-such-term", 20).unwrap().is_empty());
         assert!(server.search("  ", 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn make_snippet_windows_around_a_middle_match_with_both_ellipses() {
+        // "brown" sits at chars 10..15 of the text; a radius of 3 keeps
+        // 7..18, truncating both ends.
+        assert_eq!(
+            make_snippet("the quick brown fox jumps", "brown", 3).as_deref(),
+            Some("…ck brown fo…")
+        );
+        // A zero radius returns the match alone, still marked as cut.
+        assert_eq!(
+            make_snippet("the quick brown fox jumps", "brown", 0).as_deref(),
+            Some("…brown…")
+        );
+    }
+
+    #[test]
+    fn make_snippet_at_the_start_and_end_marks_only_the_cut_end() {
+        assert_eq!(
+            make_snippet("the quick brown fox jumps", "the", 3).as_deref(),
+            Some("the qu…")
+        );
+        assert_eq!(
+            make_snippet("the quick brown fox jumps", "jumps", 3).as_deref(),
+            Some("…ox jumps")
+        );
+        // A window covering the whole text carries no markers at all.
+        assert_eq!(
+            make_snippet("hello world", "world", 100).as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn make_snippet_is_case_insensitive_and_keeps_the_original_case() {
+        assert_eq!(
+            make_snippet("the quick brown fox jumps", "BROWN", 0).as_deref(),
+            Some("…brown…")
+        );
+        assert_eq!(
+            make_snippet("The Quick Brown", "quick", 0).as_deref(),
+            Some("…Quick…")
+        );
+    }
+
+    #[test]
+    fn make_snippet_returns_none_for_no_match_and_blank_needle() {
+        assert_eq!(make_snippet("hello world", "mars", 5), None);
+        assert_eq!(make_snippet("hello world", "", 5), None);
+        assert_eq!(make_snippet("hello world", "   ", 5), None);
+        assert_eq!(make_snippet("", "hello", 5), None);
+        // A needle longer than the text cannot match, and must not panic.
+        assert_eq!(make_snippet("hi", "hello there", 5), None);
+    }
+
+    #[test]
+    fn make_snippet_counts_chars_not_bytes_on_multibyte_text() {
+        // Each CJK char is 3 bytes; a radius of 1 char around the match at
+        // chars 4..6 keeps exactly chars 3..7.
+        assert_eq!(
+            make_snippet("你好世界测试文本", "测试", 1).as_deref(),
+            Some("…界测试文…")
+        );
+        // Case-insensitive matching across a multibyte prefix: the accented
+        // uppercase needle matches the lowercased text, and the radius is
+        // measured from the match in chars.
+        assert_eq!(
+            make_snippet("üüü café teil", "CAFÉ", 1).as_deref(),
+            Some("… café …")
+        );
+        assert_eq!(
+            make_snippet("café au lait", "CAFÉ", 0).as_deref(),
+            Some("café…")
+        );
+    }
+
+    #[test]
+    fn make_snippet_never_panics_on_emoji_at_any_radius() {
+        let text = "a😀b😀needle😀c";
+        for radius in 0..=12 {
+            let snippet = make_snippet(text, "NEEDLE", radius)
+                .unwrap_or_else(|| panic!("no snippet at radius {radius}"));
+            assert!(snippet.contains("needle"), "radius {radius}: {snippet}");
+            // Every char survives whole: stripping the markers leaves a
+            // substring of the original text.
+            let core = snippet.trim_start_matches('…').trim_end_matches('…');
+            assert!(text.contains(core), "radius {radius}: {snippet}");
+        }
+        assert_eq!(
+            make_snippet(text, "NEEDLE", 2).as_deref(),
+            Some("…b😀needle😀c")
+        );
     }
 
     #[test]
