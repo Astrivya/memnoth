@@ -51,12 +51,20 @@ pub enum Verdict {
     NoWin,
 }
 
-impl std::fmt::Display for Verdict {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl Verdict {
+    /// The canonical label for this verdict, drawn from the enum's own
+    /// vocabulary so a label can never drift from the variant it names.
+    pub fn as_str(&self) -> &'static str {
+        match self {
             Verdict::Win => "win",
             Verdict::NoWin => "no-win",
-        })
+        }
+    }
+}
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -505,6 +513,19 @@ pub fn verdict_total(counts: &VerdictCounts) -> usize {
 /// deterministic: no floats, clock, randomness or I/O.
 pub fn verdict_share(counts: &VerdictCounts) -> [u32; 2] {
     [win_rate(counts), no_win_rate(counts)]
+}
+
+/// The real verdict labels, in [`Verdict`] declaration order.
+///
+/// Ordered as the enum is declared — [`Verdict::Win`] first, then
+/// [`Verdict::NoWin`] — so the list mirrors the vocabulary rather than any
+/// display or tally convention. Every element comes from [`Verdict::as_str`],
+/// so a label cannot drift from the variant it names. A fresh `Vec` is
+/// allocated on each call: the strings are `'static`, but the container is
+/// owned by the caller and may be mutated freely without affecting any other
+/// call. Pure and deterministic: no clock, randomness, floats or I/O.
+pub fn verdict_labels() -> Vec<&'static str> {
+    vec![Verdict::Win.as_str(), Verdict::NoWin.as_str()]
 }
 
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
@@ -967,5 +988,77 @@ mod tests {
                 "case '{name}' rates are not complementary"
             );
         }
+    }
+
+    #[test]
+    fn verdict_as_str_matches_display_label() {
+        let cases: &[(Verdict, &str)] = &[(Verdict::Win, "win"), (Verdict::NoWin, "no-win")];
+        for (verdict, expected) in cases {
+            assert_eq!(
+                verdict.as_str(),
+                *expected,
+                "as_str differed for {verdict:?}"
+            );
+            // Display must still delegate to the same label (behaviour preserved).
+            assert_eq!(
+                verdict.to_string(),
+                *expected,
+                "Display differed for {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_labels_table_driven() {
+        let labels = verdict_labels();
+        let cases: &[(&str, &str)] = &[
+            ("win is the first verdict label", "win"),
+            ("no-win is the second verdict label", "no-win"),
+        ];
+        assert_eq!(
+            labels.len(),
+            cases.len(),
+            "unexpected number of labels: {labels:?}"
+        );
+        for (index, (name, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                labels[index], *expected,
+                "case '{name}' at index {index} differed"
+            );
+        }
+        // Whole-list pin: an extra, missing or reordered label fails here too.
+        assert_eq!(labels, vec!["win", "no-win"]);
+    }
+
+    #[test]
+    fn verdict_labels_returns_a_fresh_vector_each_call() {
+        // Several live calls must have equal contents but distinct storage.
+        let calls: Vec<Vec<&'static str>> = (0..4).map(|_| verdict_labels()).collect();
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(*call, vec!["win", "no-win"], "call {index} differed");
+            for (other, peer) in calls.iter().enumerate() {
+                if index != other {
+                    assert_ne!(
+                        call.as_ptr(),
+                        peer.as_ptr(),
+                        "calls {index} and {other} share backing storage"
+                    );
+                }
+            }
+        }
+        // A mutation is confined to the vector it is applied to.
+        let mut mutated = calls[0].clone();
+        mutated[0] = "changed";
+        mutated.push("extra");
+        assert_eq!(
+            calls[1],
+            vec!["win", "no-win"],
+            "mutation leaked into an earlier result"
+        );
+        assert_eq!(
+            verdict_labels(),
+            vec!["win", "no-win"],
+            "mutation leaked into a later call"
+        );
     }
 }

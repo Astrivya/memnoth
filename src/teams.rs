@@ -693,6 +693,23 @@ pub fn state_total(counts: &StateCounts) -> usize {
         .saturating_add(counts.active)
 }
 
+/// The blocked share of a [`StateCounts`] tally, as an integer percentage.
+///
+/// Pure: no I/O, no clock, no state. The percentage is `blocked * 100 / total`,
+/// where `total` is [`state_total`] of the four disjoint fields. The multiply
+/// and divide run through a `u128` so `blocked * 100` cannot overflow even at
+/// `usize::MAX`. An empty tally (`total == 0`) is defined as zero rather than a
+/// divide-by-zero, and the result is clamped to 100 so it never exceeds the
+/// whole even if the fields are inconsistent.
+pub fn blocked_share(counts: &StateCounts) -> u32 {
+    let total = state_total(counts);
+    if total == 0 {
+        return 0;
+    }
+    let percent = (counts.blocked as u128) * 100 / (total as u128);
+    percent.min(100) as u32
+}
+
 /// A one-line summary of a table of team headcounts.
 ///
 /// Pure: no I/O, no clock, no state. The five numbers come from one
@@ -1474,6 +1491,94 @@ mod tests {
             state_total(&counts),
             counts.empty + counts.blocked + counts.ready + counts.active
         );
+    }
+
+    #[test]
+    fn blocked_share_is_an_exact_integer_percent() {
+        // (counts, expected percent) — truncation, not rounding. `total` is
+        // the saturated sum of the four disjoint fields; an empty tally is 0.
+        let cases: [(StateCounts, u32); 7] = [
+            (StateCounts::default(), 0), // empty tally: no divide-by-zero
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ), // one row, none blocked
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                33,
+            ), // mixed: 3/9 truncates to 33
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 1,
+                    ready: 1,
+                    active: 7,
+                },
+                10,
+            ), // 1/10 is exactly 10
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 5,
+                    ready: 0,
+                    active: 0,
+                },
+                100,
+            ), // all blocked
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ), // one of a saturated max: u128 avoids overflow, truncates to 0
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                100,
+            ), // usize::MAX fields: u128 avoids overflow, total saturates
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(blocked_share(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn blocked_share_composes_state_total_and_blocked_field() {
+        // The share adds no arithmetic of its own: for every real tally it is
+        // the blocked field over that tally's state_total, truncated and
+        // clamped, with the empty total defined as zero.
+        let cases: [&[(usize, usize)]; 3] = [
+            &[],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let total = state_total(&counts);
+            let expected = if total == 0 {
+                0
+            } else {
+                ((counts.blocked as u128) * 100 / (total as u128)).min(100) as u32
+            };
+            assert_eq!(blocked_share(&counts), expected, "rows={rows:?}");
+        }
     }
 
     #[test]
