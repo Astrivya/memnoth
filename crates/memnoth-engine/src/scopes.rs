@@ -26,6 +26,10 @@
 //! subscription with the same id in place; its dispatch delegates to
 //! [`dispatch`] over the registered subscriptions in list order.
 //!
+//! [`render_deliveries_text`] renders deliveries as
+//! `<subscription_id> -> <fact_id>` lines in stored order, joined by
+//! newlines with no trailing newline; an empty slice renders empty.
+//!
 //! Everything here is pure: no I/O, no clocks, no storage. Callers supply
 //! ids, actors, and reasons, and this module only decides transitions, topic
 //! matches, and dispatch deliveries.
@@ -782,6 +786,19 @@ impl SubscriptionRegistry {
     }
 }
 
+/// Render `deliveries` as text, one delivery per line.
+///
+/// Each line is `<subscription_id> -> <fact_id>`, lines follow the slice
+/// order, and they are joined by `\n` with no trailing newline. An empty
+/// slice renders as an empty string. Pure.
+pub fn render_deliveries_text(deliveries: &[Delivery]) -> String {
+    deliveries
+        .iter()
+        .map(|delivery| format!("{} -> {}", delivery.subscription_id, delivery.fact_id))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,6 +1312,68 @@ mod tests {
         assert_eq!(
             SubscriptionRegistry::new().dispatch_events(&events),
             Vec::<Delivery>::new()
+        );
+    }
+
+    #[test]
+    fn render_deliveries_text_populated_exact() {
+        let deliveries = vec![
+            Delivery {
+                subscription_id: "sub-1".to_string(),
+                fact_id: "fact-1".to_string(),
+            },
+            Delivery {
+                subscription_id: "sub-2".to_string(),
+                fact_id: "fact-1".to_string(),
+            },
+            Delivery {
+                subscription_id: "sub-2".to_string(),
+                fact_id: "fact-2".to_string(),
+            },
+        ];
+        assert_eq!(
+            render_deliveries_text(&deliveries),
+            "sub-1 -> fact-1\nsub-2 -> fact-1\nsub-2 -> fact-2"
+        );
+        assert_eq!(render_deliveries_text(&deliveries[..1]), "sub-1 -> fact-1");
+    }
+
+    #[test]
+    fn render_deliveries_text_empty_is_empty() {
+        assert_eq!(render_deliveries_text(&[]), "");
+    }
+
+    #[test]
+    fn render_registry_dispatch_output() {
+        let wide = Subscription {
+            id: "sub-2".to_string(),
+            owner: "bo@example.test".to_string(),
+            topic_prefixes: vec!["vault.".to_string()],
+        };
+        let mut registry = SubscriptionRegistry::new();
+        registry.register(sub()).unwrap();
+        registry.register(wide).unwrap();
+
+        let events = vec![
+            ScopeEvent::new(
+                "fact-1",
+                FactScope::project("payments"),
+                "vault.fact.superseded",
+            ),
+            ScopeEvent::new(
+                "fact-2",
+                FactScope::team("platform"),
+                "vault.manifest.published",
+            ),
+            ScopeEvent::new("fact-3", FactScope::org("acme"), "other.published"),
+        ];
+        assert_eq!(
+            render_deliveries_text(&registry.dispatch_events(&events)),
+            "sub-1 -> fact-1\nsub-2 -> fact-1\nsub-2 -> fact-2"
+        );
+        assert_eq!(
+            render_deliveries_text(&SubscriptionRegistry::new().dispatch_events(&events)),
+            ""
         );
     }
 }
