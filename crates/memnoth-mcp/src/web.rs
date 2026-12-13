@@ -82,6 +82,17 @@ pub(crate) fn advertised_tools(profile: crate::Profile) -> Vec<Value> {
     tools
 }
 
+/// Render `tools` as text: a `web tools=<n>` header, then one line per name in
+/// input order. This is a pure formatter — it neither filters nor sorts names,
+/// so whatever the caller passes is what is shown. An empty slice renders as
+/// the single line `web tools=0`.
+pub fn render_web_tools(tools: &[String]) -> String {
+    let mut lines = Vec::with_capacity(tools.len() + 1);
+    lines.push(format!("web tools={}", tools.len()));
+    lines.extend(tools.iter().cloned());
+    lines.join("\n")
+}
+
 /// One shaped search hit. Kept as a plain struct so shaping is testable without
 /// a network call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -734,5 +745,23 @@ mod tests {
         assert!(is_web_tool("web_search"));
         assert!(is_web_tool("web_fetch"));
         assert!(!is_web_tool("mem_search"));
+    }
+
+    #[test]
+    fn render_web_tools_is_exact_and_preserves_input_order() {
+        let tools = vec![
+            "web_search".to_string(),
+            "mem_search".to_string(),
+            "web_fetch".to_string(),
+        ];
+        assert_eq!(
+            render_web_tools(&tools),
+            "web tools=3\nweb_search\nmem_search\nweb_fetch"
+        );
+    }
+
+    #[test]
+    fn render_web_tools_empty_is_zero() {
+        assert_eq!(render_web_tools(&[]), "web tools=0");
     }
 }

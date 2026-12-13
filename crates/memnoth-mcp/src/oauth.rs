@@ -203,6 +203,14 @@ pub fn insufficient_scope(metadata_url: &str, required: &[String], description: 
     )
 }
 
+/// A one-line, machine-readable status for OAuth credentials. Pure so it can be
+/// rendered by a doctor check or a CLI surface without touching the environment
+/// or any secret. Rust formats `bool` as lowercase `true`/`false`, which is the
+/// exact shape callers depend on.
+pub fn render_oauth_status(configured: bool, expired: bool) -> String {
+    format!("oauth configured={configured} expired={expired}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +391,25 @@ mod tests {
         assert_eq!(METADATA_PATH, "/.well-known/oauth-protected-resource");
         assert!(METADATA_PATH_SUFFIXED.starts_with(METADATA_PATH));
         assert!(METADATA_PATH_SUFFIXED.ends_with(ENDPOINT_PATH));
+    }
+
+    #[test]
+    fn oauth_status_renders_all_four_flag_combinations_in_lowercase() {
+        assert_eq!(
+            render_oauth_status(false, false),
+            "oauth configured=false expired=false"
+        );
+        assert_eq!(
+            render_oauth_status(false, true),
+            "oauth configured=false expired=true"
+        );
+        assert_eq!(
+            render_oauth_status(true, false),
+            "oauth configured=true expired=false"
+        );
+        assert_eq!(
+            render_oauth_status(true, true),
+            "oauth configured=true expired=true"
+        );
     }
 }
