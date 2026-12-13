@@ -96,6 +96,29 @@ impl Mode {
         matches!(self, Mode::Build | Mode::Debug)
     }
 
+    /// Whether local workspace operations may run unasked in this mode.
+    ///
+    /// Build and Debug write freely; Review runs read-only commands such as
+    /// `git diff` without a prompt while its ban on editing the code under
+    /// review stays in the tool layer. Ask and Plan are read-only here —
+    /// Plan's single plan-document write is handled by the approver, not by
+    /// this predicate.
+    pub fn allows_unasked_local_ops(self) -> bool {
+        !matches!(self, Mode::Ask | Mode::Plan)
+    }
+
+    /// Whether a local operation the policy layer classified as `Ask` must
+    /// reach the screen in this mode, whatever the autonomy.
+    ///
+    /// An `Ask` classification is a floor Build/Debug cannot waive, so an
+    /// `Ask`-classified command prompts even in those modes. In Ask/Plan
+    /// the answer is still no: those modes refuse the operation itself, so
+    /// there is nothing to prompt for — the refusal, not a card, is the
+    /// honest response there.
+    pub fn must_prompt_for_local_op(self, classified_ask: bool) -> bool {
+        classified_ask && self.allows_unasked_local_ops()
+    }
+
     /// Whether writes are limited to the plan document.
     ///
     /// Plan mode is not read-only: its artifact *is* a file. Allowing exactly
@@ -214,8 +237,11 @@ impl fmt::Display for Mode {
 /// How much runs without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Autonomy {
-    /// Every change is shown and needs a yes. The safest, and the default,
-    /// because the product's promise is that a person approved the change.
+    /// Nothing is waived beyond what the mode itself authorises: in
+    /// Build/Debug the mode still receipts local writes without a card
+    /// (see `directive`), but an Ask-classified command always prompts.
+    /// The default, because the product's promise is that a person
+    /// approved the change.
     #[default]
     Ask,
     /// Writes inside the workspace are applied and receipted without asking;
@@ -269,21 +295,24 @@ impl Autonomy {
         match self {
             Autonomy::Ask => {
                 "Autonomy: ASK. In BUILD and DEBUG, local edit_file/create_dir/\
-                 vault_remember and rules-permitted run_command run receipted without a card; \
+                 vault_remember and Allow-classified run_command run receipted without a card; \
+                 a command the rules classify as Ask still shows its card in those modes; \
                  REVIEW records nothing (vault_remember is refused there); \
                  in ASK they are refused, and in PLAN only the plan-file edit reaches \
                  approval. MCP, web and cloud/team calls still show an approval card."
             }
             Autonomy::AcceptEdits => {
                 "Autonomy: ACCEPT-EDITS. In BUILD and DEBUG, local edits and \
-                 rules-permitted commands run receipted without a card; REVIEW refuses \
+                 Allow-classified commands run receipted without a card (an Ask-classified \
+                 command still shows its card); REVIEW refuses \
                  edits and recording; in ASK they are refused. In PLAN, a plan-file edit \
                  is receipted without a card. MCP, web and \
                  cloud/team calls still show an approval card."
             }
             Autonomy::Auto => {
-                "Autonomy: AUTO. In BUILD and DEBUG, local edits and rules-permitted \
-                 commands run receipted without a card; REVIEW refuses edits and recording; \
+                "Autonomy: AUTO. In BUILD and DEBUG, local edits and Allow-classified \
+                 commands run receipted without a card (an Ask-classified command still \
+                 shows its card); REVIEW refuses edits and recording; \
                  in ASK they are refused. In PLAN, a \
                  plan-file edit is receipted without a card. Web search/fetch also run without \
                  a card; MCP and cloud/team calls still show a card, and a rules.txt deny \
@@ -379,6 +408,22 @@ mod tests {
         assert_eq!(Autonomy::parse("manual").unwrap(), Autonomy::Ask);
         assert_eq!(Autonomy::parse("auto").unwrap(), Autonomy::Auto);
         assert!(Autonomy::parse("yolo").is_err());
+    }
+
+    #[test]
+    fn ask_classification_prompts_only_where_local_ops_run_unasked() {
+        // An Ask-classified call prompts in every mode that permits local
+        // operations at all; Allow-classified calls never force a prompt.
+        for mode in [Mode::Build, Mode::Debug, Mode::Review] {
+            assert!(mode.allows_unasked_local_ops(), "{mode}");
+            assert!(mode.must_prompt_for_local_op(true), "{mode}");
+            assert!(!mode.must_prompt_for_local_op(false), "{mode}");
+        }
+        // Ask/Plan refuse the operation itself, classification or not.
+        for mode in [Mode::Ask, Mode::Plan] {
+            assert!(!mode.allows_unasked_local_ops(), "{mode}");
+            assert!(!mode.must_prompt_for_local_op(true), "{mode}");
+        }
     }
 
     #[test]

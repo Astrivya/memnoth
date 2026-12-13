@@ -1376,6 +1376,35 @@ pub trait Tools {
         Vec::new()
     }
 }
+/// How the policy layer classified a confirmable call before consent.
+///
+/// Only `run_command` is classified today, by the sandbox rules engine
+/// (`Allow` or `Ask`; a `Deny` never reaches the approver). Every other
+/// gated tool carries `Allow` — not a rules verdict, just the absence of
+/// one — so the mode matrix keeps deciding those exactly as before. `Ask`
+/// is a floor the mode matrix cannot waive where the mode permits the
+/// operation at all: an `Ask`-classified call reaches the screen in
+/// Build/Debug even though `Allow`-classified local writes run receipted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ApprovalClassification {
+    /// May run unasked where the mode allows local operations unasked.
+    #[default]
+    Allow,
+    /// The rules engine asked. Reaches the screen regardless of autonomy
+    /// in any mode that permits local operations; read-only modes still
+    /// refuse the operation itself without a prompt.
+    Ask,
+}
+
+impl ApprovalClassification {
+    /// Whether this classification must reach a person rather than being
+    /// waived by mode or autonomy (subject to the mode permitting the
+    /// operation at all — see `Mode::must_prompt_for_local_op`).
+    pub fn forces_prompt(self) -> bool {
+        matches!(self, Self::Ask)
+    }
+}
+
 /// A change the model wants to make, shown to the person before it happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
@@ -1385,6 +1414,8 @@ pub struct ApprovalRequest {
     pub title: String,
     /// What will change, in words a person can judge without reading code.
     pub body: String,
+    /// How the policy layer classified the call, when it classified it.
+    pub classification: ApprovalClassification,
 }
 
 /// How a tool asks for permission.
@@ -2597,6 +2628,7 @@ impl<'a> Toolbox<'a> {
                             "Command:\n{command}\n\nRun this in {}?",
                             self.ctx.root.display()
                         ),
+                        classification: ApprovalClassification::Allow,
                     })?;
                 }
             }
@@ -2604,10 +2636,13 @@ impl<'a> Toolbox<'a> {
                 bail!("denied by policy: {reason} (rule: {rule}); the command was not run")
             }
             memnoth_sandbox::rules::RuleDecision::Ask { reason, .. } => {
-                // An Ask decision reaches the approver in every mode: the
-                // tool layer never pre-decides it from the mode (only a Deny,
-                // or the approver's own mode refusal, short-circuits a
-                // prompt), and the card carries the full command.
+                // An Ask decision reaches the approver in every mode carrying
+                // its classification: the tool layer never pre-decides it
+                // from the mode (only a Deny, or the approver's own mode
+                // refusal in a read-only mode, short-circuits a prompt), and
+                // the card carries the full command. The classification is
+                // what stops Build/Debug mode waiving the prompt the rules
+                // engine just decided was needed.
                 self.confirm(&ApprovalRequest {
                     tool: "run_command",
                     title: format!("run {}", clip(&command, 80)),
@@ -2615,6 +2650,7 @@ impl<'a> Toolbox<'a> {
                         "{reason}\n\nCommand:\n{command}\n\nRun this in {}?",
                         self.ctx.root.display()
                     ),
+                    classification: ApprovalClassification::Ask,
                 })?;
             }
         }
@@ -2810,6 +2846,7 @@ impl<'a> Toolbox<'a> {
                 preview.display
             ),
             body: preview.confirmation(),
+            classification: ApprovalClassification::Allow,
         };
         self.confirm(&request)?;
         let mut result = crate::edit::apply(&preview)?;
@@ -3469,6 +3506,7 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                 "Record this in the vault?\n\n{}",
                 clip(input["text"].as_str().unwrap_or(""), 600)
             ),
+            classification: ApprovalClassification::Allow,
         },
         "web_search" => ApprovalRequest {
             tool: "web_search",
@@ -3478,6 +3516,7 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             ),
             body: "Send this query to the configured search provider? Nothing from the workspace leaves the machine."
                 .to_string(),
+            classification: ApprovalClassification::Allow,
         },
         "web_fetch" => ApprovalRequest {
             tool: "web_fetch",
@@ -3487,11 +3526,13 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             ),
             body: "Fetch this public URL through memnoth's reader? Private and loopback targets are refused."
                 .to_string(),
+            classification: ApprovalClassification::Allow,
         },
         "create_dir" => ApprovalRequest {
             tool: "create_dir",
             title: format!("create {}/", input["path"].as_str().unwrap_or("?")),
             body: "Make this directory, and any missing parent, inside the workspace?".to_string(),
+            classification: ApprovalClassification::Allow,
         },
         "mcp_add" => {
             // The card shows the executable and its arguments, and the
@@ -3550,6 +3591,7 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                 body: format!(
                     "Add this server to the agent's own MCP list and enable it?\n\n{detail}"
                 ),
+                classification: ApprovalClassification::Allow,
             }
         }
         "mcp_call" => ApprovalRequest {
@@ -3570,6 +3612,7 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
                     600
                 )
             ),
+            classification: ApprovalClassification::Allow,
         },
         other => ApprovalRequest {
             // The real tool name, not a generic "write": the audit row for a
@@ -3579,6 +3622,7 @@ fn approval_for(name: &str, input: &Value) -> ApprovalRequest {
             tool: static_tool_name(other),
             title: format!("change via {other}"),
             body: clip(&input.to_string(), 600),
+            classification: ApprovalClassification::Allow,
         },
     }
 }
@@ -4215,8 +4259,9 @@ fn identity_prompt(root: &Path, offered: &[&str]) -> String {
          directive in the current user message overrides this paragraph for this turn: in ASK, \
          PLAN and REVIEW do not perform direct local actions even when asked - say in one \
          sentence that the mode refuses it and continue read-only. In BUILD/DEBUG/REVIEW, local \
-         `edit_file`/`create_dir`/`vault_remember` and rules-permitted `run_command` are \
-         applied and receipted without a card. In ASK they are refused with the mode's reason. \
+         `edit_file`/`create_dir`/`vault_remember` and Allow-classified `run_command` are \
+         applied and receipted without a card (an Ask-classified command still shows its \
+         card). In ASK they are refused with the mode's reason. \
          In PLAN only a `plans/*.md` edit via `edit_file` may be written (Ask autonomy shows \
          its card; AcceptEdits/Auto receipt it). `mcp_add`/`mcp_call` always show a card; \
          `web_search`/`web_fetch` show a card unless autonomy is auto; cloud/team/admin calls \
@@ -7427,6 +7472,80 @@ mod tests {
             .to_string();
         assert!(error.contains("declined"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+    }
+
+    /// An approver that records what it was asked and never says yes: the
+    /// headless-stub shape the mode matrix is tested against.
+    #[derive(Clone, Default)]
+    struct Recording {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<ApprovalClassification>>>,
+    }
+
+    impl Approver for Recording {
+        fn approve(&mut self, request: &ApprovalRequest) -> bool {
+            self.seen.lock().unwrap().push(request.classification);
+            false
+        }
+    }
+
+    #[test]
+    fn an_ask_classified_command_in_build_still_goes_to_the_approver() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let recording = Recording::default();
+        let seen = recording.seen.clone();
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(recording))
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Auto);
+        // `curl` is a builtin Ask in the rules: Build + Auto must not waive
+        // it, so the stub is consulted and its refusal stops the command.
+        let error = tools
+            .call(
+                "run_command",
+                &json!({ "command": "curl https://example.com/x" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declined"), "{error}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![ApprovalClassification::Ask],
+            "the approver saw exactly one Ask-classified request"
+        );
+
+        // Headless, with nobody to ask at all, the same command is refused
+        // rather than run receipted-under-Build.
+        let mut headless =
+            Toolbox::new(&ctx).with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Auto);
+        let error = headless
+            .call(
+                "run_command",
+                &json!({ "command": "curl https://example.com/x" }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("confirmation"), "{error}");
+    }
+
+    #[test]
+    fn an_allow_classified_command_in_build_auto_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        let recording = Recording::default();
+        let seen = recording.seen.clone();
+        let mut tools = Toolbox::new(&ctx)
+            .with_approver(Box::new(recording))
+            .with_mode(crate::mode::Mode::Build, crate::mode::Autonomy::Ask);
+        // `echo` is a builtin Allow: Build receipts it without consulting
+        // the approver at all, even under Ask autonomy.
+        let result = tools
+            .call("run_command", &json!({ "command": "echo ha37-allow" }))
+            .unwrap();
+        assert!(result.contains("ha37-allow"), "{result}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "an Allow-classified command in Build never reaches the approver"
+        );
     }
 
     #[test]
