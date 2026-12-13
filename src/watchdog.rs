@@ -1416,10 +1416,11 @@ mod tests {
         );
         // The suggestion is data only: every packet keeps its state.
         assert_eq!(open.len(), 4);
-        assert!(open
-            .iter()
-            .take(3)
-            .all(|p| p.state == ProposalState::Dismissed));
+        assert!(
+            open.iter()
+                .take(3)
+                .all(|p| p.state == ProposalState::Dismissed)
+        );
         assert_eq!(open[3].state, ProposalState::Accepted);
     }
 

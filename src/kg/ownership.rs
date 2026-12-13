@@ -153,11 +153,7 @@ pub fn candidate_score(basis: &Basis, profile: &DerivationProfile) -> u64 {
                 .unwrap_or(0)
                 .saturating_mul(profile.review_weight),
         );
-    if halvings >= 64 {
-        0
-    } else {
-        base >> halvings
-    }
+    if halvings >= 64 { 0 } else { base >> halvings }
 }
 
 /// A person proposed, from evidence, for a subject (path or symbol cohort).
