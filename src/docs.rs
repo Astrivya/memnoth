@@ -5,6 +5,17 @@ use std::fs;
 use crate::cli::DocsArgs;
 use crate::output::{ErrorOutcome, ExitCode, Outcome};
 
+/// Render a single docs-surface line from a name and a page count.
+///
+/// Pure: no I/O and no global state, so the same inputs always produce the
+/// same line. The name is trimmed; a blank (empty or whitespace-only) name
+/// renders as `none`.
+pub fn render_docs_surface(name: &str, pages: usize) -> String {
+    let name = name.trim();
+    let name = if name.is_empty() { "none" } else { name };
+    format!("docs {name} pages={pages}")
+}
+
 /// `mn docs` — generate Markdown documentation from the command registry.
 ///
 /// With `--check` the file is not written: it is generated and compared. Drift
@@ -154,4 +165,34 @@ fn check(
         ),
     )
     .with_fix(format!("run `{hint}` without --check and review the diff")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_docs_surface;
+
+    #[test]
+    fn render_docs_surface_names_the_surface() {
+        assert_eq!(render_docs_surface("session", 3), "docs session pages=3");
+        assert_eq!(render_docs_surface("vault", 0), "docs vault pages=0");
+        assert_eq!(render_docs_surface("mcp", 1_024), "docs mcp pages=1024");
+    }
+
+    #[test]
+    fn render_docs_surface_blank_name_is_none() {
+        assert_eq!(render_docs_surface("", 0), "docs none pages=0");
+        assert_eq!(render_docs_surface("   ", 7), "docs none pages=7");
+    }
+
+    #[test]
+    fn render_docs_surface_trims_the_name() {
+        assert_eq!(render_docs_surface("  kg  ", 2), "docs kg pages=2");
+    }
+
+    #[test]
+    fn render_docs_surface_is_one_line() {
+        let rendered = render_docs_surface("session", 9);
+        assert!(!rendered.contains('\n'));
+        assert_eq!(rendered.lines().count(), 1);
+    }
 }

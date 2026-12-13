@@ -18,6 +18,14 @@ use std::io::Read;
 /// Longest text handed to a model from one PDF.
 pub const MAX_EXTRACTED_TEXT: usize = 200_000;
 
+/// A one-line, machine-readable summary of a PDF text-extraction pass.
+/// Pure and self-contained: it only formats its counts, never reads a file.
+/// Counts are printed verbatim, so an overflow value (`usize::MAX`) saturates
+/// to its full decimal form instead of wrapping or panicking.
+pub fn render_pdf_text_summary(pages: usize, chars: usize, failures: usize) -> String {
+    format!("pdf pages={pages} chars={chars} failures={failures}")
+}
+
 /// The text layer of `bytes`, or `None` when nothing legible is in it.
 pub fn extract(bytes: &[u8]) -> Option<String> {
     if !bytes.starts_with(b"%PDF-") {
@@ -494,5 +502,27 @@ mod tests {
         let text = extract(&pdf).expect("text");
         assert!(text.contains("one (two) three"), "{text:?}");
         assert!(text.contains("four"), "{text:?}");
+    }
+
+    #[test]
+    fn render_pdf_text_summary_matches_exact_table() {
+        let overflow = format!(
+            "pdf pages={} chars={} failures={}",
+            usize::MAX,
+            usize::MAX,
+            usize::MAX
+        );
+        let cases = [
+            (0, 0, 0, "pdf pages=0 chars=0 failures=0".to_string()),
+            (1, 42, 0, "pdf pages=1 chars=42 failures=0".to_string()),
+            (3, 512, 2, "pdf pages=3 chars=512 failures=2".to_string()),
+            (usize::MAX, usize::MAX, usize::MAX, overflow),
+        ];
+        for (pages, chars, failures, expected) in cases {
+            let rendered = render_pdf_text_summary(pages, chars, failures);
+            assert_eq!(rendered, expected);
+            assert!(!rendered.contains('\n'), "multi-line: {rendered}");
+            assert!(!rendered.contains('\r'), "carriage return: {rendered}");
+        }
     }
 }
