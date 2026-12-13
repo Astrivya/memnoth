@@ -6,10 +6,23 @@
 //!
 //! What was removed, and why: a Checkpoints tab (nothing creates a checkpoint,
 //! so every row in it was invented), a Branches tab (same), and the resume /
-//! delete / pin / copy keys (no key here could perform them — deleting a
-//! session file from a picker with no confirmation is the opposite of safe).
-//! Switching sessions is `memnoth --resume <name>`: a process cannot swap the
-//! session it is recording, so the screen says that instead of pretending.
+//! delete / pin keys (no key here could perform them — deleting a session
+//! file from a picker with no confirmation is the opposite of safe).
+//!
+//! Copy and edit are back because they can actually be performed: `c` hands the
+//! selected turn's whole text to the system clipboard, and `e` refills the
+//! composer with a turn the person typed. Neither gestures at a feature that
+//! is not there: a non-`you` turn is refused in words rather than silently
+//! ignored. Sending an edited message cuts the session back to just before the
+//! original, after saving the whole conversation as a fork, so the model never
+//! reads the old answer beside the new question and nothing is lost. `f` starts
+//! a new conversation from a `you` turn: it keeps that turn and everything
+//! before it, and the session is switched in place the way `/sessions` does.
+//!
+//! The Sessions tab only lists; opening one is `/sessions` or
+//! `memnoth --resume <name>`. Only the run loop may swap the session it is
+//! recording, which is why `f` hands its pick to the loop instead of switching
+//! from here.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -19,7 +32,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 
 use crate::session::SessionStore;
-use crate::tui::app::{App, EntryRole};
+use crate::tui::app::{App, EntryRole, PendingEdit};
 use crate::tui::overlays::{Overlay, OverlayAction, OverlayKind};
 use crate::tui::theme::{Tokens, tokens};
 
@@ -61,6 +74,10 @@ pub struct RewindOverlay {
     list_state: ListState,
     detail_view: bool,
     detail_content: String,
+    /// The last `c` / `e` outcome, drawn in the footer in place of the key
+    /// hints. Cleared by the next key, so it is a receipt, not a permanent
+    /// line, and never the only signal: the text says what happened.
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +101,14 @@ struct TurnEntry {
     index: usize,
     role: &'static str,
     text: String,
+}
+
+impl TurnEntry {
+    /// A turn the person typed. The role word is the same one the row draws,
+    /// so "can this be edited" and "what does this row say" cannot disagree.
+    fn is_user(&self) -> bool {
+        self.role == "you"
+    }
 }
 
 impl RewindOverlay {
@@ -190,6 +215,106 @@ impl RewindOverlay {
         }
         self.selected = index.min(self.rows() - 1);
         self.list_state.select(Some(self.selected));
+    }
+
+    /// The exact text `c` puts on the clipboard, or the reason it cannot.
+    ///
+    /// The list draws an [`ellipsize`]d row; the clipboard gets the turn whole,
+    /// including the lines the row could not show.
+    fn copy_text(&self) -> Result<(usize, String), String> {
+        if self.tab() != RewindTab::Turns {
+            return Err("copy works on the Turns tab — tab to it and pick a turn".to_string());
+        }
+        match self.turns.get(self.selected) {
+            Some(turn) => Ok((turn.index, turn.text.clone())),
+            None => Err("no turn is selected — there is nothing to copy".to_string()),
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        let (index, text) = match self.copy_text() {
+            Ok(target) => target,
+            Err(reason) => {
+                self.status = Some(reason);
+                return;
+            }
+        };
+        self.status = Some(match crate::auth::copy_to_clipboard(&text) {
+            Ok(()) => format!(
+                "copied #{} · {} characters to the clipboard",
+                index,
+                text.chars().count()
+            ),
+            // The tool's own words: on Linux it names the clipboard programs it
+            // looked for, which is the only useful thing to say there.
+            Err(error) => format!("clipboard unavailable: {error}"),
+        });
+    }
+
+    /// The selected `you` turn, or `None` after writing why not to the footer.
+    ///
+    /// `verb` is the key's word (`edit`, `fork`), so each refusal names what
+    /// was refused — a refused key must never look like a dead screen.
+    fn picked_user_turn(&mut self, app: &App, verb: &str) -> Option<PendingEdit> {
+        if self.tab() != RewindTab::Turns {
+            self.status = Some(format!(
+                "{verb} works on the Turns tab — tab to it and pick a turn"
+            ));
+            return None;
+        }
+        let Some(turn) = self.turns.get(self.selected) else {
+            self.status = Some(format!("no turn is selected — there is nothing to {verb}"));
+            return None;
+        };
+        if !turn.is_user() {
+            self.status = Some(format!(
+                "only a `you` turn can be picked to {verb} — #{} is `{}`",
+                turn.index, turn.role
+            ));
+            return None;
+        }
+        // Which message this is in the session file: found again by text and
+        // by how many identical `you` lines came before it (see
+        // `saved_turn_of` in `tui/mod.rs`).
+        let occurrence = app.entries[..turn.index.min(app.entries.len())]
+            .iter()
+            .filter(|entry| entry.role == EntryRole::User && entry.text == turn.text)
+            .count();
+        Some(PendingEdit {
+            entry: turn.index,
+            text: turn.text.clone(),
+            occurrence,
+        })
+    }
+
+    /// `e`: hand a `you` turn back to the composer. The next submit cuts the
+    /// session back to just before it (`edit_cut` in `tui/mod.rs`).
+    fn edit_selected(&mut self, app: &mut App) -> Option<OverlayAction> {
+        let picked = self.picked_user_turn(app, "edit")?;
+        // Replacing the composer would delete a half-written line without a
+        // word; an edit key is not worth losing a draft over.
+        if !app.input.is_empty() {
+            self.status = Some(format!(
+                "the composer holds a draft — send or clear it before editing #{}",
+                picked.entry
+            ));
+            return None;
+        }
+        app.input = picked.text.clone();
+        app.cursor = app.input.chars().count();
+        // Offers under the last answer described that answer, not this line.
+        app.clear_follow_ups();
+        app.pending_edit = Some(picked);
+        Some(OverlayAction::Close)
+    }
+
+    /// `f`: start a new conversation from a `you` turn. The run loop writes the
+    /// fork and opens it (`fork_at` in `tui/mod.rs`); this conversation is left
+    /// as it is.
+    fn fork_selected(&mut self, app: &mut App) -> Option<OverlayAction> {
+        let picked = self.picked_user_turn(app, "fork")?;
+        app.pending_fork = Some(picked);
+        Some(OverlayAction::Close)
     }
 
     fn open_detail(&mut self) {
@@ -368,6 +493,7 @@ impl Overlay for RewindOverlay {
         self.selected = 0;
         self.detail_view = false;
         self.detail_content.clear();
+        self.status = None;
     }
 
     /// Reading needs the app: the session's paths and its transcript.
@@ -378,6 +504,7 @@ impl Overlay for RewindOverlay {
     fn hide(&mut self) {
         self.visible = false;
         self.detail_view = false;
+        self.status = None;
     }
 
     fn handle_key(&mut self, key: KeyEvent, app: &mut App) -> OverlayAction {
@@ -386,6 +513,8 @@ impl Overlay for RewindOverlay {
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Any key retires the last receipt; `c` / `e` may set a new one below.
+        self.status = None;
 
         match key.code {
             KeyCode::Esc => {
@@ -452,6 +581,17 @@ impl Overlay for RewindOverlay {
                 self.detail_view = false;
                 self.detail_content.clear();
             }
+            KeyCode::Char('c') if !ctrl && !self.detail_view => self.copy_selected(),
+            KeyCode::Char('e') if !ctrl && !self.detail_view => {
+                if let Some(action) = self.edit_selected(app) {
+                    return action;
+                }
+            }
+            KeyCode::Char('f') if !ctrl && !self.detail_view => {
+                if let Some(action) = self.fork_selected(app) {
+                    return action;
+                }
+            }
             _ => {}
         }
         OverlayAction::None
@@ -470,7 +610,10 @@ impl Overlay for RewindOverlay {
             .constraints([
                 Constraint::Length(3), // Tabs
                 Constraint::Min(0),    // Content
-                Constraint::Length(2), // Help footer
+                // Three rows, not two: a bordered box of height two has no
+                // interior left, so its hint (and now its status) line was
+                // drawn into nothing.
+                Constraint::Length(3), // Help / status footer
             ])
             .split(area);
 
@@ -526,18 +669,22 @@ impl Overlay for RewindOverlay {
             }
         }
 
-        let help_text = if self.detail_view {
-            "esc: back"
-        } else {
-            "↑↓: move · enter: detail · tab: next tab · r: reread · esc: close"
+        // The footer is one line: a status replaces the hints it is answering,
+        // and the next key brings the hints back.
+        let (footer, footer_style) = match (self.detail_view, self.status.as_deref()) {
+            (true, _) => ("esc: back".to_string(), Style::default().fg(t.muted)),
+            (false, Some(status)) => (status.to_string(), Style::default().fg(t.text)),
+            (false, None) => (
+                "↑↓: move · enter: detail · c: copy · e: edit · f: fork · tab: next tab · r: reread · esc: close"
+                    .to_string(),
+                Style::default().fg(t.muted),
+            ),
         };
-        let help = Paragraph::new(help_text)
-            .style(Style::default().fg(t.muted))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(t.border)),
-            );
+        let help = Paragraph::new(footer).style(footer_style).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border)),
+        );
         frame.render_widget(help, chunks[2]);
     }
 
@@ -547,6 +694,9 @@ impl Overlay for RewindOverlay {
             ("Tab / Shift+Tab", "Switch Sessions / Turns"),
             ("↑/↓", "Move"),
             ("Enter", "Detail"),
+            ("C", "Copy the selected turn's text"),
+            ("E", "Edit a `you` turn in the composer"),
+            ("F", "Fork a new conversation from a `you` turn"),
             ("R", "Reread"),
             ("Esc", "Close / back from detail"),
         ]
@@ -733,5 +883,160 @@ mod tests {
         assert!(text.contains("2 msgs"), "{text}");
         assert!(text.contains("unreadable"), "{text}");
         assert!(text.contains("2026-11-23 10:00 UTC"), "{text}");
+    }
+
+    /// `c` hands the clipboard the turn itself, not the drawn row: the row is
+    /// cut at 100 characters and flattened to one line, and a copy of that
+    /// would be a copy of the display rather than of the message.
+    #[test]
+    fn copy_takes_the_selected_turn_whole() {
+        let mut overlay = on_turns(vec![
+            turn(0, "you", "first"),
+            turn(1, "answer", "line one\nline two"),
+        ]);
+        overlay.select(1);
+        assert_eq!(
+            overlay.copy_text(),
+            Ok((1, "line one\nline two".to_string()))
+        );
+
+        overlay.select(0);
+        assert_eq!(overlay.copy_text(), Ok((0, "first".to_string())));
+    }
+
+    /// Sessions rows are files, not turns: there is no text to copy, and the
+    /// footer says so instead of copying a name the person did not pick.
+    #[test]
+    fn copy_off_the_turns_tab_is_refused_in_words() {
+        let overlay = RewindOverlay::new();
+        let reason = overlay.copy_text().expect_err("sessions are not copyable");
+        assert!(reason.contains("Turns tab"), "{reason}");
+    }
+
+    #[test]
+    fn edit_on_a_turn_the_person_did_not_type_is_refused_in_words() {
+        let mut overlay = on_turns(vec![turn(0, "answer", "the model said this")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut app);
+
+        assert!(
+            matches!(action, OverlayAction::None),
+            "the screen stays open"
+        );
+        assert!(
+            app.input.is_empty(),
+            "a refusal must not touch the composer"
+        );
+        let status = overlay
+            .status
+            .as_deref()
+            .expect("a refused key writes why it refused");
+        assert!(status.contains("only a `you` turn"), "{status}");
+        assert!(
+            status.contains("answer"),
+            "the status names the role: {status}"
+        );
+    }
+
+    #[test]
+    fn edit_puts_the_selected_message_into_the_composer() {
+        let mut overlay = on_turns(vec![turn(0, "you", "explain the parser\nplease")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut app);
+
+        assert!(
+            matches!(action, OverlayAction::Close),
+            "the composer is behind the overlay, so the overlay gets out of the way"
+        );
+        assert_eq!(app.input, "explain the parser\nplease");
+        assert_eq!(
+            app.cursor,
+            app.input.chars().count(),
+            "the cursor sits at the end of the restored text"
+        );
+        assert!(overlay.status.is_none(), "a rescued turn needs no warning");
+        assert_eq!(
+            app.pending_edit
+                .as_ref()
+                .map(|edit| (edit.entry, edit.occurrence)),
+            Some((0, 0)),
+            "the next submit knows which message it replaces"
+        );
+    }
+
+    /// An edit replaces what is in the composer, so a draft is the one thing
+    /// this key must not silently eat.
+    #[test]
+    fn edit_never_replaces_a_draft() {
+        let mut overlay = on_turns(vec![turn(0, "you", "an old message")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+        app.input = "half a thought".to_string();
+        app.cursor = 4;
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut app);
+
+        assert!(matches!(action, OverlayAction::None));
+        assert_eq!(app.input, "half a thought");
+        assert_eq!(app.cursor, 4);
+        let status = overlay
+            .status
+            .as_deref()
+            .expect("the refusal is written out");
+        assert!(status.contains("draft"), "{status}");
+    }
+
+    #[test]
+    fn fork_hands_the_picked_message_to_the_run_loop() {
+        let mut overlay = on_turns(vec![turn(0, "you", "try it another way")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+        app.input = "a draft".to_string();
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('f')), &mut app);
+
+        assert!(matches!(action, OverlayAction::Close));
+        assert_eq!(
+            app.pending_fork.as_ref().map(|pick| pick.text.as_str()),
+            Some("try it another way")
+        );
+        assert_eq!(app.input, "a draft", "a fork leaves the composer alone");
+        assert!(app.pending_edit.is_none());
+    }
+
+    #[test]
+    fn fork_on_a_turn_the_person_did_not_type_is_refused_in_words() {
+        let mut overlay = on_turns(vec![turn(0, "answer", "the model said this")]);
+        overlay.visible = true;
+        let mut app = App::new("s", false);
+
+        let action = overlay.handle_key(KeyEvent::from(KeyCode::Char('f')), &mut app);
+
+        assert!(matches!(action, OverlayAction::None));
+        assert!(app.pending_fork.is_none());
+        let status = overlay
+            .status
+            .as_deref()
+            .expect("the refusal is written out");
+        assert!(status.contains("to fork"), "{status}");
+    }
+
+    #[test]
+    fn the_copy_receipt_is_drawn_where_the_hints_were() {
+        let mut overlay = on_turns(vec![turn(0, "you", "/help")]);
+        overlay.visible = true;
+        overlay.status = Some("copied #0 · 5 characters to the clipboard".into());
+
+        let text = draw(&mut overlay, 90, 20);
+
+        assert!(text.contains("copied #0"), "{text}");
+        assert!(
+            !text.contains("r: reread"),
+            "the receipt takes the footer line the hints were on: {text}"
+        );
     }
 }
