@@ -377,6 +377,14 @@ pub fn reconcile(manifest: &HandoffManifest, root: &Path) -> Reconciliation {
     }
 }
 
+/// Render a one-line summary of a handoff diff for logs and the TUI.
+///
+/// Pure: the two counts are formatted exactly as given, in the fixed order
+/// `added` then `removed`, with no trailing newline or extra punctuation.
+pub fn render_handoff_diff_summary(added: usize, removed: usize) -> String {
+    format!("handoff added={added} removed={removed}")
+}
+
 /// Restore carried approval rows into a session on the receiving machine.
 /// Only declared bundles carry these; legacy bundles keep their old behaviour.
 pub fn restore_approvals(session: &mut Session, manifest: &HandoffManifest) {
@@ -393,5 +401,49 @@ pub fn restore_approvals(session: &mut Session, manifest: &HandoffManifest) {
             autonomy: None,
             turn_id: None,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_summary_formats_both_counts() {
+        assert_eq!(
+            render_handoff_diff_summary(3, 2),
+            "handoff added=3 removed=2"
+        );
+    }
+
+    #[test]
+    fn diff_summary_formats_zero_counts() {
+        assert_eq!(
+            render_handoff_diff_summary(0, 0),
+            "handoff added=0 removed=0"
+        );
+    }
+
+    #[test]
+    fn diff_summary_formats_added_only() {
+        assert_eq!(
+            render_handoff_diff_summary(7, 0),
+            "handoff added=7 removed=0"
+        );
+    }
+
+    #[test]
+    fn diff_summary_formats_removed_only() {
+        assert_eq!(
+            render_handoff_diff_summary(0, 5),
+            "handoff added=0 removed=5"
+        );
+    }
+
+    #[test]
+    fn diff_summary_is_a_single_line() {
+        let line = render_handoff_diff_summary(1, 1);
+        assert!(!line.contains('\n'), "summary must stay on one line");
+        assert_eq!(line.lines().count(), 1);
     }
 }

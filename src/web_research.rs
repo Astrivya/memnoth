@@ -153,6 +153,43 @@ pub struct Hit {
     pub snippet: String,
 }
 
+/// Number of source records, duplicates included.
+///
+/// Pure: no network, no environment, no mutation.
+pub fn source_count(sources: &[Hit]) -> usize {
+    sources.len()
+}
+
+/// Lowercased host of a URL with a leading `www.` and any trailing dot removed,
+/// or `None` when the URL has no parseable host. Used only for counting
+/// distinct domains; it never builds or sends a request.
+fn normalized_host(url: &str) -> Option<String> {
+    let host = reqwest::Url::parse(url)
+        .ok()?
+        .host_str()?
+        .to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// A compact, pure summary: count every source and the distinct hosts behind
+/// them. Sources come from the existing `url` field; a URL with no parseable
+/// host still counts as a source but adds no domain.
+pub fn render_source_summary(sources: &[Hit]) -> String {
+    let mut domains = std::collections::BTreeSet::new();
+    for hit in sources {
+        if let Some(host) = normalized_host(&hit.url) {
+            domains.insert(host);
+        }
+    }
+    format!("sources={} domains={}", sources.len(), domains.len())
+}
+
 /// Bound one string to `limit` characters, saying so when it was cut.
 fn clip(text: &str, limit: usize) -> String {
     let clean = text.trim();
@@ -452,6 +489,43 @@ pub fn fetch(url: &str) -> Result<String> {
 #[cfg(test)]
 mod web_research_tests {
     use super::*;
+
+    fn hit(title: &str, url: &str) -> Hit {
+        Hit {
+            title: title.into(),
+            url: url.into(),
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn source_summary_is_zero_for_no_sources() {
+        let none: Vec<Hit> = Vec::new();
+        assert_eq!(source_count(&none), 0);
+        assert_eq!(render_source_summary(&none), "sources=0 domains=0");
+    }
+
+    #[test]
+    fn source_summary_deduplicates_hosts_case_and_www_insensitively() {
+        let hits = vec![
+            hit("a", "https://www.Example.com/a"),
+            hit("b", "https://example.com/b"),
+            hit("c", "https://WWW.EXAMPLE.COM/c"),
+        ];
+        assert_eq!(source_count(&hits), 3);
+        assert_eq!(render_source_summary(&hits), "sources=3 domains=1");
+    }
+
+    #[test]
+    fn source_summary_counts_distinct_hosts_in_a_mixed_set() {
+        let hits = vec![
+            hit("a", "https://example.com/a"),
+            hit("b", "https://example.org/b"),
+            hit("c", "https://www.example.com/c"),
+        ];
+        assert_eq!(source_count(&hits), 3);
+        assert_eq!(render_source_summary(&hits), "sources=3 domains=2");
+    }
 
     #[test]
     fn results_are_bounded_labelled_and_never_silent_about_omissions() {

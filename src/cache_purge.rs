@@ -249,6 +249,18 @@ pub fn purge_for_revocation(namespace: &str) -> PurgeReport {
     }
 }
 
+/// Render a purge plan as text: a `purge paths=<n>` header followed by one path
+/// per line in input order. Pure — no cache access and no I/O. An empty plan is
+/// exactly `purge paths=0` with no trailing lines.
+pub fn render_purge_plan_text(paths: &[String]) -> String {
+    let mut out = format!("purge paths={}", paths.len());
+    for path in paths {
+        out.push('\n');
+        out.push_str(path);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +283,23 @@ mod tests {
         // one and start claiming hosted purge.
         let report = purge_for_revocation("contract-check");
         assert_eq!(report.cache_ttl, REVOKED_CACHE_TTL_MS);
+    }
+
+    #[test]
+    fn render_purge_plan_text_is_exact_for_mixed_paths() {
+        let paths = vec![
+            "cache/a".to_string(),
+            "cache/b".to_string(),
+            "cache/c".to_string(),
+        ];
+        assert_eq!(
+            render_purge_plan_text(&paths),
+            "purge paths=3\ncache/a\ncache/b\ncache/c"
+        );
+    }
+
+    #[test]
+    fn render_purge_plan_text_is_exact_for_empty_paths() {
+        assert_eq!(render_purge_plan_text(&[]), "purge paths=0");
     }
 }
