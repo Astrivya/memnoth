@@ -21,7 +21,7 @@
 //! `Warning` — fails the gate; an unknown fails it to the distinct
 //! unknown outcome unless the policy allows unknowns; anything else
 //! passes. [`exit_code_for`] maps the outcome to a process exit code:
-//! pass 0, fail 1, unknown 5. A gate that could not verdict is a
+//! pass 0, fail 2, unknown 5. A gate that could not verdict is a
 //! different signal from a known break, and the codes keep them apart.
 //!
 //! Two honesty rules are structural, not presentational:
@@ -685,7 +685,7 @@ impl OracleCounts {
 
 /// What a gate may conclude from a report. [`OracleReport::gate_outcome`]
 /// reports the raw fact; [`gate_decision`] applies a [`GatePolicy`] on
-/// top. As exit codes: `Clear` is the pass (0), `Broken` the fail (1),
+/// top. As exit codes: `Clear` is the pass (0), `Broken` the fail (2),
 /// `Unknown` the could-not-verdict signal (5) — see [`exit_code_for`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateOutcome {
@@ -1000,16 +1000,16 @@ pub fn gate_decision(report: &OracleReport, policy: &GatePolicy) -> GateOutcome 
     GateOutcome::Clear
 }
 
-/// The process exit code for a gate outcome: pass 0, fail 1, unknown 5.
+/// The process exit code for a gate outcome: pass 0, fail 2, unknown 5.
 ///
 /// Exit 5 is reserved for "could not verdict" so automation can tell a
-/// known break (1) from missing or mismatched consumer evidence (5)
+/// known break (2) from missing or mismatched consumer evidence (5)
 /// without parsing the report, and so an unverdictable gate is never
 /// confused with a pass.
 pub fn exit_code_for(outcome: GateOutcome) -> i32 {
     match outcome {
         GateOutcome::Clear => 0,
-        GateOutcome::Broken => 1,
+        GateOutcome::Broken => 2,
         GateOutcome::Unknown => 5,
     }
 }
@@ -1484,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_decision_broken_verdict_fails_with_exit_1() {
+    fn gate_decision_broken_verdict_fails_with_exit_2() {
         let report = broken_report();
         assert_eq!(report.counts.broken, 1);
 
@@ -1497,7 +1497,7 @@ mod tests {
 
             assert_eq!(outcome, GateOutcome::Broken);
             assert!(outcome.is_fail());
-            assert_eq!(exit_code_for(outcome), 1);
+            assert_eq!(exit_code_for(outcome), 2);
         }
     }
 
@@ -1519,7 +1519,7 @@ mod tests {
         };
         let outcome = gate_decision(&report, &policy);
         assert_eq!(outcome, GateOutcome::Broken);
-        assert_eq!(exit_code_for(outcome), 1);
+        assert_eq!(exit_code_for(outcome), 2);
     }
 
     #[test]
@@ -1618,13 +1618,13 @@ mod tests {
 
         let outcome = gate_decision(&report, &GatePolicy::default());
         assert_eq!(outcome, GateOutcome::Broken);
-        assert_eq!(exit_code_for(outcome), 1);
+        assert_eq!(exit_code_for(outcome), 2);
     }
 
     #[test]
     fn exit_code_for_maps_pass_fail_and_unknown() {
         assert_eq!(exit_code_for(GateOutcome::Clear), 0);
-        assert_eq!(exit_code_for(GateOutcome::Broken), 1);
+        assert_eq!(exit_code_for(GateOutcome::Broken), 2);
         assert_eq!(exit_code_for(GateOutcome::Unknown), 5);
     }
 }
