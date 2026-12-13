@@ -77,21 +77,28 @@ fn turn_prompt(prompt: &str) -> String {
     )
 }
 
+/// Fold a gate reason into one printable line: trim the edges, map every
+/// embedded `\n` or `\r` to a single space, and return the literal `none` when
+/// nothing is left. Unicode and ordinary spaces are carried through untouched;
+/// each line-break character becomes exactly one space.
+pub fn normalize_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return "none".to_string();
+    }
+    reason
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect()
+}
+
 /// Render the headless gate decision as one line: `allow` or `deny`, then a
 /// literal ` reason=` and either the caller's reason or `none` when it is blank.
 /// A reason that slips in a line break is folded to a space so the result stays
 /// a single line.
 pub fn render_ask_gate_text(allowed: bool, reason: &str) -> String {
     let verdict = if allowed { "allow" } else { "deny" };
-    let reason = reason.trim();
-    if reason.is_empty() {
-        return format!("{verdict} reason=none");
-    }
-    let reason: String = reason
-        .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-        .collect();
-    format!("{verdict} reason={reason}")
+    format!("{verdict} reason={}", normalize_reason(reason))
 }
 
 pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
@@ -445,5 +452,31 @@ mod tests {
             render_ask_gate_text(false, "no\napprover"),
             "deny reason=no approver"
         );
+    }
+
+    #[test]
+    fn normalize_reason_exact_cases() {
+        let cases: &[(&str, &str)] = &[
+            // blank => none
+            ("", "none"),
+            ("   \t  ", "none"),
+            ("\n\r\n", "none"),
+            ("\u{3000}", "none"),
+            // multi-line: each line-break character folds to one space
+            ("no\napprover", "no approver"),
+            ("a\r\nb", "a  b"),
+            ("\napprover\n", "approver"),
+            // padded: outer whitespace is trimmed, inner text kept
+            ("  ready  ", "ready"),
+            // already-normal reasons pass through byte-for-byte
+            ("ready", "ready"),
+            ("blocked by policy", "blocked by policy"),
+            // unicode survives folding
+            ("café\n☕", "café ☕"),
+            ("naïve\r\nrésumé", "naïve  résumé"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_reason(input), *expected, "input={input:?}");
+        }
     }
 }
