@@ -15,8 +15,15 @@
 //! - `block`: `Pending`, `Skipped` or `Blocked` -> `Blocked`, storing
 //!   the reason; re-blocking a blocked item replaces its reason.
 //!
-//! `Done` is terminal: every transition attempted on a done item is
-//! refused and the item is left unchanged. Unknown ids are refused.
+//! Queries: `next_pending` is the first `Pending` item in order
+//! (`Done`, `Skipped` and `Blocked` items are passed over), and
+//! `first_blocked` is the first `Blocked` item in order.
+//!
+//! `Done` is terminal for per-item transitions: every transition
+//! attempted on a done item is refused and the item is left unchanged.
+//! Unknown ids are refused. [`OnboardingChecklist::reset`] is the sole
+//! exception: it is a whole-checklist operation that returns every
+//! item, `Done` items included, to `Pending`.
 
 use std::fmt;
 
@@ -219,6 +226,25 @@ impl OnboardingChecklist {
         (done, self.items.len())
     }
 
+    /// The first `Pending` item in order, if any. `Done`, `Skipped`
+    /// and `Blocked` items are passed over, so a blocked item is
+    /// never the next pending item; use [`Self::first_blocked`] to
+    /// surface it. `None` when no item is pending, including for an
+    /// empty checklist.
+    pub fn next_pending(&self) -> Option<&ChecklistItem> {
+        self.items
+            .iter()
+            .find(|item| item.state == ChecklistState::Pending)
+    }
+
+    /// The first `Blocked` item in order, if any. `None` when no item
+    /// is blocked, including for an empty checklist.
+    pub fn first_blocked(&self) -> Option<&ChecklistItem> {
+        self.items
+            .iter()
+            .find(|item| item.state == ChecklistState::Blocked)
+    }
+
     /// True only when no item is `Pending` or `Blocked`: every item is
     /// `Done` or `Skipped` (vacuously true for an empty checklist).
     pub fn is_complete(&self) -> bool {
@@ -228,6 +254,20 @@ impl OnboardingChecklist {
                 ChecklistState::Pending | ChecklistState::Blocked
             )
         })
+    }
+
+    /// Return every item to `Pending`, clearing any block reason.
+    ///
+    /// This applies regardless of current state: `Done` items are
+    /// reset too, even though `Done` is terminal for the per-item
+    /// transitions above. After `reset`, [`Self::progress`] is
+    /// `(0, total)` and no item is blocked. A no-op on an empty
+    /// checklist.
+    pub fn reset(&mut self) {
+        for item in &mut self.items {
+            item.state = ChecklistState::Pending;
+            item.blocked_reason = None;
+        }
     }
 }
 
@@ -240,4 +280,104 @@ pub fn default_checklist() -> OnboardingChecklist {
         ChecklistItem::new("register-mcp-host", "Register an MCP host"),
         ChecklistItem::new("run-doctor", "Run doctor"),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_pending_skips_done_and_skipped() {
+        let mut checklist = default_checklist();
+        assert_eq!(
+            checklist.next_pending().map(|item| item.id.as_str()),
+            Some("connect-model-key")
+        );
+
+        checklist.complete("connect-model-key").unwrap();
+        checklist.skip("index-repo").unwrap();
+
+        assert_eq!(
+            checklist.next_pending().map(|item| item.id.as_str()),
+            Some("register-mcp-host")
+        );
+
+        checklist.complete("register-mcp-host").unwrap();
+        checklist.skip("run-doctor").unwrap();
+
+        assert_eq!(checklist.next_pending(), None);
+        assert_eq!(checklist.first_blocked(), None);
+    }
+
+    #[test]
+    fn blocked_is_not_next_pending_but_is_first_blocked() {
+        let mut checklist = default_checklist();
+        checklist.complete("connect-model-key").unwrap();
+        checklist.block("index-repo", "waiting for access").unwrap();
+
+        // The blocked item is passed over for next_pending...
+        assert_eq!(
+            checklist.next_pending().map(|item| item.id.as_str()),
+            Some("register-mcp-host")
+        );
+        // ...but is found, with its reason, by first_blocked.
+        let blocked = checklist.first_blocked().expect("a blocked item");
+        assert_eq!(blocked.id, "index-repo");
+        assert_eq!(
+            blocked.blocked_reason.as_deref(),
+            Some("waiting for access")
+        );
+
+        // With nothing pending left, next_pending is None while the
+        // blocked item is still reported.
+        checklist.skip("register-mcp-host").unwrap();
+        checklist.skip("run-doctor").unwrap();
+        assert_eq!(checklist.next_pending(), None);
+        assert_eq!(
+            checklist.first_blocked().map(|item| item.id.as_str()),
+            Some("index-repo")
+        );
+    }
+
+    #[test]
+    fn reset_restores_progress_and_unblocks() {
+        let mut checklist = default_checklist();
+        let total = checklist.items.len();
+
+        checklist.complete("connect-model-key").unwrap();
+        checklist.skip("index-repo").unwrap();
+        checklist
+            .block("register-mcp-host", "waiting for access")
+            .unwrap();
+        assert_eq!(checklist.progress(), (1, total));
+        assert!(checklist.first_blocked().is_some());
+
+        checklist.reset();
+
+        assert_eq!(checklist.progress(), (0, total));
+        assert_eq!(checklist.first_blocked(), None);
+        assert!(!checklist.is_complete());
+        for item in &checklist.items {
+            assert_eq!(item.state, ChecklistState::Pending, "{}", item.id);
+            assert_eq!(item.blocked_reason, None, "{}", item.id);
+        }
+        // The previously done item was reset too, and is next again.
+        assert_eq!(
+            checklist.next_pending().map(|item| item.id.as_str()),
+            Some("connect-model-key")
+        );
+    }
+
+    #[test]
+    fn queries_and_reset_handle_an_empty_checklist() {
+        let mut checklist = OnboardingChecklist::new(vec![]);
+        assert_eq!(checklist.next_pending(), None);
+        assert_eq!(checklist.first_blocked(), None);
+
+        checklist.reset();
+
+        assert_eq!(checklist.progress(), (0, 0));
+        assert_eq!(checklist.next_pending(), None);
+        assert_eq!(checklist.first_blocked(), None);
+    }
 }
