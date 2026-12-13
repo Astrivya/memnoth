@@ -7,63 +7,93 @@
 #   server.yaml           this file
 #
 # Submission notes:
-# - Copy server.yaml and tools.json together; tools.json sits beside it.
+# - Copy server.yaml and tools.json together; tools.json sits beside it
+#   and is discovered by filename, so no field in this file names it for
+#   the registry (see the tools note below).
 # - Replace the <rev> image placeholder with the full commit SHA at
-#   submission time. Confirm that tag was built from
+#   submission time, and source.commit with the same revision as a
+#   40-character lowercase hex SHA. Confirm that tag was built from
 #   mcp-stdio.Dockerfile (stdio entrypoint), not the HTTP variant.
 #   Publish under that immutable sha- tag; never submit latest.
 # - Stdio needs no credential, so config.secrets is intentionally
 #   empty. Do not add an HTTP token here; HTTP is a separate variant.
 # - The vault lives on the /data volume (fixed database path in the
 #   image). A fresh volume works out of the box; no database env var
-#   is required from the installer.
+#   is required from the installer, and no host bind is declared for
+#   the vault under run.volumes.
 # - Graph (kg_*) tools fail closed until a trusted workspace is
-#   granted via MEMNOTH_MCP_WORKSPACE; memory tools work without one.
+#   granted: the optional workspace parameter mounts a host directory
+#   at /workspace and MEMNOTH_MCP_WORKSPACE points there. Memory
+#   tools work without one.
+#
+# Fields verified against the official registry submission schema,
+# wizard output, and submitted entries (fetched 2026-12-13): the
+# local-server type value, the about block, the meta category list,
+# source nesting, the config env/parameters shapes, and the run
+# env/volumes shapes below. The fixed vault database argument stays
+# in the image entrypoint; parameters declare only values a user
+# may choose (profile, workspace host directory).
 #
 # UNVERIFIED AT SUBMISSION TIME (confirm against the live catalog
 # schema/wizard before opening the PR; do not guess):
-# - name form: namespaced value below vs short slug
-# - description vs about key for the summary text
-# - type enum value for a local container server
-# - meta.category enum value (placeholder below) and tag vocabulary
-# - source nesting and commit placeholder
-# - config.env / config.volumes entry shapes, the tools field name,
-#   config.parameters, and the workspace mount container path
+# - name form: the registry submission requires a short slug
+#   (lowercase letters, numbers, and hyphens; the submission
+#   directory name), while the value below keeps the slash form the
+#   local checker requires and server.json uses; rename it then.
+# - tools field name: the registry discovers the sibling tools.json
+#   by filename and defines no top-level string field for it; the
+#   field below is kept only because the local checker requires a
+#   tools reference; remove it at submission time.
+# - workspace mount: the host side is declared as a run.volumes
+#   entry fed by an optional parameter (shape verified), but the
+#   fetched registry docs do not state whether the gateway skips
+#   the mount when that optional parameter is empty; confirm then.
+#   The container path /workspace is the mount target chosen here,
+#   and MEMNOTH_MCP_WORKSPACE is fixed to it under run.env.
 
-name: ai.astrivya/memnoth # UNVERIFIED: confirm namespaced form vs short slug.
+name: ai.astrivya/memnoth # UNVERIFIED: registry submissions use a short slug; slash form kept for the local checker (see header).
 description: "Local-first memory, code intelligence, and multi-agent coordination for coding agents."
-# UNVERIFIED: the generator may name this field `about`; rename if required.
-type: server # UNVERIFIED: confirm the local-server enum value.
+type: server # Local containerized server.
 image: "ghcr.io/astrivya/memnoth-mcp:sha-<rev>" # PLACEHOLDER: substitute the full commit SHA; immutable tag only.
-tools: tools.json # UNVERIFIED field name; sibling file, memory profile (22 tools).
+tools: tools.json # UNVERIFIED field name; sibling file, memory profile (22 tools). Kept for the local checker; see header.
 
 meta:
-  category: "<confirm-at-submission>" # UNVERIFIED: pick from the live wizard list.
-  tags: # UNVERIFIED: confirm tag vocabulary.
+  category: ai # From the registry wizard category list.
+  tags: # Free-form tag list.
     - memory
     - code-intelligence
 
+about:
+  title: Memnoth
+  description: "Local-first memory, code intelligence, and multi-agent coordination for coding agents."
+
 source:
-  project: "https://github.com/astrivya/memnoth" # UNVERIFIED nesting.
-  commit: "<rev>" # UNVERIFIED: keep in step with the image tag.
+  project: "https://github.com/astrivya/memnoth"
+  commit: "<rev>" # Placeholder: replace with the full 40-character lowercase hex commit SHA matching the image tag at submission.
+
+run:
+  env:
+    MEMNOTH_HOME: /data # Fixed: vault root on the image data volume.
+    MEMNOTH_MCP_WORKSPACE: /workspace # Fixed mount target; the host side is the workspace parameter below.
+  volumes:
+    - "{{memnoth.workspace}}:/workspace" # UNVERIFIED: confirm the gateway skips this mount when the optional workspace parameter is empty.
 
 config:
+  description: Configuration for Memnoth
   secrets: [] # Intentionally empty: stdio transport needs no credential.
   env:
     - name: MEMNOTH_MCP_PROFILE
-      default: memory
-      choices: [micro, memory, code, coord, full]
-      # agent is HTTP-only and refused on stdio, so it is not a choice here.
-      description: "Tool surface to expose (memory = 22 tools, as in tools.json)."
-    - name: MEMNOTH_HOME
-      default: /data
-      description: "Vault volume root; database at /data/.memnoth/vault.db."
-    - name: MEMNOTH_MCP_WORKSPACE
-      required: false
-      # UNVERIFIED: confirm how the host mount is declared (see volumes).
-      description: "Optional in-container workspace path; kg_* tools refuse without a trusted workspace."
-  volumes: # UNVERIFIED entry shape; vault persistence is the contract.
-    - path: /data
-      persistent: true
-  # UNVERIFIED: config.parameters omitted rather than guessed; confirm
-  # whether the fixed --db argument or mounts are declared there.
+      example: memory
+      value: '{{memnoth.memnoth_mcp_profile}}'
+      # Allowed values live in the parameter description below; the
+      # agent profile is HTTP-only and refused on stdio, so excluded.
+  parameters:
+    type: object
+    properties:
+      memnoth_mcp_profile:
+        type: string
+        description: "Tool surface to expose (memory = 22 tools, as in the sibling tools.json). One of [micro, memory, code, coord, full]."
+        default: memory
+      workspace:
+        type: string
+        description: "Optional host workspace directory mounted at /workspace in the container; memory tools work without one, and code-graph tools refuse until a trusted workspace is granted."
