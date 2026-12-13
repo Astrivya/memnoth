@@ -730,6 +730,28 @@ pub fn gate_names() -> Vec<&'static str> {
     GATE_NAMES.to_vec()
 }
 
+/// Whether every real gate row passed, fail-closed when none are present.
+///
+/// Pure: reads only `Gate::passed` from `summary` and matches row names against
+/// the real [`GATE_NAMES`] constant — no I/O, no clock, no invented fields.
+/// A row whose name is not in [`GATE_NAMES`] is ignored, so surplus and unknown
+/// rows (even failed ones) cannot decide this result. Duplicate real rows do
+/// count: a single failed real row keeps the answer `false`. With zero real
+/// rows the answer is `false` — nothing was measured, so nothing is declared
+/// passed.
+pub fn all_gates_passed(summary: &GateSummary) -> bool {
+    let mut real_rows = 0usize;
+    for gate in &summary.gates {
+        if GATE_NAMES.contains(&gate.name.as_str()) {
+            real_rows += 1;
+            if !gate.passed {
+                return false;
+            }
+        }
+    }
+    real_rows > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +917,86 @@ mod tests {
                 .iter()
                 .all(|label| names.contains(label))
         );
+    }
+
+    #[test]
+    fn all_gates_passed_matches_exact_table() {
+        let make = |index: usize, passed: bool| Gate {
+            name: GATE_NAMES[index].to_string(),
+            passed,
+            ms: 0,
+            detail: String::new(),
+        };
+        // A row the runner never produces: it must not decide the result.
+        let surplus = Gate {
+            name: "unexpected_row".to_string(),
+            passed: false,
+            ms: 0,
+            detail: String::new(),
+        };
+
+        let cases: Vec<(GateSummary, bool)> = vec![
+            // zero: nothing measured yet — fail-closed
+            (GateSummary { gates: vec![] }, false),
+            // all-pass: every measured gate passed
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, true)).collect(),
+                },
+                true,
+            ),
+            // one-fail: a single failed real row sinks the whole result
+            (
+                GateSummary {
+                    gates: vec![
+                        make(0, true),
+                        make(1, true),
+                        make(2, false),
+                        make(3, true),
+                        make(4, true),
+                    ],
+                },
+                false,
+            ),
+            // all-fail: every gate failed
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, false)).collect(),
+                },
+                false,
+            ),
+            // surplus: unknown failed rows and duplicate passing real rows are
+            // ignored; with every real row passing the answer is still true
+            (
+                GateSummary {
+                    gates: vec![
+                        make(4, true),
+                        make(4, true),
+                        surplus.clone(),
+                        make(0, true),
+                        make(1, true),
+                        make(2, true),
+                        make(3, true),
+                    ],
+                },
+                true,
+            ),
+            // surplus only: zero real rows even though rows exist — fail-closed
+            (
+                GateSummary {
+                    gates: vec![surplus],
+                },
+                false,
+            ),
+        ];
+
+        for (summary, expected) in cases {
+            let rows: Vec<(&str, bool)> = summary
+                .gates
+                .iter()
+                .map(|gate| (gate.name.as_str(), gate.passed))
+                .collect();
+            assert_eq!(all_gates_passed(&summary), expected, "rows: {rows:?}");
+        }
     }
 }
