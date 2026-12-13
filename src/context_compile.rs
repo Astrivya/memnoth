@@ -1337,21 +1337,27 @@ mod tests {
     #[test]
     fn plan_diff_is_empty_only_when_all_lists_are_empty() {
         assert!(PlanDiff::default().is_empty());
-        assert!(!PlanDiff {
-            kept: vec!["narrative-a".to_string()],
-            ..PlanDiff::default()
-        }
-        .is_empty());
-        assert!(!PlanDiff {
-            dropped: vec!["narrative-b".to_string()],
-            ..PlanDiff::default()
-        }
-        .is_empty());
-        assert!(!PlanDiff {
-            added: vec!["narrative-c".to_string()],
-            ..PlanDiff::default()
-        }
-        .is_empty());
+        assert!(
+            !PlanDiff {
+                kept: vec!["narrative-a".to_string()],
+                ..PlanDiff::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !PlanDiff {
+                dropped: vec!["narrative-b".to_string()],
+                ..PlanDiff::default()
+            }
+            .is_empty()
+        );
+        assert!(
+            !PlanDiff {
+                added: vec!["narrative-c".to_string()],
+                ..PlanDiff::default()
+            }
+            .is_empty()
+        );
     }
 
     #[test]

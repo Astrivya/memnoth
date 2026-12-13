@@ -35,7 +35,7 @@
 //! by the caller (`<store path> + ".compact"` by convention, see
 //! [`sidecar_path`]). The original `graph.db` bytes are never modified.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use memnoth_codegraph::Store as ExistingStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
