@@ -239,6 +239,23 @@ pub fn visible_tool_count(tools: &[String]) -> usize {
     tools.len()
 }
 
+/// The distinct names in `tools`, in first-occurrence order.
+///
+/// Blanks (empty strings) are ignored; every other name is kept byte-for-byte —
+/// no trimming and no normalization, so a whitespace-only string is a name in
+/// its own right. Pure composition over `tools`: no I/O, no clock. Unlike
+/// [`visible_tool_count`], this de-duplicates, keeping the earliest copy.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn unique_visible_tools(tools: &[String]) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    tools
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .filter(|name| seen.insert(*name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +360,67 @@ mod tests {
             // Composition invariant: the count is exactly len(), and it agrees
             // with the number rendered on the first line of the block helper.
             assert_eq!(visible_tool_count(tools), tools.len(), "{label}");
+        }
+    }
+
+    #[test]
+    fn unique_visible_tools_deduplicates_in_first_occurrence_order() {
+        // (label, input, expected) — expected is the distinct names in the order
+        // they first appear; blanks drop and everything else is kept verbatim.
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec!["only"]),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                vec!["kg_search", "now", "vault_search"],
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                vec!["x"],
+            ),
+            (
+                "duplicates keep first position",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                vec!["a", "b", "c"],
+            ),
+            (
+                "blanks ignored",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                vec!["a", "b"],
+            ),
+            ("all blanks", vec!["".into(), "".into()], vec![]),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), " ".into(), "\t".into()],
+                vec![" ", "a", "\t"],
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "工具".into(),
+                    "café".into(),
+                    "κόσμος".into(),
+                    "工具".into(),
+                ],
+                vec!["café", "工具", "κόσμος"],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = unique_visible_tools(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: no repeats, no blanks, and every returned
+            // name came from the input. Order is asserted by the exact cases.
+            let mut seen: Vec<&str> = Vec::new();
+            for name in &got {
+                assert!(!name.is_empty(), "{label}");
+                assert!(!seen.contains(name), "{label}: duplicate {name:?}");
+                assert!(tools.iter().any(|t| t.as_str() == *name), "{label}");
+                seen.push(name);
+            }
         }
     }
 }

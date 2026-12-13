@@ -808,6 +808,22 @@ pub fn gate_label(index: usize) -> Option<&'static str> {
     gate_names().get(index).copied()
 }
 
+/// Real gate labels for a sequence of declaration indices, in input order.
+///
+/// Pure: maps each in-range index through [`gate_label`] and skips any index
+/// that is out of range — no I/O, no clock, no invented strings. Input order is
+/// preserved and duplicates are kept (each occurrence yields its own label),
+/// so the result length is at most the input length. Every returned label comes
+/// from the real [`GATE_NAMES`] constant via [`gate_label`], so no label can be
+/// invented. An empty input yields an empty vector; all-out-of-range indices
+/// yield an empty vector.
+pub fn gate_sequence(indices: &[usize]) -> Vec<&'static str> {
+    indices
+        .iter()
+        .filter_map(|index| gate_label(*index))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,5 +1322,90 @@ mod tests {
             assert_eq!(gate_label(index), None, "index: {index}");
             assert!(index >= gate_count());
         }
+    }
+
+    #[test]
+    fn gate_sequence_matches_exact_table() {
+        // Table-driven exact expectations: each input sequence maps to exactly
+        // the listed labels, in input order, with out-of-range indices skipped
+        // and duplicates preserved.
+        let cases: Vec<(Vec<usize>, Vec<&'static str>)> = vec![
+            // empty: no indices, no labels
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                vec![
+                    "handshake",
+                    "tools_list_stability",
+                    "call_latency",
+                    "read_only_denial",
+                    "config_parity",
+                ],
+            ),
+            // valid but reversed: output follows input order, not declaration order
+            (
+                vec![4, 3, 2, 1, 0],
+                vec![
+                    "config_parity",
+                    "read_only_denial",
+                    "call_latency",
+                    "tools_list_stability",
+                    "handshake",
+                ],
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors keep their order
+            (
+                vec![0, 5, 2, 99, 4],
+                vec!["handshake", "call_latency", "config_parity"],
+            ),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each occurrence yields its own label, order preserved
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                vec![
+                    "handshake",
+                    "handshake",
+                    "call_latency",
+                    "call_latency",
+                    "config_parity",
+                    "config_parity",
+                ],
+            ),
+        ];
+
+        for (indices, expected) in cases {
+            let labels = gate_sequence(&indices);
+            assert_eq!(labels, expected, "indices: {indices:?}");
+            assert!(
+                labels.len() <= indices.len(),
+                "more labels than indices: {indices:?}"
+            );
+            // No invented label: every result is a real gate name.
+            assert!(
+                labels.iter().all(|label| GATE_NAMES.contains(label)),
+                "invented label: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_sequence_agrees_with_gate_label() {
+        // Composition invariant: a single index maps to exactly its gate_label.
+        for index in 0..gate_count() {
+            assert_eq!(
+                gate_sequence(&[index]),
+                vec![gate_label(index).expect("real index")]
+            );
+            assert_eq!(gate_sequence(&[index]).len(), 1);
+        }
+        // Out-of-range indices contribute nothing.
+        for index in [gate_count(), gate_count() + 1, usize::MAX] {
+            assert!(gate_sequence(&[index]).is_empty(), "index: {index}");
+        }
+        // Repeating an index repeats exactly its label, input order intact.
+        let repeated = gate_sequence(&[2, 2, 2]);
+        assert_eq!(repeated, vec![GATE_NAMES[2], GATE_NAMES[2], GATE_NAMES[2]]);
     }
 }
