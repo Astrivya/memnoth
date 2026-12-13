@@ -12,6 +12,29 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::context::AppContext;
 use crate::kg;
 use crate::output::{ErrorOutcome, ExitCode, Outcome};
+
+/// One line in a watch target list: what is watched and the subject it applies
+/// to. Stored order is meaningful — rendering never sorts or merges targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchTarget {
+    pub kind: String,
+    pub subject: String,
+}
+
+/// Render watch targets as one line each, in stored order: `<kind> <subject>`.
+/// An empty slice renders as the fixed string `no targets`. Pure: no I/O, no
+/// clock, no mutation.
+pub fn render_watch_targets_text(targets: &[WatchTarget]) -> String {
+    if targets.is_empty() {
+        return "no targets".to_string();
+    }
+    targets
+        .iter()
+        .map(|target| format!("{} {}", target.kind, target.subject))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Run `mn watch`.
 pub fn run(ctx: &AppContext, args: &crate::cli::WatchArgs) -> Result<Outcome, ErrorOutcome> {
     let start = Instant::now();
@@ -603,6 +626,33 @@ mod tests {
             files: vec!["src/lib.rs".to_string()],
             symbols: 3,
         }
+    }
+
+    #[test]
+    fn render_watch_targets_text_mixed_is_exact_in_stored_order() {
+        let targets = vec![
+            WatchTarget {
+                kind: "file".to_string(),
+                subject: "src/lib.rs".to_string(),
+            },
+            WatchTarget {
+                kind: "dir".to_string(),
+                subject: "src".to_string(),
+            },
+            WatchTarget {
+                kind: "vault".to_string(),
+                subject: "notes.db".to_string(),
+            },
+        ];
+        assert_eq!(
+            render_watch_targets_text(&targets),
+            "file src/lib.rs\ndir src\nvault notes.db"
+        );
+    }
+
+    #[test]
+    fn render_watch_targets_text_empty_is_the_sentinel() {
+        assert_eq!(render_watch_targets_text(&[]), "no targets");
     }
 
     #[test]

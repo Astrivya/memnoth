@@ -309,6 +309,15 @@ fn binds_privately(host: &str) -> bool {
     is_loopback_name(&host_name(host))
 }
 
+/// One-line, machine-readable status for a `serve` instance.
+///
+/// `bool`'s `Display` is lowercase, so the bound field is a stable token a
+/// caller can compare without folding case. The line carries no paths or token,
+/// only whether the listener bound and which port it reports.
+pub fn render_serve_status(bound: bool, port: u16) -> String {
+    format!("serve bound={bound} port={port}")
+}
+
 /// The token in force: flag, then environment, then the machine's token file.
 fn resolve_token(ctx: &AppContext, requested: Option<&str>) -> Result<ServeToken, ErrorOutcome> {
     if let Some(token) = requested {
@@ -756,6 +765,23 @@ mod tests {
         assert!(!binds_privately("0.0.0.0"));
         assert!(!binds_privately("::"));
         assert!(!binds_privately("192.168.1.5"));
+    }
+
+    #[test]
+    fn render_serve_status_is_one_line_with_lowercase_bool() {
+        assert_eq!(
+            render_serve_status(true, 3030),
+            "serve bound=true port=3030"
+        );
+        assert_eq!(
+            render_serve_status(false, 3030),
+            "serve bound=false port=3030"
+        );
+        assert_eq!(render_serve_status(false, 0), "serve bound=false port=0");
+        assert_eq!(
+            render_serve_status(true, 65535),
+            "serve bound=true port=65535"
+        );
     }
 
     fn guarded_router(token: &str) -> Router {

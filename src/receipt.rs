@@ -729,6 +729,14 @@ fn render_bound(receipt: &Receipt, present: bool) -> String {
     out
 }
 
+/// A one-line summary of a receipt: its kind and sequence number.
+///
+/// Pure — no I/O, clock, or environment. `kind` is printed verbatim: a blank
+/// kind yields `receipt kind= seq=<n>`, never a guessed name.
+pub fn render_receipt_summary(kind: &str, seq: u64) -> String {
+    format!("receipt kind={kind} seq={seq}")
+}
+
 /// The beliefs the vault held about the symbols this change moved.
 ///
 /// Only measured at `HEAD`: the vault answers for the working revision, and
@@ -1150,5 +1158,31 @@ mod tests {
         assert_eq!(sha256_hex(b"").len(), 64);
         assert_eq!(sha256_hex(b"a"), sha256_hex(b"a"));
         assert_ne!(sha256_hex(b"a"), sha256_hex(b"b"));
+    }
+
+    #[test]
+    fn render_receipt_summary_exact_cases() {
+        assert_eq!(
+            render_receipt_summary("write", 1),
+            "receipt kind=write seq=1"
+        );
+        assert_eq!(
+            render_receipt_summary("verify", 42),
+            "receipt kind=verify seq=42"
+        );
+        assert_eq!(render_receipt_summary("", 0), "receipt kind= seq=0");
+        // Whitespace is printed verbatim, not trimmed into a guessed name.
+        assert_eq!(render_receipt_summary(" ", 3), "receipt kind=  seq=3");
+        assert_eq!(
+            render_receipt_summary("commit-hook", u64::MAX),
+            format!("receipt kind=commit-hook seq={}", u64::MAX)
+        );
+    }
+
+    #[test]
+    fn render_receipt_summary_is_a_single_line() {
+        let text = render_receipt_summary("write", 7);
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
     }
 }
