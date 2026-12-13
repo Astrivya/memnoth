@@ -622,12 +622,8 @@ pub fn classify_past_change(
     let trimmed = symbol.trim();
     let name = if !trimmed.is_empty() {
         trimmed.to_owned()
-    } else if let Some(after) = after {
-        after.name.clone()
-    } else if let Some(before) = before {
-        before.name.clone()
     } else {
-        return None;
+        after.or(before)?.name.clone()
     };
     Some(PastDiffVerdict::new(name, change))
 }
@@ -636,6 +632,7 @@ pub fn classify_past_change(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn version(
         id: &str,
         generation: u64,
@@ -792,7 +789,7 @@ mod tests {
             "body-a",
         );
 
-        let resolution = resolve_continuity(&source, &[renamed.clone()]);
+        let resolution = resolve_continuity(&source, std::slice::from_ref(&renamed));
         assert_eq!(resolution.version(), Some(&renamed));
     }
 

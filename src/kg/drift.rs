@@ -138,11 +138,7 @@ impl AlarmKind {
     /// separators and any letter case. An unknown label is an error,
     /// never a silent default.
     pub fn parse(label: &str) -> Result<Self, AlarmError> {
-        let normalized = label
-            .trim()
-            .to_ascii_lowercase()
-            .replace('-', "_")
-            .replace(' ', "_");
+        let normalized = label.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         if let Some(kind) = Self::ALL
             .iter()
             .find(|kind| kind.label() == normalized || kind.id().to_ascii_lowercase() == normalized)
