@@ -550,6 +550,39 @@ pub fn plan_is_servable(plan: &MaterialisationPlan) -> bool {
     execute_plan(plan).is_servable()
 }
 
+/// The three facts a surface reports about one [`MaterialisationPlan`].
+///
+/// Every field is recomputed from the plan as given, so a hand-built plan
+/// gets the same audit as a planned one. Servability delegates to
+/// [`plan_is_servable`] (and so to [`execute_plan`]), which refuses a plan
+/// that contradicts its own tier; the tier label and the cost units are
+/// read straight from the plan's own fields. The label is the plan's
+/// claimed tier even when the plan is refused — a refusal does not erase
+/// what the plan said it was going to do, it only makes it unservable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanAudit {
+    /// Whether [`execute_plan`] can act on the plan without refusing it.
+    pub servable: bool,
+    /// The stable label of the plan's chosen tier, refused or not.
+    pub tier_label: &'static str,
+    /// The chosen tier's estimated cost in units, as the plan recorded it.
+    pub cost_units: usize,
+}
+
+/// Audit `plan` into the three facts a surface reports about it.
+///
+/// Pure and fail-closed: nothing is opened or parsed, and no estimate is
+/// recomputed. `servable` is [`plan_is_servable`] of the plan as given,
+/// `tier_label` is its tier's stable label, and `cost_units` is the plan's
+/// recorded chosen-tier estimate in units.
+pub fn audit_plan(plan: &MaterialisationPlan) -> PlanAudit {
+    PlanAudit {
+        servable: plan_is_servable(plan),
+        tier_label: plan.tier.label(),
+        cost_units: plan.estimated_cost_units as usize,
+    }
+}
+
 /// Render a [`MaterialisationOutcome`] as one line of text, with no
 /// trailing newline.
 ///
@@ -1307,6 +1340,18 @@ mod tests {
         }
     }
 
+    fn audited_hand_plan(
+        tier: MaterialisationTier,
+        generation_id: Option<&str>,
+        reused: &[&str],
+        missing: &[&str],
+        cost_units: u64,
+    ) -> MaterialisationPlan {
+        let mut plan = hand_plan(tier, generation_id, reused, missing);
+        plan.estimated_cost_units = cost_units;
+        plan
+    }
+
     #[test]
     fn query_trims_and_refuses_blank_parts() {
         let query = PastQuery::new("  v1.2  ", "  charge  ").expect("non-blank parts");
@@ -1962,6 +2007,73 @@ mod tests {
             assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
             assert!(!plan_is_servable(&plan));
         }
+    }
+
+    #[test]
+    fn audit_plan_reports_each_tier_and_refusal_exactly() {
+        // Cached: servable, the cached label, and its recorded cost units.
+        let cached = audited_hand_plan(
+            MaterialisationTier::CachedGeneration,
+            Some("g-1"),
+            &[],
+            &[],
+            0,
+        );
+        assert_eq!(
+            audit_plan(&cached),
+            PlanAudit {
+                servable: true,
+                tier_label: "cached_generation",
+                cost_units: 0,
+            }
+        );
+
+        // Reuse: servable, the reuse label, cost read from the plan field.
+        let reuse = audited_hand_plan(
+            MaterialisationTier::FragmentReuse,
+            None,
+            &["frag-a", "frag-b"],
+            &[],
+            2,
+        );
+        assert_eq!(
+            audit_plan(&reuse),
+            PlanAudit {
+                servable: true,
+                tier_label: "fragment_reuse",
+                cost_units: 2,
+            }
+        );
+
+        // Cold: servable at a parse, the cold label, the cold cost units.
+        let cold = audited_hand_plan(MaterialisationTier::ColdParse, None, &[], &["frag-b"], 8);
+        assert_eq!(
+            audit_plan(&cold),
+            PlanAudit {
+                servable: true,
+                tier_label: "cold_parse",
+                cost_units: 8,
+            }
+        );
+
+        // Refused: the plan still reports its own tier label and cost, but
+        // servability comes from execute_plan, which refuses a cold plan
+        // that names a generation it never earned.
+        let refused = audited_hand_plan(
+            MaterialisationTier::ColdParse,
+            Some("g-1"),
+            &[],
+            &["frag-b"],
+            3,
+        );
+        assert_eq!(
+            audit_plan(&refused),
+            PlanAudit {
+                servable: false,
+                tier_label: "cold_parse",
+                cost_units: 3,
+            }
+        );
     }
 
     #[test]

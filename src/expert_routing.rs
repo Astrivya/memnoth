@@ -22,6 +22,8 @@
 //!   text lines, in stored order.
 //! * [`render_open_offers_text`] (slice 6) renders every open offer,
 //!   grouped by candidate.
+//! * [`render_response_text`] (slice 7) renders a candidate's response as
+//!   one text line, appending a note only when one is present and non-empty.
 //!
 //! Everything is pure and integer-based: no clocks, no files, no network.
 //! The weight constants below are the published parameters of this slice;
@@ -786,6 +788,44 @@ pub fn render_open_offers_text(inbox: &RoutingInbox) -> String {
     }
 }
 
+/// Render one candidate response as text: a single line with no trailing
+/// newline.
+///
+/// The three variants render as `<id> accept`, `<id> decline <reason>`, and
+/// `<id> redirect <to> <reason>`, where `<reason>` is the [`DeclineReason`]
+/// variant name. Accept carries no note field. Decline and redirect carry an
+/// optional note, appended as a trailing space-separated token only when the
+/// field holds a non-empty string: an absent or empty note adds no token and
+/// leaves the base form unchanged. Rendering is pure and deterministic: the
+/// same id and response always yield the same text, and nothing about the
+/// offer, receiver, or accumulated weights enters it.
+pub fn render_response_text(id: &str, response: &RoutingResponse) -> String {
+    match response {
+        RoutingResponse::Accept => format!("{id} accept"),
+        RoutingResponse::Decline { reason, note } => {
+            let mut text = format!("{id} decline {reason:?}");
+            if let Some(note) = response_note(note) {
+                text.push(' ');
+                text.push_str(note);
+            }
+            text
+        }
+        RoutingResponse::Redirect { to, reason, note } => {
+            let mut text = format!("{id} redirect {to} {reason:?}");
+            if let Some(note) = response_note(note) {
+                text.push(' ');
+                text.push_str(note);
+            }
+            text
+        }
+    }
+}
+
+/// The note on a decline or redirect, only when it holds actual text.
+fn response_note(note: &Option<String>) -> Option<&str> {
+    note.as_deref().filter(|note| !note.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1525,6 +1565,105 @@ mod tests {
             .respond(&id, RoutingResponse::Accept)
             .expect("accept lands");
         assert_eq!(render_open_offers_text(&inbox), "no open offers");
+    }
+
+    #[test]
+    fn render_response_text_renders_each_variant_exactly() {
+        assert_eq!(
+            render_response_text("offer-1", &RoutingResponse::Accept),
+            "offer-1 accept"
+        );
+        assert_eq!(
+            render_response_text(
+                "offer-1",
+                &RoutingResponse::decline(DeclineReason::NoLongerOwnsThis),
+            ),
+            "offer-1 decline NoLongerOwnsThis"
+        );
+        assert_eq!(
+            render_response_text(
+                "offer-1",
+                &RoutingResponse::redirect("m.rivera", DeclineReason::WrongKind),
+            ),
+            "offer-1 redirect m.rivera WrongKind"
+        );
+        // Every closed reason renders by its variant name, not by its weight.
+        assert_eq!(
+            render_response_text(
+                "offer-1",
+                &RoutingResponse::decline(DeclineReason::NeverKnewThis),
+            ),
+            "offer-1 decline NeverKnewThis"
+        );
+    }
+
+    #[test]
+    fn render_response_text_appends_a_note_only_when_present_and_non_empty() {
+        // Accept has no note field at all.
+        assert_eq!(
+            render_response_text("offer-2", &RoutingResponse::Accept),
+            "offer-2 accept"
+        );
+        // Absent and empty notes add no token to either note-bearing variant.
+        assert_eq!(
+            render_response_text(
+                "offer-2",
+                &RoutingResponse::Decline {
+                    reason: DeclineReason::AtCapacity,
+                    note: None,
+                },
+            ),
+            "offer-2 decline AtCapacity"
+        );
+        assert_eq!(
+            render_response_text(
+                "offer-2",
+                &RoutingResponse::Decline {
+                    reason: DeclineReason::AtCapacity,
+                    note: Some(String::new()),
+                },
+            ),
+            "offer-2 decline AtCapacity"
+        );
+        assert_eq!(
+            render_response_text(
+                "offer-2",
+                &RoutingResponse::Redirect {
+                    to: "m.rivera".to_string(),
+                    reason: DeclineReason::NoLongerOwnsThis,
+                    note: None,
+                },
+            ),
+            "offer-2 redirect m.rivera NoLongerOwnsThis"
+        );
+        // A present, non-empty note is appended as a trailing token.
+        assert_eq!(
+            render_response_text(
+                "offer-2",
+                &RoutingResponse::Decline {
+                    reason: DeclineReason::NeedsContext,
+                    note: Some("more detail please".to_string()),
+                },
+            ),
+            "offer-2 decline NeedsContext more detail please"
+        );
+        assert_eq!(
+            render_response_text(
+                "offer-2",
+                &RoutingResponse::Redirect {
+                    to: "m.rivera".to_string(),
+                    reason: DeclineReason::NoLongerOwnsThis,
+                    note: Some("ask priya instead".to_string()),
+                },
+            ),
+            "offer-2 redirect m.rivera NoLongerOwnsThis ask priya instead"
+        );
+        // Rendering is deterministic: the same input renders the same twice.
+        let response = RoutingResponse::decline(DeclineReason::WrongKind);
+        assert_eq!(
+            render_response_text("offer-2", &response),
+            render_response_text("offer-2", &response)
+        );
     }
 
     #[test]
