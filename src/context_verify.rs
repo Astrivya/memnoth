@@ -390,6 +390,11 @@ pub fn render(verdict: &Verification) -> String {
     out
 }
 
+/// A one-line, machine-readable summary of a verification pass.
+pub fn render_verify_summary(checked: usize, mismatched: usize) -> String {
+    format!("verify checked={checked} mismatched={mismatched}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +509,27 @@ mod tests {
         receipt.v = 99;
         let err = verify(&receipt.to_json().unwrap(), &pieces).unwrap_err();
         assert!(matches!(err, VerifyError::InvalidReceipt(_)));
+    }
+
+    #[test]
+    fn verify_summary_renders_exact_cases() {
+        assert_eq!(render_verify_summary(0, 0), "verify checked=0 mismatched=0");
+        assert_eq!(render_verify_summary(1, 0), "verify checked=1 mismatched=0");
+        assert_eq!(render_verify_summary(0, 1), "verify checked=0 mismatched=1");
+        assert_eq!(
+            render_verify_summary(12, 3),
+            "verify checked=12 mismatched=3"
+        );
+        assert_eq!(
+            render_verify_summary(usize::MAX, usize::MAX),
+            format!("verify checked={} mismatched={}", usize::MAX, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn verify_summary_is_a_single_line() {
+        let summary = render_verify_summary(7, 2);
+        assert!(!summary.contains('\n'));
+        assert_eq!(summary.lines().count(), 1);
     }
 }

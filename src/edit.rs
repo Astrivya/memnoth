@@ -198,6 +198,20 @@ fn clip_lines(text: &str, limit: usize) -> Vec<String> {
     lines
 }
 
+/// Render a one-line outcome for an edit that was applied or skipped.
+///
+/// Pure: no filesystem is touched, so a caller can record the result of a
+/// decision that was never written. A blank path has no name to report, so
+/// `none` stands in for it, and the path is trimmed to keep the line clean.
+pub fn render_edit_result(path: &str, applied: bool) -> String {
+    let outcome = if applied { "applied" } else { "skipped" };
+    let name = match path.trim() {
+        "" => "none",
+        trimmed => trimmed,
+    };
+    format!("edit {name} {outcome}")
+}
+
 /// Resolve a model-supplied path under `root`, or refuse it by name.
 ///
 /// A path may name a file whose parent directories do not exist yet: writing
@@ -720,6 +734,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         (root, dir)
+    }
+
+    #[test]
+    fn render_edit_result_reports_a_named_path_and_its_outcome() {
+        assert_eq!(
+            render_edit_result("src/a.rs", true),
+            "edit src/a.rs applied"
+        );
+        assert_eq!(
+            render_edit_result("src/a.rs", false),
+            "edit src/a.rs skipped"
+        );
+    }
+
+    #[test]
+    fn render_edit_result_names_a_blank_path_none() {
+        assert_eq!(render_edit_result("", true), "edit none applied");
+        assert_eq!(render_edit_result("", false), "edit none skipped");
+        // Whitespace-only paths are blank too, and a named path is trimmed.
+        assert_eq!(render_edit_result("   ", false), "edit none skipped");
+        assert_eq!(render_edit_result("  a.rs  ", true), "edit a.rs applied");
+    }
+
+    #[test]
+    fn render_edit_result_is_a_single_line_without_a_trailing_newline() {
+        for (path, applied) in [("a.rs", true), ("a.rs", false), ("", true), ("", false)] {
+            let rendered = render_edit_result(path, applied);
+            assert!(!rendered.contains('\n'), "{rendered:?}");
+            assert!(!rendered.ends_with('\n'), "{rendered:?}");
+        }
     }
 
     #[test]
