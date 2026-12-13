@@ -221,6 +221,35 @@ impl CompilePlan {
     }
 }
 
+/// Render `plan` as a deterministic text block: a header stamped with the
+/// plan's actual totals, one line per kept piece in stored order, and a
+/// `kept` footer.
+///
+/// The header uses the plan's own fields — `estimated_tokens` under
+/// `tokenizer_id`, and the budget it was compiled against — so a plan
+/// never presents an estimate as a measurement: the estimator id is
+/// right there beside the total. Dropped pieces are not part of the
+/// rendered plan; only kept ids appear, one per line, in the order the
+/// plan stored them. Lines are joined by `\n` with no trailing newline,
+/// e.g.:
+///
+/// ```text
+/// tokens=12 budget=12 tokenizer=ratio-test-4.0
+/// narrative-a
+/// decision-1
+/// kept=2
+/// ```
+pub fn render_plan_text(plan: &CompilePlan) -> String {
+    let mut lines = Vec::with_capacity(plan.piece_ids.len() + 2);
+    lines.push(format!(
+        "tokens={} budget={} tokenizer={}",
+        plan.estimated_tokens, plan.budget_tokens, plan.tokenizer_id
+    ));
+    lines.extend(plan.piece_ids.iter().cloned());
+    lines.push(format!("kept={}", plan.piece_ids.len()));
+    lines.join("\n")
+}
+
 /// What changed between an original plan and a retargeted one.
 ///
 /// All three lists are in candidate (`task_refs`) order. `kept` holds
@@ -1284,5 +1313,53 @@ mod tests {
             ..PlanDiff::default()
         }
         .is_empty());
+    }
+
+    #[test]
+    fn render_plan_text_is_exact_and_omits_dropped_pieces() {
+        // Budget 12 keeps narrative-a + decision-1 and drops narrative-b.
+        let (task, pieces) = task_and_pieces();
+        let plan =
+            compile(&task, &pieces, &target(1_000), 12, quarter_tokens).expect("exact floor fits");
+        assert_eq!(plan.dropped.len(), 1);
+        assert_eq!(plan.dropped[0].piece_id, "narrative-b");
+
+        assert_eq!(
+            render_plan_text(&plan),
+            "tokens=12 budget=12 tokenizer=ratio-test-4.0\n\
+             narrative-a\n\
+             decision-1\n\
+             kept=2"
+        );
+        // A dropped piece is not in the plan, so it is not rendered.
+        assert!(!render_plan_text(&plan).contains("narrative-b"));
+    }
+
+    #[test]
+    fn render_plan_text_empty_plan_is_exact() {
+        let task = TaskIr::new(vec![], vec![]);
+        let plan = compile(&task, &[], &target(1_000), 0, quarter_tokens).unwrap();
+        assert_eq!(
+            render_plan_text(&plan),
+            "tokens=0 budget=0 tokenizer=ratio-test-4.0\nkept=0"
+        );
+    }
+
+    #[test]
+    fn render_plan_text_stamps_the_plans_own_estimator_and_total() {
+        let (task, pieces) = task_and_pieces();
+        let tight = TargetProfile::new("model/other-target", 1_000, "tokenizer-test@1");
+        // Denser estimator: both narratives (2 each) plus the exact fact
+        // (40) fit under 56, for a total stamped with that estimator's id.
+        let plan = compile(&task, &pieces, &tight, 200, char_tokens).unwrap();
+        assert_eq!(plan.estimated_tokens, 56);
+        assert_eq!(
+            render_plan_text(&plan),
+            "tokens=56 budget=200 tokenizer=tokenizer-test@1\n\
+             narrative-a\n\
+             decision-1\n\
+             narrative-b\n\
+             kept=3"
+        );
     }
 }

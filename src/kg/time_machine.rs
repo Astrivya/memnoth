@@ -550,6 +550,36 @@ pub fn plan_is_servable(plan: &MaterialisationPlan) -> bool {
     execute_plan(plan).is_servable()
 }
 
+/// Render a [`MaterialisationOutcome`] as one line of text, with no
+/// trailing newline.
+///
+/// The line states the tier that produced the outcome and the payload it
+/// carries: the cached generation's id, the fragments a reuse assembled,
+/// or the fragments a cold parse still has to parse — `none` when a cold
+/// outcome is missing nothing. A refusal renders as `refused` alone.
+pub fn render_outcome_text(outcome: &MaterialisationOutcome) -> String {
+    match outcome.tier() {
+        Some(MaterialisationTier::CachedGeneration) => {
+            format!(
+                "cached generation={}",
+                outcome.generation_id().unwrap_or("")
+            )
+        }
+        Some(MaterialisationTier::FragmentReuse) => {
+            format!("reused fragments={}", outcome.fragments().join(","))
+        }
+        Some(MaterialisationTier::ColdParse) => {
+            let missing = outcome.missing();
+            if missing.is_empty() {
+                "cold parse missing=none".to_owned()
+            } else {
+                format!("cold parse missing={}", missing.join(","))
+            }
+        }
+        None => "refused".to_owned(),
+    }
+}
+
 /// Precision tier of the edges behind an answer, weakest first, as they
 /// stood *at the anchor*.
 ///
@@ -1932,6 +1962,46 @@ mod tests {
             assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
             assert!(!plan_is_servable(&plan));
         }
+    }
+
+    #[test]
+    fn outcome_text_renders_each_variant_exactly() {
+        let query = query_at("c1");
+
+        // Cached: the retained generation's id is named.
+        let cached = vec![cached_generation("c1", "g-1")];
+        let plan = plan_materialisation(&query, &cached, &BTreeMap::new(), &needed(&["frag-x"]));
+        assert_eq!(
+            render_outcome_text(&execute_plan(&plan)),
+            "cached generation=g-1"
+        );
+
+        // Reused: the assembled fragments are comma-joined.
+        let index = fragment_index(&[("frag-a", "c1", "blob-a"), ("frag-b", "c1", "blob-b")]);
+        let plan = plan_materialisation(&query, &[], &index, &needed(&["frag-b", "frag-a"]));
+        assert_eq!(
+            render_outcome_text(&execute_plan(&plan)),
+            "reused fragments=frag-a,frag-b"
+        );
+
+        // Cold with a shortage: the missing fragments are comma-joined.
+        let index = fragment_index(&[("frag-a", "c1", "blob-a")]);
+        let plan = plan_materialisation(&query, &[], &index, &needed(&["frag-a", "frag-b"]));
+        assert_eq!(
+            render_outcome_text(&execute_plan(&plan)),
+            "cold parse missing=frag-b"
+        );
+
+        // Cold with nothing to parse: an explicit `none`, not a blank tail.
+        let plan = plan_materialisation(&query, &[], &BTreeMap::new(), &[]);
+        assert_eq!(
+            render_outcome_text(&execute_plan(&plan)),
+            "cold parse missing=none"
+        );
+
+        // Refused: no tier and no payload, just the refusal word.
+        let plan = hand_plan(MaterialisationTier::CachedGeneration, Some(" "), &[], &[]);
+        assert_eq!(render_outcome_text(&execute_plan(&plan)), "refused");
     }
 
     fn continuity_event(version: SymbolVersion) -> ContinuityEvent {
