@@ -926,6 +926,27 @@ pub fn outcome_counts(tiers: &[&str]) -> (usize, usize, usize) {
     (deny, ask, allow)
 }
 
+/// The total number of tiers in a batch, as the saturating sum of the three
+/// buckets [`outcome_counts`] emits.
+///
+/// This is composition only: `outcome_total(tiers)` is
+/// `deny.saturating_add(ask).saturating_add(allow)`, where `(deny, ask, allow)`
+/// is [`outcome_counts`]. It adds no counting rule of its own, invents no
+/// label, and consults no input other than the slice — every tier is already
+/// projected by [`outcome_for_tier`] and counted in [`outcome_counts`].
+///
+/// Because every input tier lands in exactly one of the three buckets, on any
+/// realizable slice the total is the number of input tiers: duplicates count
+/// once per occurrence and an empty batch totals `0`. Each component is
+/// already saturated in [`outcome_counts`], and both additions here saturate
+/// too, so the result never wraps past `usize::MAX` even in a debug build.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn outcome_total(tiers: &[&str]) -> usize {
+    let (deny, ask, allow) = outcome_counts(tiers);
+    deny.saturating_add(ask).saturating_add(allow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2335,5 +2356,73 @@ mod tests {
         }
         assert_eq!(outcome_counts(&tiers), expected);
         assert_eq!(outcome_counts(&tiers), outcome_counts(&tiers));
+    }
+
+    #[test]
+    fn outcome_total_table_empty_real_unknown_blank_duplicates_and_saturation() {
+        // Table-driven exact totals. Every input tier lands in exactly one
+        // outcome_counts bucket, so the total is the input length; unknown,
+        // blank and mis-cased labels all deny but still count once each, and
+        // duplicates count once per occurrence. The final large row exercises
+        // the saturating additions: a big batch neither wraps nor panics in a
+        // debug build, and still totals its exact length.
+        let large = vec!["T0"; 8192];
+        let cases: [(&[&str], usize); 8] = [
+            (&[], 0),
+            (&["T0", "T1", "T2", "T3"], 4),
+            (&["T3", "T0", "T3", "T2"], 4),
+            (&["T4", "", " ", "t0", "deny", "gated"], 6),
+            (&["T1", "T1", "T1"], 3),
+            (&["T3", "T3", "T3", "T3", "T3"], 5),
+            (&["T4", "T4", "", "T0"], 4),
+            (&large[..], large.len()),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(outcome_total(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_total_is_exactly_the_saturating_sum_of_outcome_counts() {
+        // Composition only: for every batch the total is precisely the
+        // saturating sum of the three buckets in (deny, ask, allow) order —
+        // there is no independent counting rule here to drift from the source.
+        let cases: [&[&str]; 7] = [
+            &[],
+            &["T0", "T1", "T2", "T3"],
+            &["T3", "T0", "T3", "T2"],
+            &["T4", "", "t0", "deny", "gated"],
+            &["T1", "T1", "T3", "T3", "T3"],
+            &["T0", "T1", "T2", "T3", "T4", "", "t0", "deny", "T0 "],
+            &["T2", "T2", "T2", "T2"],
+        ];
+        for tiers in cases {
+            let (deny, ask, allow) = outcome_counts(tiers);
+            let expected = deny.saturating_add(ask).saturating_add(allow);
+            assert_eq!(outcome_total(tiers), expected, "tiers={tiers:?}");
+        }
+        // The saturating boundary the composition relies on: a component
+        // capped at usize::MAX, or a sum of two such components, caps rather
+        // than wrapping (plain `+` would overflow both expressions here).
+        assert_eq!(usize::MAX.saturating_add(usize::MAX), usize::MAX);
+        assert_eq!(usize::MAX.saturating_add(1), usize::MAX);
+        assert_eq!(usize::MAX.saturating_add(0), usize::MAX);
+    }
+
+    #[test]
+    fn outcome_total_is_pure() {
+        // Same input, same answer; no I/O, clock, or state leaks into the sum.
+        for tiers in [
+            &[][..],
+            &["T0", "T3"][..],
+            &["T4", ""][..],
+            &["T1", "T1"][..],
+        ] {
+            assert_eq!(
+                outcome_total(tiers),
+                outcome_total(tiers),
+                "tiers={tiers:?}"
+            );
+        }
     }
 }

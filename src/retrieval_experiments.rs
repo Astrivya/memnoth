@@ -837,6 +837,22 @@ pub fn arm_label(index: usize) -> Option<&'static str> {
     precision_labels().get(index).copied()
 }
 
+/// In-range precision-label pairs for a sequence of declaration indices.
+///
+/// Pure and deterministic: every `index` is mapped through [`arm_label`], the
+/// module's own declared source, so a pair is emitted only when that index is
+/// in range. Out-of-range indices (including [`usize::MAX`]) are skipped, while
+/// the order and duplicates of `indices` are preserved: a repeated in-range
+/// index yields a repeated pair. No I/O, no clock, no model and no invented
+/// label. Each returned vector is freshly built, so a caller cannot mutate a
+/// shared copy.
+pub fn arm_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
+    indices
+        .iter()
+        .filter_map(|&index| arm_label(index).map(|label| (index, label)))
+        .collect()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1786,5 +1802,67 @@ mod tests {
         for index in [labels.len(), labels.len() + 1, usize::MAX] {
             assert_eq!(arm_label(index).and_then(arm_index), None, "index {index}");
         }
+    }
+
+    #[test]
+    fn arm_pairs_is_exact_for_empty_valid_mixed_all_invalid_and_duplicates() {
+        // Table-driven: each input slice maps through arm_label() only for
+        // in-range indices. Out-of-range indices are skipped while order and
+        // duplicates are preserved, so a repeated in-range index appears more
+        // than once in the output. Labels come only from the declared source —
+        // no I/O, no clock, no model and no invented label.
+        let cases: Vec<(&str, Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+            ("empty", Vec::new(), Vec::new()),
+            (
+                "valid",
+                vec![0, 1, 2, 3],
+                vec![
+                    (0, "bm25"),
+                    (1, "rrf"),
+                    (2, "weighted-calibrated-fusion"),
+                    (3, "graph"),
+                ],
+            ),
+            (
+                "mixed",
+                vec![3, 0, 4, 1, usize::MAX, 2],
+                vec![
+                    (3, "graph"),
+                    (0, "bm25"),
+                    (1, "rrf"),
+                    (2, "weighted-calibrated-fusion"),
+                ],
+            ),
+            ("all-invalid", vec![4, 5, 99, usize::MAX], Vec::new()),
+            (
+                "duplicates",
+                vec![1, 1, 0, 1, 4, 4, 0],
+                vec![(1, "rrf"), (1, "rrf"), (0, "bm25"), (1, "rrf"), (0, "bm25")],
+            ),
+        ];
+        for (name, indices, expected) in cases {
+            let pairs = arm_pairs(&indices);
+            assert_eq!(pairs, expected, "{name}");
+            // Every emitted label must be the real label at that index, and
+            // no pair may carry an invented label.
+            for &(index, label) in &pairs {
+                assert_eq!(arm_label(index), Some(label), "{name}: index {index}");
+                assert!(has_arm(label), "{name}: invented label {label}");
+            }
+            // Exactly the in-range indices survive: none skipped, none added.
+            // Order and duplicates are already pinned by the exact equality.
+            let in_range = indices.iter().filter(|&&i| arm_label(i).is_some()).count();
+            assert_eq!(pairs.len(), in_range, "{name}: in-range index count");
+        }
+
+        // The result is a fresh vector per call: mutating one result cannot
+        // corrupt a later one.
+        let mut first = arm_pairs(&[0, 1]);
+        first[0] = (99, "invented");
+        assert_eq!(
+            arm_pairs(&[0, 1]),
+            vec![(0, "bm25"), (1, "rrf")],
+            "must be a fresh vector"
+        );
     }
 }
