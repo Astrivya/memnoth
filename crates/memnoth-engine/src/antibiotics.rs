@@ -15,9 +15,10 @@
 //! composes the scan and the gate, [`assess_writes`] maps it over a batch
 //! in order, [`summarize_assessments`] counts a batch's verdicts and hit
 //! classes, [`quarantine_record`] turns a quarantined verdict into a
-//! value-free receipt, and [`render_assessment_text`] renders an
-//! assessment as plain text: hit classes, spans, and truncated digests of
-//! the matched slices, never the matched text itself.
+//! value-free receipt, [`render_assessment_text`] renders an assessment as
+//! plain text: hit classes, spans, and truncated digests of the matched
+//! slices, never the matched text itself, and [`render_summary_text`]
+//! renders a batch summary as plain-text counts.
 
 use sha2::{Digest, Sha256};
 
@@ -372,6 +373,25 @@ pub fn render_assessment_text(assessment: &WriteAssessment) -> String {
             hit.span_end,
             digest
         ));
+    }
+    out
+}
+
+/// Render `summary` as plain text: an `admitted: N` line, a
+/// `quarantined: N` line, then one `class <label>: <count>` line per
+/// `hit_classes` entry, in the order the summary holds them — the stored
+/// order [`summarize_assessments`] produces, with no re-sorting here.
+///
+/// Lines are joined with `\n` and there is no trailing newline, so an
+/// empty summary renders as exactly its two count lines. Rendering is
+/// value-free: counts and class labels only, never matched text.
+pub fn render_summary_text(summary: &AssessmentSummary) -> String {
+    let mut out = format!(
+        "admitted: {}\nquarantined: {}",
+        summary.admitted, summary.quarantined
+    );
+    for (class, count) in &summary.hit_classes {
+        out.push_str(&format!("\nclass {}: {}", class.as_str(), count));
     }
     out
 }
@@ -1357,5 +1377,62 @@ mod tests {
         assert_eq!(summarize_assessments(&[]).admitted, 0);
         assert_eq!(summarize_assessments(&[]).quarantined, 0);
         assert!(summarize_assessments(&[]).hit_classes.is_empty());
+    }
+
+    #[test]
+    fn empty_summary_renders_exactly_two_lines() {
+        let summary = AssessmentSummary {
+            admitted: 0,
+            quarantined: 0,
+            hit_classes: Vec::new(),
+        };
+        let rendered = render_summary_text(&summary);
+        assert_eq!(rendered, "admitted: 0\nquarantined: 0");
+        assert_eq!(rendered.lines().count(), 2);
+        assert!(!rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn populated_summary_renders_exact_text() {
+        let summary = AssessmentSummary {
+            admitted: 2,
+            quarantined: 3,
+            hit_classes: vec![
+                (HitClass::InstructionOverride, 1),
+                (HitClass::SecretTokenAssignment, 2),
+            ],
+        };
+        let rendered = render_summary_text(&summary);
+        assert_eq!(
+            rendered,
+            "admitted: 2\n\
+             quarantined: 3\n\
+             class instruction_override: 1\n\
+             class token_assignment: 2"
+        );
+        assert!(!rendered.ends_with('\n'));
+    }
+
+    #[test]
+    fn summary_text_preserves_stored_hit_class_order() {
+        // Deliberately not label-sorted: rendering follows the order the
+        // summary struct holds, rather than re-sorting the entries.
+        let summary = AssessmentSummary {
+            admitted: 1,
+            quarantined: 4,
+            hit_classes: vec![
+                (HitClass::SecretTokenAssignment, 2),
+                (HitClass::InstructionOverride, 3),
+                (HitClass::LocalhostUrl, 1),
+            ],
+        };
+        assert_eq!(
+            render_summary_text(&summary),
+            "admitted: 1\n\
+             quarantined: 4\n\
+             class token_assignment: 2\n\
+             class instruction_override: 3\n\
+             class localhost_url: 1"
+        );
     }
 }
