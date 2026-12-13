@@ -601,6 +601,49 @@ pub fn team_state_label(members: usize, pending: usize) -> &'static str {
     team_state(members, pending)
 }
 
+/// A short label for a percentage: how much of a whole is present.
+///
+/// Pure: no I/O, no clock, no state. Exactly three labels — `none` for 0,
+/// `full` for 100, and `partial` for every other value (1–99 and anything
+/// above 100). Only `==` is used, so every `u32` input, `u32::MAX` included,
+/// is safe: no arithmetic, no overflow.
+pub fn ratio_label(ratio: u32) -> &'static str {
+    if ratio == 0 {
+        "none"
+    } else if ratio == 100 {
+        "full"
+    } else {
+        "partial"
+    }
+}
+
+/// A one-line ratio summary, for callers that only have the two headcounts.
+///
+/// Pure: no I/O, no clock, no state. Both the label and the percentage are
+/// taken from a single call to [`pending_ratio`] — the one source of truth —
+/// so they cannot disagree: the label is [`ratio_label`] of that same
+/// percentage. Safe for every `usize` input, `usize::MAX` included, because
+/// [`pending_ratio`] scales through `u128` and clamps to 100.
+pub fn render_ratio_summary(members: usize, pending: usize) -> String {
+    let percent = pending_ratio(members, pending);
+    format!("ratio: {} ({}%)", ratio_label(percent), percent)
+}
+
+/// A one-line health summary from the two headcounts alone.
+///
+/// Pure: no I/O, no clock, no state. The state label comes from
+/// [`team_state_label`] and the percentage from [`pending_ratio`] — each called
+/// once, so the line cannot disagree with either single source of truth and
+/// no label or ratio is re-derived here. Safe for every `usize` input,
+/// `usize::MAX` included, because both delegates are total.
+pub fn render_team_health(members: usize, pending: usize) -> String {
+    format!(
+        "health: {} ({}%)",
+        team_state_label(members, pending),
+        pending_ratio(members, pending)
+    )
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -957,6 +1000,168 @@ mod tests {
                 team_state_label(members, pending),
                 team_state(members, pending),
                 "label must compose team_state: members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn ratio_label_covers_every_boundary() {
+        // (ratio, expected label) — none at 0, full at 100, partial between
+        // and beyond. The clamped ratio helpers never exceed 100, but the
+        // label is total over u32: >100 is partial, not an error or a full.
+        let cases = [
+            (0u32, "none"),
+            (1, "partial"),
+            (49, "partial"),
+            (50, "partial"),
+            (99, "partial"),
+            (100, "full"),
+            (101, "partial"), // >100
+            (u32::MAX, "partial"),
+        ];
+        for (ratio, expected) in cases {
+            assert_eq!(ratio_label(ratio), expected, "ratio={ratio}");
+        }
+    }
+
+    #[test]
+    fn ratio_label_agrees_with_pending_and_complete_ratios() {
+        // (members, pending, label of pending_ratio, label of complete_ratio)
+        // — applying the label to each clamped ratio must match the ratio's
+        // meaning, and pending/complete are complements at the boundaries.
+        let cases = [
+            (10usize, 0usize, "none", "full"), // none pending, everyone complete
+            (10, 5, "partial", "partial"),     // half and half
+            (10, 10, "full", "none"),          // all pending, nobody complete
+            (0, 0, "none", "none"),            // empty team: both ratios are 0
+            (4, 1, "partial", "partial"),      // 25% pending / 75% complete
+        ];
+        for (members, pending, pending_label, complete_label) in cases {
+            assert_eq!(
+                ratio_label(pending_ratio(members, pending)),
+                pending_label,
+                "members={members} pending={pending}"
+            );
+            assert_eq!(
+                ratio_label(complete_ratio(members, pending)),
+                complete_label,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_ratio_summary_is_exact_for_empty_partial_full_and_over() {
+        // (members, pending, expected) — label and percent both come from the
+        // one clamped pending_ratio, so every row renders that same number.
+        let cases = [
+            (0usize, 0usize, "ratio: none (0%)"),           // empty
+            (0, 7, "ratio: none (0%)"),                     // empty: pending alone
+            (10, 0, "ratio: none (0%)"),                    // none pending
+            (3, 1, "ratio: partial (33%)"),                 // partial, truncates
+            (10, 5, "ratio: partial (50%)"),                // partial, half
+            (10, 10, "ratio: full (100%)"),                 // full
+            (10, 15, "ratio: full (100%)"),                 // over: clamped to 100
+            (1, usize::MAX, "ratio: full (100%)"),          // over: u128 avoids overflow
+            (usize::MAX, usize::MAX, "ratio: full (100%)"), // max/max = exactly 100
+            (usize::MAX, 1, "ratio: none (0%)"),            // tiny fraction truncates to 0
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                render_ratio_summary(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_ratio_summary_agrees_with_pending_ratio_and_ratio_label() {
+        // For every pair, the rendered label and percent must be exactly the
+        // ones the existing helpers produce — the summary adds no arithmetic.
+        let cases = [
+            (0usize, 0usize),
+            (0, 7),
+            (1, 0),
+            (1, 1),
+            (3, 1),
+            (3, 2),
+            (4, 1),
+            (10, 5),
+            (10, 10),
+            (10, 15),
+            (usize::MAX, 1),
+            (usize::MAX, usize::MAX),
+        ];
+        for (members, pending) in cases {
+            let percent = pending_ratio(members, pending);
+            let expected = format!("ratio: {} ({}%)", ratio_label(percent), percent);
+            assert_eq!(
+                render_ratio_summary(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_team_health_is_exact_for_all_four_states_and_usize_max() {
+        // (members, pending, expected) — one row per state, plus the usize::MAX
+        // extremes. The state label and percentage come from team_state_label
+        // and pending_ratio, so every row renders exactly those two values.
+        let cases = [
+            (0usize, 0usize, "health: empty (0%)"),             // empty
+            (0, 7, "health: empty (0%)"),                       // empty wins even with pending
+            (0, usize::MAX, "health: empty (0%)"),              // empty at max pending
+            (1, 0, "health: ready (0%)"),                       // ready
+            (10, 0, "health: ready (0%)"),                      // ready, none pending
+            (usize::MAX, 0, "health: ready (0%)"),              // ready at max members
+            (5, 2, "health: active (40%)"),                     // active, truncates 40 exactly
+            (10, 3, "health: active (30%)"),                    // active, another exact ratio
+            (usize::MAX, 1, "health: active (0%)"), // active at max, tiny ratio truncates
+            (5, 5, "health: blocked (100%)"),       // blocked at the boundary
+            (5, 6, "health: blocked (100%)"),       // blocked past it, ratio clamped
+            (1, usize::MAX, "health: blocked (100%)"), // blocked, u128 avoids overflow
+            (usize::MAX, usize::MAX, "health: blocked (100%)"), // blocked at max, exactly full
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                render_team_health(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_team_health_composes_team_state_label_and_pending_ratio() {
+        // The health line adds no arithmetic or labels: for every pair it must
+        // print exactly the canonical state label and the canonical ratio.
+        let cases = [
+            (0usize, 0usize),
+            (0, 7),
+            (0, usize::MAX),
+            (1, 0),
+            (10, 0),
+            (usize::MAX, 0),
+            (5, 2),
+            (10, 3),
+            (usize::MAX, 1),
+            (5, 5),
+            (5, 6),
+            (1, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ];
+        for (members, pending) in cases {
+            let expected = format!(
+                "health: {} ({}%)",
+                team_state_label(members, pending),
+                pending_ratio(members, pending)
+            );
+            assert_eq!(
+                render_team_health(members, pending),
+                expected,
+                "members={members} pending={pending}"
             );
         }
     }

@@ -840,6 +840,32 @@ pub fn gate_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// Occurrence counts of each in-range gate index, ordered by first appearance.
+///
+/// Pure: reads only the input slice and the real [`GATE_NAMES`] constant (via
+/// [`gate_label`]) to decide which indices are in range — no I/O, no clock, no
+/// invented indices. Each in-range index appears in the result exactly once as
+/// `(index, count)`, where `count` is the number of times that index occurs in
+/// the input. Ordering follows the index's first occurrence in the input, not
+/// declaration order; out-of-range indices are skipped entirely and contribute
+/// no entry. An empty input yields an empty vector; all-out-of-range indices
+/// yield an empty vector. Every returned index is one for which [`gate_label`]
+/// returns a real label.
+pub fn gate_pair_counts(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut counts: Vec<(usize, usize)> = Vec::new();
+    for index in indices {
+        if gate_label(*index).is_none() {
+            continue;
+        }
+        if let Some((_, count)) = counts.iter_mut().find(|(seen, _)| *seen == *index) {
+            *count += 1;
+        } else {
+            counts.push((*index, 1));
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1492,6 +1518,71 @@ mod tests {
             // each pair's index is the one that produced its label.
             let labels: Vec<&'static str> = pairs.iter().map(|(_, label)| *label).collect();
             assert_eq!(labels, gate_sequence(&indices), "indices: {indices:?}");
+        }
+    }
+
+    #[test]
+    fn gate_pair_counts_matches_exact_table() {
+        // Table-driven exact expectations: each in-range index is counted once,
+        // with its total occurrences, ordered by first appearance in the input.
+        // Out-of-range indices are skipped; duplicates fold into one entry.
+        let cases: Vec<(Vec<usize>, Vec<(usize, usize)>)> = vec![
+            // empty: no indices, no counts
+            (vec![], vec![]),
+            // valid: every real index once, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)],
+            ),
+            // valid but reversed: output follows first-occurrence order, not
+            // declaration order
+            (
+                vec![4, 3, 2, 1, 0],
+                vec![(4, 1), (3, 1), (2, 1), (1, 1), (0, 1)],
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors in order
+            (vec![0, 5, 2, 99, 4], vec![(0, 1), (2, 1), (4, 1)]),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each index appears once with its total count
+            (vec![0, 0, 2, 2, 4, 4], vec![(0, 2), (2, 2), (4, 2)]),
+            // interleaved duplicates: position is set by first occurrence, and
+            // the count still aggregates every later occurrence
+            (vec![2, 0, 2, 1, 0], vec![(2, 2), (0, 2), (1, 1)]),
+        ];
+
+        for (indices, expected) in cases {
+            let counts = gate_pair_counts(&indices);
+            assert_eq!(counts, expected, "indices: {indices:?}");
+
+            // No invented index: every returned index is in range.
+            for (index, count) in &counts {
+                assert!(gate_label(*index).is_some(), "invented index: {index}");
+                assert!(*count > 0, "non-positive count for {index}: {count}");
+                // Count agrees with gate_pairs: the number of pairs carrying
+                // this index is exactly the count reported here.
+                assert_eq!(
+                    gate_pairs(&indices)
+                        .iter()
+                        .filter(|(seen, _)| *seen == *index)
+                        .count(),
+                    *count,
+                    "count disagrees with gate_pairs for {index}"
+                );
+            }
+            // One entry per distinct in-range index, each counted once.
+            let mut seen = std::collections::HashSet::new();
+            assert!(
+                counts.iter().all(|(index, _)| seen.insert(*index)),
+                "duplicate index in result: {counts:?}"
+            );
+            // Total counts equal the number of in-range input indices, i.e. the
+            // length of gate_sequence for the same input.
+            assert_eq!(
+                counts.iter().map(|(_, count)| *count).sum::<usize>(),
+                gate_sequence(&indices).len(),
+                "indices: {indices:?}"
+            );
         }
     }
 }
