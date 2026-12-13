@@ -844,3 +844,49 @@ fn apply(state: &mut BeliefState, event: &Event) {
         }
     }
 }
+
+/* ---------------------------------- views ---------------------------------- */
+
+/// A one-line summary of a conflict queue's size, for callers that only have
+/// the counts.
+///
+/// Pure: the counts are handed in by the caller, not measured here, so the same
+/// string can be rendered from a log, a recovered prefix, or a test. Both
+/// numbers are printed verbatim — this is a formatter, not a validator, so no
+/// saturating arithmetic is involved.
+pub fn render_sync_conflicts(count: usize, resolved: usize) -> String {
+    format!("conflicts total={count} resolved={resolved}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_sync_conflicts_is_one_exact_line() {
+        assert_eq!(render_sync_conflicts(0, 0), "conflicts total=0 resolved=0");
+        assert_eq!(render_sync_conflicts(3, 1), "conflicts total=3 resolved=1");
+        assert_eq!(
+            render_sync_conflicts(12, 7),
+            "conflicts total=12 resolved=7"
+        );
+    }
+
+    #[test]
+    fn render_sync_conflicts_prints_counts_verbatim() {
+        // No clamping: a resolved count is never reduced to the total, and a
+        // resolved count above the total is not saturated down.
+        assert_eq!(render_sync_conflicts(5, 9), "conflicts total=5 resolved=9");
+        assert_eq!(
+            render_sync_conflicts(usize::MAX, usize::MAX),
+            format!("conflicts total={} resolved={}", usize::MAX, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn render_sync_conflicts_has_no_newline_or_trailing_space() {
+        let rendered = render_sync_conflicts(4, 2);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.ends_with(' '));
+    }
+}

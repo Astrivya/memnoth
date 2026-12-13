@@ -542,6 +542,26 @@ pub fn npm_hygiene(server: &str, command: &str, args: &[String]) -> Vec<HygieneF
     findings
 }
 
+// ---------------------------------------------------------------------------
+// Route rendering
+// ---------------------------------------------------------------------------
+
+/// Render a hub route list as a deterministic, line-oriented block.
+///
+/// The first line is the count, so a reader can size the surface at a glance;
+/// the remaining lines are the routes in input order (callers typically pass
+/// [`HubRegistry::exposed_tools`], already sorted). An empty list renders as just
+/// the zero count — no trailing newline, no blank lines — so the output is
+/// stable for diffs and exact comparisons.
+pub fn render_hub_routes(routes: &[String]) -> String {
+    let mut out = format!("hub routes={}", routes.len());
+    for route in routes {
+        out.push('\n');
+        out.push_str(route);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +807,30 @@ mod tests {
             split_spec("plain@2"),
             ("plain".to_string(), Some("2".to_string()))
         );
+    }
+
+    #[test]
+    fn render_hub_routes_is_exact_for_a_mixed_list_and_preserves_order() {
+        let routes = vec![
+            "filesystem__read_file".to_string(),
+            "search__web".to_string(),
+            "echo__search".to_string(),
+        ];
+        assert_eq!(
+            render_hub_routes(&routes),
+            "hub routes=3\nfilesystem__read_file\nsearch__web\necho__search"
+        );
+        // Input order is kept verbatim — nothing is sorted or deduplicated.
+        assert_eq!(
+            render_hub_routes(&["z".into(), "a".into(), "z".into()]),
+            "hub routes=3\nz\na\nz"
+        );
+    }
+
+    #[test]
+    fn render_hub_routes_empty_is_exactly_the_zero_count() {
+        assert_eq!(render_hub_routes(&[]), "hub routes=0");
+        let none: Vec<String> = Vec::new();
+        assert_eq!(render_hub_routes(&none), "hub routes=0");
     }
 }
