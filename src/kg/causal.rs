@@ -660,6 +660,33 @@ pub fn plan_intervention(claim: &CausalClaim) -> Result<InterventionPlan, Interv
     })
 }
 
+/// Render an [`InterventionPlan`] as stable, text-first lines.
+///
+/// The first line names the change under test. Each step follows in stored
+/// execution order as `<kind> <change_ref> flip=<true|false>`, with the
+/// placebo control step included after the revert steps. The final line
+/// lists the stop conditions by label, comma-separated, in the order they
+/// are checked. Rendering is pure: it reads the plan and changes nothing.
+pub fn render_intervention_text(plan: &InterventionPlan) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("intervention {}", plan.change_ref));
+    for step in plan.steps.iter().chain(std::iter::once(&plan.placebo)) {
+        lines.push(format!(
+            "{} {} flip={}",
+            step.kind.label(),
+            step.change_ref,
+            step.expected_flip
+        ));
+    }
+    let stop_labels: Vec<&str> = plan
+        .stop_conditions
+        .iter()
+        .map(|stop| stop.label())
+        .collect();
+    lines.push(format!("stops: {}", stop_labels.join(", ")));
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,5 +1072,41 @@ mod tests {
                 .to_string()
                 .contains("REFUTED-BY-INTERVENTION")
         );
+    }
+
+    #[test]
+    fn render_single_hop_plan_exactly() {
+        let plan = plan_intervention(&plausible_claim()).expect("plausible claim plans");
+        let expected = concat!(
+            "intervention a1b2c3d\n",
+            "revert pricing::apply flip=true\n",
+            "placebo placebo:unrelated-to:a1b2c3d flip=false\n",
+            "stops: first-flip-decides, placebo-flip-invalidates, no-flip-through-last-step",
+        );
+        assert_eq!(render_intervention_text(&plan), expected);
+    }
+
+    #[test]
+    fn render_multi_hop_steps_in_stored_order() {
+        let plan = plan_intervention(&multi_hop_claim()).expect("plausible claim plans");
+        let expected = concat!(
+            "intervention a1b2c3d\n",
+            "revert checkout::total flip=true\n",
+            "revert cart::add flip=true\n",
+            "revert pricing::apply flip=true\n",
+            "placebo placebo:unrelated-to:a1b2c3d flip=false\n",
+            "stops: first-flip-decides, placebo-flip-invalidates, no-flip-through-last-step",
+        );
+        assert_eq!(render_intervention_text(&plan), expected);
+    }
+
+    #[test]
+    fn render_follows_stored_plan_data() {
+        let mut plan = plan_intervention(&plausible_claim()).expect("plausible claim plans");
+        plan.steps[0].expected_flip = false;
+        plan.stop_conditions = vec![StopCondition::NoFlipThroughLastStep];
+        let rendered = render_intervention_text(&plan);
+        assert!(rendered.contains("revert pricing::apply flip=false\n"));
+        assert!(rendered.ends_with("stops: no-flip-through-last-step"));
     }
 }

@@ -863,6 +863,39 @@ pub fn render_terms_text(terms: &[GlossaryTerm]) -> String {
         .join("\n")
 }
 
+/// Renders only contested terms as one line each, in input order (no sorting
+/// or merging). A contested term's line is `<term> [<scope key>] contested
+/// variants=<n>`, where `<n>` is the number of contested variants sharing that
+/// term's identity ([`GlossaryTerm::normalized_term`]); every variant of a
+/// contested term reports the same count. Non-contested terms are skipped. An
+/// input with no contested terms renders as `no contested terms`. The scope
+/// key is the canonical identity from [`GlossaryScope::key`]. Pure: no I/O, no
+/// clock, no mutation.
+pub fn render_contested_text(terms: &[GlossaryTerm]) -> String {
+    let mut variants: BTreeMap<String, usize> = BTreeMap::new();
+    for term in terms {
+        if term.state() == TermState::Contested {
+            *variants.entry(term.normalized_term()).or_insert(0) += 1;
+        }
+    }
+    if variants.is_empty() {
+        return "no contested terms".to_string();
+    }
+    terms
+        .iter()
+        .filter(|term| term.state() == TermState::Contested)
+        .map(|term| {
+            format!(
+                "{} [{}] contested variants={}",
+                term.term(),
+                term.scope().key(),
+                variants[&term.normalized_term()]
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,5 +1555,119 @@ mod tests {
     fn render_terms_text_empty_slice_is_no_terms() {
         assert_eq!(render_terms_text(&[]), "no terms");
         assert_eq!(render_terms_text(&derive_terms(&[]).terms), "no terms");
+    }
+
+    #[test]
+    fn render_contested_text_conflicting_definitions_in_one_scope() {
+        let outcome = derive_terms(&[
+            observation(
+                "Harbor",
+                "The log shipper.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::A,
+                "src/infra/logship.rs:4",
+                "m.rhea",
+            ),
+            observation(
+                "Harbor",
+                "The staging environment.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::C,
+                "src/infra/staging.rs:9",
+                "m.rhea",
+            ),
+        ]);
+        assert_eq!(
+            render_contested_text(&outcome.terms),
+            "Harbor [team:infra:internal] contested variants=2\n\
+             Harbor [team:infra:internal] contested variants=2",
+            "both variants of the contested term render with the same count"
+        );
+    }
+
+    #[test]
+    fn render_contested_text_multi_scope_variants() {
+        let outcome = derive_terms(&[
+            observation(
+                "ATL",
+                "The payments settlement ledger.",
+                GlossaryScope::team("payments"),
+                EvidenceTier::A,
+                "src/payments/atlas.rs:12",
+                "j.okafor",
+            ),
+            observation(
+                "ATL",
+                "The log shipper.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::B,
+                "src/infra/logship.rs:4",
+                "m.rhea",
+            ),
+        ]);
+        assert_eq!(
+            render_contested_text(&outcome.terms),
+            "ATL [team:infra:internal] contested variants=2\n\
+             ATL [team:payments:internal] contested variants=2",
+            "input order kept; each scope shows the shared variant count"
+        );
+    }
+
+    #[test]
+    fn render_contested_text_skips_non_contested_terms() {
+        let outcome = derive_terms(&[
+            observation(
+                "Zebra",
+                "The old reporting job.",
+                GlossaryScope::team("data"),
+                EvidenceTier::A,
+                "jobs/zebra.rs:1",
+                "a.author",
+            ),
+            observation(
+                "Harbor",
+                "The log shipper.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::A,
+                "src/infra/logship.rs:4",
+                "m.rhea",
+            ),
+            observation(
+                "Harbor",
+                "The staging environment.",
+                GlossaryScope::team("infra"),
+                EvidenceTier::C,
+                "src/infra/staging.rs:9",
+                "m.rhea",
+            ),
+        ]);
+        assert_eq!(
+            render_contested_text(&outcome.terms),
+            "Harbor [team:infra:internal] contested variants=2\n\
+             Harbor [team:infra:internal] contested variants=2",
+            "the draft Zebra term is skipped"
+        );
+    }
+
+    #[test]
+    fn render_contested_text_empty_is_no_contested_terms() {
+        assert_eq!(render_contested_text(&[]), "no contested terms");
+        assert_eq!(
+            render_contested_text(&derive_terms(&[]).terms),
+            "no contested terms"
+        );
+        let draft = derive_terms(&[observation(
+            "Atlas",
+            "The settlement ledger.",
+            GlossaryScope::team("payments"),
+            EvidenceTier::A,
+            "docs/atlas.md:3",
+            "m.rhea",
+        )]);
+        assert_eq!(
+            render_contested_text(&draft.terms),
+            "no contested terms",
+            "only drafts present"
+        );
     }
 }
