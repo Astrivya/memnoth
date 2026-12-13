@@ -520,6 +520,25 @@ pub fn render_label_counts(counts: &LabelCounts) -> String {
     )
 }
 
+/// Classify a [`LabelCounts`] by which non-empty buckets it contains.
+///
+/// Pure: it reads only the counts' `partial` and `full` fields, performs no
+/// I/O and no clock read, and uses only comparisons — no arithmetic. `full`
+/// wins when `full > 0`, even if `partial` is also positive; otherwise
+/// `partial` when `partial > 0`; otherwise `none`. The `none` field is
+/// deliberately not consulted, so an all-zero (including empty) result is
+/// `none`. This mirrors `crate::graph_compression::bucket_state` so the two
+/// label-count views classify identically.
+pub fn label_state(counts: &LabelCounts) -> &'static str {
+    if counts.full > 0 {
+        "full"
+    } else if counts.partial > 0 {
+        "partial"
+    } else {
+        "none"
+    }
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1997,6 +2016,97 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(render_label_counts(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn label_state_classifies_all_cases() {
+        let cases: &[(&str, LabelCounts, &str)] = &[
+            ("empty", LabelCounts::default(), "none"),
+            (
+                "none-only",
+                LabelCounts {
+                    none: 3,
+                    partial: 0,
+                    full: 0,
+                },
+                "none",
+            ),
+            (
+                "partial-only",
+                LabelCounts {
+                    none: 0,
+                    partial: 5,
+                    full: 0,
+                },
+                "partial",
+            ),
+            (
+                "all-one-label-partial",
+                LabelCounts {
+                    none: 0,
+                    partial: 3,
+                    full: 0,
+                },
+                "partial",
+            ),
+            (
+                "full-only",
+                LabelCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 7,
+                },
+                "full",
+            ),
+            (
+                "all-one-label-full",
+                LabelCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 3,
+                },
+                "full",
+            ),
+            (
+                "mixed-none-and-partial",
+                LabelCounts {
+                    none: 2,
+                    partial: 5,
+                    full: 0,
+                },
+                "partial",
+            ),
+            (
+                "mixed-full-wins",
+                LabelCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                "full",
+            ),
+            (
+                "mixed-full-wins-even-when-outnumbered",
+                LabelCounts {
+                    none: 9,
+                    partial: 4,
+                    full: 1,
+                },
+                "full",
+            ),
+            (
+                "max-values-full-wins",
+                LabelCounts {
+                    none: usize::MAX,
+                    partial: usize::MAX,
+                    full: usize::MAX,
+                },
+                "full",
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(label_state(counts), *expected, "case: {name}");
         }
     }
 }

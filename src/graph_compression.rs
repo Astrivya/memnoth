@@ -422,6 +422,16 @@ pub fn bucket_state(counts: &BucketCounts) -> &'static str {
     }
 }
 
+/// Render a [`BucketCounts`]'s state as one stable, single-line report.
+///
+/// Pure: it composes [`bucket_state`] with a single `format!` and performs no
+/// comparison or arithmetic of its own, performs no I/O, and reads no clock.
+/// The layout is `bucket: <state>`, where `<state>` is the lowercase label
+/// returned by [`bucket_state`] — one of `none`, `partial`, or `full`.
+pub fn bucket_label_text(counts: &BucketCounts) -> String {
+    format!("bucket: {}", bucket_state(counts))
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1880,6 +1890,103 @@ mod tests {
         ];
         for (counts, expected) in cases {
             assert_eq!(bucket_state(&counts), expected);
+        }
+    }
+
+    #[test]
+    fn bucket_label_text_formats_all_cases() {
+        let cases: [(BucketCounts, &str); 7] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                "bucket: none",
+            ), // empty: all zero
+            (
+                BucketCounts {
+                    none: 3,
+                    partial: 0,
+                    full: 0,
+                },
+                "bucket: none",
+            ), // none-only: `none` field is not consulted
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 5,
+                    full: 0,
+                },
+                "bucket: partial",
+            ), // partial-only
+            (
+                BucketCounts {
+                    none: 2,
+                    partial: 5,
+                    full: 0,
+                },
+                "bucket: partial",
+            ), // partial wins over none
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 7,
+                },
+                "bucket: full",
+            ), // full-only
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                "bucket: full",
+            ), // mixed: full wins over partial and none
+            (
+                BucketCounts {
+                    none: 9,
+                    partial: 4,
+                    full: 1,
+                },
+                "bucket: full",
+            ), // mixed: full wins even when outnumbered
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(bucket_label_text(&counts), expected);
+        }
+    }
+
+    #[test]
+    fn bucket_label_text_composes_bucket_state() {
+        let cases: [BucketCounts; 4] = [
+            BucketCounts {
+                none: 0,
+                partial: 0,
+                full: 0,
+            },
+            BucketCounts {
+                none: 0,
+                partial: 3,
+                full: 0,
+            },
+            BucketCounts {
+                none: 4,
+                partial: 2,
+                full: 0,
+            },
+            BucketCounts {
+                none: 1,
+                partial: 2,
+                full: 3,
+            },
+        ];
+        for counts in cases {
+            assert_eq!(
+                bucket_label_text(&counts),
+                format!("bucket: {}", bucket_state(&counts))
+            );
         }
     }
 }

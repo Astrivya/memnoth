@@ -1038,6 +1038,22 @@ pub fn coverage_state_count(indices: &[usize]) -> CoverageStateCounts {
     }
 }
 
+/// Total number of bucketed coverage states in one [`CoverageStateCounts`]
+/// snapshot.
+///
+/// Pure and deterministic: the only input is the caller-supplied value snapshot,
+/// and the total is the saturating sum of its three real-bucket fields (`none`,
+/// `partial`, `full`) — no I/O, no clock, no model and no invented metric. The
+/// fields are widened to `u128` before summing so the addition cannot overflow,
+/// and the result is clamped to `u32::MAX`, so a corrupt count cannot wrap into
+/// a small, plausible-looking total.
+pub fn coverage_state_total(counts: &CoverageStateCounts) -> u32 {
+    (counts.none as u128)
+        .saturating_add(counts.partial as u128)
+        .saturating_add(counts.full as u128)
+        .min(u32::MAX as u128) as u32
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2593,5 +2609,125 @@ mod tests {
             }
         );
         assert_eq!(first.none, 99);
+    }
+
+    #[test]
+    fn coverage_state_total_is_exact_for_empty_single_mixed_and_overflow() {
+        // Table-driven: the total is the saturating sum of the three real-bucket
+        // fields, clamped to u32::MAX. `empty` is 0, each single-state snapshot
+        // is 1, `mixed` is the plain arithmetic sum, and both overflow cases
+        // saturate to u32::MAX rather than wrapping into a small total. No I/O,
+        // clock, model, new math or invented metric.
+        let u32_max = u32::MAX as usize;
+        let usize_max = usize::MAX;
+        let cases: Vec<(&str, CoverageStateCounts, u32)> = vec![
+            (
+                "empty",
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                0,
+            ),
+            (
+                "single-none",
+                CoverageStateCounts {
+                    none: 1,
+                    partial: 0,
+                    full: 0,
+                },
+                1,
+            ),
+            (
+                "single-partial",
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 1,
+                    full: 0,
+                },
+                1,
+            ),
+            (
+                "single-full",
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 1,
+                },
+                1,
+            ),
+            (
+                "mixed",
+                CoverageStateCounts {
+                    none: 2,
+                    partial: 3,
+                    full: 5,
+                },
+                10,
+            ),
+            (
+                "at-u32-max",
+                CoverageStateCounts {
+                    none: u32_max,
+                    partial: 0,
+                    full: 0,
+                },
+                u32::MAX,
+            ),
+            (
+                "overflow-u32",
+                CoverageStateCounts {
+                    none: u32_max,
+                    partial: 1,
+                    full: 0,
+                },
+                u32::MAX,
+            ),
+            (
+                "overflow-usize",
+                CoverageStateCounts {
+                    none: usize_max,
+                    partial: usize_max,
+                    full: usize_max,
+                },
+                u32::MAX,
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(coverage_state_total(&counts), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn coverage_state_total_equals_number_of_aggregated_single_slice_states() {
+        // Each single-slice snapshot from coverage_state_count() sets exactly
+        // one bucket, so aggregating several of them and taking the total must
+        // equal the number of slices. This ties the helper to the module's real
+        // declared source rather than an invented metric.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let slices: Vec<Vec<usize>> = vec![
+            Vec::new(),  // none
+            all.clone(), // full
+            vec![0, 2],  // partial
+            vec![4, 5],  // none
+        ];
+        let mut sum = CoverageStateCounts {
+            none: 0,
+            partial: 0,
+            full: 0,
+        };
+        for indices in &slices {
+            let counts = coverage_state_count(indices);
+            assert_eq!(counts.none + counts.partial + counts.full, 1);
+            sum.none += counts.none;
+            sum.partial += counts.partial;
+            sum.full += counts.full;
+        }
+        assert_eq!(coverage_state_total(&sum), slices.len() as u32);
+        assert_eq!(
+            coverage_state_total(&sum),
+            (sum.none + sum.partial + sum.full) as u32
+        );
     }
 }
