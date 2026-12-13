@@ -810,6 +810,28 @@ pub fn negotiate(local_caps: &[Cap], remote_caps: &[Cap]) -> NegotiationResult {
     result
 }
 
+/// Render a [`NegotiationResult`] as two human-readable lines: `agreed:` and
+/// `refused:`, each holding that side's capability labels in the order the
+/// result stores them, separated by `, `. An empty side renders as `none`.
+/// Pure: no vault access, no network, no clock — only the result is read.
+pub fn render_negotiation_text(result: &NegotiationResult) -> String {
+    let render = |caps: &[Cap]| {
+        if caps.is_empty() {
+            "none".to_string()
+        } else {
+            caps.iter()
+                .map(|cap| cap.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    format!(
+        "agreed: {}\nrefused: {}",
+        render(&result.agreed),
+        render(&result.refused)
+    )
+}
+
 fn valid_confidence(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
@@ -1310,5 +1332,46 @@ mod tests {
         let cased = negotiate(&caps(&["Kv"]), &caps(&["kv"]));
         assert_eq!(cased.agreed, Vec::<Cap>::new());
         assert_eq!(cased.refused, caps(&["Kv"]));
+    }
+
+    #[test]
+    fn render_negotiation_text_full_overlap() {
+        let result = negotiate(
+            &caps(&["kv", "sync", "search"]),
+            &caps(&["search", "kv", "sync"]),
+        );
+        assert_eq!(
+            render_negotiation_text(&result),
+            "agreed: kv, sync, search\nrefused: none"
+        );
+    }
+
+    #[test]
+    fn render_negotiation_text_partial_overlap() {
+        let result = negotiate(
+            &caps(&["kv", "sync", "search", "presence"]),
+            &caps(&["presence", "sync", "telemetry"]),
+        );
+        assert_eq!(
+            render_negotiation_text(&result),
+            "agreed: sync, presence\nrefused: kv, search"
+        );
+    }
+
+    #[test]
+    fn render_negotiation_text_disjoint() {
+        let result = negotiate(&caps(&["kv", "sync"]), &caps(&["search"]));
+        assert_eq!(
+            render_negotiation_text(&result),
+            "agreed: none\nrefused: kv, sync"
+        );
+    }
+
+    #[test]
+    fn render_negotiation_text_empty_result_shows_none_on_both_lines() {
+        assert_eq!(
+            render_negotiation_text(&NegotiationResult::default()),
+            "agreed: none\nrefused: none"
+        );
     }
 }

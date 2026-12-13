@@ -17,6 +17,9 @@
 //! [`OfferState::Accepted`] when the counter does not widen it, and
 //! [`mint_lease_from_counter`] mints that single-use lease, refusing an
 //! expired counter, a blank pin hash, or a non-positive TTL.
+//! [`consume_lease`] spends a valid single-use lease: it refuses an already
+//! consumed lease, validates via [`Lease::is_valid`], and returns a copy
+//! marked consumed.
 //!
 //! Everything here is pure: no I/O, no clocks, no storage, and no hashing.
 //! Callers supply the current instant (`now_ms`), the counter-offer TTL,
@@ -635,6 +638,63 @@ pub fn mint_lease_from_counter(
     ))
 }
 
+/// Why a lease could not be consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeaseError {
+    /// The lease is single-use and has already been spent.
+    AlreadyConsumed,
+    /// The lease failed [`Lease::is_valid`]: a blank or mismatched tool,
+    /// scope, or pin hash, or the lease has expired.
+    Invalid,
+}
+
+impl LeaseError {
+    /// Lowercase name for the refusal.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AlreadyConsumed => "already_consumed",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+impl fmt::Display for LeaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyConsumed => f.write_str("single-use lease has already been consumed"),
+            Self::Invalid => f.write_str("lease is invalid or expired"),
+        }
+    }
+}
+
+impl std::error::Error for LeaseError {}
+
+/// Spend a lease: validate it, then return it marked consumed.
+///
+/// Pure: the lease is taken by value and the consumed copy is returned to
+/// the caller; nothing is mutated in place and no clock or storage is read.
+/// The caller supplies `now_ms`, and the lease is validated against its own
+/// tool and scope at that instant via [`Lease::is_valid`].
+///
+/// Checks run in a fixed order, failing closed: a single-use lease that is
+/// already consumed is refused with [`LeaseError::AlreadyConsumed`]; a
+/// lease that fails validation (blank or mismatched tool, scope, or pin
+/// hash, or an expired lease) is refused with [`LeaseError::Invalid`].
+/// Only a valid, unconsumed lease is marked consumed and returned. A
+/// multi-use lease is never refused for being already consumed, but is
+/// still returned with the consumed flag set.
+pub fn consume_lease(lease: Lease, now_ms: i64) -> Result<Lease, LeaseError> {
+    if lease.single_use && lease.consumed {
+        return Err(LeaseError::AlreadyConsumed);
+    }
+    if !lease.is_valid(&lease.tool, &lease.workspace_scope, now_ms) {
+        return Err(LeaseError::Invalid);
+    }
+    let mut spent = lease;
+    spent.mark_consumed();
+    Ok(spent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1029,6 +1089,71 @@ mod tests {
         assert_eq!(
             accept_offer(&ask, &counter).unwrap().state,
             OfferState::Accepted
+        );
+    }
+
+    #[test]
+    fn consume_lease_marks_a_valid_lease_consumed() {
+        let lease = sample_lease();
+        let spent = consume_lease(lease.clone(), NOW).unwrap();
+        assert!(spent.consumed);
+        assert_eq!(spent.tool, lease.tool);
+        assert_eq!(spent.workspace_scope, lease.workspace_scope);
+        assert_eq!(spent.pin_hash, lease.pin_hash);
+        assert_eq!(spent.expires_at_ms, lease.expires_at_ms);
+        assert!(spent.single_use);
+        assert!(!lease.consumed);
+        assert!(!spent.is_valid("fs_read", "repo-b", NOW));
+    }
+
+    #[test]
+    fn consume_lease_refuses_an_already_consumed_lease() {
+        let spent = consume_lease(sample_lease(), NOW).unwrap();
+        assert_eq!(consume_lease(spent, NOW), Err(LeaseError::AlreadyConsumed));
+    }
+
+    #[test]
+    fn consume_lease_refuses_expired_or_blank_leases() {
+        let expired = Lease::new("fs_read", "repo-b", "sha256:placeholder", NOW + TTL);
+        assert_eq!(consume_lease(expired, NOW + TTL), Err(LeaseError::Invalid));
+        assert_eq!(
+            consume_lease(
+                Lease::new("fs_read", "repo-b", "sha256:placeholder", 0),
+                NOW
+            ),
+            Err(LeaseError::Invalid)
+        );
+        assert_eq!(
+            consume_lease(Lease::new("fs_read", "repo-b", "  ", NOW + TTL), NOW),
+            Err(LeaseError::Invalid)
+        );
+        assert_eq!(
+            consume_lease(
+                Lease::new("  ", "repo-b", "sha256:placeholder", NOW + TTL),
+                NOW
+            ),
+            Err(LeaseError::Invalid)
+        );
+        assert_eq!(
+            consume_lease(
+                Lease::new("fs_read", "  ", "sha256:placeholder", NOW + TTL),
+                NOW
+            ),
+            Err(LeaseError::Invalid)
+        );
+    }
+
+    #[test]
+    fn consume_lease_error_display_and_names() {
+        assert_eq!(LeaseError::AlreadyConsumed.as_str(), "already_consumed");
+        assert_eq!(LeaseError::Invalid.as_str(), "invalid");
+        assert_eq!(
+            LeaseError::AlreadyConsumed.to_string(),
+            "single-use lease has already been consumed"
+        );
+        assert_eq!(
+            LeaseError::Invalid.to_string(),
+            "lease is invalid or expired"
         );
     }
 }
