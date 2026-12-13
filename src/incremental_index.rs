@@ -826,12 +826,23 @@ pub fn equal_delta_count(pairs: &[(usize, usize)]) -> usize {
         .count()
 }
 
+/// Count `(added, removed)` pairs whose two sides are unequal: `added != removed`.
+///
+/// Pure arithmetic: no state, no I/O, no clock. This is the complement of
+/// [`equal_delta_count`] over the slice: every pair is either equal or unequal,
+/// so the result is `pairs.len() - equal_delta_count(pairs)`. The subtraction is
+/// only of counts — never of the pair values themselves — so it cannot underflow
+/// and stays exact even when a side is [`usize::MAX`].
+pub fn unequal_delta_count(pairs: &[(usize, usize)]) -> usize {
+    pairs.len() - equal_delta_count(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         delta_magnitude, delta_sign, delta_summary, equal_delta_count, index_delta_label,
         index_delta_signed, index_delta_total, render_delta_label, render_delta_magnitude,
-        render_index_delta, signed_label,
+        render_index_delta, signed_label, unequal_delta_count,
     };
 
     #[test]
@@ -1109,6 +1120,26 @@ mod tests {
                 equal_delta_count(pairs),
                 expected,
                 "equal_delta_count({pairs:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn unequal_delta_count_table_driven() {
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                         // empty
+            (&[(5, 0), (3, 8), (4, 4)], 2),                   // mixed
+            (&[(2, 2), (7, 7), (0, 0)], 0),                   // all equal
+            (&[(5, 0), (3, 8), (1, 0)], 3),                   // all unequal
+            (&[(usize::MAX, usize::MAX)], 0),                 // usize::MAX equal
+            (&[(usize::MAX, 0), (0, usize::MAX)], 2),         // usize::MAX unequal
+            (&[(1, 1), (usize::MAX, usize::MAX), (1, 0)], 1), // mixed with MAX
+        ];
+        for &(pairs, expected) in cases {
+            assert_eq!(
+                unequal_delta_count(pairs),
+                expected,
+                "unequal_delta_count({pairs:?})"
             );
         }
     }

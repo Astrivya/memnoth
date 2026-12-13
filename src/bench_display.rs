@@ -555,6 +555,20 @@ pub fn spread_mode(observations: &[Observation]) -> &'static str {
     spread_label(observations)
 }
 
+/// The solved-count spread coverage mode rendered as a single-line label.
+///
+/// Pure and deterministic: this is exactly
+/// `format!("spread: {}", spread_mode(observations))` — a presentation of the
+/// very three-way mode [`spread_mode`] reports, so the label can never disagree
+/// with that token. No I/O, clock, global state or new arithmetic is touched:
+/// the mode is the fixed `none`/`partial`/`full` token [`spread_mode`] derives
+/// from [`spread_ratio`]; this helper only formats it. The label is a single
+/// line with no trailing newline: an empty slice reads as `spread: none`,
+/// never an invented coverage class.
+pub fn render_spread_mode(observations: &[Observation]) -> String {
+    format!("spread: {}", spread_mode(observations))
+}
+
 /// The solved-count spread ratio rendered as a whole-number percentage label.
 ///
 /// Pure and deterministic: this is exactly
@@ -2515,6 +2529,98 @@ mod spread_mode_tests {
                 "rows={rows:?}"
             );
             assert!(spread_mode(&observations).is_ascii());
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_spread_mode_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_labels_for_none_partial_full_and_overflow() {
+        // (rows of (solved, total), expected label) — the exact rendering of
+        // the mode `spread_mode` reports: `none` at ratio 0, `partial` for
+        // 1..=99 and `full` at 100, including the clamp and the saturating
+        // usize::MAX rows.
+        let cases: [(&[(usize, usize)], &str); 10] = [
+            (&[], "spread: none"),                                  // empty slice: ratio 0
+            (&[(47, 500)], "spread: none"),                         // single: zero spread
+            (&[(0, 0)], "spread: none"),                            // zero attempted total -> 0
+            (&[(7, 500), (7, 500)], "spread: none"),                // equal solved counts -> 0
+            (&[(47, 500), (3, 10)], "spread: partial"),             // ratio 8
+            (&[(1, 3), (0, 3)], "spread: partial"),                 // ratio 16
+            (&[(0, 500), (500, 500)], "spread: partial"),           // ratio 50
+            (&[(usize::MAX, usize::MAX)], "spread: none"),          // max full solve: zero spread
+            (
+                &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+                "spread: partial",
+            ), // ratio 99 with a saturating attempted total
+            (&[(usize::MAX, 10), (0, 10)], "spread: full"), // impossible spread clamps to 100
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let label = render_spread_mode(&observations);
+            assert_eq!(label, expected, "rows={rows:?}");
+            assert!(
+                !label.contains('\n') && !label.contains('\r'),
+                "label must be a single line: {label:?}"
+            );
+            assert!(label.is_ascii(), "label must stay ASCII: {label:?}");
+            // Deterministic: the same slice gives the same label.
+            assert_eq!(
+                render_spread_mode(&observations),
+                render_spread_mode(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn is_exactly_the_rendered_spread_mode() {
+        // No new math: the label is exactly `spread: <mode>`, where the mode is
+        // the very token `spread_mode` reports, so the two can never disagree.
+        let cases: [&[(usize, usize)]; 11] = [
+            &[],
+            &[(47, 500)],
+            &[(0, 0)],
+            &[(7, 500), (7, 500)],
+            &[(47, 500), (3, 10)],
+            &[(1, 3), (0, 3)],
+            &[(0, 500), (500, 500)],
+            &[(usize::MAX, usize::MAX)],
+            &[(usize::MAX - 1, usize::MAX), (0, usize::MAX)],
+            &[(usize::MAX, 10), (0, 10)],
+            &[(usize::MAX, usize::MAX), (0, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected = format!("spread: {}", spread_mode(&observations));
+            let label = render_spread_mode(&observations);
+            assert_eq!(label, expected, "rows={rows:?}");
+            assert!(label.is_ascii(), "label must stay ASCII: {label:?}");
         }
     }
 }
