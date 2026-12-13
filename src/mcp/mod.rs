@@ -756,7 +756,7 @@ fn probe_host_launches_impl(ctx: &AppContext) -> Vec<HostLaunch> {
 fn run_http_launch(client: &str, path: String, http: clients::RegisteredHttp) -> HostLaunch {
     let mut base = HostLaunch {
         client: client.to_string(),
-        path,
+        path: path.clone(),
         command: http.url.clone(),
         started: false,
         initialized: false,
@@ -768,9 +768,15 @@ fn run_http_launch(client: &str, path: String, http: clients::RegisteredHttp) ->
         read_only: None,
         detail: String::new(),
     };
+    let mut headers = resolve_probe_headers(&http.headers);
+    if client == ClientKind::Codex.name() {
+        for (name, value) in codex_env_http_header_values(Path::new(&path)) {
+            headers.entry(name).or_insert(value);
+        }
+    }
     let transport = match memnoth_mcp_client::HttpTransport::new(
         http.url.clone(),
-        http.headers.clone(),
+        headers,
         http.token_env.clone(),
     ) {
         Ok(transport) => transport,
@@ -1067,6 +1073,400 @@ fn local_server_args(vault: &str) -> Vec<String> {
     ]
 }
 
+/// One upstream HTTP header whose value lives in an environment variable.
+///
+/// The map is header name → env-var *name*. Values are never accepted here,
+/// never stored, and never written into a host config: a config carries only
+/// the reference the host itself resolves (an env expansion where the host
+/// documents one, or a by-name table where it does not). Where a host has no
+/// documented way to resolve such a reference, registration refuses rather
+/// than writing a literal secret into that host's file.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Validate an upstream header-env map before it can reach any writer.
+///
+/// `Authorization` is refused by name: the bearer token already has its own
+/// `--token`/`--token-env` path, and two writers for one header would fight
+/// over the same config key.
+fn validate_header_env(header_env: &BTreeMap<String, String>) -> Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, env_var) in header_env {
+        if !is_header_name(name) {
+            bail!(
+                "invalid upstream header name {name:?}: names are HTTP tokens \
+                 (letters, digits and !#$%&'*+-.^_`|~)"
+            );
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            bail!(
+                "--header-env cannot name Authorization: the bearer token keeps its own \
+                 --token/--token-env path"
+            );
+        }
+        if !is_env_var_name(env_var) {
+            bail!(
+                "invalid environment variable name {env_var:?} for upstream header {name:?}: \
+                 use letters, digits and underscores, not starting with a digit"
+            );
+        }
+        if seen.iter().any(|prior| prior.eq_ignore_ascii_case(name)) {
+            bail!("duplicate upstream header {name:?} in --header-env");
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+/// Parse repeated `--header-env NAME=ENVVAR` values into a header-name →
+/// env-var-name map. Only names are parsed; there is no value to leak.
+pub fn parse_header_env(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut header_env = BTreeMap::new();
+    for entry in raw {
+        let Some((name, env_var)) = entry.split_once('=') else {
+            bail!("--header-env needs NAME=ENVVAR, got {entry:?}");
+        };
+        let name = name.trim().to_string();
+        if header_env.contains_key(&name) {
+            bail!("duplicate upstream header {name:?} in --header-env");
+        }
+        header_env.insert(name, env_var.trim().to_string());
+    }
+    validate_header_env(&header_env)?;
+    Ok(header_env)
+}
+
+/// The env-reference string `kind`'s config carries for one upstream header
+/// value, per the host's documented expansion form.
+///
+/// `None` has two meanings the caller must not confuse: Codex needs no
+/// string form (its `env_http_headers` table names the variable), while Zed
+/// and Gemini document no expansion for server headers, so `add` refuses
+/// them with header-env rather than guess one.
+pub fn header_env_ref(kind: ClientKind, env_var: &str) -> Option<String> {
+    match kind {
+        ClientKind::Claude => Some(format!("${{{env_var}}}")),
+        ClientKind::Cursor | ClientKind::VSCode => Some(format!("${{env:{env_var}}}")),
+        ClientKind::OpenCode => Some(format!("{{env:{env_var}}}")),
+        ClientKind::Codex | ClientKind::Zed | ClientKind::Gemini => None,
+    }
+}
+
+/// Write the upstream header-env references into a config the direct writers
+/// have just produced, in the shape that host resolves.
+///
+/// The direct writers in [`clients`] know the bearer token only, so the
+/// generic headers land here as a second, named step over the file they
+/// wrote: JSON hosts gain `headers` entries holding the host's env
+/// reference, OpenCode additionally records static auth (`oauth: false`),
+/// and Codex gains its by-name `env_http_headers` table. Every value written
+/// is an env-var name inside the host's own reference syntax — never the
+/// variable's value.
+fn inject_header_env(
+    kind: ClientKind,
+    home: &Path,
+    workspace: Option<&Path>,
+    header_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let path = kind.config_path_for(home, workspace);
+    match kind {
+        ClientKind::Codex => inject_codex_header_env(&path, header_env),
+        ClientKind::OpenCode => inject_opencode_header_env(&path, header_env),
+        ClientKind::Claude | ClientKind::Cursor | ClientKind::VSCode => {
+            inject_json_header_env(&path, kind.container_key(), kind, header_env)
+        }
+        // Unreachable through `add`: the per-kind gate refuses Zed before
+        // any write. Refused here too so a future caller cannot guess an
+        // expansion syntax this host does not document.
+        ClientKind::Zed | ClientKind::Gemini => bail!(
+            "upstream header env references cannot be written for {}: no documented \
+             environment expansion for its server headers",
+            kind.name()
+        ),
+    }
+}
+
+fn inject_json_header_env(
+    path: &Path,
+    container: &str,
+    kind: ClientKind,
+    header_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {} to add upstream headers", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "{} is not valid JSON; upstream headers not written",
+            path.display()
+        )
+    })?;
+    let servers = root
+        .get_mut(container)
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("`{container}` in {} is not an object", path.display()))?;
+    let key = servers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(clients::SERVER_NAME))
+        .cloned()
+        .with_context(|| {
+            format!(
+                "no `{}` entry in {} to add upstream headers to",
+                clients::SERVER_NAME,
+                path.display()
+            )
+        })?;
+    let entry = servers
+        .get_mut(&key)
+        .and_then(Value::as_object_mut)
+        .with_context(|| format!("the `{key}` entry in {} is not an object", path.display()))?;
+    let headers = entry
+        .entry("headers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| format!("`headers` in {} is not an object", path.display()))?;
+    for (name, env_var) in header_env {
+        if let Some(reference) = header_env_ref(kind, env_var) {
+            headers.insert(name.clone(), json!(reference));
+        }
+    }
+    let mut text =
+        serde_json::to_string_pretty(&root).context("cannot serialize the client config")?;
+    text.push('\n');
+    clients::atomic_write(path, &text, false)
+}
+
+fn inject_opencode_header_env(path: &Path, header_env: &BTreeMap<String, String>) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {} to add upstream headers", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "{} is not valid JSON; upstream headers not written",
+            path.display()
+        )
+    })?;
+    let entry = root
+        .pointer_mut("/mcp/servers")
+        .and_then(Value::as_object_mut)
+        .and_then(|servers| {
+            servers
+                .keys()
+                .find(|key| key.eq_ignore_ascii_case(clients::SERVER_NAME))
+                .cloned()
+                .and_then(|key| servers.get_mut(&key))
+        })
+        .and_then(Value::as_object_mut)
+        .with_context(|| {
+            format!(
+                "no `mcp.servers.{}` entry in {} to add upstream headers to",
+                clients::SERVER_NAME,
+                path.display()
+            )
+        })?;
+    let headers = entry
+        .entry("headers".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .with_context(|| {
+            format!(
+                "`mcp.servers.headers` in {} is not an object",
+                path.display()
+            )
+        })?;
+    for (name, env_var) in header_env {
+        if let Some(reference) = header_env_ref(ClientKind::OpenCode, env_var) {
+            headers.insert(name.clone(), json!(reference));
+        }
+    }
+    // An env-resolved header is static auth: the host must not start an
+    // OAuth flow for an endpoint the header already authenticates.
+    entry.insert("oauth".to_string(), json!(false));
+    let mut text =
+        serde_json::to_string_pretty(&root).context("cannot serialize the client config")?;
+    text.push('\n');
+    clients::atomic_write(path, &text, false)
+}
+
+/// Add Codex's by-name `env_http_headers` table to the entry just written.
+///
+/// Surgical at line level, like the enabled switch: header names are
+/// validated HTTP tokens and env-var names are identifiers, so neither can
+/// break out of the quoted TOML strings this line is built from.
+fn inject_codex_header_env(path: &Path, header_env: &BTreeMap<String, String>) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {} to add upstream headers", path.display()))?;
+    let table = format!("[mcp_servers.{}]", clients::SERVER_NAME);
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case(&table))
+        .with_context(|| {
+            format!(
+                "no `{table}` table in {} to add upstream headers to",
+                path.display()
+            )
+        })?;
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(header + 1)
+        .find(|(_, line)| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |(index, _)| index);
+    // Drop a stale table of our own inside this entry only; a peer server's
+    // `env_http_headers` is not ours to touch.
+    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
+    for (index, line) in lines.into_iter().enumerate() {
+        let trimmed = line.trim_start();
+        let stale = (header + 1..end).contains(&index)
+            && trimmed.starts_with("env_http_headers")
+            && trimmed["env_http_headers".len()..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '=');
+        if !stale {
+            kept.push(line);
+        }
+    }
+    let mut lines = kept;
+    let header = lines
+        .iter()
+        .position(|line| line.trim().eq_ignore_ascii_case(&table))
+        .with_context(|| format!("the `{table}` table vanished from {}", path.display()))?;
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(header + 1)
+        .find(|(_, line)| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |(index, _)| index);
+    let entries: Vec<String> = header_env
+        .iter()
+        .map(|(name, env_var)| format!("\"{name}\" = \"{env_var}\""))
+        .collect();
+    let line = format!("env_http_headers = {{ {} }}", entries.join(", "));
+    let url_at = lines[header + 1..end]
+        .iter()
+        .position(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("url")
+                && trimmed["url".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '=')
+        })
+        .map_or(header + 1, |offset| header + 1 + offset + 1);
+    lines.insert(url_at, line);
+    let mut text = lines.join("\n");
+    text.push('\n');
+    clients::atomic_write(path, &text, false)
+}
+
+/// The env var one stored header value references, when the whole value is a
+/// reference in a documented form (`${VAR}`, `${VAR:-default}` with the
+/// default returned as fallback, `${env:VAR}`, `{env:VAR}`).
+fn header_reference(value: &str) -> Option<(String, Option<String>)> {
+    if let Some(inner) = value
+        .strip_prefix("${env:")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        return is_env_var_name(inner).then(|| (inner.to_string(), None));
+    }
+    if let Some(inner) = value
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_prefix("env:"))
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        return is_env_var_name(inner).then(|| (inner.to_string(), None));
+    }
+    if let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let (env_var, fallback) = match inner.split_once(":-") {
+            Some((env_var, fallback)) => (env_var, Some(fallback.to_string())),
+            None => (inner, None),
+        };
+        return is_env_var_name(env_var).then(|| (env_var.to_string(), fallback));
+    }
+    None
+}
+
+/// Resolve stored header references against this process's environment for
+/// one probe request. The host performs the same resolution when it connects;
+/// a probe that sent the reference literally would fail over a config that
+/// is correct. Resolved values exist only for that request — never printed.
+fn resolve_probe_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let resolved = header_reference(value)
+                .and_then(|(env_var, fallback)| std::env::var(&env_var).ok().or(fallback));
+            (name.clone(), resolved.unwrap_or_else(|| value.clone()))
+        })
+        .collect()
+}
+
+/// The upstream header values a Codex entry names by env var
+/// (`env_http_headers`), resolved for one probe request. A by-name table is
+/// invisible to the static-header read-back, so without this the probe
+/// would omit headers the host is about to send.
+fn codex_env_http_header_values(path: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = toml::from_str::<toml::Value>(&text) else {
+        return BTreeMap::new();
+    };
+    let Some(table) = root
+        .get("mcp_servers")
+        .and_then(toml::Value::as_table)
+        .and_then(|servers| {
+            servers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(clients::SERVER_NAME))
+                .map(|(_, value)| value)
+        })
+        .and_then(|server| server.get("env_http_headers"))
+        .and_then(toml::Value::as_table)
+    else {
+        return BTreeMap::new();
+    };
+    table
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .as_str()
+                .filter(|env_var| is_env_var_name(env_var))
+                .map(|env_var| (name.clone(), std::env::var(env_var).unwrap_or_default()))
+        })
+        .collect()
+}
+
 pub struct AddOptions<'a> {
     pub client_names: &'a [String],
     pub profile: Option<Profile>,
@@ -1088,6 +1488,31 @@ pub struct AddOptions<'a> {
 
 /// `memnoth mcp add`.
 pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
+    add_all(ctx, options, &BTreeMap::new())
+}
+
+/// `memnoth mcp add` with upstream HTTP headers resolved from the
+/// environment: `header_env` maps each header name to the env var holding
+/// its value. Only names ever reach a host config (see
+/// [`inject_header_env`]); hosts with no documented way to resolve the
+/// reference are refused by name instead of receiving a literal secret.
+///
+/// The CLI flag that feeds this map is wired separately; until it lands,
+/// programmatic callers pass the map here.
+pub fn add_with_header_env(
+    ctx: &AppContext,
+    options: AddOptions<'_>,
+    header_env: &BTreeMap<String, String>,
+) -> Result<AddReport> {
+    add_all(ctx, options, header_env)
+}
+
+fn add_all(
+    ctx: &AppContext,
+    options: AddOptions<'_>,
+    header_env: &BTreeMap<String, String>,
+) -> Result<AddReport> {
+    validate_header_env(header_env)?;
     let AddOptions {
         client_names,
         profile,
@@ -1118,6 +1543,11 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
     if local && token_env.is_some() {
         bail!(
             "--token-env names a bearer indirection for HTTP registrations; drop it with --local (local stdio needs no token)"
+        );
+    }
+    if local && !header_env.is_empty() {
+        bail!(
+            "--header-env names upstream HTTP headers for a remote registration; drop it with --local (a local stdio server is launched, not dialed, so no headers are sent)"
         );
     }
     let mut token_came_from_env = false;
@@ -1248,6 +1678,33 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
             });
             continue;
         }
+        if !header_env.is_empty() && matches!(*kind, ClientKind::Zed | ClientKind::Gemini) {
+            // No documented environment expansion exists for this host's
+            // server headers, so any form written here would either send
+            // the reference literally or copy the secret into the settings
+            // file. Refuse by name, like `--token-env` above, and write
+            // nothing for this client.
+            let detail = format!(
+                "{} has no documented environment expansion for server headers; --header-env is supported for claude, cursor, codex, opencode and vscode only (refusing to write a literal upstream secret)",
+                kind.name()
+            );
+            if explicit {
+                failures.push(detail.clone());
+            }
+            results.push(ClientStatus {
+                client: kind.name().to_string(),
+                path: kind
+                    .config_path_for(&home, Some(&ctx.root))
+                    .display()
+                    .to_string(),
+                present: false,
+                registered: false,
+                found: false,
+                ok: false,
+                detail,
+            });
+            continue;
+        }
         // Project-scoped hosts (VS Code workspace `.vscode/mcp.json`, OpenCode
         // project config) pin the workspace the server must serve: the file
         // lives in the project, so `MEMNOTH_MCP_WORKSPACE` travels with it
@@ -1292,7 +1749,7 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
         {
             // Claude Code owns its config shape; asking its CLI is the only way
             // this cannot drift from what Claude Code actually reads.
-            let status = add_with_host_cli(&binary, entry_ref, dry_run);
+            let status = add_with_host_cli(&binary, entry_ref, header_env, dry_run);
             if explicit && !status.ok {
                 failures.push(format!("{}: {}", kind.name(), status.detail));
             }
@@ -1305,7 +1762,8 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
             None
         };
         if let Some(binary) = opencode_binary {
-            let status = add_with_opencode_cli(&binary, &ctx.root, &home, entry_ref, dry_run);
+            let status =
+                add_with_opencode_cli(&binary, &ctx.root, &home, entry_ref, header_env, dry_run);
             if explicit && !status.ok {
                 failures.push(format!("{}: {}", kind.name(), status.detail));
             }
@@ -1345,7 +1803,30 @@ pub fn add(ctx: &AppContext, options: AddOptions<'_>) -> Result<AddReport> {
             continue;
         }
         match clients::write_for_workspace(*kind, &home, Some(&ctx.root), entry_ref, dry_run) {
-            Ok(status) => results.push(status),
+            Ok(mut status) => {
+                if !header_env.is_empty() && !dry_run && status.registered {
+                    match inject_header_env(*kind, &home, Some(&ctx.root), header_env) {
+                        Ok(()) => {
+                            let names: Vec<&str> = header_env.keys().map(String::as_str).collect();
+                            status.detail.push_str(&format!(
+                                " · upstream headers by env reference ({})",
+                                names.join(", ")
+                            ));
+                        }
+                        Err(error) => {
+                            status.ok = false;
+                            status.detail = format!(
+                                "{} — upstream header env references were not written: {error}",
+                                status.detail
+                            );
+                            if explicit {
+                                failures.push(format!("{}: {error}", kind.name()));
+                            }
+                        }
+                    }
+                }
+                results.push(status);
+            }
             Err(error) => {
                 let detail = format!("not written: {error}");
                 if explicit {
@@ -2071,9 +2552,16 @@ fn probe_one_client(kind: ClientKind, target: &ProbeTarget<'_>) -> ClientProbe {
     }
     if let Some(http) = clients::registered_http(kind, target.home, Some(target.root)) {
         let server = Some(http.url.clone());
+        let mut headers = resolve_probe_headers(&http.headers);
+        if kind == ClientKind::Codex {
+            let codex_path = ClientKind::Codex.config_path_for(target.home, Some(target.root));
+            for (name, value) in codex_env_http_header_values(&codex_path) {
+                headers.entry(name).or_insert(value);
+            }
+        }
         let result = memnoth_mcp_client::HttpTransport::new(
             http.url.clone(),
-            http.headers.clone(),
+            headers,
             http.token_env.clone(),
         )
         .and_then(|transport| Client::connect(Box::new(transport), VERIFY_TIMEOUT));
@@ -2138,14 +2626,20 @@ fn host_cli_add(
     clients::run_host_cli(binary, args).map(|output| (output, true))
 }
 
-fn add_with_host_cli(binary: &std::path::Path, entry: &Entry, dry_run: bool) -> ClientStatus {
-    add_with_host_cli_named(binary, clients::SERVER_NAME, entry, dry_run)
+fn add_with_host_cli(
+    binary: &std::path::Path,
+    entry: &Entry,
+    header_env: &BTreeMap<String, String>,
+    dry_run: bool,
+) -> ClientStatus {
+    add_with_host_cli_named(binary, clients::SERVER_NAME, entry, header_env, dry_run)
 }
 
 fn add_with_host_cli_named(
     binary: &std::path::Path,
     name: &str,
     entry: &Entry,
+    header_env: &BTreeMap<String, String>,
     dry_run: bool,
 ) -> ClientStatus {
     let mut args: Vec<String> = vec![
@@ -2181,14 +2675,27 @@ fn add_with_host_cli_named(
             args.push("--header".into());
             args.push(format!("Authorization: Bearer {token}"));
         }
-        args.push(entry.url.clone());
-        format!(
-            "{} mcp add {} --scope user --transport http --header \"Authorization: {}\" {}",
+        // Upstream headers travel as env references, never values: the host
+        // CLI stores the reference string and the host expands it when it
+        // connects. (A credential-class variable name the host covers may
+        // still expand empty — the reference is refused nowhere else.)
+        let mut displayed = format!(
+            "{} mcp add {} --scope user --transport http --header \"Authorization: {}\"",
             binary.display(),
             name,
             clients::mask_token(entry.token.as_deref()),
-            entry.url
-        )
+        );
+        for (header_name, env_var) in header_env {
+            if let Some(reference) = header_env_ref(ClientKind::Claude, env_var) {
+                args.push("--header".into());
+                args.push(format!("{header_name}: {reference}"));
+                displayed.push_str(&format!(" --header \"{header_name}: {reference}\""));
+            }
+        }
+        args.push(entry.url.clone());
+        displayed.push(' ');
+        displayed.push_str(&entry.url);
+        displayed
     };
 
     if dry_run {
@@ -2262,9 +2769,18 @@ fn add_with_opencode_cli(
     root: &Path,
     home: &Path,
     entry: &Entry,
+    header_env: &BTreeMap<String, String>,
     dry_run: bool,
 ) -> ClientStatus {
-    add_with_opencode_cli_named(binary, root, home, clients::SERVER_NAME, entry, dry_run)
+    add_with_opencode_cli_named(
+        binary,
+        root,
+        home,
+        clients::SERVER_NAME,
+        entry,
+        header_env,
+        dry_run,
+    )
 }
 
 fn add_with_opencode_cli_named(
@@ -2273,6 +2789,7 @@ fn add_with_opencode_cli_named(
     home: &Path,
     name: &str,
     entry: &Entry,
+    header_env: &BTreeMap<String, String>,
     dry_run: bool,
 ) -> ClientStatus {
     let mut args = vec!["mcp".into(), "add".into()];
@@ -2293,6 +2810,14 @@ fn add_with_opencode_cli_named(
         if let Some(token) = &entry.token {
             args.push("--header".into());
             args.push(format!("Authorization=Bearer {token}"));
+        }
+        // Upstream headers as env references in this host's brace form; the
+        // host expands them in its config strings when it connects.
+        for (header_name, env_var) in header_env {
+            if let Some(reference) = header_env_ref(ClientKind::OpenCode, env_var) {
+                args.push("--header".into());
+                args.push(format!("{header_name}={reference}"));
+            }
         }
     }
     let path = ClientKind::OpenCode
@@ -2392,11 +2917,21 @@ pub fn add_named(
     let status = if kind == ClientKind::Claude
         && let Some(binary) = clients::find_binary(kind.binary())
     {
-        add_with_host_cli_named(&binary, name, entry, dry_run)
+        // The catalog carries no upstream header-env references in this
+        // slice; `add` is the entry point that does.
+        add_with_host_cli_named(&binary, name, entry, &BTreeMap::new(), dry_run)
     } else if kind == ClientKind::OpenCode
         && let Some(binary) = clients::find_binary(kind.binary())
     {
-        add_with_opencode_cli_named(&binary, workspace, home, name, entry, dry_run)
+        add_with_opencode_cli_named(
+            &binary,
+            workspace,
+            home,
+            name,
+            entry,
+            &BTreeMap::new(),
+            dry_run,
+        )
     } else if kind == ClientKind::Zed {
         match add_zed_settings_named(home, workspace, name, entry, dry_run) {
             Ok(status) => status,
@@ -4223,6 +4758,361 @@ mod tests {
             "the hostname must not be on the wire"
         );
         assert!(first.len() <= 160);
+    }
+
+    fn upstream_header_ctx(root: &Path, home: &Path) -> AppContext {
+        AppContext {
+            root: root.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: home.to_path_buf(),
+            vault_path: home.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: home.join("graph.db"),
+            sessions_dir: home.join("sessions"),
+            config_path: home.join("config.toml"),
+            config: Default::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("memnoth"),
+        }
+    }
+
+    fn upstream_header_options<'a>(
+        client: &'a str,
+        url: Option<&'a str>,
+        home: Option<PathBuf>,
+        local: bool,
+    ) -> AddOptions<'a> {
+        AddOptions {
+            client_names: Box::leak(vec![client.to_string()].into_boxed_slice()),
+            profile: None,
+            url,
+            token: None,
+            token_env: None,
+            local,
+            db: None,
+            team: None,
+            allow_writes: false,
+            dry_run: false,
+            home,
+        }
+    }
+
+    #[test]
+    fn header_env_parsing_accepts_references_and_refuses_bad_shapes() {
+        let parsed = parse_header_env(&[
+            "x-upstream-key=MN_UPSTREAM_KEY".to_string(),
+            "x-trace = MN_TRACE_ID ".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed["x-upstream-key"], "MN_UPSTREAM_KEY");
+        assert_eq!(parsed["x-trace"], "MN_TRACE_ID");
+        for bad in [
+            "x-upstream-key",
+            "=MN_UPSTREAM_KEY",
+            "x-upstream-key=",
+            "x-upstream-key: v=MN_UPSTREAM_KEY",
+            "bad name=MN_UPSTREAM_KEY",
+            "x-a\r\nb=MN_UPSTREAM_KEY",
+            "x-upstream-key=9BAD",
+            "x-upstream-key=HAS-DASH",
+            "x-upstream-key=HAS SPACE",
+            "Authorization=MN_UPSTREAM_KEY",
+            "authorization=MN_UPSTREAM_KEY",
+        ] {
+            assert!(
+                parse_header_env(&[bad.to_string()]).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        assert!(
+            parse_header_env(&["x-a=MN_ONE".to_string(), "X-A=MN_TWO".to_string()]).is_err(),
+            "a case-insensitive duplicate header must be refused"
+        );
+        assert!(
+            parse_header_env(&["x-a=MN_ONE".to_string(), "x-a=MN_ONE".to_string()]).is_err(),
+            "an exact duplicate header must be refused"
+        );
+    }
+
+    #[test]
+    fn header_env_references_match_each_hosts_documented_form() {
+        assert_eq!(
+            header_env_ref(ClientKind::Claude, "MN_KEY").as_deref(),
+            Some("${MN_KEY}")
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::Cursor, "MN_KEY").as_deref(),
+            Some("${env:MN_KEY}")
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::VSCode, "MN_KEY").as_deref(),
+            Some("${env:MN_KEY}")
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::OpenCode, "MN_KEY").as_deref(),
+            Some("{env:MN_KEY}")
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::Codex, "MN_KEY"),
+            None,
+            "codex names the variable in its env_http_headers table, not a string"
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::Zed, "MN_KEY"),
+            None,
+            "zed documents no expansion, so add refuses it instead of guessing"
+        );
+        assert_eq!(
+            header_env_ref(ClientKind::Gemini, "MN_KEY"),
+            None,
+            "gemini documents expansion for its env block only, not headers"
+        );
+    }
+
+    /// The secret exists only in this process's environment. The written
+    /// config must carry the env reference and grep clean for the value.
+    #[test]
+    fn upstream_header_env_is_written_as_a_reference_never_the_secret() {
+        const CANARY: &str = "canary-upstream-secret-7f3a";
+        unsafe { std::env::set_var("MN_UPSTREAM_TEST_KEY", CANARY) };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let report = add_with_header_env(
+            &ctx,
+            upstream_header_options(
+                "cursor",
+                Some("http://127.0.0.1:9/mcp"),
+                Some(home.clone()),
+                false,
+            ),
+            &header_env,
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("MN_UPSTREAM_TEST_KEY") };
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|row| row.client == "cursor" && row.registered && row.ok),
+            "the cursor registration must succeed: {:?}",
+            report.results
+        );
+        let text = std::fs::read_to_string(home.join(".cursor").join("mcp.json")).unwrap();
+        assert!(
+            text.contains("\"x-upstream-key\": \"${env:MN_UPSTREAM_TEST_KEY}\""),
+            "the config must carry the env reference: {text}"
+        );
+        assert!(
+            !text.contains(CANARY),
+            "the secret value must never reach the config: {text}"
+        );
+    }
+
+    #[test]
+    fn codex_upstream_header_env_is_written_by_name_not_by_value() {
+        const CANARY: &str = "canary-upstream-secret-7f3a";
+        unsafe { std::env::set_var("MN_UPSTREAM_TEST_KEY", CANARY) };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let report = add_with_header_env(
+            &ctx,
+            upstream_header_options(
+                "codex",
+                Some("http://127.0.0.1:9/mcp"),
+                Some(home.clone()),
+                false,
+            ),
+            &header_env,
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("MN_UPSTREAM_TEST_KEY") };
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|row| row.client == "codex" && row.registered && row.ok),
+            "the codex registration must succeed: {:?}",
+            report.results
+        );
+        let text = std::fs::read_to_string(home.join(".codex").join("config.toml")).unwrap();
+        assert!(
+            text.contains("env_http_headers = { \"x-upstream-key\" = \"MN_UPSTREAM_TEST_KEY\" }"),
+            "codex must name the variable in env_http_headers: {text}"
+        );
+        assert!(
+            !text.contains(CANARY),
+            "the secret value must never reach the config: {text}"
+        );
+    }
+
+    #[test]
+    fn opencode_upstream_header_env_uses_env_braces_and_static_auth() {
+        const CANARY: &str = "canary-upstream-secret-7f3a";
+        unsafe { std::env::set_var("MN_UPSTREAM_TEST_KEY", CANARY) };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let report = add_with_header_env(
+            &ctx,
+            upstream_header_options(
+                "opencode",
+                Some("http://127.0.0.1:9/mcp"),
+                Some(home.clone()),
+                false,
+            ),
+            &header_env,
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("MN_UPSTREAM_TEST_KEY") };
+        assert!(
+            report
+                .results
+                .iter()
+                .any(|row| row.client == "opencode" && row.registered && row.ok),
+            "the opencode registration must succeed: {:?}",
+            report.results
+        );
+        let text = std::fs::read_to_string(dir.path().join("opencode.json")).unwrap();
+        assert!(
+            text.contains("\"x-upstream-key\": \"{env:MN_UPSTREAM_TEST_KEY}\""),
+            "opencode must carry its brace env reference: {text}"
+        );
+        assert!(
+            text.contains("\"oauth\": false"),
+            "an env-resolved header is static auth: {text}"
+        );
+        assert!(
+            !text.contains(CANARY),
+            "the secret value must never reach the config: {text}"
+        );
+    }
+
+    #[test]
+    fn zed_refuses_upstream_header_env_rather_than_writing_a_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let error = add_with_header_env(
+            &ctx,
+            upstream_header_options(
+                "zed",
+                Some("http://127.0.0.1:9/mcp"),
+                Some(home.clone()),
+                false,
+            ),
+            &header_env,
+        )
+        .expect_err("zed must refuse header-env instead of storing a literal secret");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("zed has no documented environment expansion"),
+            "the refusal must name the reason: {message}"
+        );
+        assert!(
+            !ClientKind::Zed
+                .config_path_for(&home, Some(dir.path()))
+                .exists(),
+            "nothing may be written for a refused client"
+        );
+    }
+
+    #[test]
+    fn a_local_registration_refuses_upstream_header_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let ctx = upstream_header_ctx(dir.path(), &home);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let error = add_with_header_env(
+            &ctx,
+            upstream_header_options("cursor", None, Some(home), true),
+            &header_env,
+        )
+        .expect_err("a local stdio registration sends no headers");
+        let message = format!("{error:#}");
+        assert!(message.contains("--header-env"), "{message}");
+        assert!(message.contains("--local"), "{message}");
+    }
+
+    #[test]
+    fn claude_host_cli_display_shows_the_reference_not_a_secret() {
+        let entry = Entry::http("https://example.test/mcp", None);
+        let header_env =
+            parse_header_env(&["x-upstream-key=MN_UPSTREAM_TEST_KEY".to_string()]).unwrap();
+        let status =
+            add_with_host_cli_named(Path::new("claude"), "memnoth", &entry, &header_env, true);
+        assert!(
+            status
+                .detail
+                .contains("--header \"x-upstream-key: ${MN_UPSTREAM_TEST_KEY}\""),
+            "the dry-run display must show the reference: {}",
+            status.detail
+        );
+        assert!(
+            !status.detail.contains("canary"),
+            "no secret value may be displayed: {}",
+            status.detail
+        );
+    }
+
+    #[test]
+    fn probe_headers_resolve_references_and_keep_literals() {
+        unsafe { std::env::set_var("MN_PROBE_TEST_KEY", "probe-value") };
+        let mut headers = BTreeMap::new();
+        headers.insert("x-a".to_string(), "${env:MN_PROBE_TEST_KEY}".to_string());
+        headers.insert("x-b".to_string(), "{env:MN_PROBE_TEST_KEY}".to_string());
+        headers.insert("x-c".to_string(), "${MN_PROBE_TEST_KEY}".to_string());
+        headers.insert(
+            "x-d".to_string(),
+            "${MN_PROBE_TEST_KEY:-fallback}".to_string(),
+        );
+        headers.insert("x-e".to_string(), "plain".to_string());
+        headers.insert("x-f".to_string(), "${env:MN_PROBE_MISSING_X7}".to_string());
+        let resolved = resolve_probe_headers(&headers);
+        unsafe { std::env::remove_var("MN_PROBE_TEST_KEY") };
+        assert_eq!(resolved["x-a"], "probe-value");
+        assert_eq!(resolved["x-b"], "probe-value");
+        assert_eq!(resolved["x-c"], "probe-value");
+        assert_eq!(resolved["x-d"], "probe-value");
+        assert_eq!(resolved["x-e"], "plain");
+        assert_eq!(
+            resolved["x-f"], "${env:MN_PROBE_MISSING_X7}",
+            "an unset variable leaves the reference for the probe to fail on"
+        );
+    }
+
+    #[test]
+    fn codex_probe_headers_come_from_the_by_name_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[mcp_servers.memnoth]\nurl = \"https://example.test/mcp\"\nenv_http_headers = { \"x-upstream-key\" = \"MN_PROBE_TEST_KEY\" }\n",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("MN_PROBE_TEST_KEY", "probe-value") };
+        let values = codex_env_http_header_values(&path);
+        unsafe { std::env::remove_var("MN_PROBE_TEST_KEY") };
+        assert_eq!(values["x-upstream-key"], "probe-value");
     }
 
     /// A machine that already holds a `memnoth` entry cannot add it again:
