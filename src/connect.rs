@@ -1148,6 +1148,26 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Render one compact, single-line status for the `connect` surfaces.
+///
+/// The state word comes from `connected`; a blank (empty or whitespace-only)
+/// target is spelled `none`, so callers never have to invent a spelling for
+/// "no endpoint". This is a pure formatter: it reads no context and touches
+/// no state.
+pub fn render_connect_status(connected: bool, target: &str) -> String {
+    let state = if connected {
+        "connected"
+    } else {
+        "disconnected"
+    };
+    let target = if target.trim().is_empty() {
+        "none"
+    } else {
+        target
+    };
+    format!("connect {state} target={target}")
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -1771,6 +1791,41 @@ mod tests {
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 8), "hello w…");
+    }
+
+    #[test]
+    fn render_connect_status_exact_cases() {
+        assert_eq!(
+            render_connect_status(true, "provider-a"),
+            "connect connected target=provider-a"
+        );
+        assert_eq!(
+            render_connect_status(false, "provider-a"),
+            "connect disconnected target=provider-a"
+        );
+        assert_eq!(
+            render_connect_status(true, ""),
+            "connect connected target=none"
+        );
+        assert_eq!(
+            render_connect_status(false, ""),
+            "connect disconnected target=none"
+        );
+        // Whitespace-only is blank too, on either state.
+        assert_eq!(
+            render_connect_status(true, "   "),
+            "connect connected target=none"
+        );
+        assert_eq!(
+            render_connect_status(false, "\t\n"),
+            "connect disconnected target=none"
+        );
+        // A non-blank target is kept verbatim, and the shape is one line with
+        // no trailing newline.
+        let line = render_connect_status(false, "gateway.example");
+        assert_eq!(line, "connect disconnected target=gateway.example");
+        assert_eq!(line.lines().count(), 1);
+        assert!(!line.ends_with('\n'));
     }
 
     #[test]

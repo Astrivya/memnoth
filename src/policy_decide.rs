@@ -852,6 +852,23 @@ pub fn default_tier() -> &'static str {
     fail_closed_tier("")
 }
 
+/// The strictest tier, `T0` — the one [`default_tier`] already returns.
+///
+/// This is a pure composition of [`default_tier`] with no rule of its own: it
+/// adds no check and consults no other input. [`default_tier`] is itself
+/// [`fail_closed_tier`] over the empty label, which fails closed to [`Tier::T0`],
+/// the strictest tier that never runs. No tier word is re-spelled here and no
+/// label is invented — the result is whatever [`default_tier`] returns.
+///
+/// Because it delegates to [`default_tier`], its projected outcome through
+/// [`outcome_for_tier`] is the same as `outcome_for_tier(default_tier())`:
+/// `T0` denies.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn strictest_tier() -> &'static str {
+    default_tier()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2044,5 +2061,57 @@ mod tests {
         // Purity: no I/O, clock, or state leaks into the answer.
         assert_eq!(default_tier(), default_tier());
         assert_eq!(default_tier(), fail_closed_tier(""));
+    }
+
+    #[test]
+    fn strictest_tier_pins_the_exact_t0_label() {
+        // Table-driven with one row: the strictest tier is a single value, but
+        // the literal is spelled out so neither the label nor its resolution
+        // can drift. Every expected word comes from the typed vocabulary
+        // except the literal that pins the exact bytes.
+        let cases: [(&str, &str); 1] = [(strictest_tier(), Tier::T0.as_str())];
+        for (label, expected) in cases {
+            assert_eq!(label, expected, "strictest tier label");
+            assert_eq!(label, "T0", "the strictest tier is the T0 label");
+            assert_eq!(Tier::from_label(label), Ok(Tier::T0), "label names T0");
+        }
+    }
+
+    #[test]
+    fn strictest_tier_agrees_with_default_fail_closed_and_outcome_helpers() {
+        // Table of (strictest, default, fail_closed_tier(""),
+        // outcome_for_tier(""), outcome_for_tier(strictest)). strictest_tier is
+        // a composition of default_tier with no rule of its own, so it must
+        // equal default_tier() and, through it, fail_closed_tier(""). Projecting
+        // it to an outcome must deny, agreeing with outcome_for_tier("").
+        let cases: [(&str, &str, &str, &str, &str); 1] = [(
+            strictest_tier(),
+            default_tier(),
+            fail_closed_tier(""),
+            outcome_for_tier(""),
+            outcome_for_tier(strictest_tier()),
+        )];
+        for (label, default, fail_closed, empty_outcome, strict_outcome) in cases {
+            assert_eq!(label, default, "strictest_tier() is default_tier()");
+            assert_eq!(label, fail_closed, "and equals fail_closed_tier(\"\")");
+            assert_eq!(
+                strict_outcome, empty_outcome,
+                "outcome_for_tier(strictest) agrees with outcome_for_tier(\"\")"
+            );
+            assert_eq!(
+                strict_outcome,
+                DecisionOutcome::Deny.as_str(),
+                "the strictest tier denies"
+            );
+            assert_eq!(
+                outcome_for_tier(label),
+                empty_outcome,
+                "projection through the label agrees too"
+            );
+        }
+        // Purity: no I/O, clock, or state leaks into the answer; the result is
+        // the same bytes on every call and identical to default_tier().
+        assert_eq!(strictest_tier(), strictest_tier());
+        assert_eq!(strictest_tier(), default_tier());
     }
 }
