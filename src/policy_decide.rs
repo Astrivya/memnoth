@@ -133,6 +133,17 @@ impl Tier {
             self
         }
     }
+
+    /// Parse a label back into the tier it names. The inverse of
+    /// [`Tier::as_str`], built from [`Tier::ALL`] so the four words keep one
+    /// home and this method never re-spells them. A label outside the
+    /// vocabulary is an error with a stable message, not a guess.
+    pub fn from_label(label: &str) -> Result<Self, &'static str> {
+        Tier::ALL
+            .into_iter()
+            .find(|tier| tier.as_str() == label)
+            .ok_or("unknown tier")
+    }
 }
 
 /// What a caller must consent to before a tool runs, as the registry states
@@ -400,6 +411,21 @@ impl DecisionOutcome {
             DecisionOutcome::Deny => "deny",
         }
     }
+
+    /// Parse a label back into the outcome it names. The inverse of
+    /// [`DecisionOutcome::as_str`]: it searches the same three variants
+    /// through their own `as_str`, so the three words live in exactly one
+    /// place. An unrecognised label is an error with a stable message.
+    pub fn from_label(label: &str) -> Result<Self, &'static str> {
+        [
+            DecisionOutcome::Allow,
+            DecisionOutcome::Ask,
+            DecisionOutcome::Deny,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == label)
+        .ok_or("unknown outcome")
+    }
 }
 
 /// One decision: the outcome, the tier that produced it, and the stable id
@@ -520,6 +546,133 @@ pub fn render_policy_decision(
         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
         .collect();
     format!("{} {} reason={}", outcome.as_str(), tier.as_str(), reason)
+}
+
+/// Every outcome/tier pair the typed vocabulary allows, in declaration
+/// order: outcomes outer (`Allow`, `Ask`, `Deny`), tiers inner (`T0`..`T3`).
+///
+/// Pure: both labels come from existing `as_str()` methods — no new label,
+/// no I/O, no state.
+pub fn tier_matrix() -> Vec<(&'static str, &'static str)> {
+    let outcomes = [
+        DecisionOutcome::Allow,
+        DecisionOutcome::Ask,
+        DecisionOutcome::Deny,
+    ];
+    let mut matrix = Vec::with_capacity(outcomes.len() * Tier::ALL.len());
+    for outcome in outcomes {
+        for tier in Tier::ALL {
+            matrix.push((outcome.as_str(), tier.as_str()));
+        }
+    }
+    matrix
+}
+
+/// Whether a tier meets or exceeds a minimum tier. The ordinal comes from
+/// the position of the label in [`Tier::ALL`] via [`Tier::as_str`]: `T0` is
+/// `0` through `T3` as `3`, so `T3` is the highest and a tier allows a
+/// minimum when its ordinal is at least the minimum's.
+///
+/// Pure: reads no state, invents no label, and compares only the two strings
+/// against the existing vocabulary. A label outside `T0`..`T3` in either
+/// position is an error with a stable message, not a panic or a guess.
+pub fn tier_allows(tier: &str, minimum: &str) -> Result<bool, &'static str> {
+    let ordinal = |label: &str| {
+        Tier::ALL
+            .iter()
+            .position(|candidate| candidate.as_str() == label)
+    };
+    let tier_rank = ordinal(tier).ok_or("tier_allows: unknown tier")?;
+    let minimum_rank = ordinal(minimum).ok_or("tier_allows: unknown minimum")?;
+    Ok(tier_rank >= minimum_rank)
+}
+
+/// Render several decisions as one line per row, joined by `\n`.
+///
+/// Each row is `(outcome label, tier label, reason)`: the two labels are
+/// parsed back into [`DecisionOutcome`] and [`Tier`] through their `from_label`
+/// — never by re-spelling the words here — and then handed to
+/// [`render_policy_decision`], so every emitted line is exactly one that
+/// function would produce. An empty batch renders the stable sentinel
+/// `no decisions`.
+///
+/// A label outside the typed vocabulary refuses the whole batch with a stable
+/// message rather than inventing a verdict or emitting a partial list: a
+/// caller cannot mistake a half-rendered batch for a complete one. Pure: no
+/// I/O, no clock, no state.
+pub fn render_decision_batch(rows: &[(&str, &str, Option<&str>)]) -> String {
+    if rows.is_empty() {
+        return "no decisions".to_string();
+    }
+    let mut lines = Vec::with_capacity(rows.len());
+    for &(outcome, tier, reason) in rows {
+        let outcome = match DecisionOutcome::from_label(outcome) {
+            Ok(outcome) => outcome,
+            Err(error) => return format!("refused: {error}"),
+        };
+        let tier = match Tier::from_label(tier) {
+            Ok(tier) => tier,
+            Err(error) => return format!("refused: {error}"),
+        };
+        lines.push(render_policy_decision(outcome, tier, reason));
+    }
+    lines.join("\n")
+}
+
+/// Outcome tallies for one batch of decision rows.
+///
+/// A pure value: four independent counters, one per outcome label plus a
+/// `refused` bucket for rows the typed vocabulary cannot parse. No state is
+/// held and no label is invented here — see [`decision_counts`], which fills
+/// these from the same `from_label` validators the batch renderer uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecisionCounts {
+    /// Rows whose outcome label is `allow` and whose tier label also parses.
+    pub allow: usize,
+    /// Rows whose outcome label is `ask` and whose tier label also parses.
+    pub ask: usize,
+    /// Rows whose outcome label is `deny` and whose tier label also parses.
+    pub deny: usize,
+    /// Rows with an unrecognised outcome or tier label, fail-closed exactly
+    /// as [`render_decision_batch`] refuses such a row.
+    pub refused: usize,
+}
+
+/// Count how many rows in a batch fall into each outcome bucket.
+///
+/// Each row is `(outcome label, tier label, reason)`, the same shape
+/// [`render_decision_batch`] takes. A row counts toward `allow`, `ask`, or
+/// `deny` only when **both** labels parse through their existing `from_label`
+/// methods — the same validation the batch renderer applies before it emits
+/// a line. A row with an unrecognised outcome or tier label increments
+/// `refused`, so an unparseable verdict can never be mistaken for a real one.
+/// The `reason` is deliberately not consulted: it never affects a verdict.
+///
+/// Pure and total: no I/O, no clock, no state, and no new label rules — every
+/// verdict word comes from [`DecisionOutcome::from_label`] and every tier word
+/// from [`Tier::from_label`]. Counts use saturating addition, so even an
+/// absurdly large batch cannot overflow a counter in a debug build.
+pub fn decision_counts(rows: &[(&str, &str, Option<&str>)]) -> DecisionCounts {
+    let mut counts = DecisionCounts::default();
+    for &(outcome, tier, _) in rows {
+        let outcome = match DecisionOutcome::from_label(outcome) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                counts.refused = counts.refused.saturating_add(1);
+                continue;
+            }
+        };
+        if Tier::from_label(tier).is_err() {
+            counts.refused = counts.refused.saturating_add(1);
+            continue;
+        }
+        match outcome {
+            DecisionOutcome::Allow => counts.allow = counts.allow.saturating_add(1),
+            DecisionOutcome::Ask => counts.ask = counts.ask.saturating_add(1),
+            DecisionOutcome::Deny => counts.deny = counts.deny.saturating_add(1),
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -840,5 +993,282 @@ mod tests {
             rendered,
             render_policy_decision(DecisionOutcome::Ask, Tier::T3, Some("no\napprover"))
         );
+    }
+
+    #[test]
+    fn tier_matrix_lists_all_twelve_pairs_in_declaration_order() {
+        let expected: [(&str, &str); 12] = [
+            ("allow", "T0"),
+            ("allow", "T1"),
+            ("allow", "T2"),
+            ("allow", "T3"),
+            ("ask", "T0"),
+            ("ask", "T1"),
+            ("ask", "T2"),
+            ("ask", "T3"),
+            ("deny", "T0"),
+            ("deny", "T1"),
+            ("deny", "T2"),
+            ("deny", "T3"),
+        ];
+        let matrix = tier_matrix();
+        assert_eq!(matrix.len(), expected.len(), "Allow/Ask/Deny x T0..T3");
+        assert_eq!(matrix, expected, "outcomes outer, tiers inner");
+    }
+
+    #[test]
+    fn tier_matrix_labels_come_from_existing_as_str_methods() {
+        let outcomes = [
+            DecisionOutcome::Allow,
+            DecisionOutcome::Ask,
+            DecisionOutcome::Deny,
+        ];
+        let matrix = tier_matrix();
+        let mut index = 0;
+        for outcome in outcomes {
+            for tier in Tier::ALL {
+                assert_eq!(
+                    matrix[index],
+                    (outcome.as_str(), tier.as_str()),
+                    "pair {index}: {outcome:?}/{tier:?}"
+                );
+                index += 1;
+            }
+        }
+        assert_eq!(index, matrix.len(), "no extra pairs");
+    }
+
+    #[test]
+    fn tier_allows_compares_all_sixteen_pairs_by_ordinal_with_t3_highest() {
+        // Ordinal is the label position in Tier::ALL (T0..T3), so T3 is the
+        // highest: a tier allows a minimum when its ordinal >= the minimum's.
+        let cases: [(&str, &str, bool); 16] = [
+            ("T0", "T0", true),
+            ("T0", "T1", false),
+            ("T0", "T2", false),
+            ("T0", "T3", false),
+            ("T1", "T0", true),
+            ("T1", "T1", true),
+            ("T1", "T2", false),
+            ("T1", "T3", false),
+            ("T2", "T0", true),
+            ("T2", "T1", true),
+            ("T2", "T2", true),
+            ("T2", "T3", false),
+            ("T3", "T0", true),
+            ("T3", "T1", true),
+            ("T3", "T2", true),
+            ("T3", "T3", true),
+        ];
+        for (tier, minimum, expected) in cases {
+            assert_eq!(
+                tier_allows(tier, minimum),
+                Ok(expected),
+                "tier={tier} minimum={minimum}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_allows_rejects_unknown_labels_with_stable_messages() {
+        // Unknown tier argument, in both orders of the other argument.
+        for minimum in ["T0", "T3"] {
+            for unknown in ["T4", "t0", "", "deny"] {
+                assert_eq!(
+                    tier_allows(unknown, minimum),
+                    Err("tier_allows: unknown tier"),
+                    "tier={unknown:?} minimum={minimum}"
+                );
+            }
+        }
+        // Unknown minimum argument.
+        for tier in ["T0", "T3"] {
+            for unknown in ["T4", "t0", "", "gated"] {
+                assert_eq!(
+                    tier_allows(tier, unknown),
+                    Err("tier_allows: unknown minimum"),
+                    "tier={tier} minimum={unknown:?}"
+                );
+            }
+        }
+        // The message is stable across calls with different other arguments.
+        assert_eq!(tier_allows("T4", "T1"), tier_allows("T4", "T2"));
+        assert_eq!(tier_allows("T1", "T4"), tier_allows("T2", "T4"));
+    }
+
+    type Row<'a> = (&'a str, &'a str, Option<&'a str>);
+
+    #[test]
+    fn decision_label_parsers_invert_as_str_without_new_words() {
+        // Every label the typed vocabulary can emit parses back to its value.
+        for outcome in [
+            DecisionOutcome::Allow,
+            DecisionOutcome::Ask,
+            DecisionOutcome::Deny,
+        ] {
+            assert_eq!(
+                DecisionOutcome::from_label(outcome.as_str()),
+                Ok(outcome),
+                "{outcome:?}"
+            );
+        }
+        for tier in Tier::ALL {
+            assert_eq!(Tier::from_label(tier.as_str()), Ok(tier), "{tier:?}");
+        }
+        // Unknown labels refuse with the same stable messages the batch uses.
+        assert_eq!(DecisionOutcome::from_label("bogus"), Err("unknown outcome"));
+        assert_eq!(Tier::from_label("T4"), Err("unknown tier"));
+    }
+
+    #[test]
+    fn render_decision_batch_renders_one_exact_line_per_row() {
+        let cases: [(&[Row], &str); 5] = [
+            (&[], "no decisions"),
+            (
+                &[("allow", "T1", Some("floor:t1-allow"))],
+                "allow T1 reason=floor:t1-allow",
+            ),
+            (
+                &[
+                    ("deny", "T0", Some("tier:t0-deny")),
+                    ("ask", "T3", Some("tier:t3-gated")),
+                    ("allow", "T2", Some("autonomy:auto")),
+                ],
+                "deny T0 reason=tier:t0-deny\nask T3 reason=tier:t3-gated\nallow T2 reason=autonomy:auto",
+            ),
+            (
+                &[
+                    ("allow", "T1", None),
+                    ("ask", "T2", Some("")),
+                    ("deny", "T0", Some(" \t ")),
+                ],
+                "allow T1 reason=none\nask T2 reason=none\ndeny T0 reason=none",
+            ),
+            (
+                &[("allow", "T1", Some("no\ncarrier"))],
+                "allow T1 reason=no carrier",
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(render_decision_batch(rows), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn render_decision_batch_lines_are_exactly_render_policy_decision() {
+        let rows: [Row; 2] = [("ask", "T3", Some("no approver")), ("deny", "T0", None)];
+        let expected = [
+            render_policy_decision(DecisionOutcome::Ask, Tier::T3, Some("no approver")),
+            render_policy_decision(DecisionOutcome::Deny, Tier::T0, None),
+        ]
+        .join("\n");
+        assert_eq!(render_decision_batch(&rows), expected);
+        // Same input, same bytes: no I/O, clock, or state leaks into the line.
+        assert_eq!(render_decision_batch(&rows), render_decision_batch(&rows));
+    }
+
+    #[test]
+    fn render_decision_batch_refuses_unknown_labels_with_stable_messages() {
+        let cases: [(&[Row], &str); 5] = [
+            (&[("bogus", "T1", None)], "refused: unknown outcome"),
+            (&[("ALLOW", "T1", None)], "refused: unknown outcome"),
+            (&[("allow", "T9", None)], "refused: unknown tier"),
+            (&[("allow", "t1", None)], "refused: unknown tier"),
+            (
+                &[("allow", "T1", None), ("deny", "T4", None)],
+                "refused: unknown tier",
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(render_decision_batch(rows), expected, "rows={rows:?}");
+        }
+        // A refused batch emits no decision line at all: it fails closed.
+        assert!(!render_decision_batch(&[("bogus", "T1", None)]).contains("reason="));
+    }
+
+    #[test]
+    fn decision_counts_tallies_empty_mixed_all_refused_and_large_batches() {
+        // A sizeable batch still tallies exactly; the reason field is ignored.
+        let many: Vec<Row<'static>> = vec![("allow", "T1", Some("floor:t1-allow")); 4096];
+        let cases: [(&[Row], DecisionCounts); 4] = [
+            (
+                &[],
+                DecisionCounts {
+                    allow: 0,
+                    ask: 0,
+                    deny: 0,
+                    refused: 0,
+                },
+            ),
+            (
+                &[
+                    ("allow", "T1", None),
+                    ("ask", "T2", None),
+                    ("deny", "T0", None),
+                    ("allow", "T3", Some("autonomy:auto")),
+                    ("bogus", "T1", None),
+                    ("allow", "T9", None),
+                    ("ask", "t1", None),
+                ],
+                DecisionCounts {
+                    allow: 2,
+                    ask: 1,
+                    deny: 1,
+                    refused: 3,
+                },
+            ),
+            (
+                &[
+                    ("bogus", "T1", None),
+                    ("ALLOW", "T1", None),
+                    ("allow", "T9", None),
+                    ("deny", "t0", None),
+                ],
+                DecisionCounts {
+                    allow: 0,
+                    ask: 0,
+                    deny: 0,
+                    refused: 4,
+                },
+            ),
+            (
+                &many[..],
+                DecisionCounts {
+                    allow: 4096,
+                    ask: 0,
+                    deny: 0,
+                    refused: 0,
+                },
+            ),
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(decision_counts(rows), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn decision_counts_valid_rows_agree_with_render_decision_batch() {
+        // Every label that renders is counted; anything the renderer refuses
+        // lands in `refused`. Both paths use the same from_label validators.
+        let rows: [Row; 3] = [
+            ("allow", "T2", Some("autonomy:auto")),
+            ("ask", "T3", Some("tier:t3-gated")),
+            ("deny", "T0", None),
+        ];
+        let counts = decision_counts(&rows);
+        assert_eq!(
+            counts,
+            DecisionCounts {
+                allow: 1,
+                ask: 1,
+                deny: 1,
+                refused: 0,
+            }
+        );
+        assert_eq!(
+            counts.allow + counts.ask + counts.deny + counts.refused,
+            rows.len()
+        );
+        assert_eq!(decision_counts(&rows), decision_counts(&rows));
     }
 }

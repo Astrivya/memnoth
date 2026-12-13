@@ -51,6 +51,41 @@ pub const FORMAT_MAGIC: &[u8; 8] = b"MNTHCMP1";
 /// Version of the compact sidecar wire format.
 pub const FORMAT_VERSION: u32 = 1;
 
+/// An integer-only summary of a before/after byte-size change. Every field is
+/// an integer so the report is stable and free of floating-point rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionSummary {
+    /// Size before the change, in bytes.
+    pub before: u64,
+    /// Size after the change, in bytes.
+    pub after: u64,
+    /// Bytes saved, saturating at zero when the data grew.
+    pub saved: u64,
+    /// Whole percentage of `before` that was saved (0 when `before` is zero).
+    pub ratio_percent: u64,
+}
+
+/// Summarise a before/after byte-size change with pure integer arithmetic.
+///
+/// `saved` saturates at zero, so growth never underflows. `ratio_percent` is
+/// `saved / before * 100` truncated to a whole percent; a zero `before` yields
+/// zero instead of dividing. The `u128` intermediate cannot overflow for any
+/// pair of `u64` inputs, and no floating point is used anywhere.
+pub fn compression_summary(before: u64, after: u64) -> CompressionSummary {
+    let saved = before.saturating_sub(after);
+    let ratio_percent = if before == 0 {
+        0
+    } else {
+        ((saved as u128) * 100 / (before as u128)) as u64
+    };
+    CompressionSummary {
+        before,
+        after,
+        saved,
+        ratio_percent,
+    }
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -718,5 +753,35 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(bytes)
             .map(String::from)
             .context("compact graph string is not UTF-8")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_summary_shrink_reports_savings() {
+        let summary = compression_summary(200, 50);
+        assert_eq!(summary.before, 200);
+        assert_eq!(summary.after, 50);
+        assert_eq!(summary.saved, 150);
+        assert_eq!(summary.ratio_percent, 75);
+    }
+
+    #[test]
+    fn compression_summary_grow_saturates_to_zero() {
+        let summary = compression_summary(50, 200);
+        assert_eq!(summary.before, 50);
+        assert_eq!(summary.after, 200);
+        assert_eq!(summary.saved, 0);
+        assert_eq!(summary.ratio_percent, 0);
+    }
+
+    #[test]
+    fn compression_summary_zero_before_is_zero() {
+        let summary = compression_summary(0, 0);
+        assert_eq!(summary.saved, 0);
+        assert_eq!(summary.ratio_percent, 0);
     }
 }
