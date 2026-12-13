@@ -1,5 +1,56 @@
 use super::*;
 
+/// The profile/vault counterpart of `call_tool`. `mem_ingest` is an MRTR
+/// confirmed write, so a raw `tools/call` is refused unless the host declares
+/// elicitation, and the ask must be accepted and retried with its echoed
+/// single-use state. These ingest tests dispatch through
+/// `handle_message_for_profile` (they need an explicit profile and vault
+/// path), so they cannot use `call_tool` directly; mirror its bounded accept
+/// loop here rather than trading the confirmation away.
+fn call_tool_for_profile(
+    engine: &MemoryEngine,
+    coord: &Coord,
+    profile: Profile,
+    id: i64,
+    name: &str,
+    arguments: Value,
+    meta: Value,
+    vault: Option<&std::path::Path>,
+) -> Value {
+    let mut params = json!({"name": name, "arguments": arguments.clone(), "_meta": meta.clone()});
+    // Bounded like the real client: a server that never leaves `input_required`
+    // is a bug, not something to poll forever. One ask + one retry is the whole
+    // MRTR handshake.
+    for _ in 0..2 {
+        let resp = handle_message_for_profile(
+            engine,
+            coord,
+            profile,
+            rpc(id, "tools/call", params.clone()),
+            None,
+            vault,
+        )
+        .unwrap();
+        if resp["result"]["resultType"].as_str() == Some(crate::mrtr::INPUT_REQUIRED) {
+            let state = resp["result"]["requestState"]
+                .as_str()
+                .expect("input_required without requestState");
+            params = json!({
+                "name": name,
+                "arguments": arguments.clone(),
+                "_meta": meta.clone(),
+                "requestState": state,
+                "inputResponses": {
+                    crate::mrtr::CONFIRM_KEY: {"action": "accept", "content": {"confirm": true}}
+                },
+            });
+            continue;
+        }
+        return resp;
+    }
+    panic!("tools/call {name} (id={id}) never left input_required");
+}
+
 #[test]
 fn tools_list_order_is_deterministic() {
     let (e, c) = setup();
@@ -122,20 +173,18 @@ fn mem_ingest_returns_a_task_only_when_the_client_declares_the_extension() {
     std::fs::write(workspace.join("notes.md"), "# Task ingest\n\nhello\n").unwrap();
     let path = workspace.to_string_lossy().to_string();
 
-    // No declared capabilities: the synchronous answer, unchanged.
-    let sync = handle_message_for_profile(
+    // No Tasks extension declared: the synchronous answer, unchanged.
+    // Elicitation is still declared so the confirmed write can be approved.
+    let sync = call_tool_for_profile(
         &engine,
         &coord,
         Profile::Full,
-        rpc(
-            1,
-            "tools/call",
-            json!({"name": "mem_ingest", "arguments": {"path": path}}),
-        ),
-        None,
+        1,
+        "mem_ingest",
+        json!({"path": path}),
+        json!({crate::META_CLIENT_CAPABILITIES: {"elicitation": {}}}),
         Some(&vault),
-    )
-    .unwrap();
+    );
     assert!(
         sync["result"].get("taskId").is_none(),
         "a client that did not opt in must never receive a task: {sync}"
@@ -148,28 +197,21 @@ fn mem_ingest_returns_a_task_only_when_the_client_declares_the_extension() {
         "the synchronous path still returns the ingest report: {sync}"
     );
 
-    // Declared: a task handle instead of a blocking ingest.
-    let declared = handle_message_for_profile(
+    // Extension declared (with elicitation, so the confirmed write can be
+    // approved): a task handle instead of a blocking ingest.
+    let declared = call_tool_for_profile(
         &engine,
         &coord,
         Profile::Full,
-        rpc(
-            2,
-            "tools/call",
-            json!({
-                "name": "mem_ingest",
-                "arguments": {"path": path},
-                "_meta": {
-                    "io.modelcontextprotocol/clientCapabilities": {
-                        "extensions": {"io.modelcontextprotocol/tasks": {}}
-                    }
-                }
-            }),
-        ),
-        None,
+        2,
+        "mem_ingest",
+        json!({"path": path}),
+        json!({crate::META_CLIENT_CAPABILITIES: {
+            "elicitation": {},
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+        }}),
         Some(&vault),
-    )
-    .unwrap();
+    );
     let result = &declared["result"];
     assert_eq!(result["resultType"], "task", "{declared}");
     assert!(
@@ -201,27 +243,19 @@ fn mem_ingest_stays_synchronous_without_a_vault_path() {
     let (e, c) = setup();
     let workspace = task_workspace();
     std::fs::write(workspace.join("notes.md"), "# fallback\n").unwrap();
-    let resp = handle_message_for_profile(
+    let resp = call_tool_for_profile(
         &e,
         &c,
         Profile::Full,
-        rpc(
-            1,
-            "tools/call",
-            json!({
-                "name": "mem_ingest",
-                "arguments": {"path": workspace.to_string_lossy()},
-                "_meta": {
-                    "io.modelcontextprotocol/clientCapabilities": {
-                        "extensions": {"io.modelcontextprotocol/tasks": {}}
-                    }
-                }
-            }),
-        ),
+        1,
+        "mem_ingest",
+        json!({"path": workspace.to_string_lossy()}),
+        json!({crate::META_CLIENT_CAPABILITIES: {
+            "elicitation": {},
+            "extensions": {"io.modelcontextprotocol/tasks": {}}
+        }}),
         None,
-        None,
-    )
-    .unwrap();
+    );
     assert!(
         resp["result"].get("taskId").is_none(),
         "no vault path means no worker, so the call must not pretend: {resp}"
@@ -256,22 +290,16 @@ fn ingested_document_text_is_searchable() {
     )
     .unwrap();
 
-    let report = handle_message_for_profile(
+    let report = call_tool_for_profile(
         &e,
         &c,
         Profile::Full,
-        rpc(
-            1,
-            "tools/call",
-            json!({
-                "name": "mem_ingest",
-                "arguments": {"path": workspace.to_string_lossy()}
-            }),
-        ),
+        1,
+        "mem_ingest",
+        json!({"path": workspace.to_string_lossy()}),
+        json!({crate::META_CLIENT_CAPABILITIES: {"elicitation": {}}}),
         None,
-        None,
-    )
-    .unwrap();
+    );
     let payload: Value =
         serde_json::from_str(report["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(
