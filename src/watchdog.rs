@@ -34,6 +34,11 @@
 //!   last sighting is older than a caller-supplied maximum age from
 //!   `Proposed` to `Expired` and returns their ids, in input order.
 //!   Decided and already-expired packets are never reported or touched.
+//! * **Tick report text.** [`render_tick_report_text`] renders one
+//!   [`TickReport`] as plain lines: the created and updated ids (or
+//!   `none`), the counted outcomes, and one line per futility suggestion.
+//!   It only describes the sweep; the suggestion lines remain values for
+//!   the caller and the human who owns the contract.
 //!
 //! This slice is `std`-only and is not wired into the crate yet, so it can be
 //! exercised standalone (`rustc --test watchdog.rs`). The dedupe and evidence
@@ -832,6 +837,63 @@ pub fn tick(signals: &[Signal], open: &mut Vec<WatchProposal>, policy: &TickPoli
     report
 }
 
+/// Render one [`TickReport`] as plain text lines, joined by `\n` with no
+/// trailing newline.
+///
+/// The first six lines, in order, are `created` and `updated` (ids joined
+/// by a comma, or `none` when a list is empty), then the counts
+/// `stale_ignored`, `below_floor` (the report's
+/// `below_confidence_floor` field), `invalid` (its `invalid_signals`
+/// field) and `decided_ignored`. One further line per futility suggestion
+/// follows, in report order: `futility <kind>: <suggestion>`, using the
+/// kind's dotted wire name. An empty report renders exactly the six
+/// count/id lines and no futility lines.
+///
+/// This is a pure rendering of the report value: it changes nothing, and
+/// a futility line only restates a suggestion the sweep snapshotted.
+pub fn render_tick_report_text(report: &TickReport) -> String {
+    fn ids_or_none(ids: &[String]) -> String {
+        if ids.is_empty() {
+            "none".to_string()
+        } else {
+            ids.join(",")
+        }
+    }
+    fn suggestion_label(suggestion: &FutilitySuggestion) -> String {
+        match suggestion {
+            FutilitySuggestion::ConsecutiveDismissals { count, threshold } => {
+                format!("consecutive-dismissals count={count} threshold={threshold}")
+            }
+            FutilitySuggestion::PrecisionBelowFloor {
+                percent,
+                floor_percent,
+                decided,
+                min_decisions,
+            } => format!(
+                "precision-below-floor percent={percent} floor_percent={floor_percent} \
+                 decided={decided} min_decisions={min_decisions}"
+            ),
+        }
+    }
+
+    let mut lines = vec![
+        format!("created: {}", ids_or_none(&report.created)),
+        format!("updated: {}", ids_or_none(&report.updated)),
+        format!("stale_ignored: {}", report.stale_ignored),
+        format!("below_floor: {}", report.below_confidence_floor),
+        format!("invalid: {}", report.invalid_signals),
+        format!("decided_ignored: {}", report.decided_ignored),
+    ];
+    for entry in &report.futility_suggestions {
+        lines.push(format!(
+            "futility {}: {}",
+            entry.kind.as_str(),
+            suggestion_label(&entry.suggestion)
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Expire the open proposals whose last sighting is older than
 /// `max_age_ms` relative to `now_ms`, returning their ids in input order.
 ///
@@ -1550,5 +1612,61 @@ mod tests {
             }]
         );
         assert_eq!(open[3].state, ProposalState::Expired);
+    }
+
+    #[test]
+    fn render_tick_report_text_empty_report_exact() {
+        let report = TickReport::default();
+        assert_eq!(
+            render_tick_report_text(&report),
+            "created: none\n\
+             updated: none\n\
+             stale_ignored: 0\n\
+             below_floor: 0\n\
+             invalid: 0\n\
+             decided_ignored: 0"
+        );
+    }
+
+    #[test]
+    fn render_tick_report_text_populated_exact_with_suggestions() {
+        let report = TickReport {
+            created: vec!["p1".to_string(), "p2".to_string()],
+            updated: vec!["p1".to_string()],
+            stale_ignored: 2,
+            below_confidence_floor: 1,
+            invalid_signals: 3,
+            decided_ignored: 4,
+            futility_suggestions: vec![
+                KindFutilitySuggestion {
+                    kind: ProposalKind::CostAnomaly,
+                    suggestion: FutilitySuggestion::ConsecutiveDismissals {
+                        count: 3,
+                        threshold: 3,
+                    },
+                },
+                KindFutilitySuggestion {
+                    kind: ProposalKind::GraphDrift,
+                    suggestion: FutilitySuggestion::PrecisionBelowFloor {
+                        percent: 20,
+                        floor_percent: 30,
+                        decided: 10,
+                        min_decisions: 10,
+                    },
+                },
+            ],
+        };
+        assert_eq!(
+            render_tick_report_text(&report),
+            "created: p1,p2\n\
+             updated: p1\n\
+             stale_ignored: 2\n\
+             below_floor: 1\n\
+             invalid: 3\n\
+             decided_ignored: 4\n\
+             futility cost.anomaly: consecutive-dismissals count=3 threshold=3\n\
+             futility graph.drift: precision-below-floor percent=20 \
+             floor_percent=30 decided=10 min_decisions=10"
+        );
     }
 }
