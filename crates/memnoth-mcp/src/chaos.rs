@@ -578,6 +578,16 @@ impl ChaosReport {
     }
 }
 
+/// Render a one-line summary of a chaos run from its scenario and failure
+/// counts.
+///
+/// Pure formatting only: the result depends solely on `scenarios` and
+/// `failures`, with no validation, clamping, or I/O. The shape is stable so it
+/// can be compared byte-for-byte: `chaos scenarios=<s> failures=<f>`.
+pub fn render_chaos_summary(scenarios: usize, failures: usize) -> String {
+    format!("chaos scenarios={scenarios} failures={failures}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +776,26 @@ mod tests {
         assert!(InvariantStatus::Pass.is_pass());
         assert!(InvariantStatus::Fail.is_fail());
         assert!(!InvariantStatus::Unknown.is_pass());
+    }
+
+    #[test]
+    fn render_chaos_summary_exact_cases() {
+        assert_eq!(render_chaos_summary(0, 0), "chaos scenarios=0 failures=0");
+        assert_eq!(render_chaos_summary(1, 0), "chaos scenarios=1 failures=0");
+        assert_eq!(render_chaos_summary(12, 3), "chaos scenarios=12 failures=3");
+        assert_eq!(
+            render_chaos_summary(1_000_000, 42),
+            "chaos scenarios=1000000 failures=42"
+        );
+        // Pure formatting: no clamping, so an implausible count still renders.
+        assert_eq!(render_chaos_summary(2, 5), "chaos scenarios=2 failures=5");
+    }
+
+    #[test]
+    fn render_chaos_summary_is_a_single_line() {
+        let rendered = render_chaos_summary(7, 2);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(rendered.lines().count(), 1);
     }
 }

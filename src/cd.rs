@@ -237,6 +237,16 @@ pub fn display(path: &Path) -> String {
     text.strip_prefix("//?/").unwrap_or(&text).to_string()
 }
 
+/// One-line result of a `cd` move, for logs and plain (non-JSON) output.
+///
+/// Pure formatting: no filesystem, no context. `from` and `to` are used verbatim
+/// so callers pass paths already run through [`display`]; a blank path is left
+/// as-is, so an empty side keeps the spaces that surround it. The line has no
+/// trailing newline.
+pub fn render_cd_result_text(from: &str, to: &str, ok: bool) -> String {
+    format!("cd {from} -> {to} {}", if ok { "ok" } else { "failed" })
+}
+
 /// Expand a leading environment variable (`%NAME%…`, `$NAME…`, `${NAME}…`).
 ///
 /// Only the first component expands: a `$` or `%…%` later in the path is the
@@ -1560,5 +1570,26 @@ mod tests {
         let mut ctx = ctx_with_root(&root);
         ctx.previous_root = Some(root.clone());
         assert_eq!(directory_candidates(&ctx, "-"), vec![root]);
+    }
+
+    #[test]
+    fn render_cd_result_text_is_one_line_with_exact_cases() {
+        assert_eq!(render_cd_result_text("/a", "/b", true), "cd /a -> /b ok");
+        assert_eq!(
+            render_cd_result_text("/a", "/b", false),
+            "cd /a -> /b failed"
+        );
+        // A blank side is kept verbatim, so its surrounding spaces remain.
+        assert_eq!(render_cd_result_text("", "/b", true), "cd  -> /b ok");
+        assert_eq!(render_cd_result_text("/a", "", false), "cd /a ->  failed");
+        assert_eq!(render_cd_result_text("", "", true), "cd  ->  ok");
+        assert_eq!(render_cd_result_text("", "", false), "cd  ->  failed");
+        // One line only: no newline in either outcome.
+        for text in [
+            render_cd_result_text("/a", "/b", true),
+            render_cd_result_text("", "", false),
+        ] {
+            assert!(!text.contains('\n'), "{text:?}");
+        }
     }
 }
