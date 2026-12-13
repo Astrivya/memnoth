@@ -1197,15 +1197,22 @@ pub(crate) fn handle_message_for_profile(
             if let Some((name, version)) = discover_client_info(&params) {
                 activity::set_client(&name, &version);
             }
-            Ok(json!({
-                "protocolVersions": supported_protocol_versions(),
-                "capabilities": server_capabilities(),
-                "serverInfo": server_info(),
-                // Agent playbook: MCP clients surface this in the system
-                // prompt, steering the agent to explore-first behavior
-                // before it sees individual tool descriptions.
-                "instructions": SERVER_INSTRUCTIONS,
-            }))
+            // `supportedVersions` is the spec field name; `protocolVersions`
+            // is kept as an alias with the same list for older parsers.
+            // `cacheable` adds the required `ttlMs`/`cacheScope` hints.
+            Ok(cacheable(
+                json!({
+                    "supportedVersions": supported_protocol_versions(),
+                    "protocolVersions": supported_protocol_versions(),
+                    "capabilities": server_capabilities(),
+                    "serverInfo": server_info(),
+                    // Agent playbook: MCP clients surface this in the system
+                    // prompt, steering the agent to explore-first behavior
+                    // before it sees individual tool descriptions.
+                    "instructions": SERVER_INSTRUCTIONS,
+                }),
+                cache_ttl(CacheKind::Definitions),
+            ))
         }
         "tools/list" => Ok(cacheable(
             json!({ "tools": crate::web::advertised_tools(profile) }),

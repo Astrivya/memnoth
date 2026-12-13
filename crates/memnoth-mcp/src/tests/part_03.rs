@@ -479,6 +479,25 @@ fn server_discover_advertises_versions_capabilities_and_identity() {
         vec![LATEST_PROTOCOL_VERSION],
         "exactly the one named stateless revision"
     );
+    // The spec spells the version list `supportedVersions`; the legacy
+    // `protocolVersions` alias must carry the identical list.
+    let supported: Vec<&str> = result["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        supported, versions,
+        "both version-list spellings must agree"
+    );
+    assert_eq!(
+        supported,
+        vec![LATEST_PROTOCOL_VERSION],
+        "supportedVersions names exactly the one stateless revision"
+    );
+    assert_eq!(result["ttlMs"], json!(300_000));
+    assert_eq!(result["cacheScope"], json!("private"));
     assert_eq!(result["serverInfo"]["name"], "memnoth");
     assert!(result["capabilities"]["tools"].is_object());
     assert!(
