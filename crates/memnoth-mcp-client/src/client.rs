@@ -19,13 +19,16 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::protocol;
-use crate::recovery::RecoveryPolicy;
+use crate::recovery::{
+    CallId, CallIdInput, IdempotencyGuard, LogicalCall, RecoveryPolicy, RetryDecision,
+    classify_error, generate_call_id, retry_decision,
+};
 use crate::transport::Transport;
 
 /// How many pages of `tools/list` this client will follow before deciding the server is looping.
@@ -367,6 +370,33 @@ fn effective_tools_ttl_ms(discover_ttl_ms: Option<u64>, list_ttl_ms: Option<u64>
     }
 }
 
+/// FNV-1a over `bytes`: the small stable hash behind backoff seeds and
+/// generated call-id seeds. Deterministic across runs and processes,
+/// unlike the standard hasher's per-instance keys.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        state ^= u64::from(*byte);
+        state = state.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    state
+}
+
+/// The deterministic backoff seed for one logical request: a hash of its
+/// method and params, computed once before the first attempt. The
+/// transport request id is deliberately excluded — it rotates per
+/// attempt, and the seed must not.
+fn stable_seed(message: &Value) -> u64 {
+    let mut bytes = Vec::new();
+    if let Some(method) = message.get("method").and_then(Value::as_str) {
+        bytes.extend_from_slice(method.as_bytes());
+    }
+    if let Some(params) = message.get("params") {
+        bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
+    }
+    fnv1a_64(&bytes)
+}
+
 pub struct Client {
     transport: Box<dyn Transport>,
     next_id: u64,
@@ -424,6 +454,21 @@ pub struct Client {
     /// against. Production uses `Instant::now`; tests substitute a fake
     /// so an expiry can be crossed without sleeping.
     now_fn: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// How backoff waits between retry attempts are spent. Production
+    /// uses `thread::sleep`; tests substitute a recorder (paired with a
+    /// fake `now_fn` the recorder advances) so the waits a retry loop
+    /// chooses can be asserted without actually waiting.
+    sleep_fn: Arc<dyn Fn(Duration) + Send + Sync>,
+    /// Monotonic sequence for generated call ids: at most one increment
+    /// per logical call that asks for a key, so generated keys never
+    /// repeat within this client's lifetime.
+    logical_call_seq: u64,
+    /// The in-memory dedupe set of call ids claimed for keyed logical
+    /// calls (see [`IdempotencyGuard`]). Together with the
+    /// `idempotencyKey` carried in `params._meta`, this is the client
+    /// side of the dedupe contract: a key is claimed once, before the
+    /// first attempt, and resent unchanged on every retry.
+    idempotency_guard: IdempotencyGuard,
 }
 
 impl Client {
@@ -467,6 +512,9 @@ impl Client {
             tools_list_changed_advertised: false,
             listen_state: ListenState::NotAdvertised,
             now_fn: Arc::new(Instant::now),
+            sleep_fn: Arc::new(std::thread::sleep),
+            logical_call_seq: 0,
+            idempotency_guard: IdempotencyGuard::new(),
         };
         let id = client.next_id();
         // The fast path is deliberately permissive about *why* it failed: a
@@ -642,18 +690,29 @@ impl Client {
         self.next_id
     }
 
-    fn request(&mut self, message: Value, what: &str) -> Result<Value> {
-        let timeout = self.policy.call_timeout;
-        self.request_with_timeout(message, what, timeout)
+    /// A post-connect request under the per-call deadline, with bounded
+    /// retries: `logical` states what kind of call this is for
+    /// retry-safety purposes, and decides (with the policy) whether a
+    /// transport failure may be re-sent. This is the `tools/call` path.
+    fn request(&mut self, message: Value, what: &str, logical: &LogicalCall) -> Result<Value> {
+        let budget = self.policy.call_timeout;
+        self.request_with_retry(message, what, budget, logical)
     }
 
     /// A request made while connecting, bounded by the policy's
-    /// `connect_timeout` rather than the per-call deadline.
+    /// `connect_timeout` rather than the per-call deadline. Single-shot
+    /// by design: discovery failure falls back to the standard
+    /// handshake, and retrying it would only spend the connect budget
+    /// before that fallback starts.
     fn request_connect(&mut self, message: Value, what: &str) -> Result<Value> {
         let timeout = self.policy.connect_timeout;
         self.request_with_timeout(message, what, timeout)
     }
 
+    /// One single-shot request under an explicit deadline. Used where a
+    /// retry would change the meaning of the attempt — the connect
+    /// handshake above and the bounded listen probe — never as the
+    /// post-connect call path, which is [`Self::request_with_retry`].
     fn request_with_timeout(
         &mut self,
         message: Value,
@@ -670,6 +729,79 @@ impl Client {
         // on the reply. The reply itself is untouched.
         self.drain_pending_notifications();
         Ok(reply)
+    }
+
+    /// One logical request, retried under `budget` when the recovery
+    /// policy allows it.
+    ///
+    /// Each attempt runs under the budget remaining when it starts, so
+    /// attempts plus backoff waits together are capped by `budget`
+    /// (`call_timeout` on the call path): a retry whose backoff wait
+    /// would exceed the remaining budget is not started, and the last
+    /// failure is surfaced instead. Whether a failure may retry at all
+    /// is [`retry_decision`]'s call over `policy`, the classified kind
+    /// and `logical` — reads retry, keyed mutating calls retry under
+    /// their stable key, and an unkeyed mutating call never does. A
+    /// 408/429 failure is not retried here: this client surfaces no
+    /// `Retry-After` guidance from its transports, and the policy
+    /// refuses to guess a wait the server never sanctioned.
+    ///
+    /// Retries are re-issues of the same logical call: any
+    /// idempotency key already in the message is unchanged, while the
+    /// transport request id rotates to a fresh one per attempt, so a
+    /// lost reply can never be matched to the wrong attempt.
+    fn request_with_retry(
+        &mut self,
+        mut message: Value,
+        what: &str,
+        budget: Duration,
+        logical: &LogicalCall,
+    ) -> Result<Value> {
+        let policy = self.policy;
+        let seed = stable_seed(&message);
+        let started = self.now();
+        let mut retries_used: u32 = 0;
+        loop {
+            let remaining = self.remaining_budget(started, budget);
+            let attempt = self
+                .transport
+                .round_trip(&message, remaining)
+                .with_context(|| format!("{what} failed"));
+            match attempt {
+                Ok(reply) => {
+                    self.drain_pending_notifications();
+                    return Ok(reply);
+                }
+                Err(error) => {
+                    let kind = classify_error(&error);
+                    let delay =
+                        match retry_decision(&policy, kind, logical, retries_used, seed, None) {
+                            RetryDecision::Retry(delay) => delay,
+                            RetryDecision::Stop(_) => return Err(error),
+                        };
+                    if delay > self.remaining_budget(started, budget) {
+                        return Err(error);
+                    }
+                    (self.sleep_fn)(delay);
+                    retries_used += 1;
+                    if message.get("id").is_some() {
+                        let fresh = self.next_id();
+                        message["id"] = serde_json::json!(fresh);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The part of `budget` not yet spent since `started`, by the
+    /// client's clock. A clock reading earlier than `started` reads as
+    /// nothing spent rather than panicking the retry loop.
+    fn remaining_budget(&self, started: Instant, budget: Duration) -> Duration {
+        let elapsed = self
+            .now()
+            .checked_duration_since(started)
+            .unwrap_or(Duration::ZERO);
+        budget.saturating_sub(elapsed)
     }
 
     /// Drain and classify every notification the transport has shelved.
@@ -765,6 +897,14 @@ impl Client {
         self
     }
 
+    /// The dedupe set of call ids claimed for keyed logical calls on
+    /// this connection (see [`IdempotencyGuard`]). Exposed for
+    /// inspection and for callers that build recovery receipts; the set
+    /// itself is claimed in by [`Self::call_keyed`] only.
+    pub fn idempotency_guard(&self) -> &IdempotencyGuard {
+        &self.idempotency_guard
+    }
+
     pub fn server(&self) -> &ServerInfo {
         &self.info
     }
@@ -842,10 +982,15 @@ impl Client {
         let mut list_ttl_ms: Option<u64> = None;
         let tools = follow_tool_pages(ToolListBudgets::default(), &server, |cursor| {
             let id = self.next_id();
-            let reply = self.request_with_timeout(
+            // A page fetch is a read: re-issuing it under a fresh request
+            // id is always safe, so pages retry within the phase budget
+            // handed in here (the connect deadline while verifying the
+            // handshake, the per-call deadline afterwards).
+            let reply = self.request_with_retry(
                 protocol::tools_list_version(id, cursor, &self.protocol_version),
                 "tools/list",
                 timeout,
+                &LogicalCall::read_only(),
             )?;
             let result = protocol::result_of(&reply)?;
             if let Some(ttl_ms) = result.get("ttlMs").and_then(Value::as_u64) {
@@ -858,12 +1003,75 @@ impl Client {
 
     /// Call one tool. A JSON-RPC error is returned as an error here; a tool-level failure comes
     /// back as [`CallOutcome`] with `is_error` set, because those are different facts.
+    ///
+    /// This legacy form is an *unkeyed* mutating call: it carries no
+    /// idempotency key, so a transport failure is surfaced immediately
+    /// and never auto-retried — the first attempt may have committed
+    /// before its reply was lost, and resending could apply it twice.
+    /// Callers that know a call is safe to re-issue use
+    /// [`Self::call_read_only`]; mutating callers that want retry under
+    /// a stable dedupe key use [`Self::call_keyed`].
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<CallOutcome> {
+        self.call_with_logical(tool, arguments, &LogicalCall::mutating_without_key())
+    }
+
+    /// Call a tool the caller has *verified* is read-only, retrying
+    /// transport failures within the policy budget.
+    ///
+    /// "Verified" is load-bearing: this assertion must come from
+    /// knowledge the caller trusts about this specific call, never from
+    /// the server's own `readOnlyHint` annotation alone — a hint a
+    /// server merely asserts about itself is not proof a call has no
+    /// effect, and must never by itself unlock an auto-retry. A call
+    /// whose effect is merely claimed belongs in [`Self::call_keyed`]
+    /// or the unkeyed [`Self::call`].
+    pub fn call_read_only(&mut self, tool: &str, arguments: Value) -> Result<CallOutcome> {
+        self.call_with_logical(tool, arguments, &LogicalCall::read_only())
+    }
+
+    /// Call a mutating tool under a stable idempotency key, retrying
+    /// transport failures within the policy budget.
+    ///
+    /// The key is generated once for this logical call (see
+    /// [`generate_call_id`]), claimed in this client's in-memory
+    /// dedupe guard (see [`Self::idempotency_guard`]), and carried in
+    /// the request's `params._meta` as `idempotencyKey` — the field
+    /// the `tools/call` shape already provides. Every retry resends
+    /// the same key with a fresh transport request id, so a server
+    /// with a dedupe store can recognise a resend and replay instead
+    /// of applying the mutation twice. Until a server holds such a
+    /// store the key is a stable client-side identity, not a
+    /// correctness guarantee, and this form is for callers that have
+    /// decided that trade-off explicitly.
+    pub fn call_keyed(&mut self, tool: &str, arguments: Value) -> Result<CallOutcome> {
+        let key = self.generate_call_id_for(tool, &arguments);
+        self.idempotency_guard.claim(&key);
+        let logical = LogicalCall::mutating_with_key(key);
+        self.call_with_logical(tool, arguments, &logical)
+    }
+
+    /// The shared `tools/call` path: build the request (embedding the
+    /// idempotency key in `params._meta` for a keyed logical call,
+    /// where that field exists), run it through the retry loop the
+    /// logical call shape selects, and read the outcome.
+    fn call_with_logical(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        logical: &LogicalCall,
+    ) -> Result<CallOutcome> {
         let id = self.next_id();
-        let reply = self.request(
-            protocol::tools_call_version(id, tool, arguments, &self.protocol_version),
-            &format!("tools/call `{tool}`"),
-        )?;
+        let mut message = protocol::tools_call_version(id, tool, arguments, &self.protocol_version);
+        if let LogicalCall::MutatingWithIdempotencyKey(key) = logical
+            && let Some(meta) = message.pointer_mut("/params/_meta")
+            && let Some(meta) = meta.as_object_mut()
+        {
+            meta.insert(
+                "idempotencyKey".to_string(),
+                Value::String(key.as_str().to_string()),
+            );
+        }
+        let reply = self.request(message, &format!("tools/call `{tool}`"), logical)?;
         let result = protocol::result_of(&reply)?;
         Ok(CallOutcome {
             content: match result.get("content").and_then(Value::as_array) {
@@ -871,6 +1079,35 @@ impl Client {
                 None => Vec::new(),
             },
             is_error: matches!(result.get("isError").and_then(Value::as_bool), Some(true)),
+        })
+    }
+
+    /// Generate the idempotency key for one logical call to `tool` with
+    /// these `arguments`: the server label, the tool name, a fresh
+    /// monotonic sequence, a hash of tool + arguments, and the issue
+    /// time in milliseconds. Deterministic in its inputs; the caller
+    /// stores the result and reuses it verbatim on every retry, never
+    /// regenerating.
+    fn generate_call_id_for(&mut self, tool: &str, arguments: &Value) -> CallId {
+        self.logical_call_seq = self.logical_call_seq.wrapping_add(1);
+        let server = if self.info.name.is_empty() {
+            self.address()
+        } else {
+            self.info.name.clone()
+        };
+        let mut seed_bytes = Vec::new();
+        seed_bytes.extend_from_slice(tool.as_bytes());
+        seed_bytes.extend_from_slice(&serde_json::to_vec(arguments).unwrap_or_default());
+        let issued_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or(0);
+        generate_call_id(&CallIdInput {
+            server: &server,
+            tool,
+            sequence: self.logical_call_seq,
+            seed: fnv1a_64(&seed_bytes),
+            issued_at_ms,
         })
     }
 }
@@ -1074,6 +1311,118 @@ mod tests {
 
     fn advance(clock: &Arc<Mutex<Instant>>, by: Duration) {
         *clock.lock().unwrap() += by;
+    }
+
+    /// A policy whose backoff waits are milliseconds, so a retry loop
+    /// under test records its choices instead of spending real seconds.
+    fn fast_policy() -> RecoveryPolicy {
+        RecoveryPolicy {
+            connect_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+            call_timeout: Duration::from_secs(5),
+            max_retries: 5,
+            backoff_base: Duration::from_millis(10),
+            backoff_cap: Duration::from_millis(100),
+        }
+    }
+
+    fn connect_fast(
+        transport: Scripted,
+        policy: RecoveryPolicy,
+    ) -> (Client, SeenFrames, PendingFrames) {
+        let seen = Arc::clone(&transport.seen);
+        let pending = Arc::clone(&transport.pending);
+        let client = Client::connect_with_policy(Box::new(transport), policy).unwrap();
+        (client, seen, pending)
+    }
+
+    /// Substitute both clocks the retry loop reads: `now_fn` becomes a
+    /// fake the test can advance by hand, and `sleep_fn` records every
+    /// backoff wait the loop chooses and advances the fake by that
+    /// wait — so elapsed-time budget checks run on the recorded waits
+    /// alone, with no real sleeping. Returns the fake clock and the
+    /// recorded waits, in order.
+    fn install_fake_clock_and_sleep(
+        client: &mut Client,
+    ) -> (Arc<Mutex<Instant>>, Arc<Mutex<Vec<Duration>>>) {
+        let clock = Arc::new(Mutex::new(Instant::now()));
+        let delays = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        {
+            let reading = Arc::clone(&clock);
+            client.now_fn = Arc::new(move || *reading.lock().unwrap());
+        }
+        {
+            let advanced = Arc::clone(&clock);
+            let recorded = Arc::clone(&delays);
+            client.sleep_fn = Arc::new(move |delay| {
+                recorded.lock().unwrap().push(delay);
+                *advanced.lock().unwrap() += delay;
+            });
+        }
+        (clock, delays)
+    }
+
+    /// A handler that answers discovery and list normally, fails the
+    /// first `fail_times` `tools/call` attempts with a retryable
+    /// transport timeout (numbered, so a test can tell *which* failure
+    /// surfaced), then succeeds with a one-block text result.
+    fn failing_calls(fail_times: usize) -> Handler {
+        let mut calls = 0usize;
+        Box::new(move |message| match message["method"].as_str() {
+            Some("server/discover") => Ok(discover_with(message, None, false)),
+            Some("tools/list") => Ok(list_page(message, json!([tool("old")]), None)),
+            Some("tools/call") => {
+                calls += 1;
+                if calls <= fail_times {
+                    bail!("timed out on attempt {calls}")
+                } else {
+                    Ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "result": {
+                            "content": [{ "type": "text", "text": "ok" }],
+                            "isError": false
+                        }
+                    }))
+                }
+            }
+            _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+        })
+    }
+
+    /// Every `tools/call` frame the transport was handed, in order.
+    fn call_attempts(seen: &SeenFrames) -> Vec<Value> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message["method"] == "tools/call")
+            .cloned()
+            .collect()
+    }
+
+    /// The transport request ids of the given attempt frames, as text.
+    fn attempt_ids(attempts: &[Value]) -> Vec<String> {
+        attempts
+            .iter()
+            .map(|frame| frame["id"].to_string())
+            .collect()
+    }
+
+    /// Whether the most recent recorded request for `method` ran under
+    /// a deadline within a second of (and never over) `budget`. A
+    /// first attempt under the retry loop is handed the budget
+    /// remaining when it starts, which is the full budget minus a few
+    /// microseconds of real elapsed time — hence the range, where the
+    /// single-shot connect requests keep their exact assertions.
+    fn deadline_within(
+        deadlines: &Arc<Mutex<Vec<(String, Duration)>>>,
+        method: &str,
+        budget: Duration,
+    ) -> bool {
+        match deadline_for(deadlines, method) {
+            Some(deadline) => deadline <= budget && deadline > budget - Duration::from_secs(1),
+            None => false,
+        }
     }
 
     #[test]
@@ -1311,10 +1660,10 @@ mod tests {
             "connect-phase discovery uses connect_timeout, not a single deadline"
         );
         assert_eq!(tool_names(&mut client), ["old"]);
-        assert_eq!(
-            deadline_for(&deadlines, "tools/list"),
-            Some(default.call_timeout),
-            "a list fetch after connect uses call_timeout"
+        assert!(
+            deadline_within(&deadlines, "tools/list", default.call_timeout),
+            "a list fetch after connect runs under call_timeout (remaining budget): {:?}",
+            deadline_for(&deadlines, "tools/list")
         );
 
         // A custom policy supplied at connect: discovery under
@@ -1339,14 +1688,16 @@ mod tests {
             Some(Duration::from_secs(3))
         );
         assert_eq!(tool_names(&mut client), ["old"]);
-        assert_eq!(
-            deadline_for(&deadlines, "tools/list"),
-            Some(Duration::from_secs(17))
+        assert!(
+            deadline_within(&deadlines, "tools/list", Duration::from_secs(17)),
+            "list fetch runs under the remaining call_timeout: {:?}",
+            deadline_for(&deadlines, "tools/list")
         );
         client.call("old", json!({})).unwrap();
-        assert_eq!(
-            deadline_for(&deadlines, "tools/call"),
-            Some(Duration::from_secs(17))
+        assert!(
+            deadline_within(&deadlines, "tools/call", Duration::from_secs(17)),
+            "call runs under the remaining call_timeout: {:?}",
+            deadline_for(&deadlines, "tools/call")
         );
 
         // The setter replaces the stored policy for later requests.
@@ -1357,10 +1708,234 @@ mod tests {
         let mut client = client.with_policy(policy);
         assert_eq!(client.policy(), policy);
         client.call("old", json!({})).unwrap();
-        assert_eq!(
-            deadline_for(&deadlines, "tools/call"),
-            Some(Duration::from_secs(29)),
-            "with_policy governs requests made after it is applied"
+        assert!(
+            deadline_within(&deadlines, "tools/call", Duration::from_secs(29)),
+            "with_policy governs requests made after it is applied: {:?}",
+            deadline_for(&deadlines, "tools/call")
         );
+    }
+
+    #[test]
+    fn a_read_call_retries_twice_then_succeeds_with_recorded_backoff() {
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(failing_calls(2)), fast_policy());
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let outcome = client.call_read_only("reader", json!({ "q": 1 })).unwrap();
+        assert_eq!(outcome.text(), "ok");
+        assert!(!outcome.is_error);
+        assert_eq!(
+            method_count(&seen, "tools/call"),
+            3,
+            "two failures and one success, all on the wire"
+        );
+
+        let delays = delays.lock().unwrap().clone();
+        assert_eq!(delays.len(), 2, "one backoff wait before each retry");
+        // Base 10ms plus at most 25% deterministic jitter, doubling per
+        // retry: these bounds hold whatever the seed computes.
+        assert!(
+            (Duration::from_millis(10)..=Duration::from_micros(12_500)).contains(&delays[0]),
+            "first wait is the base plus jitter: {:?}",
+            delays[0]
+        );
+        assert!(
+            (Duration::from_millis(20)..=Duration::from_micros(25_000)).contains(&delays[1]),
+            "second wait doubles the base plus jitter: {:?}",
+            delays[1]
+        );
+
+        let attempts = call_attempts(&seen);
+        let ids = attempt_ids(&attempts);
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), 3, "each attempt carries a fresh request id");
+        for attempt in &attempts {
+            assert!(
+                attempt["params"]["_meta"].get("idempotencyKey").is_none(),
+                "a read carries no idempotency key: {attempt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tools_list_page_retries_once_as_a_read() {
+        let mut list_calls = 0usize;
+        let handler: Handler = Box::new(move |message| match message["method"].as_str() {
+            Some("server/discover") => Ok(discover_with(message, None, false)),
+            Some("tools/list") => {
+                list_calls += 1;
+                if list_calls == 1 {
+                    bail!("timed out waiting for the tools/list reply")
+                } else {
+                    Ok(list_page(message, json!([tool("old")]), None))
+                }
+            }
+            _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+        });
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(handler), fast_policy());
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        assert_eq!(tool_names(&mut client), ["old"]);
+        assert_eq!(method_count(&seen, "tools/list"), 2);
+        let delays = delays.lock().unwrap().clone();
+        assert_eq!(delays.len(), 1);
+        assert!(
+            (Duration::from_millis(10)..=Duration::from_micros(12_500)).contains(&delays[0]),
+            "the list retry waited one backoff step: {:?}",
+            delays[0]
+        );
+    }
+
+    #[test]
+    fn an_unkeyed_write_is_never_retried() {
+        let (mut client, seen, _pending) = connect_fast(
+            Scripted::probe_only(failing_calls(usize::MAX)),
+            fast_policy(),
+        );
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let error = client.call("writer", json!({ "v": 1 })).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out on attempt 1"),
+            "the single failure surfaces as-is: {error:#}"
+        );
+        assert_eq!(
+            method_count(&seen, "tools/call"),
+            1,
+            "an unkeyed mutating call is single-shot, whatever the failure"
+        );
+        assert!(delays.lock().unwrap().is_empty(), "no backoff was waited");
+        assert!(
+            client.idempotency_guard().is_empty(),
+            "the legacy form claims no key"
+        );
+    }
+
+    #[test]
+    fn a_keyed_write_retries_under_one_stable_call_id() {
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(failing_calls(2)), fast_policy());
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let outcome = client.call_keyed("writer", json!({ "v": 1 })).unwrap();
+        assert_eq!(outcome.text(), "ok");
+        assert_eq!(method_count(&seen, "tools/call"), 3);
+        assert_eq!(delays.lock().unwrap().len(), 2);
+
+        let attempts = call_attempts(&seen);
+        let keys: Vec<String> = attempts
+            .iter()
+            .map(|frame| {
+                frame["params"]["_meta"]["idempotencyKey"]
+                    .as_str()
+                    .expect("every attempt carries the key")
+                    .to_string()
+            })
+            .collect();
+        assert!(!keys[0].is_empty());
+        assert!(
+            keys.iter().all(|key| key == &keys[0]),
+            "one logical call, one key, resent unchanged: {keys:?}"
+        );
+        let ids = attempt_ids(&attempts);
+        let unique: HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "…while each attempt still rotates its request id"
+        );
+        assert_eq!(client.idempotency_guard().len(), 1);
+        assert!(
+            client
+                .idempotency_guard()
+                .seen()
+                .iter()
+                .any(|claimed| claimed.as_str() == keys[0]),
+            "the claimed key is the one that went on the wire"
+        );
+
+        // A second logical call is a second key, claimed alongside the first.
+        client.call_keyed("writer", json!({ "v": 1 })).unwrap();
+        let attempts = call_attempts(&seen);
+        assert_eq!(attempts.len(), 4);
+        let second = attempts[3]["params"]["_meta"]["idempotencyKey"]
+            .as_str()
+            .unwrap();
+        assert_ne!(second, keys[0], "a new logical call generates a new key");
+        assert_eq!(client.idempotency_guard().len(), 2);
+    }
+
+    #[test]
+    fn an_exhausted_retry_budget_surfaces_the_last_error() {
+        let policy = RecoveryPolicy {
+            max_retries: 2,
+            ..fast_policy()
+        };
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(failing_calls(usize::MAX)), policy);
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let error = client.call_read_only("reader", json!({})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out on attempt 3"),
+            "the failure that surfaces is the last attempt's, not the first: {error:#}"
+        );
+        assert_eq!(
+            method_count(&seen, "tools/call"),
+            3,
+            "first attempt plus the two retries the budget allows"
+        );
+        assert_eq!(delays.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_backoff_that_would_exceed_the_call_budget_stops_the_retry() {
+        // Call budget 15ms: the first backoff (10ms base, at most
+        // 12.5ms with jitter) fits, the second (20ms base at least)
+        // cannot once the first wait has been spent.
+        let policy = RecoveryPolicy {
+            call_timeout: Duration::from_millis(15),
+            ..fast_policy()
+        };
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(failing_calls(usize::MAX)), policy);
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let error = client.call_read_only("reader", json!({})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("timed out on attempt 2"),
+            "the second failure surfaces when its retry no longer fits: {error:#}"
+        );
+        assert_eq!(method_count(&seen, "tools/call"), 2);
+        assert_eq!(
+            delays.lock().unwrap().len(),
+            1,
+            "only the backoff that fit the remaining budget was waited"
+        );
+    }
+
+    #[test]
+    fn an_auth_failure_is_not_retried_even_for_a_read() {
+        let handler: Handler = Box::new(|message| match message["method"].as_str() {
+            Some("server/discover") => Ok(discover_with(message, None, false)),
+            Some("tools/call") => bail!("`srv` answered 401 Unauthorized: nope"),
+            _ => Ok(json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} })),
+        });
+        let (mut client, seen, _pending) =
+            connect_fast(Scripted::probe_only(handler), fast_policy());
+        let (_clock, delays) = install_fake_clock_and_sleep(&mut client);
+
+        let error = client.call_read_only("reader", json!({})).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("401"),
+            "the auth refusal surfaces unchanged: {error:#}"
+        );
+        assert_eq!(
+            method_count(&seen, "tools/call"),
+            1,
+            "retrying with the same credentials only repeats the refusal"
+        );
+        assert!(delays.lock().unwrap().is_empty());
     }
 }
