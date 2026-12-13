@@ -27,6 +27,11 @@
 //!   The sweep also snapshots the per-kind futility suggestion. It decides
 //!   no proposal and suspends nothing; both outcomes stay with the caller
 //!   and the human who owns the contract.
+//! * **Expiry sweep.** [`expire_stale`] reports open packets whose last
+//!   sighting is older than a caller-supplied maximum age. The slice-1
+//!   state vocabulary has no expired state, so the sweep changes no
+//!   state: it returns the stale ids, in input order, for the caller
+//!   to act on.
 //!
 //! This slice is `std`-only and is not wired into the crate yet, so it can be
 //! exercised standalone (`rustc --test watchdog.rs`). The dedupe and evidence
@@ -797,6 +802,37 @@ pub fn tick(signals: &[Signal], open: &mut Vec<WatchProposal>, policy: &TickPoli
     report
 }
 
+/// Report the open proposals whose last sighting is older than
+/// `max_age_ms` relative to `now_ms`, returning their ids in input order.
+///
+/// Staleness is judged on `last_seen_at_ms` alone, strictly: a packet is
+/// stale only when `last_seen_at_ms < now_ms - max_age_ms`, so a packet
+/// exactly `max_age_ms` old is kept. Decided packets (`Accepted` or
+/// `Dismissed`) are never reported and never touched, however old.
+///
+/// No state is changed. The slice-1 [`ProposalState`] vocabulary is
+/// `Proposed | Accepted | Dismissed` — there is no expired/closed state
+/// to transition to, and inventing one here (or reusing `Dismissed`,
+/// which the futility arithmetic counts as a human decision) would
+/// silently corrupt those semantics. This sweep therefore only returns
+/// the stale ids; what the caller does with them — including whether a
+/// future vocabulary gains a real expiry transition — stays outside
+/// this module.
+pub fn expire_stale(
+    proposals: &mut Vec<WatchProposal>,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Vec<String> {
+    let cutoff_ms = now_ms.saturating_sub(max_age_ms);
+    let mut stale = Vec::new();
+    for proposal in proposals.iter() {
+        if proposal.is_open() && proposal.last_seen_at_ms < cutoff_ms {
+            stale.push(proposal.id.clone());
+        }
+    }
+    stale
+}
+
 /// The per-kind futility suggestion for each kind whose decided history
 /// supports one, in taxonomy order. Only decided entries enter a kind's
 /// history, in list order; open entries neither count nor break a run.
@@ -1240,5 +1276,81 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].sightings, 2);
         assert_eq!(open[0].last_seen_at_ms, 200);
+    }
+
+    #[test]
+    fn expire_stale_reports_stale_proposed_only() {
+        // Cutoff is 10_000 - 1_000 = 9_000; a last sighting at 8_000 is older.
+        let mut proposals = vec![
+            proposal("p-stale", ProposalKind::GraphDrift, &["n:1"], "aaa", 8_000),
+            proposal("p-fresh", ProposalKind::GraphDrift, &["n:2"], "aaa", 9_500),
+        ];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        assert_eq!(ids, vec!["p-stale".to_string()]);
+        // No expired state exists in the vocabulary, so nothing transitions:
+        // both packets stay proposed for the caller to act on.
+        assert_eq!(proposals[0].state, ProposalState::Proposed);
+        assert!(proposals[0].is_open());
+        assert_eq!(proposals[1].state, ProposalState::Proposed);
+    }
+
+    #[test]
+    fn expire_stale_keeps_fresh_proposed() {
+        // Judged on last_seen_at_ms, not first_seen_at_ms: an old first
+        // sighting refreshed recently is fresh.
+        let mut refreshed = proposal("p1", ProposalKind::SessionStuck, &["lease:1"], "aaa", 100);
+        refreshed.last_seen_at_ms = 9_500;
+        let mut proposals = vec![refreshed];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        assert!(ids.is_empty());
+        assert_eq!(proposals[0].state, ProposalState::Proposed);
+        assert!(proposals[0].is_open());
+    }
+
+    #[test]
+    fn expire_stale_leaves_decided_untouched() {
+        let mut accepted = proposal("p-acc", ProposalKind::CostAnomaly, &["acct:a"], "aaa", 100);
+        assert!(accepted.accept());
+        let mut dismissed = proposal("p-dis", ProposalKind::CostAnomaly, &["acct:b"], "aaa", 100);
+        assert!(dismissed.dismiss());
+        let stale = proposal("p-open", ProposalKind::CostAnomaly, &["acct:c"], "aaa", 100);
+        let mut proposals = vec![accepted, dismissed, stale];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        assert_eq!(ids, vec!["p-open".to_string()]);
+        assert_eq!(proposals[0].state, ProposalState::Accepted);
+        assert_eq!(proposals[1].state, ProposalState::Dismissed);
+        assert_eq!(proposals[2].state, ProposalState::Proposed);
+    }
+
+    #[test]
+    fn expire_stale_keeps_boundary_exactly_max_age() {
+        // Exactly max_age old: last_seen == now - max_age, not older, so kept.
+        let mut proposals = vec![proposal(
+            "p-edge",
+            ProposalKind::ToolSunset,
+            &["tool:x"],
+            "aaa",
+            9_000,
+        )];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        assert!(ids.is_empty());
+        assert_eq!(proposals[0].state, ProposalState::Proposed);
+        assert!(proposals[0].is_open());
+    }
+
+    #[test]
+    fn expire_stale_returns_ids_in_input_order() {
+        let mut decided = proposal("p-dec", ProposalKind::GraphWork, &["n:3"], "aaa", 100);
+        assert!(decided.dismiss());
+        let mut proposals = vec![
+            proposal("p-fresh", ProposalKind::GraphWork, &["n:1"], "aaa", 9_500),
+            proposal("p-stale-b", ProposalKind::GraphWork, &["n:2"], "aaa", 7_000),
+            decided,
+            proposal("p-edge", ProposalKind::GraphWork, &["n:4"], "aaa", 9_000),
+            proposal("p-stale-a", ProposalKind::GraphWork, &["n:5"], "aaa", 8_000),
+        ];
+        let ids = expire_stale(&mut proposals, 10_000, 1_000);
+        // Input order, not age or alphabetical order.
+        assert_eq!(ids, vec!["p-stale-b".to_string(), "p-stale-a".to_string()]);
     }
 }
