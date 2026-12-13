@@ -238,6 +238,15 @@ pub fn pending_after_crash(path: &Path) -> Result<Vec<String>> {
     Ok(journal.pending())
 }
 
+/// Render a one-line durability report for human review: the number of WAL
+/// checkpoints and barrier journal replays.
+///
+/// Pure — it reads only its arguments, touches no filesystem and mutates
+/// nothing.
+pub fn render_durability_report(checkpoints: usize, replays: usize) -> String {
+    format!("durability checkpoints={checkpoints} replays={replays}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +411,32 @@ mod tests {
         );
         assert_eq!(engine.integrity_check().expect("integrity"), "ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_durability_report_is_a_single_exact_line() {
+        assert_eq!(
+            render_durability_report(3, 7),
+            "durability checkpoints=3 replays=7"
+        );
+    }
+
+    #[test]
+    fn render_durability_report_formats_zero_and_large_counts() {
+        assert_eq!(
+            render_durability_report(0, 0),
+            "durability checkpoints=0 replays=0"
+        );
+        assert_eq!(
+            render_durability_report(usize::MAX, 1),
+            format!("durability checkpoints={} replays=1", usize::MAX)
+        );
+    }
+
+    #[test]
+    fn render_durability_report_has_no_trailing_newline() {
+        let line = render_durability_report(2, 4);
+        assert!(!line.contains('\n'));
+        assert_eq!(line.lines().count(), 1);
     }
 }

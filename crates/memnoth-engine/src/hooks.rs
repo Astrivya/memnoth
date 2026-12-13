@@ -103,6 +103,18 @@ pub fn hook_payload(point: HookPoint, name: &str, detail: Option<&str>) -> Value
     })
 }
 
+/// Render hook names for display: a `hooks=<n>` header followed by one name
+/// per line, in input order. Pure — no IO, no sorting, no dedup. An empty
+/// slice is only the `hooks=0` header.
+pub fn render_hooks(hooks: &[String]) -> String {
+    let mut out = format!("hooks={}", hooks.len());
+    for name in hooks {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
 /// What one completed hook reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookOutcome {
@@ -430,6 +442,18 @@ mod tests {
         assert_eq!(payload["event"], "pre_tool_use");
         assert_eq!(payload["name"], "edit_file");
         assert!(payload["detail"].is_null());
+    }
+
+    #[test]
+    fn render_hooks_lists_every_name_in_order_after_the_count() {
+        let hooks = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        assert_eq!(render_hooks(&hooks), "hooks=3\nalpha\nbeta\ngamma");
+    }
+
+    #[test]
+    fn render_hooks_of_an_empty_slice_is_only_the_zero_header() {
+        let hooks: Vec<String> = Vec::new();
+        assert_eq!(render_hooks(&hooks), "hooks=0");
     }
 
     #[test]
