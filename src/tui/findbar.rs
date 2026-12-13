@@ -34,6 +34,9 @@
 //! empty when closed, `"no matches"` when open with no current match
 //! (including an empty query, whose `matches` are empty), and
 //! `"{current} of {total}"` when a match is current.
+//! [`FindBar::clear`] resets the query, cursor, matches and selection
+//! without touching `open`; [`FindHistory`] is external to the bar
+//! and is never touched by `clear`.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -214,6 +217,24 @@ impl FindBar {
     pub fn close(&mut self) -> Option<usize> {
         self.open = false;
         self.selected_line()
+    }
+
+    /// Clear the query and search state, leaving `open` untouched.
+    ///
+    /// Resets `query` to empty, `cursor_in_query` to `0`, `matches`
+    /// to empty and `selected` to `None` — the query/matches state of
+    /// a freshly opened empty bar, without changing whether the bar
+    /// is on screen: an open bar stays open (and then reports
+    /// `"no matches"` via [`FindBar::status_text`]), a closed bar
+    /// stays closed. History is external to the bar and is not
+    /// touched: this neither records the cleared query nor removes
+    /// anything from a [`FindHistory`], which the caller continues
+    /// to own.
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.cursor_in_query = 0;
+        self.matches.clear();
+        self.selected = None;
     }
 
     /// Record the current query in `history`, close the bar, and
@@ -831,5 +852,63 @@ mod tests {
         assert_eq!(bar.status_text(), "no matches");
         bar.selected = Some(99);
         assert_eq!(bar.status_text(), "no matches");
+    }
+
+    #[test]
+    fn clear_after_matches_and_next_resets_query_cursor_matches_and_selection() {
+        let lines = ["foo a", "bar", "foo b", "baz", "foo c"];
+        let mut history = FindHistory::default();
+        history.push("foo");
+        let history_before = history.clone();
+
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.next_match(), Some(2));
+        assert_eq!(bar.selected, Some(1));
+        assert_eq!(bar.status_text(), "2 of 3");
+        // Mid-edit cursor, so the reset to 0 is observable.
+        bar.cursor_in_query = 1;
+
+        bar.clear();
+
+        assert_eq!(bar.query, "");
+        assert_eq!(bar.cursor_in_query, 0);
+        assert!(bar.matches.is_empty());
+        assert_eq!(bar.selected, None);
+        assert_eq!(bar.selected_line(), None);
+        assert!(bar.open);
+        assert_eq!(bar.status_text(), "no matches");
+        // History is external: clearing the bar neither records
+        // the cleared query nor alters recorded entries.
+        assert_eq!(history, history_before);
+        assert_eq!(bar.next_match(), None);
+        assert_eq!(bar.selected, None);
+    }
+
+    #[test]
+    fn clear_preserves_open_flag_both_ways() {
+        let lines = ["foo a", "foo b"];
+
+        let mut open_bar = FindBar::open_with("foo");
+        open_bar.set_query("foo", &lines);
+        assert_eq!(open_bar.next_match(), Some(1));
+        open_bar.clear();
+        assert!(open_bar.open);
+        assert_eq!(open_bar.query, "");
+        assert_eq!(open_bar.selected_line(), None);
+        assert_eq!(open_bar.status_text(), "no matches");
+
+        let mut closed_bar = FindBar::open_with("foo");
+        closed_bar.set_query("foo", &lines);
+        closed_bar.close();
+        assert!(!closed_bar.open);
+        closed_bar.clear();
+        assert!(!closed_bar.open);
+        assert_eq!(closed_bar.query, "");
+        assert_eq!(closed_bar.cursor_in_query, 0);
+        assert!(closed_bar.matches.is_empty());
+        assert_eq!(closed_bar.selected, None);
+        assert_eq!(closed_bar.selected_line(), None);
+        assert_eq!(closed_bar.status_text(), "");
     }
 }
