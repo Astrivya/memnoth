@@ -594,9 +594,9 @@ jobs:
           - os: windows-latest
             group: windows
             scope: windows-knowledge
-            filter: 'package(memnoth-codegraph)+package(memnoth-embedding)+package(memnoth-embedding-wasm)+package(memnoth-engine)+package(memnoth-ext)+package(memnoth-ingest)+package(memnoth-search)+package(memnoth-skills)+package(memnoth-sandbox)+package(memnoth-worktree)'
+            filter: 'package(memnoth-codegraph)+package(memnoth-docs)+package(memnoth-embedding)+package(memnoth-embedding-wasm)+package(memnoth-engine)+package(memnoth-ext)+package(memnoth-ingest)+package(memnoth-search)+package(memnoth-skills)+package(memnoth-sandbox)+package(memnoth-worktree)'
             args: >-
-              -p memnoth-codegraph -p memnoth-embedding
+              -p memnoth-codegraph -p memnoth-docs -p memnoth-embedding
               -p memnoth-embedding-wasm -p memnoth-engine -p memnoth-ext
               -p memnoth-ingest -p memnoth-search -p memnoth-skills
               -p memnoth-sandbox -p memnoth-worktree
