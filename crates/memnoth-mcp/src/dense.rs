@@ -181,6 +181,24 @@ struct Corpus {
     truncated: bool,
 }
 
+#[cfg(test)]
+impl Corpus {
+    /// A pure one-line summary of this corpus's real fields: how many ids and
+    /// vectors are indexed, whether `max_entities()` cut the index short, and
+    /// the remaining `DENSE_POOL` headroom. The headroom uses saturating
+    /// subtraction, so an over-pool corpus reports `0` instead of underflowing.
+    /// Reads no clock, does no I/O, and never touches the embedder.
+    fn summary(&self) -> String {
+        let state = if self.truncated { "truncated" } else { "full" };
+        let indexed = self.ids.len();
+        let vectors = self.vecs.len();
+        let headroom = DENSE_POOL.saturating_sub(indexed);
+        format!(
+            "dense-corpus indexed={indexed} vectors={vectors} state={state} headroom={headroom}"
+        )
+    }
+}
+
 /// Builds the corpus. Called only when the cache misses.
 fn build_corpus(engine: &MemoryEngine, now: i64) -> Result<Corpus> {
     let budget = passage_chars();
@@ -355,5 +373,72 @@ mod tests {
         map.insert(b, Arc::new(EmbeddingVec::from(vec![0.0, 1.0])));
         assert_eq!(map.get(&a).unwrap()[0], 1.0);
         assert_eq!(map.get(&b).unwrap()[0], 0.0);
+    }
+
+    #[test]
+    fn summary_is_one_line_over_real_corpus_fields() {
+        // Only fields the struct actually has: id/vector counts, the real
+        // `truncated` flag (never an invented state enum), and a saturating
+        // pool headroom. Ids and vectors are appended in pairs, so the two
+        // counts stay equal in every case.
+        let unit = || Arc::new(EmbeddingVec::from(vec![1.0]));
+        let empty = Corpus {
+            ids: vec![],
+            vecs: vec![],
+            truncated: false,
+        };
+        let empty_truncated = Corpus {
+            ids: vec![],
+            vecs: vec![],
+            truncated: true,
+        };
+        let mixed = Corpus {
+            ids: vec![1, 2, 3],
+            vecs: vec![unit(), unit(), unit()],
+            truncated: false,
+        };
+        let mixed_truncated = Corpus {
+            ids: vec![4, 5, 6, 7],
+            vecs: vec![unit(), unit(), unit(), unit()],
+            truncated: true,
+        };
+        let over_pool = Corpus {
+            ids: (0..DENSE_POOL + 1).map(|i| i as i64).collect(),
+            vecs: (0..DENSE_POOL + 1).map(|_| unit()).collect(),
+            truncated: true,
+        };
+
+        let cases = [
+            (
+                "zero-full",
+                &empty,
+                "dense-corpus indexed=0 vectors=0 state=full headroom=200",
+            ),
+            (
+                "zero-truncated",
+                &empty_truncated,
+                "dense-corpus indexed=0 vectors=0 state=truncated headroom=200",
+            ),
+            (
+                "mixed-full",
+                &mixed,
+                "dense-corpus indexed=3 vectors=3 state=full headroom=197",
+            ),
+            (
+                "mixed-truncated",
+                &mixed_truncated,
+                "dense-corpus indexed=4 vectors=4 state=truncated headroom=196",
+            ),
+            (
+                "overflow-truncated",
+                &over_pool,
+                "dense-corpus indexed=201 vectors=201 state=truncated headroom=0",
+            ),
+        ];
+        for (label, corpus, expected) in cases {
+            let got = corpus.summary();
+            assert_eq!(got, expected, "case {label}");
+            assert!(!got.contains('\n'), "case {label} must be one line");
+        }
     }
 }

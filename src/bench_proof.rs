@@ -158,6 +158,30 @@ pub fn format_violations(violations: &[Violation]) -> String {
         .join("; ")
 }
 
+/// Render the one-line proof summary from a validated [`Proof`].
+///
+/// Pure and self-contained: it reads only the proof's real fields — no I/O,
+/// clock, mutation, score or claim is invented or involved. `verified` is the
+/// sample size minus the recorded failures, saturating at zero so a malformed
+/// proof with more failures than samples renders `verified=0` instead of
+/// wrapping or panicking.
+pub fn render_proof_summary(proof: &Proof) -> String {
+    let failures = proof.failures.len() as u64;
+    let verified = proof.sample_size.saturating_sub(failures);
+    format!(
+        "proof status={} commit={} dataset={} sample={} trials={} verified={} failures={} reproducibility={} observed_at={}",
+        proof.status.as_str(),
+        proof.commit,
+        proof.dataset_sha256,
+        proof.sample_size,
+        proof.trials,
+        verified,
+        proof.failures.len(),
+        proof.reproducibility,
+        proof.observed_at,
+    )
+}
+
 /// Validate a committed result from its JSON text.
 ///
 /// Returns the extracted [`Proof`] on success, or every violation found on
@@ -824,4 +848,113 @@ fn find_competitor_adjective(text: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn proof(
+        status: MeasurementStatus,
+        sample_size: u64,
+        trials: u64,
+        failures: usize,
+        reproducibility: &str,
+    ) -> Proof {
+        Proof {
+            commit: "a1b2c3d4e5f6".to_string(),
+            dataset_sha256: SHA.to_string(),
+            model_version: "mn-reader-2.3.1".to_string(),
+            reader_version: "mn-reader-2.3.1".to_string(),
+            status,
+            sample_size,
+            trials,
+            raw_score: 0.87,
+            uncertainty: Uncertainty {
+                ci_low: 0.81,
+                ci_high: 0.92,
+                level: 0.95,
+            },
+            failures: (0..failures)
+                .map(|index| format!("task-{index} timed out"))
+                .collect(),
+            reproducibility: reproducibility.to_string(),
+            observed_at: "2026-11-20".to_string(),
+        }
+    }
+
+    #[test]
+    fn render_proof_summary_is_one_line_and_exact() {
+        let max = u64::MAX;
+        for (case, expected) in [
+            (
+                proof(
+                    MeasurementStatus::Full,
+                    60,
+                    3,
+                    1,
+                    "reproducible: paired seeds 20261110..12",
+                ),
+                format!(
+                    "proof status=full commit=a1b2c3d4e5f6 dataset={SHA} sample=60 trials=3 verified=59 failures=1 reproducibility=reproducible: paired seeds 20261110..12 observed_at=2026-11-20"
+                ),
+            ),
+            (
+                proof(MeasurementStatus::Subset, 1, 1, 2, "not reproducible"),
+                format!(
+                    "proof status=subset commit=a1b2c3d4e5f6 dataset={SHA} sample=1 trials=1 verified=0 failures=2 reproducibility=not reproducible observed_at=2026-11-20"
+                ),
+            ),
+            (
+                proof(MeasurementStatus::Adapted, 0, 0, 0, ""),
+                format!(
+                    "proof status=adapted commit=a1b2c3d4e5f6 dataset={SHA} sample=0 trials=0 verified=0 failures=0 reproducibility= observed_at=2026-11-20"
+                ),
+            ),
+            (
+                proof(
+                    MeasurementStatus::Full,
+                    max,
+                    max,
+                    0,
+                    "reproducible: paired seeds 20261110..12",
+                ),
+                format!(
+                    "proof status=full commit=a1b2c3d4e5f6 dataset={SHA} sample={max} trials={max} verified={max} failures=0 reproducibility=reproducible: paired seeds 20261110..12 observed_at=2026-11-20"
+                ),
+            ),
+        ] {
+            assert_eq!(render_proof_summary(&case), expected, "case: {case:?}");
+        }
+    }
+
+    #[test]
+    fn summary_status_uses_the_existing_measurement_status_vocabulary() {
+        for status in [
+            MeasurementStatus::Full,
+            MeasurementStatus::Subset,
+            MeasurementStatus::Adapted,
+        ] {
+            let text = render_proof_summary(&proof(status, 1, 1, 0, "reproducible"));
+            assert!(
+                text.contains(&format!("status={}", status.as_str())),
+                "status label drifted: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_proof_summary_is_single_line() {
+        let text = render_proof_summary(&proof(
+            MeasurementStatus::Full,
+            12,
+            3,
+            1,
+            "reproducible: paired seeds 20261110..12",
+        ));
+        assert!(!text.contains('\n'), "multi-line output: {text}");
+        assert!(!text.contains('\r'), "carriage return: {text}");
+    }
 }
