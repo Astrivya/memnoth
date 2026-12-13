@@ -1,13 +1,13 @@
 //! Typed symbol queries: the intermediate representation and the pure
 //! translation from the existing `kg` verb arguments into it.
 //!
-//! This slice is types, translation and lowering only. Nothing here opens
-//! the graph, runs a query, or adds a CLI or MCP spelling; the execution
-//! engine and the surface are a later slice — [`lower`] is still only a
-//! translation, from IR to an ordered retrieval plan. What this module fixes
-//! now is the shape every surface will share, so a name, a qualified symbol
-//! and a file path can never again be passed through one `String` argument
-//! and confused for one another at the call site.
+//! This slice is types, translation, lowering and plan rendering only.
+//! Nothing here opens the graph, runs a query, or adds a CLI or MCP
+//! spelling; the execution engine and the surface are a later slice —
+//! [`lower`] is still only a translation, from IR to an ordered retrieval
+//! plan. What this module fixes now is the shape every surface will share, so
+//! a name, a qualified symbol and a file path can never again be passed
+//! through one `String` argument and confused for one another at the call site.
 //!
 //! Translation preserves what the verbs in this module claim today:
 //!
@@ -23,6 +23,8 @@
 //! * [`lower`] turns IR into an ordered [`RetrievalPlan`] of steps,
 //!   expanding the composite `explore` into its constituent steps in
 //!   place; running those steps is the engine slice, not this one.
+//! * [`render_plan_text`] renders a plan as numbered plain-text lines a
+//!   surface can print verbatim; it runs nothing.
 
 use std::fmt;
 
@@ -683,6 +685,36 @@ pub fn lower(ir: &[SymbolQuery]) -> Result<RetrievalPlan, QueryIrError> {
     Ok(RetrievalPlan { steps })
 }
 
+/// Render a plan as numbered plain-text lines, one per step in plan order:
+/// `1. definitions symbol:run`. The kind comes from
+/// [`PlanStepKind::label`] (so an `impact` step renders as `impact`, without
+/// its depth), and a step's source references are joined with `, `. Lines
+/// are joined with `\n` and there is no trailing newline; a step carrying
+/// no source references renders as just its number and kind.
+///
+/// A plan with no steps renders as the single line `no steps`. [`lower`]
+/// never returns such a plan — it refuses an empty IR — so only a
+/// hand-built or deserialised plan reaches that case. Pure: nothing is
+/// executed and the plan is not mutated.
+pub fn render_plan_text(plan: &RetrievalPlan) -> String {
+    if plan.steps.is_empty() {
+        return "no steps".to_string();
+    }
+    plan.steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let source_refs = step.source_refs.join(", ");
+            if source_refs.is_empty() {
+                format!("{}. {}", index + 1, step.kind.label())
+            } else {
+                format!("{}. {} {}", index + 1, step.kind.label(), source_refs)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Trim a subject part and refuse the empty result: every verb in the
 /// parent module rejects an empty symbol the same way (`bail!` on
 /// `symbol.trim().is_empty()`), and the IR keeps that refusal at build
@@ -1282,5 +1314,55 @@ mod tests {
             limit: 10,
         };
         assert_eq!(lower(&[empty_subject]), Err(QueryIrError::EmptySubject));
+    }
+
+    #[test]
+    fn render_plan_text_numbers_each_step_and_joins_its_source_refs() {
+        let plan = RetrievalPlan {
+            steps: vec![
+                PlanStep {
+                    kind: PlanStepKind::Definitions,
+                    source_refs: vec![
+                        "symbol:Type::run(kind=function)".to_string(),
+                        "name:run".to_string(),
+                    ],
+                },
+                step(PlanStepKind::Impact { depth: 2 }, "symbol:open_vault"),
+                step(PlanStepKind::TestsFor, "path:src/main.rs"),
+                PlanStep {
+                    kind: PlanStepKind::Callers,
+                    source_refs: vec![],
+                },
+            ],
+        };
+        // The kind is the `label()` spelling, so the impact step carries
+        // no depth; the last step has no source references to print.
+        assert_eq!(
+            render_plan_text(&plan),
+            "1. definitions symbol:Type::run(kind=function), name:run\n\
+             2. impact symbol:open_vault\n\
+             3. tests_for path:src/main.rs\n\
+             4. callers"
+        );
+    }
+
+    #[test]
+    fn render_plan_text_renders_an_explore_expanded_plan_in_order() {
+        let plan = lower(&[SymbolQuery::from_explore("beta").unwrap()]).unwrap();
+        assert_eq!(
+            render_plan_text(&plan),
+            "1. definitions symbol:beta\n\
+             2. references symbol:beta\n\
+             3. callers symbol:beta\n\
+             4. callees symbol:beta"
+        );
+    }
+
+    #[test]
+    fn render_plan_text_renders_a_hand_built_empty_plan_as_no_steps() {
+        // `lower` refuses an empty IR, so this plan can only be built by
+        // hand (or deserialised); rendering still says so in one line.
+        let plan = RetrievalPlan { steps: vec![] };
+        assert_eq!(render_plan_text(&plan), "no steps");
     }
 }
