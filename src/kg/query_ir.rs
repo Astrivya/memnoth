@@ -1,12 +1,13 @@
 //! Typed symbol queries: the intermediate representation and the pure
 //! translation from the existing `kg` verb arguments into it.
 //!
-//! This slice is types and translation only. Nothing here opens the graph,
-//! runs a query, or adds a CLI or MCP spelling; the execution engine and the
-//! surface are a later slice. What this module fixes now is the shape every
-//! surface will share, so a name, a qualified symbol and a file path can
-//! never again be passed through one `String` argument and confused for one
-//! another at the call site.
+//! This slice is types, translation and lowering only. Nothing here opens
+//! the graph, runs a query, or adds a CLI or MCP spelling; the execution
+//! engine and the surface are a later slice — [`lower`] is still only a
+//! translation, from IR to an ordered retrieval plan. What this module fixes
+//! now is the shape every surface will share, so a name, a qualified symbol
+//! and a file path can never again be passed through one `String` argument
+//! and confused for one another at the call site.
 //!
 //! Translation preserves what the verbs in this module claim today:
 //!
@@ -18,7 +19,10 @@
 //!   internally, and a caller-supplied limit outside `1..=MAX_LIMIT` is an
 //!   error rather than a silent clamp or an empty answer;
 //! * `impact` depth is capped at the hops the current implementation
-//!   actually walks: one direct hop, plus one wider second hop.
+//!   actually walks: one direct hop, plus one wider second hop;
+//! * [`lower`] turns IR into an ordered [`RetrievalPlan`] of steps,
+//!   expanding the composite `explore` into its constituent steps in
+//!   place; running those steps is the engine slice, not this one.
 
 use std::fmt;
 
@@ -518,6 +522,8 @@ pub enum QueryIrError {
         /// The deepest legal depth.
         max: u32,
     },
+    /// Lowering was asked to plan an IR carrying no queries.
+    EmptyQueries,
 }
 
 impl fmt::Display for QueryIrError {
@@ -538,11 +544,144 @@ impl fmt::Display for QueryIrError {
             Self::InvalidDepth { depth, max } => {
                 write!(f, "the depth {depth} is outside 1..={max}")
             }
+            Self::EmptyQueries => write!(f, "the query IR is empty"),
         }
     }
 }
 
 impl std::error::Error for QueryIrError {}
+
+/// One retrieval step kind in a [`RetrievalPlan`]: the lowered form of a
+/// [`QueryOp`].
+///
+/// There is deliberately no `Explore` variant: that operation is the
+/// composite bundle, and lowering expands it into its constituent steps
+/// (see [`lower`]) rather than carrying a step kind no executor could run
+/// as a single step. Every other operation maps onto exactly one variant,
+/// and [`PlanStepKind::Impact`] keeps the validated depth it was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepKind {
+    /// Where the subject is declared ([`QueryOp::Definitions`]).
+    Definitions,
+    /// Every mention of the subject ([`QueryOp::References`]).
+    References,
+    /// Functions that call the subject ([`QueryOp::Callers`]).
+    Callers,
+    /// Functions the subject calls ([`QueryOp::Callees`]).
+    Callees,
+    /// Blast radius at the stated depth ([`QueryOp::Impact`]).
+    Impact {
+        /// Hops of references to follow, `1..=MAX_IMPACT_DEPTH`.
+        depth: u32,
+    },
+    /// Tests that mention the subject ([`QueryOp::TestsFor`]).
+    TestsFor,
+}
+
+impl PlanStepKind {
+    /// The stable label for display and serialisation.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Definitions => "definitions",
+            Self::References => "references",
+            Self::Callers => "callers",
+            Self::Callees => "callees",
+            Self::Impact { .. } => "impact",
+            Self::TestsFor => "tests_for",
+        }
+    }
+}
+
+impl fmt::Display for PlanStepKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Impact { depth } => write!(f, "impact(depth={depth})"),
+            kind => f.write_str(kind.label()),
+        }
+    }
+}
+
+/// One step of a [`RetrievalPlan`]: a kind and the source references it
+/// starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlanStep {
+    /// What this step asks for.
+    pub kind: PlanStepKind,
+    /// Where the step starts: the originating query's subject, in its
+    /// [`fmt::Display`] form (`symbol:Type::run(kind=function)`,
+    /// `name:run`, `path:src/main.rs`), so the subject kind and any
+    /// declaration-kind filter survive lowering.
+    pub source_refs: Vec<String>,
+}
+
+/// A retrieval plan: the ordered steps an executor runs for a set of
+/// queries.
+///
+/// Produced by [`lower`], which never returns an empty one: an empty IR
+/// is an error there, so a plan with no steps cannot be mistaken for a
+/// plan that found nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RetrievalPlan {
+    /// Steps in the order they must run.
+    pub steps: Vec<PlanStep>,
+}
+
+/// Lower query IR into a retrieval plan. Pure: no graph is opened, nothing
+/// is executed, and the input is not mutated.
+///
+/// Mapping, per query, in input order:
+///
+/// | [`QueryOp`] | [`PlanStepKind`] steps |
+/// | --- | --- |
+/// | `Definitions` | `Definitions` |
+/// | `References` | `References` |
+/// | `Callers` | `Callers` |
+/// | `Callees` | `Callees` |
+/// | `Impact { depth }` | `Impact { depth }` |
+/// | `TestsFor` | `TestsFor` |
+/// | `Explore` | `Definitions`, `References`, `Callers`, `Callees` |
+///
+/// `Explore` expands in place into the bundle its documentation names —
+/// definition, references, callers, callees — so a plan never contains a
+/// composite step. Every step lowered from one query carries that query's
+/// subject as its single source reference, in the subject's `Display`
+/// form.
+///
+/// An empty `ir` is refused with [`QueryIrError::EmptyQueries`] rather
+/// than lowered to an empty plan. Each query is also re-validated, so a
+/// hand-built or deserialised query that breaks an invariant fails
+/// lowering with the same typed error construction would have raised.
+/// Limit and precision floor stay on the query; they are not step data.
+pub fn lower(ir: &[SymbolQuery]) -> Result<RetrievalPlan, QueryIrError> {
+    if ir.is_empty() {
+        return Err(QueryIrError::EmptyQueries);
+    }
+    let mut steps = Vec::new();
+    for query in ir {
+        query.validate()?;
+        let source_refs = vec![query.subject.to_string()];
+        let kinds = match query.op {
+            QueryOp::Definitions => vec![PlanStepKind::Definitions],
+            QueryOp::References => vec![PlanStepKind::References],
+            QueryOp::Callers => vec![PlanStepKind::Callers],
+            QueryOp::Callees => vec![PlanStepKind::Callees],
+            QueryOp::Impact { depth } => vec![PlanStepKind::Impact { depth }],
+            QueryOp::TestsFor => vec![PlanStepKind::TestsFor],
+            QueryOp::Explore => vec![
+                PlanStepKind::Definitions,
+                PlanStepKind::References,
+                PlanStepKind::Callers,
+                PlanStepKind::Callees,
+            ],
+        };
+        steps.extend(kinds.into_iter().map(|kind| PlanStep {
+            kind,
+            source_refs: source_refs.clone(),
+        }));
+    }
+    Ok(RetrievalPlan { steps })
+}
 
 /// Trim a subject part and refuse the empty result: every verb in the
 /// parent module rejects an empty symbol the same way (`bail!` on
@@ -967,5 +1106,181 @@ mod tests {
             .to_string(),
             "unknown operation 'explode'"
         );
+    }
+
+    fn step(kind: PlanStepKind, source_ref: &str) -> PlanStep {
+        PlanStep {
+            kind,
+            source_refs: vec![source_ref.to_string()],
+        }
+    }
+
+    /// The lowering table: every operation maps to its step kind(s), and
+    /// the composite expands in the order its documentation names.
+    #[test]
+    fn lower_maps_each_operation_to_its_steps() {
+        let cases: Vec<(SymbolQuery, Vec<PlanStepKind>)> = vec![
+            (
+                SymbolQuery::from_def("run").unwrap(),
+                vec![PlanStepKind::Definitions],
+            ),
+            (
+                SymbolQuery::from_refs("run", 10).unwrap(),
+                vec![PlanStepKind::References],
+            ),
+            (
+                SymbolQuery::from_callers("run", 10).unwrap(),
+                vec![PlanStepKind::Callers],
+            ),
+            (
+                SymbolQuery::from_callees("run", 10).unwrap(),
+                vec![PlanStepKind::Callees],
+            ),
+            (
+                SymbolQuery::from_impact("run", 1).unwrap(),
+                vec![PlanStepKind::Impact { depth: 1 }],
+            ),
+            (
+                SymbolQuery::from_impact("run", 2).unwrap(),
+                vec![PlanStepKind::Impact { depth: 2 }],
+            ),
+            (
+                SymbolQuery::from_tests_for("run").unwrap(),
+                vec![PlanStepKind::TestsFor],
+            ),
+            (
+                SymbolQuery::from_explore("run").unwrap(),
+                vec![
+                    PlanStepKind::Definitions,
+                    PlanStepKind::References,
+                    PlanStepKind::Callers,
+                    PlanStepKind::Callees,
+                ],
+            ),
+        ];
+
+        for (query, kinds) in cases {
+            let expected: Vec<PlanStep> =
+                kinds.iter().map(|kind| step(*kind, "symbol:run")).collect();
+            assert_eq!(lower(&[query]), Ok(RetrievalPlan { steps: expected }));
+        }
+    }
+
+    #[test]
+    fn lower_preserves_input_order_and_expands_explore_in_place() {
+        let ir = [
+            SymbolQuery::from_callees("alpha", 10).unwrap(),
+            SymbolQuery::from_explore("beta").unwrap(),
+            SymbolQuery::from_tests_for("gamma").unwrap(),
+        ];
+        assert_eq!(
+            lower(&ir),
+            Ok(RetrievalPlan {
+                steps: vec![
+                    step(PlanStepKind::Callees, "symbol:alpha"),
+                    step(PlanStepKind::Definitions, "symbol:beta"),
+                    step(PlanStepKind::References, "symbol:beta"),
+                    step(PlanStepKind::Callers, "symbol:beta"),
+                    step(PlanStepKind::Callees, "symbol:beta"),
+                    step(PlanStepKind::TestsFor, "symbol:gamma"),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn lower_carries_each_subject_kind_into_the_source_refs() {
+        let cases = [
+            (
+                SymbolQuery::new(QueryOp::Callers, SymbolSubject::name("run").unwrap(), 10)
+                    .unwrap(),
+                "name:run",
+            ),
+            (
+                SymbolQuery::new(
+                    QueryOp::Definitions,
+                    SymbolSubject::symbol("Type::run", Some("fn")).unwrap(),
+                    1,
+                )
+                .unwrap(),
+                "symbol:Type::run(kind=function)",
+            ),
+            (
+                SymbolQuery::new(
+                    QueryOp::References,
+                    SymbolSubject::path("src/main.rs").unwrap(),
+                    10,
+                )
+                .unwrap(),
+                "path:src/main.rs",
+            ),
+        ];
+        for (query, source_ref) in cases {
+            let plan = lower(&[query]).unwrap();
+            assert_eq!(plan.steps.len(), 1);
+            assert_eq!(plan.steps[0].source_refs, vec![source_ref.to_string()]);
+        }
+    }
+
+    #[test]
+    fn plan_step_kind_labels_match_the_operation_labels() {
+        let cases = [
+            (PlanStepKind::Definitions, "definitions"),
+            (PlanStepKind::References, "references"),
+            (PlanStepKind::Callers, "callers"),
+            (PlanStepKind::Callees, "callees"),
+            (PlanStepKind::TestsFor, "tests_for"),
+        ];
+        for (kind, label) in cases {
+            assert_eq!(kind.label(), label);
+            assert_eq!(kind.to_string(), label);
+        }
+        assert_eq!(PlanStepKind::Impact { depth: 2 }.label(), "impact");
+        assert_eq!(
+            PlanStepKind::Impact { depth: 2 }.to_string(),
+            "impact(depth=2)"
+        );
+    }
+
+    #[test]
+    fn lower_refuses_an_empty_ir_instead_of_returning_an_empty_plan() {
+        assert_eq!(lower(&[]), Err(QueryIrError::EmptyQueries));
+        assert_eq!(
+            QueryIrError::EmptyQueries.to_string(),
+            "the query IR is empty"
+        );
+    }
+
+    #[test]
+    fn lower_refuses_a_query_that_breaks_the_invariants() {
+        let deep_impact = SymbolQuery {
+            op: QueryOp::Impact { depth: 9 },
+            subject: SymbolSubject::Name("run".to_string()),
+            min_precision: Precision::Lexical,
+            limit: 10,
+        };
+        assert_eq!(
+            lower(&[deep_impact]),
+            Err(QueryIrError::InvalidDepth {
+                depth: 9,
+                max: MAX_IMPACT_DEPTH,
+            })
+        );
+
+        let zero_limit = SymbolQuery {
+            op: QueryOp::Callers,
+            subject: SymbolSubject::Name("run".to_string()),
+            min_precision: Precision::Lexical,
+            limit: 0,
+        };
+        assert_eq!(lower(&[zero_limit]), Err(QueryIrError::ZeroLimit));
+
+        let empty_subject = SymbolQuery {
+            op: QueryOp::Callers,
+            subject: SymbolSubject::Name("  ".to_string()),
+            min_precision: Precision::Lexical,
+            limit: 10,
+        };
+        assert_eq!(lower(&[empty_subject]), Err(QueryIrError::EmptySubject));
     }
 }
