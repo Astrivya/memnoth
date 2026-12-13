@@ -1,0 +1,185 @@
+//! Fleet claims — the pure holder/subject/expiry core of a fleet claim.
+//!
+//! A [`Claim`] records that one holder owns one subject until an expiry
+//! instant: `holder` is the session or worker that took the claim,
+//! `subject` is the thing claimed (a task id, a path, or a path
+//! pattern), and `expires_at_ms` is the expiry instant in milliseconds
+//! since the epoch. The claim is active strictly before that instant —
+//! at `now_ms == expires_at_ms` it is already expired.
+//!
+//! Everything here is data and predicates: no I/O, no storage, and no
+//! clock reads. Callers pass the current time (`now_ms`) to
+//! [`Claim::expire`], [`Claim::is_active`], and [`active_claims`], so
+//! the same inputs always produce the same result.
+//!
+//! Lifecycle: a claim starts [`ClaimState::Active`] via
+//! [`Claim::claim`]. Only its holder may [`release`](Claim::release)
+//! it, moving it to [`ClaimState::Released`]; a release attempt by any
+//! other holder is refused and the claim is left unchanged.
+//! [`Claim::expire`] moves an active claim to [`ClaimState::Expired`]
+//! once the caller's clock reaches the expiry instant. Released and
+//! expired are terminal: neither transitions further, and neither
+//! counts as active.
+
+use std::fmt;
+
+/// Lifecycle state of one [`Claim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimState {
+    /// The holder currently owns the subject, until the expiry instant.
+    Active,
+    /// The holder gave the claim back.
+    Released,
+    /// The expiry instant was reached while the claim was active.
+    Expired,
+}
+
+impl ClaimState {
+    /// Short label: `"active"`, `"released"`, or `"expired"`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ClaimState::Active => "active",
+            ClaimState::Released => "released",
+            ClaimState::Expired => "expired",
+        }
+    }
+
+    /// True for the terminal states, [`ClaimState::Released`] and
+    /// [`ClaimState::Expired`]: a terminal claim never transitions again.
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, ClaimState::Released | ClaimState::Expired)
+    }
+}
+
+/// Why a [`Claim`] transition was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimError {
+    /// Only the holder may release a claim; the caller is not the holder.
+    WrongHolder,
+    /// The claim is not active, so it cannot be released. Carries the
+    /// claim's current state.
+    NotActive(ClaimState),
+}
+
+impl fmt::Display for ClaimError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClaimError::WrongHolder => f.write_str("only the claim holder may release a claim"),
+            ClaimError::NotActive(state) => {
+                write!(f, "claim is not active (state: {})", state.as_str())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClaimError {}
+
+/// One holder's claim on one subject, until an expiry instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// Identifier of this claim.
+    pub id: String,
+    /// Session or worker holding the claim. Only this holder may
+    /// [`release`](Claim::release) it.
+    pub holder: String,
+    /// The thing claimed: a task id, a path, or a path pattern.
+    pub subject: String,
+    /// Expiry instant, milliseconds since the epoch (exclusive): the
+    /// claim is active strictly before this instant and expired at it.
+    pub expires_at_ms: i64,
+    /// Current lifecycle state.
+    pub state: ClaimState,
+}
+
+impl Claim {
+    /// Take a new claim on `subject` for `holder`, in the
+    /// [`ClaimState::Active`] state until `expires_at_ms`.
+    ///
+    /// The claim is not checked against any clock here; whether it is
+    /// active at a given instant is decided by [`Claim::is_active`]
+    /// and [`active_claims`] from the caller's `now_ms`.
+    pub fn claim(
+        id: impl Into<String>,
+        holder: impl Into<String>,
+        subject: impl Into<String>,
+        expires_at_ms: i64,
+    ) -> Self {
+        Claim {
+            id: id.into(),
+            holder: holder.into(),
+            subject: subject.into(),
+            expires_at_ms,
+            state: ClaimState::Active,
+        }
+    }
+
+    /// Build a claim directly; see [`Claim::claim`].
+    pub fn new(
+        id: impl Into<String>,
+        holder: impl Into<String>,
+        subject: impl Into<String>,
+        expires_at_ms: i64,
+    ) -> Self {
+        Claim::claim(id, holder, subject, expires_at_ms)
+    }
+
+    /// True while the claim holds its subject at `now_ms`: the state
+    /// is [`ClaimState::Active`] and `now_ms` is strictly before
+    /// `expires_at_ms` (at the expiry instant the claim is expired).
+    ///
+    /// This is a predicate only — it never changes the state. Call
+    /// [`Claim::expire`] to record the transition to
+    /// [`ClaimState::Expired`].
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        self.state == ClaimState::Active && now_ms < self.expires_at_ms
+    }
+
+    /// Release the claim, moving it to [`ClaimState::Released`].
+    ///
+    /// Only the holder named on the claim may release it: a `holder`
+    /// that does not match exactly is refused with
+    /// [`ClaimError::WrongHolder`] and the claim is left unchanged. A
+    /// claim that is no longer [`ClaimState::Active`] is refused with
+    /// [`ClaimError::NotActive`].
+    pub fn release(&mut self, holder: &str) -> Result<(), ClaimError> {
+        if self.state != ClaimState::Active {
+            return Err(ClaimError::NotActive(self.state));
+        }
+        if holder != self.holder {
+            return Err(ClaimError::WrongHolder);
+        }
+        self.state = ClaimState::Released;
+        Ok(())
+    }
+
+    /// Expire the claim if the caller's clock has reached its expiry
+    /// instant (`now_ms >= expires_at_ms`), moving it to
+    /// [`ClaimState::Expired`]. Returns true when this call made the
+    /// transition.
+    ///
+    /// Expiry is driven by the clock alone — no holder check — and
+    /// terminal claims never transition: releasing or expiring first
+    /// wins, and the other transition is then a no-op.
+    pub fn expire(&mut self, now_ms: i64) -> bool {
+        if self.state == ClaimState::Active && now_ms >= self.expires_at_ms {
+            self.state = ClaimState::Expired;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The claims on `subject` that are active at `now_ms`, in input order.
+///
+/// A claim is included when its `subject` matches exactly and
+/// [`Claim::is_active`] holds at `now_ms` — so a claim at its expiry
+/// instant (`now_ms == expires_at_ms`), a released claim, and an
+/// expired claim are all excluded, whether or not anyone has called
+/// [`Claim::expire`] on them yet.
+pub fn active_claims<'a>(claims: &'a [Claim], subject: &str, now_ms: i64) -> Vec<&'a Claim> {
+    claims
+        .iter()
+        .filter(|claim| claim.subject == subject && claim.is_active(now_ms))
+        .collect()
+}
