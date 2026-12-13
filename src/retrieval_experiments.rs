@@ -993,6 +993,51 @@ pub fn coverage_summary(indices: &[usize]) -> String {
     )
 }
 
+/// One count per [`coverage_label`] bucket, as returned by
+/// [`coverage_state_count`].
+///
+/// Pure value snapshot: the three `usize` fields are counts only — no I/O, no
+/// clock, no model and no invented label. Each field is named after a real
+/// [`coverage_label`] bucket (`none`, `partial`, `full`), carried through
+/// verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CoverageStateCounts {
+    pub none: usize,
+    pub partial: usize,
+    pub full: usize,
+}
+
+/// Per-state counts of [`coverage_label`] for a sequence of declaration
+/// indices.
+///
+/// Pure and deterministic: the state comes only from [`coverage_label`], the
+/// module's own bucketing of [`arm_coverage`] and the value carried in
+/// [`coverage_summary`]'s `state=` field, so for a single input slice exactly
+/// one bucket is `1` and the other two are `0` — no I/O, no clock, no model,
+/// no new math and no invented label. The catch-all arm mirrors
+/// [`coverage_label`]'s `partial` bucket, so that invariant holds for every
+/// possible label. The returned struct is a plain copyable value, so a caller
+/// can sum several results to aggregate states across slices.
+pub fn coverage_state_count(indices: &[usize]) -> CoverageStateCounts {
+    match coverage_label(indices) {
+        "none" => CoverageStateCounts {
+            none: 1,
+            partial: 0,
+            full: 0,
+        },
+        "full" => CoverageStateCounts {
+            none: 0,
+            partial: 0,
+            full: 1,
+        },
+        _ => CoverageStateCounts {
+            none: 0,
+            partial: 1,
+            full: 0,
+        },
+    }
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2381,5 +2426,172 @@ mod tests {
                 "{name}: invented state label"
             );
         }
+    }
+
+    #[test]
+    fn coverage_state_count_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: for a single input slice exactly one bucket is 1 and the
+        // other two are 0, and that bucket is the one named by coverage_label()
+        // (the `state=` field of coverage_summary()). Out-of-range indices are
+        // skipped by arm_coverage(), so an invalid-only slice is "none"; in-range
+        // repeats do not create a new state, so a duplicate-heavy slice stays
+        // "partial". No I/O, clock, new math or invented label.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let cases: Vec<(&str, Vec<usize>, CoverageStateCounts)> = vec![
+            (
+                "empty",
+                Vec::new(),
+                CoverageStateCounts {
+                    none: 1,
+                    partial: 0,
+                    full: 0,
+                },
+            ),
+            (
+                "all",
+                all.clone(),
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 1,
+                },
+            ),
+            (
+                "partial",
+                vec![0, 2],
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 1,
+                    full: 0,
+                },
+            ),
+            (
+                "duplicates",
+                vec![1, 1, 3, 3, 1],
+                CoverageStateCounts {
+                    none: 0,
+                    partial: 1,
+                    full: 0,
+                },
+            ),
+            (
+                "invalid-only",
+                vec![4, 5, 99, usize::MAX],
+                CoverageStateCounts {
+                    none: 1,
+                    partial: 0,
+                    full: 0,
+                },
+            ),
+        ];
+        for (name, indices, expected) in cases {
+            let counts = coverage_state_count(&indices);
+            assert_eq!(counts, expected, "{name}");
+            // The three buckets partition exactly one for every input slice.
+            assert_eq!(counts.none + counts.partial + counts.full, 1, "{name}");
+            // Composition with both declared sources: coverage_label() and the
+            // summary's `state=` field must name the one set bucket.
+            let label = coverage_label(&indices);
+            assert!(
+                matches!(label, "none" | "partial" | "full"),
+                "{name}: invented label {label}"
+            );
+            assert_eq!(counts.none, usize::from(label == "none"), "{name}: none");
+            assert_eq!(
+                counts.partial,
+                usize::from(label == "partial"),
+                "{name}: partial"
+            );
+            assert_eq!(counts.full, usize::from(label == "full"), "{name}: full");
+            let state = coverage_summary(&indices)
+                .split("state=")
+                .nth(1)
+                .expect("state field present")
+                .to_string();
+            assert_eq!(state, label, "{name}: summary state field");
+        }
+    }
+
+    #[test]
+    fn coverage_state_counts_aggregate_across_slices_and_are_value_snapshots() {
+        // The struct is a plain snapshot: summing several single-slice results
+        // gives one count per real state across all slices, so the helper is a
+        // composable building block rather than a stateful accumulator.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let slices: Vec<Vec<usize>> = vec![
+            Vec::new(),  // none
+            all.clone(), // full
+            vec![0, 2],  // partial
+            vec![0, 2],  // partial
+            vec![4, 5],  // none
+        ];
+        let mut sum = CoverageStateCounts {
+            none: 0,
+            partial: 0,
+            full: 0,
+        };
+        for indices in &slices {
+            let counts = coverage_state_count(indices);
+            assert_eq!(counts.none + counts.partial + counts.full, 1);
+            sum.none += counts.none;
+            sum.partial += counts.partial;
+            sum.full += counts.full;
+        }
+        assert_eq!(
+            sum,
+            CoverageStateCounts {
+                none: 2,
+                partial: 2,
+                full: 1,
+            }
+        );
+        assert_eq!(sum.none + sum.partial + sum.full, slices.len());
+
+        // Walking every declared prefix pins the bucket boundaries against the
+        // real coverage values: only the empty prefix is "none", only the full
+        // prefix is "full", and the in-between prefixes are "partial".
+        let mut seen = CoverageStateCounts {
+            none: 0,
+            partial: 0,
+            full: 0,
+        };
+        for count in 0..=all.len() {
+            let counts = coverage_state_count(&all[..count]);
+            assert_eq!(
+                counts.none + counts.partial + counts.full,
+                1,
+                "prefix {count}"
+            );
+            match coverage_label(&all[..count]) {
+                "none" => assert_eq!(counts.none, 1, "prefix {count}: none"),
+                "full" => assert_eq!(counts.full, 1, "prefix {count}: full"),
+                "partial" => assert_eq!(counts.partial, 1, "prefix {count}: partial"),
+                other => panic!("invented label {other}"),
+            }
+            seen.none += counts.none;
+            seen.partial += counts.partial;
+            seen.full += counts.full;
+        }
+        assert_eq!(
+            seen,
+            CoverageStateCounts {
+                none: 1,
+                partial: all.len() - 1,
+                full: 1,
+            }
+        );
+
+        // Copy semantics: mutating one result cannot change an earlier one.
+        let mut first = coverage_state_count(&[]);
+        first.none = 99;
+        assert_eq!(
+            coverage_state_count(&[]),
+            CoverageStateCounts {
+                none: 1,
+                partial: 0,
+                full: 0,
+            }
+        );
+        assert_eq!(first.none, 99);
     }
 }

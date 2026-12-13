@@ -167,6 +167,19 @@ pub fn sorted_component_names(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Distinct, non-blank component labels in ascending order, as a fresh owned vec.
+///
+/// Pure composition: this forwards `names` unchanged to
+/// [`sorted_component_names`] and returns its result verbatim, so normalization
+/// through [`component_label`], dropping the `"none"` sentinel, deduplication and
+/// ascending ordering all keep a single owner with no second rule to drift. The
+/// returned vector owns fresh strings that do not borrow from `names`. No I/O
+/// and no clock. An empty input (or one made only of blank / `"none"` names)
+/// yields an empty vector.
+pub fn distinct_component_names(names: &[String]) -> Vec<String> {
+    sorted_component_names(names)
+}
+
 /// Whether `name` is a real, labeled component name.
 ///
 /// Pure: it only reads `name`. The answer is exact membership in
@@ -496,6 +509,62 @@ mod tests {
         // Fresh owned strings: the output does not borrow from or track the input.
         let mut names = vec!["  cli  ".to_string(), "mcp".to_string()];
         let extracted = sorted_component_names(&names);
+        names[0].push_str("-changed");
+        names[1].clear();
+        assert_eq!(extracted, vec!["cli".to_string(), "mcp".to_string()]);
+    }
+
+    #[test]
+    fn distinct_component_names_matches_sorted_names_table_driven() {
+        let cases: &[(&str, Vec<String>, Vec<String>)] = &[
+            ("empty", vec![], vec![]),
+            (
+                "mixed",
+                vec!["cli".into(), "mcp".into(), "kg".into()],
+                vec!["cli".into(), "kg".into(), "mcp".into()],
+            ),
+            (
+                "duplicates",
+                vec!["cli".into(), "mcp".into(), "cli".into(), "cli".into()],
+                vec!["cli".into(), "mcp".into()],
+            ),
+            (
+                "blanks",
+                vec![
+                    "".into(),
+                    "   ".into(),
+                    "\u{3000}".into(),
+                    "none".into(),
+                    "  cli  ".into(),
+                    "\tkg\t".into(),
+                ],
+                vec!["cli".into(), "kg".into()],
+            ),
+            (
+                "unicode",
+                vec![
+                    "cli".into(),
+                    "cl\u{ef}".into(),
+                    "cli".into(),
+                    "МСП".into(),
+                    "mcp".into(),
+                    "mcp".into(),
+                ],
+                vec!["cli".into(), "cl\u{ef}".into(), "mcp".into(), "МСП".into()],
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(distinct_component_names(names), *expected, "case: {label}");
+            assert_eq!(
+                distinct_component_names(names),
+                sorted_component_names(names),
+                "case: {label}"
+            );
+        }
+
+        // Fresh owned strings: mutating the input cannot change the output.
+        let mut names = vec!["  cli  ".to_string(), "mcp".to_string()];
+        let extracted = distinct_component_names(&names);
         names[0].push_str("-changed");
         names[1].clear();
         assert_eq!(extracted, vec!["cli".to_string(), "mcp".to_string()]);

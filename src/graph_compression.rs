@@ -405,6 +405,23 @@ pub fn render_bucket_ratio(counts: &BucketCounts) -> String {
     format!("bucket-ratio={}%", bucket_ratio(counts))
 }
 
+/// Classify a [`BucketCounts`] by which non-empty buckets it contains.
+///
+/// Pure: it reads only the counts' `partial` and `full` fields, performs no I/O
+/// and no clock read, and uses only comparisons — no arithmetic. `full` wins
+/// when `full > 0`, even if `partial` is also positive; otherwise `partial`
+/// when `partial > 0`; otherwise `none`. The `none` field is deliberately not
+/// consulted, so an all-zero (including empty) result is `none`.
+pub fn bucket_state(counts: &BucketCounts) -> &'static str {
+    if counts.full > 0 {
+        "full"
+    } else if counts.partial > 0 {
+        "partial"
+    } else {
+        "none"
+    }
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1798,6 +1815,71 @@ mod tests {
         ];
         for (counts, expected) in cases {
             assert_eq!(render_bucket_ratio(&counts), expected);
+        }
+    }
+
+    #[test]
+    fn bucket_state_classifies_all_cases() {
+        let cases: [(BucketCounts, &str); 7] = [
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+                "none",
+            ), // empty: all zero
+            (
+                BucketCounts {
+                    none: 3,
+                    partial: 0,
+                    full: 0,
+                },
+                "none",
+            ), // none-only: `none` field is not consulted
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 5,
+                    full: 0,
+                },
+                "partial",
+            ), // partial-only
+            (
+                BucketCounts {
+                    none: 2,
+                    partial: 5,
+                    full: 0,
+                },
+                "partial",
+            ), // partial wins over none
+            (
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 7,
+                },
+                "full",
+            ), // full-only
+            (
+                BucketCounts {
+                    none: 1,
+                    partial: 2,
+                    full: 3,
+                },
+                "full",
+            ), // mixed: full wins over partial and none
+            (
+                BucketCounts {
+                    none: 9,
+                    partial: 4,
+                    full: 1,
+                },
+                "full",
+            ), // mixed: full wins even when outnumbered
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(bucket_state(&counts), expected);
         }
     }
 }
