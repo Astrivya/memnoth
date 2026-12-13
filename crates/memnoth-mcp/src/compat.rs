@@ -160,6 +160,17 @@ pub fn native_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// The native target labels as a sorted, deduplicated owned vector, composed
+/// from `native_targets()` — built fresh on every call from that live vector, so
+/// there is no second table to drift. Order is ascending by label; duplicates
+/// are removed. No I/O, no clock, and no label that is not already declared.
+pub fn native_label_set() -> Vec<&'static str> {
+    let mut labels = native_targets();
+    labels.sort_unstable();
+    labels.dedup();
+    labels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +808,70 @@ mod tests {
             vec![],
             "past-the-end index must be skipped"
         );
+    }
+
+    #[test]
+    fn native_label_set_pins_the_sorted_distinct_list() {
+        // (sorted position, exact label) — one row per distinct native label.
+        let cases: [(usize, &str); 3] = [(0, "mem_add_fact"), (1, "mem_ingest"), (2, "mem_search")];
+        let set = native_label_set();
+        assert_eq!(set.len(), cases.len(), "set size changed silently");
+        for (position, label) in cases {
+            assert_eq!(
+                set[position], label,
+                "native_label_set[{position}] is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn native_label_set_is_a_fresh_vector_each_call() {
+        let expected = native_label_set();
+        let mut first = native_label_set();
+        let second = native_label_set();
+        assert_eq!(first, second);
+        assert_eq!(first, expected);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, expected);
+        assert_eq!(second, native_label_set());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), expected.len());
+    }
+
+    #[test]
+    fn native_label_set_agrees_with_native_targets() {
+        let targets = native_targets();
+        // Derive the expected set independently from the live targets vector.
+        let mut expected = targets.clone();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(native_label_set(), expected);
+
+        let set = native_label_set();
+        // The set is sorted ascending and has no duplicates.
+        let mut sorted = set.clone();
+        sorted.sort_unstable();
+        assert_eq!(set, sorted, "set must be sorted ascending");
+        sorted.dedup();
+        assert_eq!(set.len(), sorted.len(), "set must be distinct");
+        // Every set label is declared, and every declared label is in the set.
+        for label in &set {
+            assert!(
+                targets.contains(label),
+                "{label} is not a declared native target"
+            );
+        }
+        for target in targets {
+            assert!(
+                set.contains(&target),
+                "declared target {target} is missing from the set"
+            );
+        }
+        assert_eq!(set.len(), expected.len());
     }
 }

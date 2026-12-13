@@ -101,6 +101,19 @@ pub fn component_name_count(names: &[String]) -> usize {
     component_inventory(names).len()
 }
 
+/// A safe display label for a raw component name.
+///
+/// Pure: it only reads `name`. Leading and trailing Unicode whitespace is
+/// trimmed; a name that is blank after trimming has no label, so the fixed
+/// sentinel `"none"` is returned instead. The returned slice borrows from
+/// `name` (and so shares its lifetime), except for the sentinel, which is a
+/// `'static` literal coerced to that lifetime. No I/O, no clock, and no new
+/// component names are invented — the only literal returned is `"none"`.
+pub fn component_label(name: &str) -> &str {
+    let trimmed = name.trim();
+    if trimmed.is_empty() { "none" } else { trimmed }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +227,25 @@ mod tests {
                 component_inventory(names).len(),
                 "case: {label}"
             );
+        }
+    }
+
+    #[test]
+    fn component_label_returns_trimmed_name_or_none_table_driven() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("normal", "cli", "cli"),
+            ("normal other", "vault", "vault"),
+            ("normal unicode name", "cl\u{ef}", "cl\u{ef}"),
+            ("padded spaces", "  cli  ", "cli"),
+            ("padded tabs", "\tkg\t", "kg"),
+            ("empty", "", "none"),
+            ("whitespace spaces", "   ", "none"),
+            ("whitespace mixed", " \t\n\r ", "none"),
+            ("unicode whitespace padding", "\u{3000}cli\u{3000}", "cli"),
+            ("unicode whitespace only", "\u{3000}\u{a0}", "none"),
+        ];
+        for (label, input, expected) in cases {
+            assert_eq!(component_label(input), *expected, "case: {label}");
         }
     }
 }
