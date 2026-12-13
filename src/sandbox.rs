@@ -20,6 +20,19 @@ use memnoth_sandbox::{
 
 use crate::output::{ExitCode, Outcome};
 
+/// Render the one-line sandbox status used in statuslines and reports.
+///
+/// Pure formatting only: no machine access, no policy lookup. `level` is
+/// trimmed so a blank (empty or whitespace-only) value reads as `none`, and
+/// the bool is Rust's lowercase `true`/`false`. Callers that want the real
+/// enforcement state read it from the status model instead; this is only the
+/// renderer for a state they already have.
+fn render_sandbox_status(active: bool, level: &str) -> String {
+    let level = level.trim();
+    let level = if level.is_empty() { "none" } else { level };
+    format!("sandbox active={active} level={level}")
+}
+
 /// Run the `mn sandbox` verb.
 pub fn run(ctx: &crate::AppContext, args: &crate::cli::SandboxArgs) -> anyhow::Result<Outcome> {
     match &args.command {
@@ -171,4 +184,45 @@ fn run_setup(ctx: &crate::AppContext) -> anyhow::Result<Outcome> {
         "platform": std::env::consts::OS,
     });
     Ok(Outcome::new("sandbox.setup", text, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_sandbox_status;
+
+    #[test]
+    fn renders_active_level_on_one_line() {
+        assert_eq!(
+            render_sandbox_status(true, "strict"),
+            "sandbox active=true level=strict"
+        );
+        assert_eq!(
+            render_sandbox_status(false, "permissive"),
+            "sandbox active=false level=permissive"
+        );
+    }
+
+    #[test]
+    fn blank_level_reads_as_none() {
+        assert_eq!(
+            render_sandbox_status(true, ""),
+            "sandbox active=true level=none"
+        );
+        assert_eq!(
+            render_sandbox_status(false, ""),
+            "sandbox active=false level=none"
+        );
+        assert_eq!(
+            render_sandbox_status(true, "   "),
+            "sandbox active=true level=none"
+        );
+    }
+
+    #[test]
+    fn bool_is_lowercase_and_level_is_trimmed() {
+        let line = render_sandbox_status(false, "  basic\t");
+        assert_eq!(line, "sandbox active=false level=basic");
+        assert!(!line.contains("True") && !line.contains("False"));
+        assert!(!line.contains('\n') && !line.contains('\r'));
+    }
 }

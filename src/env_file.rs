@@ -168,6 +168,20 @@ fn unquote(value: &str) -> String {
     value.to_string()
 }
 
+/// Render a one-line, value-free summary of an `.env` file.
+///
+/// Safe to print in `doctor`, logs, or a support bundle: it carries only a path
+/// and a key count. It takes no key names and no values, so a token in the file
+/// cannot reach output through this function. A blank path means no file was
+/// found and renders as `none`.
+pub fn render_env_file_summary(path: &str, keys: usize) -> String {
+    if path.trim().is_empty() {
+        format!("env none keys={keys}")
+    } else {
+        format!("env {path} keys={keys}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +274,31 @@ mod tests {
     fn an_empty_value_is_allowed() {
         let values = parse("A=\n");
         assert_eq!(values.get("A").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn env_file_summary_renders_path_and_key_count() {
+        assert_eq!(
+            render_env_file_summary("/home/dev/project/.env", 3),
+            "env /home/dev/project/.env keys=3"
+        );
+        assert_eq!(
+            render_env_file_summary("C:\\work\\project\\.env", 12),
+            "env C:\\work\\project\\.env keys=12"
+        );
+    }
+
+    #[test]
+    fn env_file_summary_renders_none_for_a_blank_path() {
+        assert_eq!(render_env_file_summary("", 3), "env none keys=3");
+        assert_eq!(render_env_file_summary("   ", 0), "env none keys=0");
+    }
+
+    #[test]
+    fn env_file_summary_renders_zero_keys_and_stays_one_line() {
+        let rendered = render_env_file_summary(".env", 0);
+        assert_eq!(rendered, "env .env keys=0");
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
     }
 }
