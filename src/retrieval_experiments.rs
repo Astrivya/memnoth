@@ -779,6 +779,15 @@ pub fn run_count(experiments: &[Experiment]) -> usize {
     saturating_total(&counts)
 }
 
+/// Total number of [`Experiment`]s in a slice.
+///
+/// Pure and deterministic: this is a composition of the slice's own length —
+/// `experiments.len()` — with no I/O, no clock, no model and no invented
+/// metric. Every element counts once, including experiments with zero runs.
+pub fn experiment_count(experiments: &[Experiment]) -> usize {
+    experiments.len()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1486,6 +1495,51 @@ mod tests {
         ];
         for (name, counts, expected) in overflow_cases {
             assert_eq!(saturating_total(&counts), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn experiment_count_is_exact_for_empty_single_mixed_and_large() {
+        let full = run_experiment(&fixture(), &Budget::default());
+
+        // Clone a stored experiment, optionally emptied of runs, so a slice
+        // can mix full and zero-run experiments. The count is the number of
+        // experiments — including zero-run ones — not the number of runs.
+        fn without_runs(template: &Experiment) -> Experiment {
+            Experiment {
+                runs: Vec::new(),
+                ..template.clone()
+            }
+        }
+
+        let cases: Vec<(&str, Vec<Experiment>, usize)> = vec![
+            ("empty", Vec::new(), 0),
+            ("single", vec![full.clone()], 1),
+            (
+                "mixed",
+                vec![
+                    full.clone(),
+                    without_runs(&full),
+                    without_runs(&full),
+                    full.clone(),
+                ],
+                4,
+            ),
+            (
+                "large",
+                (0..10_000).map(|_| without_runs(&full)).collect(),
+                10_000,
+            ),
+        ];
+        for (name, experiments, expected) in cases {
+            assert_eq!(experiment_count(&experiments), expected, "{name}");
+            // Counting experiments must equal the slice's own length, whatever
+            // number of runs each experiment happens to hold.
+            assert_eq!(
+                experiment_count(&experiments),
+                experiments.len(),
+                "{name}: must equal the slice length"
+            );
         }
     }
 }

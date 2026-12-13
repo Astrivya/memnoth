@@ -517,6 +517,21 @@ pub fn render_team_summary(members: usize, pending: usize) -> String {
     format!("team members={members} pending={pending}")
 }
 
+/// The integer percentage of members whose invitations are still pending.
+///
+/// Pure: no I/O, no clock, no state. The multiply and divide run through a
+/// `u128` so `pending * 100` cannot overflow even at `usize::MAX`. A zero
+/// member count is defined as zero rather than a divide-by-zero, and the
+/// result is clamped to 100 so inconsistent counts (more pending than
+/// members) never report more than the whole team.
+pub fn pending_ratio(members: usize, pending: usize) -> u32 {
+    if members == 0 {
+        return 0;
+    }
+    let percent = (pending as u128) * 100 / (members as u128);
+    percent.min(100) as u32
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -722,6 +737,32 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
         assert!(!text.contains('\n'));
         assert_eq!(text.trim(), text);
+    }
+
+    #[test]
+    fn pending_ratio_is_an_exact_integer_percent() {
+        // (members, pending, expected percent) — truncation, not rounding.
+        let cases = [
+            (0usize, 0usize, 0u32), // empty: no divide-by-zero
+            (0, 7, 0),              // empty: pending alone forms no ratio
+            (10, 0, 0),             // none pending
+            (10, 1, 10),            // partial
+            (3, 1, 33),             // truncates 33.33 → 33
+            (3, 2, 66),             // truncates 66.66 → 66
+            (4, 1, 25),
+            (10, 10, 100),                 // full
+            (10, 15, 100),                 // over: clamped to 100
+            (1, usize::MAX, 100),          // over: u128 intermediate avoids overflow
+            (usize::MAX, usize::MAX, 100), // max/max = exactly 100
+            (usize::MAX, 1, 0),            // tiny fraction of max truncates to 0
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                pending_ratio(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
     }
 
     #[test]
