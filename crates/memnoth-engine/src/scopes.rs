@@ -30,6 +30,10 @@
 //! `<subscription_id> -> <fact_id>` lines in stored order, joined by
 //! newlines with no trailing newline; an empty slice renders empty.
 //!
+//! [`render_registry_text`] renders a registry's subscriptions as
+//! `<id> owner=<owner> topics=<prefixes>` lines in list order, with the
+//! prefixes joined by commas; an empty registry renders `no subscriptions`.
+//!
 //! Everything here is pure: no I/O, no clocks, no storage. Callers supply
 //! ids, actors, and reasons, and this module only decides transitions, topic
 //! matches, and dispatch deliveries.
@@ -799,6 +803,31 @@ pub fn render_deliveries_text(deliveries: &[Delivery]) -> String {
         .join("\n")
 }
 
+/// Render `registry` as text, one subscription per line.
+///
+/// Each line is `<id> owner=<owner> topics=<prefixes>`, where `<prefixes>`
+/// is the subscription's topic prefixes joined by `,` in stored order.
+/// Lines follow the registry's list order and are joined by `\n` with no
+/// trailing newline. An empty registry renders as `no subscriptions`. Pure.
+pub fn render_registry_text(registry: &SubscriptionRegistry) -> String {
+    if registry.list().is_empty() {
+        return "no subscriptions".to_string();
+    }
+    registry
+        .list()
+        .iter()
+        .map(|subscription| {
+            format!(
+                "{} owner={} topics={}",
+                subscription.id,
+                subscription.owner,
+                subscription.topics().join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,6 +1370,38 @@ mod tests {
     #[test]
     fn render_deliveries_text_empty_is_empty() {
         assert_eq!(render_deliveries_text(&[]), "");
+    }
+
+    #[test]
+    fn render_registry_text_populated_exact() {
+        let wide = Subscription {
+            id: "sub-2".to_string(),
+            owner: "bo@example.test".to_string(),
+            topic_prefixes: vec!["vault.".to_string()],
+        };
+        let mut registry = SubscriptionRegistry::new();
+        registry.register(sub()).unwrap();
+        registry.register(wide).unwrap();
+        assert_eq!(
+            render_registry_text(&registry),
+            "sub-1 owner=ana@example.test topics=graph.,vault.fact.\n\
+             sub-2 owner=bo@example.test topics=vault."
+        );
+
+        let mut single = SubscriptionRegistry::new();
+        single.register(sub()).unwrap();
+        assert_eq!(
+            render_registry_text(&single),
+            "sub-1 owner=ana@example.test topics=graph.,vault.fact."
+        );
+    }
+
+    #[test]
+    fn render_registry_text_empty_is_placeholder() {
+        assert_eq!(
+            render_registry_text(&SubscriptionRegistry::new()),
+            "no subscriptions"
+        );
     }
 
     #[test]

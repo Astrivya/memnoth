@@ -30,7 +30,8 @@
 //! deterministic plain text: election summary, then refusals, then
 //! lessons. [`outcome_counts`] summarises an outcome as refusal,
 //! lesson, and gated-out counts, and [`render_counts_text`] renders
-//! those counts as a single line.
+//! those counts as a single line. [`render_full_text`] composes the
+//! two, joining them with `\n`.
 
 use std::collections::BTreeMap;
 
@@ -722,6 +723,21 @@ pub fn render_counts_text(counts: &TournamentCounts) -> String {
     )
 }
 
+/// Render `outcome` as the full deterministic text: the tournament text
+/// ([`render_tournament_text`]) followed by a single `\n` and the counts
+/// line ([`render_counts_text`] applied to [`outcome_counts`]).
+///
+/// This is pure composition: no formatting is duplicated. There is one
+/// separator newline between the two parts and no trailing newline.
+/// Pure: identical outcomes render identically.
+pub fn render_full_text(outcome: &TournamentOutcome) -> String {
+    format!(
+        "{}\n{}",
+        render_tournament_text(outcome),
+        render_counts_text(&outcome_counts(outcome))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1285,46 @@ mod tests {
         assert_eq!(
             render_counts_text(&TournamentCounts::default()),
             "refusals=0 lessons=0 gated_out=0 clean=true"
+        );
+    }
+
+    #[test]
+    fn render_full_text_matches_winner_fixture_exactly() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![
+            entrant_with_pin("clean", "pin-1"),
+            entrant_with_pin("sneaky", "pin-other"),
+        ];
+        let scorecards = vec![
+            passing(&[("bench", 0.2, 1.0)]),
+            passing(&[("bench", 1.0, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            render_full_text(&outcome),
+            "winner: clean\nrefusal sneaky expected=pin-1 actual=pin-other\nlesson sneaky no_tamper\nrefusals=1 lessons=1 gated_out=0 clean=false"
+        );
+    }
+
+    #[test]
+    fn render_full_text_matches_tie_fixture_exactly() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            tie_margin: 0.05,
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![entrant("w1"), entrant("w2")];
+        let scorecards = vec![
+            passing(&[("bench", 0.5, 1.0)]),
+            passing(&[("bench", 0.5, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            render_full_text(&outcome),
+            "needs round 2: w1, w2\nrefusals=0 lessons=0 gated_out=0 clean=true"
         );
     }
 }
