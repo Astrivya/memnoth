@@ -173,6 +173,10 @@ pub enum ErrorCode {
     Runtime,
     Usage,
     Auth,
+    /// Sync storage quota exhausted. Shares the auth exit code (3) with
+    /// [`Self::Auth`]; pin it explicitly with `with_error_code`, because an
+    /// exit code alone cannot tell the two apart.
+    SyncQuotaExhausted,
     NotFound,
     Conflict,
     Transient,
@@ -188,6 +192,7 @@ impl ErrorCode {
             Self::Runtime => "RUNTIME",
             Self::Usage => "USAGE",
             Self::Auth => "AUTH",
+            Self::SyncQuotaExhausted => "SYNC_QUOTA_EXHAUSTED",
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
             Self::Transient => "TRANSIENT",
@@ -204,6 +209,7 @@ impl ErrorCode {
     /// | RUNTIME | 1 | unexpected runtime failure |
     /// | USAGE | 2 | bad flag or missing argument |
     /// | AUTH | 3 | credential or entitlement failure |
+    /// | SYNC_QUOTA_EXHAUSTED | 3 | sync storage quota exhausted (finer than AUTH) |
     /// | NOT_FOUND | 4 | the named thing does not exist |
     /// | TRANSIENT | 5 | network/server failure; a retry may help |
     /// | CONFLICT | 6 | valid request, state moved underneath it |
@@ -215,12 +221,15 @@ impl ErrorCode {
     /// 2 usage, 3 auth, 4 not-found, 5 conflict. The shipped [`ExitCode`]
     /// reserves 5 for transient failures and uses 6 for conflict; this helper
     /// maps an error kind onto the shipped enum so existing call sites keep
-    /// their codes.
+    /// their codes. `SyncQuotaExhausted` shares exit 3 with `Auth`:
+    /// [`Self::from_exit_code`] still derives `Auth` from 3, and the finer
+    /// code survives only where it was pinned with `with_error_code`.
     pub fn exit_code(self) -> ExitCode {
         match self {
             Self::Runtime => ExitCode::Unexpected,
             Self::Usage => ExitCode::Usage,
             Self::Auth => ExitCode::Auth,
+            Self::SyncQuotaExhausted => ExitCode::Auth,
             Self::NotFound => ExitCode::NotFound,
             Self::Transient => ExitCode::Transient,
             Self::Conflict => ExitCode::Conflict,
@@ -426,6 +435,25 @@ impl ErrorOutcome {
             )
             .with_fix("check the balance with `memnoth billing`, then add credits")
             .with_docs_url("https://memnoth.astrivya.ai/pricing"),
+            CloudError::SyncQuota {
+                message,
+                upgrade_url,
+            } => {
+                let docs = upgrade_url
+                    .as_deref()
+                    .map(|url| bare(url))
+                    .filter(|url| !url.is_empty())
+                    .unwrap_or_else(|| "https://memnoth.astrivya.ai/pricing".to_string());
+                Self::new(
+                    ExitCode::Auth,
+                    format!("sync quota exhausted: {}", bare(message)),
+                )
+                .with_error_code(ErrorCode::SyncQuotaExhausted)
+                .with_cause(bare(message))
+                .with_fix("check the plan with `memnoth billing`, then upgrade")
+                .with_run("memnoth billing")
+                .with_docs_url(docs)
+            }
             CloudError::NotFound(message) => {
                 Self::new(ExitCode::NotFound, format!("not found: {}", bare(message)))
             }
@@ -446,6 +474,13 @@ impl ErrorOutcome {
                 ExitCode::Usage,
                 format!("request rejected ({status}): {message}"),
             ),
+            CloudError::NetworkError(message) => Self::new(
+                ExitCode::Transient,
+                format!("network error: {}", bare(message)),
+            )
+            .with_error_code(ErrorCode::Transient)
+            .with_cause(bare(message))
+            .with_fix("check the endpoint and the network, then retry"),
             other => Self::new(ExitCode::Unexpected, other.to_string()),
         }
     }
@@ -1058,5 +1093,102 @@ mod tests {
         assert_eq!(ellipsize("hello", 10), "hello");
         assert_eq!(ellipsize("hello", 3), "he…");
         assert_eq!(ellipsize("hello", 1), "…");
+    }
+
+    #[test]
+    fn sync_quota_maps_to_fine_code_on_the_auth_exit_code() {
+        use memnoth_cloud_client::CloudError;
+
+        let outcome = ErrorOutcome::from_cloud(&CloudError::SyncQuota {
+            message: "sync storage full (10 of 10 bytes)".into(),
+            upgrade_url: Some("https://example.test/pricing".into()),
+        });
+        // Exit 3, as with credits, and never the runtime fallthrough.
+        assert_eq!(outcome.code, ExitCode::Auth as u8);
+        assert_eq!(outcome.error_code(), Some(ErrorCode::SyncQuotaExhausted));
+        assert_eq!(
+            ErrorCode::SyncQuotaExhausted.as_str(),
+            "SYNC_QUOTA_EXHAUSTED"
+        );
+        assert_eq!(exit_code_for(ErrorCode::SyncQuotaExhausted), ExitCode::Auth);
+        assert!(!ErrorCode::SyncQuotaExhausted.retryable());
+        // The exit code alone still derives the coarse code; the fine code
+        // is the one pinned on the outcome.
+        assert_eq!(ErrorCode::from_exit_code(3), ErrorCode::Auth);
+
+        assert_eq!(
+            outcome.cause.as_deref(),
+            Some("sync storage full (10 of 10 bytes)")
+        );
+        assert!(
+            outcome
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("memnoth billing"))
+        );
+        assert_eq!(outcome.run_command(), Some("memnoth billing"));
+        assert_eq!(
+            outcome.docs_url.as_deref(),
+            Some("https://example.test/pricing")
+        );
+
+        let envelope = error_envelope(&outcome).to_value();
+        assert_eq!(envelope["error"]["code"], "SYNC_QUOTA_EXHAUSTED");
+        assert_eq!(envelope["error"]["retryable"], false);
+        assert_eq!(envelope["error"]["run"], "memnoth billing");
+        assert_eq!(
+            envelope["error"]["context"]["cause"],
+            "sync storage full (10 of 10 bytes)"
+        );
+        assert_eq!(
+            envelope["error"]["context"]["docs"],
+            "https://example.test/pricing"
+        );
+    }
+
+    #[test]
+    fn sync_quota_without_upgrade_url_falls_back_to_the_pricing_docs() {
+        use memnoth_cloud_client::CloudError;
+
+        let outcome = ErrorOutcome::from_cloud(&CloudError::SyncQuota {
+            message: "quota".into(),
+            upgrade_url: None,
+        });
+        assert_eq!(outcome.code, ExitCode::Auth as u8);
+        assert_eq!(outcome.error_code(), Some(ErrorCode::SyncQuotaExhausted));
+        assert_eq!(
+            outcome.docs_url.as_deref(),
+            Some("https://memnoth.astrivya.ai/pricing")
+        );
+    }
+
+    #[test]
+    fn network_error_maps_to_transient_exit_5_with_remedy() {
+        use memnoth_cloud_client::CloudError;
+
+        let outcome =
+            ErrorOutcome::from_cloud(&CloudError::NetworkError("connection refused".into()));
+        // Exit 5 and retryable, never the runtime fallthrough.
+        assert_eq!(outcome.code, ExitCode::Transient as u8);
+        assert_eq!(outcome.error_code(), Some(ErrorCode::Transient));
+        assert_eq!(ErrorCode::Transient.as_str(), "TRANSIENT");
+        assert!(ErrorCode::Transient.retryable());
+        assert!(outcome.message.starts_with("network error:"));
+        assert_eq!(outcome.cause.as_deref(), Some("connection refused"));
+        // Same remedy the provider path uses for an unreachable endpoint.
+        assert_eq!(
+            outcome.fix.as_deref(),
+            Some("check the endpoint and the network, then retry")
+        );
+
+        let envelope = error_envelope(&outcome).to_value();
+        assert_eq!(envelope["error"]["code"], "TRANSIENT");
+        assert_eq!(envelope["error"]["retryable"], true);
+        // No concrete command is pinned, so the envelope's run falls back
+        // to the fix text, as it does for the other from_cloud arms.
+        assert_eq!(
+            envelope["error"]["run"],
+            "check the endpoint and the network, then retry"
+        );
     }
 }
