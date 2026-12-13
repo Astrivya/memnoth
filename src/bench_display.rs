@@ -493,6 +493,22 @@ pub fn solved_total_range(observations: &[Observation]) -> (usize, usize) {
     (total_solved(observations), solved_spread(observations).1)
 }
 
+/// The total unsolved-trial count across every observation.
+///
+/// Pure and deterministic: this is exactly
+/// `total_attempted(observations).saturating_sub(total_solved(observations))` —
+/// a composition of those two helpers, not a second summation or a second scan.
+/// No I/O, clock, global state or floating-point arithmetic is touched and
+/// nothing is invented: the minuend is the very count [`total_attempted`]
+/// reports and the subtrahend is the very count [`total_solved`] reports, so
+/// this figure can never drift from either. Saturating subtraction keeps a
+/// malformed slice whose summed solved count exceeds its summed attempted count
+/// at zero instead of wrapping into a fabricated positive count. An empty slice
+/// has no counts and yields zero: both helpers sum to zero and `0 - 0` is zero.
+pub fn unsolved_total(observations: &[Observation]) -> usize {
+    total_attempted(observations).saturating_sub(total_solved(observations))
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -1590,5 +1606,97 @@ mod solved_total_range_tests {
         let mut malformed = observation(usize::MAX, 10);
         malformed.seed = None;
         assert_eq!(solved_total_range(&[malformed]), (usize::MAX, usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod unsolved_total_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_totals_for_empty_solved_mixed_malformed_and_overflow() {
+        // (rows of (solved, total), expected unsolved total) —
+        // `total_attempted.saturating_sub(total_solved)` over the whole slice.
+        let cases: [(&[(usize, usize)], usize); 12] = [
+            (&[], 0),                                          // empty slice
+            (&[(10, 10)], 0),                                  // all solved
+            (&[(500, 500), (7, 7)], 0),                        // all solved across rows
+            (&[(0, 500)], 500),                                // none solved
+            (&[(47, 500)], 453),                               // mixed
+            (&[(47, 500), (53, 500)], 900),                    // mixed aggregate: 1000 - 100
+            (&[(499, 500)], 1),                                // one error, near the top
+            (&[(usize::MAX, 10)], 0), // malformed solved > total saturates to 0
+            (&[(usize::MAX, usize::MAX)], 0), // usize::MAX full solve
+            (&[(usize::MAX - 1, usize::MAX)], 1), // large, one error
+            (&[(5, usize::MAX)], usize::MAX - 5), // large total
+            (&[(0, usize::MAX), (0, usize::MAX)], usize::MAX), // attempted sum saturates at MAX
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(unsolved_total(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same total.
+            assert_eq!(unsolved_total(&observations), unsolved_total(&observations));
+        }
+    }
+
+    #[test]
+    fn is_composed_only_from_total_attempted_and_total_solved() {
+        // No new summation and no second scan: the total is exactly
+        // `total_attempted.saturating_sub(total_solved)`, so it can never drift
+        // from the two figures those helpers already report.
+        let cases: [&[(usize, usize)]; 8] = [
+            &[],
+            &[(10, 10)],
+            &[(0, 500)],
+            &[(47, 500), (53, 500)],
+            &[(usize::MAX, 10)],
+            &[(usize::MAX, usize::MAX)],
+            &[(usize::MAX - 1, usize::MAX)],
+            &[(0, usize::MAX), (0, usize::MAX)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let expected =
+                total_attempted(&observations).saturating_sub(total_solved(&observations));
+            assert_eq!(unsolved_total(&observations), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_those_the_totals_read() {
+        // Malformed or missing metadata cannot change the total: it reads only
+        // the solved/total counts that total_solved and total_attempted use.
+        let mut obs = observation(47, 500);
+        obs.seed = None;
+        obs.dataset.clear();
+        obs.ci_method = "";
+        obs.ci = None;
+        obs.scorer.clear();
+        obs.provenance.clear();
+        obs.metric.clear();
+        assert_eq!(unsolved_total(&[obs]), 453);
     }
 }

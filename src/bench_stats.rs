@@ -495,6 +495,18 @@ pub fn verdict_total(counts: &VerdictCounts) -> usize {
     win_count(counts).saturating_add(no_win_count(counts))
 }
 
+/// The two verdict rates as one `[win, no_win]` pair of percentages.
+///
+/// Defined purely by composition as `[win_rate(counts), no_win_rate(counts)]`:
+/// element 0 is [`win_rate`] and element 1 is [`no_win_rate`], in that order.
+/// It inherits their overflow-safe `u128` arithmetic, clamped `0..=100` results
+/// and complementary semantics, so the two elements always sum to exactly
+/// `100` — including for an empty tally, which yields `[0, 100]`. Pure and
+/// deterministic: no floats, clock, randomness or I/O.
+pub fn verdict_share(counts: &VerdictCounts) -> [u32; 2] {
+    [win_rate(counts), no_win_rate(counts)]
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -914,6 +926,45 @@ mod tests {
                 verdict_total(counts),
                 win_count(counts).saturating_add(no_win_count(counts)),
                 "case '{name}' was not the saturating composition of the counts"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_share_table_driven() {
+        let cases: &[(&str, VerdictCounts, [u32; 2])] = &[
+            ("empty", VerdictCounts { win: 0, no_win: 0 }, [0, 100]),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, [100, 0]),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, [0, 100]),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, [60, 40]),
+            (
+                "integer truncation, one win in three",
+                VerdictCounts { win: 1, no_win: 2 },
+                [33, 67],
+            ),
+            (
+                "usize::MAX on both sides cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                [50, 50],
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            let share = verdict_share(counts);
+            assert_eq!(share, *expected, "case '{name}' produced a different share");
+            // Composition: the pair is exactly the two rates, in order.
+            assert_eq!(
+                share,
+                [win_rate(counts), no_win_rate(counts)],
+                "case '{name}' was not the composition of the two rates"
+            );
+            assert_eq!(
+                share[0] + share[1],
+                100,
+                "case '{name}' rates are not complementary"
             );
         }
     }

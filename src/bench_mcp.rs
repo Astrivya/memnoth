@@ -900,6 +900,18 @@ pub fn render_all_gates() -> String {
     render_gate_pairs(&(0..gate_count()).collect::<Vec<_>>())
 }
 
+/// Number of gate lines in [`render_all_gates`].
+///
+/// Pure composition: this delegates entirely to [`render_all_gates`] and counts
+/// its lines, so the count can never disagree with the full rendering about how
+/// many gates exist. No I/O, no clock, and no duplicated gate list — every line
+/// comes from the real [`GATE_NAMES`] constant via [`render_all_gates`]. With the
+/// five current gates this is `5`, one line from `0: handshake` through
+/// `4: config_parity`.
+pub fn all_gate_count() -> usize {
+    render_all_gates().lines().count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,6 +1717,63 @@ mod tests {
         assert_eq!(rendered.lines().count(), gate_count());
         assert_eq!(rendered.lines().count(), GATE_NAMES.len());
 
+        for (line, name) in rendered.lines().zip(names.iter()) {
+            let (index_text, label) = line.split_once(": ").expect("formatted line");
+            let index: usize = index_text.parse().expect("decimal index");
+            assert_eq!(label, *name, "label at index {index}");
+            assert_eq!(index, gate_index(name).expect("real gate"));
+            assert_eq!(gate_label(index), Some(*name));
+            assert!(GATE_NAMES.contains(&label), "invented label: {line}");
+        }
+    }
+
+    #[test]
+    fn all_gate_count_matches_exact_table() {
+        // The helper has no input, so the table has one row; it pins the count
+        // as a literal that can only change by a deliberate edit. Every
+        // agreement invariant is checked inside that row.
+        const CURRENT_COUNT: usize = 5;
+
+        let cases: [(&str, usize); 1] = [("all gates in declaration order", CURRENT_COUNT)];
+
+        for (label, expected) in cases {
+            let count = all_gate_count();
+            assert_eq!(count, expected, "scenario: {label}");
+            // Exact pin: the composition helper, the full rendering and every
+            // other count surface agree on the same literal number of gates.
+            assert_eq!(
+                count,
+                render_all_gates().lines().count(),
+                "scenario: {label}"
+            );
+            assert_eq!(count, GATE_NAMES.len(), "scenario: {label}");
+            assert_eq!(count, gate_count(), "scenario: {label}");
+            assert_eq!(count, gate_names().len(), "scenario: {label}");
+        }
+    }
+
+    #[test]
+    fn all_gate_count_agrees_with_gate_count_and_gate_names() {
+        // Composition invariants: the count is exactly the number of lines in
+        // render_all_gates, which is render_gate_pairs over every declaration
+        // index in 0..gate_count(), so it can never disagree with gate_count or
+        // the length of gate_names.
+        let rendered = render_all_gates();
+        let all_indices: Vec<usize> = (0..gate_count()).collect();
+        let names = gate_names();
+
+        assert_eq!(all_gate_count(), rendered.lines().count());
+        assert_eq!(
+            all_gate_count(),
+            render_gate_pairs(&all_indices).lines().count()
+        );
+        assert_eq!(all_gate_count(), gate_count());
+        assert_eq!(all_gate_count(), gate_names().len());
+        assert_eq!(all_gate_count(), names.len());
+        assert_eq!(all_gate_count(), GATE_NAMES.len());
+
+        // Every rendered line is a real gate, so the count equals the number of
+        // real names and each line's label is that name at its declaration index.
         for (line, name) in rendered.lines().zip(names.iter()) {
             let (index_text, label) = line.split_once(": ").expect("formatted line");
             let index: usize = index_text.parse().expect("decimal index");
