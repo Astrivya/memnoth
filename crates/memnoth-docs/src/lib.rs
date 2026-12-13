@@ -176,6 +176,31 @@ pub fn make_snippet(text: &str, needle: &str, radius_chars: usize) -> Option<Str
     Some(snippet)
 }
 
+/// A bounded window of `text` around `needle`, capped at `max_chars`.
+///
+/// Composes [`make_snippet`]: the window is first built with the requested
+/// `radius_chars`, then, if it exceeds `max_chars`, cut back to `max_chars`
+/// characters and marked with a trailing `…`. Both the radius window and the
+/// cap are applied in character space, so a multibyte character is never
+/// split and the result is always valid UTF-8. The trailing `…` is a marker
+/// beyond the `max_chars` budget, not counted against it. Returns `None` for
+/// exactly the inputs [`make_snippet`] rejects (blank or absent needle, or
+/// empty text).
+pub fn snippet_window(
+    text: &str,
+    needle: &str,
+    radius_chars: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let snippet = make_snippet(text, needle, radius_chars)?;
+    if snippet.chars().count() <= max_chars {
+        return Some(snippet);
+    }
+    let mut window: String = snippet.chars().take(max_chars).collect();
+    window.push('…');
+    Some(window)
+}
+
 /// One file handed back by `docs_read`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DocsFile {
@@ -1420,6 +1445,57 @@ mod tests {
             make_snippet(text, "NEEDLE", 2).as_deref(),
             Some("…b😀needle😀c")
         );
+    }
+
+    #[test]
+    fn snippet_window_returns_the_snippet_unchanged_when_it_fits() {
+        // "hello world" is 11 chars with neither end marked; a cap at or
+        // above that length leaves the composed snippet exactly as-is.
+        assert_eq!(
+            snippet_window("hello world", "world", 100, 20).as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            snippet_window("hello world", "world", 100, 11).as_deref(),
+            Some("hello world")
+        );
+    }
+
+    #[test]
+    fn snippet_window_truncates_over_limit_with_a_trailing_ellipsis() {
+        // 11-char snippet against a 5-char cap: keep five chars, mark the cut.
+        assert_eq!(
+            snippet_window("hello world", "world", 100, 5).as_deref(),
+            Some("hello…")
+        );
+        // A zero cap keeps no content, just the marker.
+        assert_eq!(
+            snippet_window("hello world", "world", 100, 0).as_deref(),
+            Some("…")
+        );
+    }
+
+    #[test]
+    fn snippet_window_never_splits_a_multibyte_character() {
+        // "…界测试文…" is 6 chars but 16 bytes; a 4-char cap keeps whole
+        // CJK chars rather than cutting mid-character.
+        assert_eq!(
+            snippet_window("你好世界测试文本", "测试", 1, 4).as_deref(),
+            Some("…界测试…")
+        );
+        // The emoji is 4 bytes; a 3-char cap must keep it intact.
+        assert_eq!(
+            snippet_window("a😀b😀needle😀c", "NEEDLE", 2, 3).as_deref(),
+            Some("…b😀…")
+        );
+    }
+
+    #[test]
+    fn snippet_window_returns_none_when_there_is_no_match() {
+        assert_eq!(snippet_window("hello world", "mars", 5, 20), None);
+        assert_eq!(snippet_window("hello world", "", 5, 20), None);
+        assert_eq!(snippet_window("hello world", "   ", 5, 20), None);
+        assert_eq!(snippet_window("", "hello", 5, 20), None);
     }
 
     #[test]

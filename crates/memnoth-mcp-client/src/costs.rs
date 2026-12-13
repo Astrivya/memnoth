@@ -169,6 +169,21 @@ pub fn check_budget(tools: &[ToolCost], budget_est_tokens_div4: u64) -> BudgetVe
     }
 }
 
+/// Render one [`BudgetVerdict`] as a single plain-text line, with no
+/// trailing newline.
+///
+/// Pure formatting: no I/O, no clock, no profile lookup. [`BudgetVerdict::Over`]
+/// reports the excess it recorded in `over_by` as `over by=<n>`, in the
+/// same [`ESTIMATOR_ID`] units as the estimate. [`BudgetVerdict::Within`]
+/// carries no headroom field, so the only remaining figure the verdict
+/// itself can state is zero: it renders as `within remaining=0`.
+pub fn render_budget_verdict(verdict: &BudgetVerdict) -> String {
+    match verdict {
+        BudgetVerdict::Within => "within remaining=0".to_string(),
+        BudgetVerdict::Over { over_by } => format!("over by={over_by}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +330,36 @@ mod tests {
     #[test]
     fn empty_estimate_list_fits_even_a_zero_budget() {
         assert_eq!(check_budget(&[], 0), BudgetVerdict::Within);
+    }
+
+    #[test]
+    fn render_budget_verdict_formats_check_budget_fixtures_exactly() {
+        // Total 301 (100 + 201) from the shared "alpha"/"beta" fixture.
+        let tools = [ToolCost::new("alpha", 400), ToolCost::new("beta", 801)];
+
+        // Within, exactly-at, and empty all render the same line: the
+        // verdict records no headroom, so its remaining figure is zero.
+        assert_eq!(
+            render_budget_verdict(&check_budget(&tools, 302)),
+            "within remaining=0"
+        );
+        assert_eq!(
+            render_budget_verdict(&check_budget(&tools, 301)),
+            "within remaining=0"
+        );
+        assert_eq!(
+            render_budget_verdict(&check_budget(&[], 0)),
+            "within remaining=0"
+        );
+
+        // Over reports the recorded excess verbatim, with no rounding.
+        assert_eq!(
+            render_budget_verdict(&check_budget(&tools, 300)),
+            "over by=1"
+        );
+        assert_eq!(
+            render_budget_verdict(&check_budget(&tools, 1)),
+            "over by=300"
+        );
     }
 }
