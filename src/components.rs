@@ -155,6 +155,20 @@ pub fn sorted_component_names(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `name` is a real, labeled component name.
+///
+/// Pure: it only reads `name`. The answer is exact membership in
+/// [`sorted_component_names`] for the single-element input `[name]` — that is,
+/// whether normalizing `name` through [`component_label`] and dropping the
+/// `"none"` sentinel leaves a surviving label. No trim beyond
+/// [`component_label`] is applied: real names match as-is, padded names match
+/// after that trim, and blank names or a literal `"none"` do not match. Because
+/// this composes [`sorted_component_names`], there is no second membership rule
+/// to drift. No I/O and no clock.
+pub fn has_component(name: &str) -> bool {
+    !sorted_component_names(&[name.to_string()]).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +422,40 @@ mod tests {
         names[0].push_str("-changed");
         names[1].clear();
         assert_eq!(extracted, vec!["cli".to_string(), "mcp".to_string()]);
+    }
+
+    #[test]
+    fn has_component_is_exact_label_membership_table_driven() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("real cli", "cli", true),
+            ("real mcp", "mcp", true),
+            ("real kg", "kg", true),
+            ("real vault", "vault", true),
+            ("padded spaces", "  cli  ", true),
+            ("padded tabs", "\tmcp\t", true),
+            ("unicode whitespace padding", "\u{3000}vault\u{3000}", true),
+            ("blank empty", "", false),
+            ("blank spaces", "   ", false),
+            ("blank mixed whitespace", " \t\n\r ", false),
+            ("literal none", "none", false),
+            ("literal none padded", "  none  ", false),
+            ("unicode name", "cl\u{ef}", true),
+            ("unicode name cyrillic", "\u{041c}\u{0421}\u{041f}", true),
+            ("unknown real-looking name", "nope", true),
+            ("case sensitive", "CLI", true),
+        ];
+        for (label, input, expected) in cases {
+            assert_eq!(has_component(input), *expected, "case: {label}");
+            assert_eq!(
+                has_component(input),
+                !sorted_component_names(&[input.to_string()]).is_empty(),
+                "case: {label}"
+            );
+            assert_eq!(
+                has_component(input),
+                component_label(input) != "none",
+                "case: {label}"
+            );
+        }
     }
 }

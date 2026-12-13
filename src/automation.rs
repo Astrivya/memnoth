@@ -45,6 +45,15 @@ pub fn running_share(jobs: usize, running: usize) -> u32 {
     percent.min(100) as u32
 }
 
+/// Integer percentage of jobs that are idle.
+///
+/// Pure: a composition of [`running_share`] only — no I/O and no clock. Because
+/// `running_share` is clamped to `0..=100`, subtracting it from 100 cannot
+/// underflow, so the two shares always sum to exactly 100.
+pub fn idle_share(jobs: usize, running: usize) -> u32 {
+    100 - running_share(jobs, running)
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -597,7 +606,7 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_automation_state, running_share};
+    use super::{idle_share, render_automation_state, running_share};
 
     #[test]
     fn render_automation_state_exact_cases() {
@@ -656,6 +665,50 @@ mod tests {
                 running_share(jobs, running),
                 expected,
                 "running_share({jobs}, {running})"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_share_exact_cases() {
+        // (jobs, running, expected idle percent) — exact complement of running_share.
+        let cases = [
+            // empty: no jobs means all idle (running share is 0)
+            (0, 0, 100),
+            (0, 1, 100),
+            (0, usize::MAX, 100),
+            // mixed: 100 - floor(running / jobs * 100)
+            (4, 1, 75),
+            (4, 2, 50),
+            (4, 3, 25),
+            (3, 1, 67),
+            (7, 2, 72),
+            (10, 1, 90),
+            (1000, 999, 1),
+            // all running: none idle
+            (1, 1, 0),
+            (5, 5, 0),
+            (100, 100, 0),
+            // over-count: clamped running share of 100 leaves none idle
+            (3, 5, 0),
+            (10, 11, 0),
+            (1, usize::MAX, 0),
+            // usize::MAX: no overflow, complement of 100 / 0 as appropriate
+            (usize::MAX, usize::MAX, 0),
+            (usize::MAX, 0, 100),
+            (usize::MAX, 1, 100),
+        ];
+        for (jobs, running, expected) in cases {
+            assert_eq!(
+                idle_share(jobs, running),
+                expected,
+                "idle_share({jobs}, {running})"
+            );
+            // The two pure shares always partition the whole exactly.
+            assert_eq!(
+                idle_share(jobs, running) + running_share(jobs, running),
+                100,
+                "shares must sum to 100 for ({jobs}, {running})"
             );
         }
     }
