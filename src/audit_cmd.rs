@@ -45,6 +45,19 @@ pub fn render_audit_summary(records: usize, failures: usize) -> String {
     format!("audit records={records} failures={failures}")
 }
 
+/// Whole-number failure percentage for an audit pass.
+///
+/// Pure: no I/O and no clock. The division is done in `u128` so a large record
+/// count cannot overflow when scaled by 100, and the result is clamped to 100
+/// so a stray `failures > records` can never report more than 100%.
+pub fn audit_failure_rate(records: usize, failures: usize) -> u32 {
+    if records == 0 {
+        return 0;
+    }
+    let percent = (failures as u128) * 100 / (records as u128);
+    percent.min(100) as u32
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -244,6 +257,30 @@ mod tests {
         let summary = render_audit_summary(7, 2);
         assert!(!summary.contains('\n'));
         assert_eq!(summary.lines().count(), 1);
+    }
+
+    #[test]
+    fn audit_failure_rate_matches_exact_table() {
+        // (records, failures, expected percent)
+        let cases: &[(usize, usize, u32)] = &[
+            (0, 0, 0),                     // empty trail
+            (0, 9, 0),                     // empty trail ignores stray failures
+            (1, 0, 0),                     // one success
+            (12, 3, 25),                   // mixed, exact
+            (3, 1, 33),                    // mixed, floors the fraction
+            (1, 1, 100),                   // all fail, single record
+            (7, 7, 100),                   // all fail
+            (4, 9, 100),                   // failures beyond records clamp to 100
+            (usize::MAX, 0, 0),            // huge record count, no failures
+            (usize::MAX, usize::MAX, 100), // both overflow-sized, clamped
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_failure_rate(records, failures),
+                expected,
+                "records={records} failures={failures}"
+            );
+        }
     }
 
     #[test]

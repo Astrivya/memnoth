@@ -75,6 +75,19 @@ pub fn stream_row_count(rows: &[(usize, usize)]) -> usize {
     rows.len()
 }
 
+/// Average chunk count across stream rows, where each row is `(chunks, bytes)`.
+/// Pure: it reads only each row's chunk half, sums them with saturating
+/// addition so a long stream cannot wrap back down, and uses [`bytes_per_chunk`]
+/// with the row count from [`stream_row_count`] as the divisor — the same
+/// zero-guarded integer division, no I/O, clock, or floats. An empty slice has
+/// no chunks per row, so it is defined to be zero rather than dividing by zero.
+pub fn average_chunks(rows: &[(usize, usize)]) -> usize {
+    let total = rows.iter().fold(0usize, |total, &(chunks, _bytes)| {
+        total.saturating_add(chunks)
+    });
+    bytes_per_chunk(stream_row_count(rows), total)
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -999,6 +1012,27 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(stream_row_count(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn average_chunks_is_exact_for_empty_mixed_and_overflow() {
+        // (rows of (chunks, bytes), expected average chunk count) — only the
+        // chunk half of each row contributes; the byte half is ignored. The
+        // chunk sum saturates, then integer-divides by the number of rows.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                         // empty: no rows, defined as zero (no divide by zero)
+            (&[(3, 10)], 3),                  // single row: 3 / 1 = 3
+            (&[(3, 10), (2, 20), (0, 5)], 1), // mixed: (3+2+0)/3 = 5/3 = 1 (truncation)
+            (&[(4, 7), (4, 9)], 4),           // exact division: (4+4)/2 = 4
+            (&[(1, 0), (2, 0), (3, 0)], 2),   // byte counts ignored: (1+2+3)/3 = 2
+            (&[(0, 0), (0, 0)], 0),           // zero-chunk rows still count: 0/2 = 0
+            (&[(usize::MAX, 0)], usize::MAX), // single largest chunk count
+            (&[(usize::MAX, 0), (usize::MAX, 0)], usize::MAX / 2), // saturating add: MAX/2
+            (&[(usize::MAX, 0), (1, 0)], usize::MAX / 2), // saturation discards the overflow
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(average_chunks(rows), *expected, "rows={rows:?}");
         }
     }
 
