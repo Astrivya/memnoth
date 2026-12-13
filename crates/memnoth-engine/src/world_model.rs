@@ -378,6 +378,29 @@ impl BacktestResult {
     }
 }
 
+/// Render a [`Prediction`] as one line:
+/// `p=<probability> interval=[<low>, <high>] n=<trials>`, with the
+/// probability and interval bounds rounded to four decimal places.
+pub fn render_prediction_text(prediction: &Prediction) -> String {
+    format!(
+        "p={:.4} interval=[{:.4}, {:.4}] n={}",
+        prediction.probability, prediction.interval.low, prediction.interval.high, prediction.n
+    )
+}
+
+/// Render a [`BacktestResult`] as one line:
+/// `scored=<n> brier=<model> baseline=<baseline> beats=<true|false>`,
+/// with both Brier scores rounded to four decimal places.
+pub fn render_backtest_text(result: &BacktestResult) -> String {
+    format!(
+        "scored={} brier={:.4} baseline={:.4} beats={}",
+        result.n,
+        result.brier,
+        result.baseline_brier,
+        result.beats_baseline()
+    )
+}
+
 /// Predict the adverse-outcome rate for one subsystem from a ledger's
 /// full history.
 ///
@@ -811,5 +834,86 @@ mod tests {
             result.baseline_brier
         );
         assert!(result.beats_baseline());
+    }
+
+    #[test]
+    fn render_prediction_text_formats_fixture_prediction_exactly() {
+        let pred = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 0.25,
+            interval: Interval {
+                low: 0.1,
+                high: 0.5,
+            },
+            n: 42,
+        };
+        assert_eq!(
+            render_prediction_text(&pred),
+            "p=0.2500 interval=[0.1000, 0.5000] n=42"
+        );
+    }
+
+    #[test]
+    fn render_prediction_text_formats_zero_and_one_bounds() {
+        let zero = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 0.0,
+            interval: Interval {
+                low: 0.0,
+                high: 1.0,
+            },
+            n: 0,
+        };
+        assert_eq!(
+            render_prediction_text(&zero),
+            "p=0.0000 interval=[0.0000, 1.0000] n=0"
+        );
+
+        let one = Prediction {
+            subsystem_id: "auth".to_string(),
+            probability: 1.0,
+            interval: Interval {
+                low: 0.0,
+                high: 1.0,
+            },
+            n: 10,
+        };
+        assert_eq!(
+            render_prediction_text(&one),
+            "p=1.0000 interval=[0.0000, 1.0000] n=10"
+        );
+    }
+
+    #[test]
+    fn render_backtest_text_formats_fixture_result_exactly() {
+        let winning = BacktestResult {
+            n: 30,
+            brier: 0.12346,
+            log_loss: 0.0,
+            baseline_brier: 0.25,
+            baseline_log_loss: 0.0,
+        };
+        assert_eq!(
+            render_backtest_text(&winning),
+            "scored=30 brier=0.1235 baseline=0.2500 beats=true"
+        );
+
+        let losing = BacktestResult {
+            n: 2,
+            brier: 0.5,
+            log_loss: 0.0,
+            baseline_brier: 0.25,
+            baseline_log_loss: 0.0,
+        };
+        assert_eq!(
+            render_backtest_text(&losing),
+            "scored=2 brier=0.5000 baseline=0.2500 beats=false"
+        );
+
+        let empty = BacktestResult::from_scored(&[], 0.5);
+        assert_eq!(
+            render_backtest_text(&empty),
+            "scored=0 brier=0.0000 baseline=0.0000 beats=false"
+        );
     }
 }
