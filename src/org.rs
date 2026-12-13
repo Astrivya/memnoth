@@ -866,6 +866,23 @@ fn normalized_role(role: Option<&str>) -> Option<String> {
         .filter(|role| !role.is_empty())
 }
 
+/// A one-line org/team scope summary for status and log lines.
+///
+/// Pure: no I/O and no clock, so the same inputs always give the same line.
+/// `org` is the machine slug (`OrgInfo::slug`, printed as `org:<slug>` by
+/// `mn org show`), not the display name; `team` is the optional team scope.
+/// A blank org is `none`, and so is an absent or blank team — an unscoped line
+/// is not a different state from one nobody has read yet.
+pub fn render_org_scope(org: &str, team: Option<&str>) -> String {
+    let org = org.trim();
+    let org = if org.is_empty() { "none" } else { org };
+    let team = team
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("none");
+    format!("scope org:{org} team:{team}")
+}
+
 fn member_json(member: &Member) -> Value {
     json!({
         "user_id": member.user_id,
@@ -1245,5 +1262,28 @@ mod tests {
         assert_eq!(normalized_role(Some(" Owner ")).as_deref(), Some("owner"));
         assert_eq!(normalized_role(Some("  ")), None);
         assert_eq!(normalized_role(None), None);
+    }
+
+    #[test]
+    fn org_scope_is_one_line_with_none_for_blank_or_absent_fields() {
+        let cases = [
+            ("acme", None, "scope org:acme team:none"),
+            (
+                "acme",
+                Some("engineering"),
+                "scope org:acme team:engineering",
+            ),
+            ("", None, "scope org:none team:none"),
+            ("   ", Some("   "), "scope org:none team:none"),
+            ("  acme  ", Some("  eng  "), "scope org:acme team:eng"),
+            ("café", Some("日本語"), "scope org:café team:日本語"),
+        ];
+        for (org, team, expected) in cases {
+            assert_eq!(
+                render_org_scope(org, team),
+                expected,
+                "org={org:?} team={team:?}"
+            );
+        }
     }
 }
