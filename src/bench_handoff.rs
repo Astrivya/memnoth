@@ -113,7 +113,7 @@ struct Case {
 /// One case's observed result, including what it actually saw so a failure is
 /// diagnosable without re-running a handoff or reading a bundle by hand.
 #[derive(Debug, Clone, serde::Serialize)]
-struct CaseResult {
+pub struct CaseResult {
     id: String,
     kind: String,
     passed: bool,
@@ -760,17 +760,37 @@ pub fn run(verify_args: &HandoffVerifyArgs) -> Result<Outcome> {
     let default = Path::new("ci").join("handoff-cases.json");
     let path = verify_args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
-    let passed = data["passed"].as_u64().unwrap_or(0);
     let failed = data["failed"].as_u64().unwrap_or(0);
-    let text = format!(
-        "handoff-verify — {passed} passed, {failed} failed, gate {}",
-        data["gate"].as_str().unwrap_or("unknown")
-    );
+    let text = render_bench_handoff_summary(data["cases"].as_u64().unwrap_or(0), failed);
     let mut outcome = Outcome::new("bench.handoff-verify", text, data);
     if failed > 0 {
         outcome.exit_code = ExitCode::Unexpected as u8;
     }
     Ok(outcome)
+}
+
+/// Render the suite's real state as one deterministic line. `cases` is the
+/// number of graded fixture cases and `failed` the cases whose observed facts
+/// differed from their hand-written expectation; `passed` is derived from
+/// those two with saturating subtraction rather than trusted from a caller, so
+/// an inconsistent or extreme report cannot wrap into a huge number. The gate
+/// uses the report's own words (`pass` only when nothing failed) and the
+/// `handoff-verify` label matches the command's existing text. Pure: no file,
+/// clock, token or invented metric is read here.
+pub fn render_bench_handoff_summary(cases: u64, failed: u64) -> String {
+    let passed = cases.saturating_sub(failed);
+    let gate = if failed == 0 { "pass" } else { "fail" };
+    format!("handoff-verify — cases {cases}, passed {passed}, failed {failed}, gate {gate}")
+}
+
+/// Derive the same line from the module's primary result type. Each
+/// [`CaseResult`] is one graded case, so `cases` is the row count and `failed`
+/// the rows whose observed facts did not match the fixture. Typed counterpart
+/// of [`render_bench_handoff_summary`].
+pub fn render_bench_handoff_results(results: &[CaseResult]) -> String {
+    let cases = results.len() as u64;
+    let failed = results.iter().filter(|row| !row.passed).count() as u64;
+    render_bench_handoff_summary(cases, failed)
 }
 
 #[cfg(test)]
@@ -818,5 +838,77 @@ mod tests {
         assert_eq!(report["gate"], "fail");
         assert_eq!(report["failed"], 1);
         assert_eq!(report["results"][0]["observed"]["version"], 1);
+    }
+
+    #[test]
+    fn the_summary_is_exact_for_zero_mixed_and_overflow_counts() {
+        let max = u64::MAX;
+        let rows: &[(&str, u64, u64, String)] = &[
+            (
+                "zero",
+                0,
+                0,
+                "handoff-verify — cases 0, passed 0, failed 0, gate pass".into(),
+            ),
+            (
+                "full pass",
+                7,
+                0,
+                "handoff-verify — cases 7, passed 7, failed 0, gate pass".into(),
+            ),
+            (
+                "mixed with one failure",
+                10,
+                2,
+                "handoff-verify — cases 10, passed 8, failed 2, gate fail".into(),
+            ),
+            (
+                "failures exceed cases so passed saturates",
+                2,
+                9,
+                "handoff-verify — cases 2, passed 0, failed 9, gate fail".into(),
+            ),
+            (
+                "every count at u64::MAX",
+                max,
+                max,
+                format!("handoff-verify — cases {max}, passed 0, failed {max}, gate fail"),
+            ),
+            (
+                "cases at u64::MAX with one failure",
+                max,
+                1,
+                format!(
+                    "handoff-verify — cases {max}, passed {}, failed 1, gate fail",
+                    max - 1
+                ),
+            ),
+        ];
+        for (label, cases, failed, expected) in rows {
+            let actual = render_bench_handoff_summary(*cases, *failed);
+            assert_eq!(&actual, expected, "{label}");
+            assert!(!actual.contains('\n'), "{label} must be one line");
+        }
+    }
+
+    #[test]
+    fn the_summary_derives_counts_from_the_primary_result_type() {
+        let row = |id: &str, passed: bool| CaseResult {
+            id: id.to_string(),
+            kind: "roundtrip".to_string(),
+            passed,
+            expected: json!({}),
+            observed: json!({}),
+            reason: String::new(),
+        };
+        assert_eq!(
+            render_bench_handoff_results(&[]),
+            "handoff-verify — cases 0, passed 0, failed 0, gate pass"
+        );
+        let rows = [row("a", true), row("b", false), row("c", true)];
+        assert_eq!(
+            render_bench_handoff_results(&rows),
+            "handoff-verify — cases 3, passed 2, failed 1, gate fail"
+        );
     }
 }

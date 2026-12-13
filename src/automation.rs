@@ -106,6 +106,16 @@ pub fn automation_label_map(rows: &[(usize, usize)]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Count the labels produced for every `(jobs, running)` row, in full.
+///
+/// Pure: a composition of [`automation_label_map`] only — no I/O and no clock.
+/// The result is exactly `automation_label_map(rows).len()`: one label per row,
+/// so duplicates are counted as many times as they appear and an empty input
+/// yields 0. It cannot disagree with the map helper it delegates to.
+pub fn automation_label_count(rows: &[(usize, usize)]) -> usize {
+    automation_label_map(rows).len()
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -659,8 +669,8 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::{
-        automation_label, automation_label_map, automation_summary, idle_share,
-        render_automation_label, render_automation_state, running_share,
+        automation_label, automation_label_count, automation_label_map, automation_summary,
+        idle_share, render_automation_label, render_automation_state, running_share,
     };
 
     #[test]
@@ -934,6 +944,45 @@ mod tests {
                 automation_label(jobs, running),
                 "row {index}: ({jobs}, {running})"
             );
+        }
+    }
+
+    #[test]
+    fn automation_label_count_exact_cases() {
+        // (input rows, expected label count) — one label per row, duplicates included.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            // empty: no rows -> no labels
+            (&[], 0),
+            // mixed: idle, busy and full in one pass
+            (&[(0, 0), (3, 1), (3, 3)], 3),
+            (&[(4, 2), (1, 0), (10, 11), (2, 1)], 4),
+            // duplicates: repeated rows are counted once each
+            (&[(3, 2), (3, 2), (3, 2)], 3),
+            (&[(0, 0), (5, 5), (0, 0), (5, 5)], 4),
+            // boundaries: idle/busy/full edges, including usize::MAX
+            (
+                &[
+                    (0, 1),                       // no jobs -> idle
+                    (usize::MAX, 0),              // nothing running -> idle
+                    (2, 1),                       // just above zero -> busy
+                    (usize::MAX, usize::MAX - 1), // just below full -> busy
+                    (1, 1),                       // exact full
+                    (usize::MAX, usize::MAX),     // exact full at the top
+                    (1, 2),                       // over-count -> full
+                ],
+                7,
+            ),
+        ];
+        for &(rows, expected) in cases {
+            let count = automation_label_count(rows);
+            assert_eq!(count, expected, "automation_label_count({rows:?})");
+            // The count is exactly the length of the map it composes.
+            assert_eq!(
+                count,
+                automation_label_map(rows).len(),
+                "count must equal mapped length for {rows:?}"
+            );
+            assert_eq!(count, rows.len(), "one label per row for {rows:?}");
         }
     }
 }

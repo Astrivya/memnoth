@@ -375,6 +375,12 @@ pub fn run(verify_args: &LmeVerifyArgs) -> Result<Outcome> {
     Ok(outcome)
 }
 
+/// Render the one-line LME summary from case and scored counts.
+/// Pure and self-contained: no engine, fixture, or I/O involved.
+pub fn render_lme_summary(cases: usize, scored: usize) -> String {
+    format!("lme cases={cases} scored={scored}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,5 +504,27 @@ mod tests {
         let after = vec!["on".to_string(), "stay".to_string()];
         assert_eq!(difference(&after, &before), ["on"]);
         assert_eq!(difference(&before, &after), ["off"]);
+    }
+
+    #[test]
+    fn render_lme_summary_exact_cases() {
+        assert_eq!(render_lme_summary(10, 7), "lme cases=10 scored=7");
+        assert_eq!(render_lme_summary(1, 1), "lme cases=1 scored=1");
+        assert_eq!(render_lme_summary(3, 0), "lme cases=3 scored=0");
+        assert_eq!(render_lme_summary(0, 0), "lme cases=0 scored=0");
+        assert_eq!(render_lme_summary(12, 9), "lme cases=12 scored=9");
+        assert_eq!(render_lme_summary(1_000, 999), "lme cases=1000 scored=999");
+        assert_eq!(
+            render_lme_summary(usize::MAX, usize::MAX),
+            format!("lme cases={} scored={}", usize::MAX, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn render_lme_summary_is_single_line() {
+        let text = render_lme_summary(12, 9);
+        assert_eq!(text, "lme cases=12 scored=9");
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
     }
 }
