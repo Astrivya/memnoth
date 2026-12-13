@@ -337,6 +337,19 @@ pub fn directive(mode: Mode, autonomy: Autonomy) -> String {
     )
 }
 
+/// Render a mode name for a one-line status display.
+///
+/// A blank name means no mode is selected, shown as `mode none`. Any other
+/// name is trimmed and rendered as `mode <name>` on a single line.
+pub fn render_mode_state(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "mode none".to_string()
+    } else {
+        format!("mode {name}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +449,28 @@ mod tests {
         assert!(!Mode::is_plan_doc("plans/notes.txt"));
         assert!(!Mode::is_plan_doc("plans/../src/lib.rs"));
         assert!(!Mode::is_plan_doc("src/plans/x.md"));
+    }
+
+    #[test]
+    fn render_mode_state_exact_cases() {
+        assert_eq!(render_mode_state("build"), "mode build");
+        assert_eq!(render_mode_state("ask"), "mode ask");
+        assert_eq!(render_mode_state("plan"), "mode plan");
+        assert_eq!(render_mode_state("debug"), "mode debug");
+        assert_eq!(render_mode_state("review"), "mode review");
+    }
+
+    #[test]
+    fn render_mode_state_blank_name_is_none() {
+        assert_eq!(render_mode_state(""), "mode none");
+        assert_eq!(render_mode_state("   "), "mode none");
+        assert_eq!(render_mode_state("\t\n"), "mode none");
+    }
+
+    #[test]
+    fn render_mode_state_trims_name_and_stays_one_line() {
+        assert_eq!(render_mode_state("  build  "), "mode build");
+        assert_eq!(render_mode_state("\tdebug\n"), "mode debug");
+        assert!(!render_mode_state("build").contains('\n'));
     }
 }

@@ -230,6 +230,18 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Render a plain-text tool manifest: a `tools=<n>` header followed by one
+/// `<name>` line per entry, in the order given. Pure — no I/O, no engine, no
+/// global state. An empty slice renders exactly `tools=0`.
+pub fn render_tool_manifest(names: &[String]) -> String {
+    let mut out = format!("tools={}", names.len());
+    for name in names {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Declared result shapes for the temporal quartet.
 //
@@ -1361,6 +1373,23 @@ pub(crate) fn evidence_receipt_verify(args: &Value, workspace: Option<&Path>) ->
 mod tests {
     use super::*;
     use memnoth_engine::EntityKind;
+
+    #[test]
+    fn render_tool_manifest_is_exact_for_mixed_names() {
+        let names: Vec<String> = ["kg_explore", "mem_search", "now"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(
+            render_tool_manifest(&names),
+            "tools=3\nkg_explore\nmem_search\nnow"
+        );
+    }
+
+    #[test]
+    fn render_tool_manifest_is_exact_for_empty_input() {
+        assert_eq!(render_tool_manifest(&[]), "tools=0");
+    }
 
     #[test]
     fn vault_asof_known_ms_is_a_second_independent_clock() {
