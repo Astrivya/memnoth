@@ -302,6 +302,47 @@ pub fn publish_gate(pins: &PinSet, current: &Value, mode: PublishMode) -> GateDe
     }
 }
 
+/// Render a publish-gate decision as a compact, deterministic text report.
+///
+/// The first line is `allowed=true` or `allowed=false`. Each drift entry the
+/// decision carries then contributes one line, `<tool> <kind>`, in the order
+/// the decision holds them — no sorting is applied here. A kind is `added`
+/// when the tool has no pinned hash, `removed` when it has no current hash,
+/// and `changed` when both hashes are present. A decision with no drift
+/// renders as the single `allowed=...` line, whether allowed or refused.
+pub fn render_drift_text(decision: &GateDecision) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = format!("allowed={}", decision.is_allowed());
+    for entry in decision.drift() {
+        let kind = if entry.expected.is_none() {
+            "added"
+        } else if entry.actual.is_none() {
+            "removed"
+        } else {
+            "changed"
+        };
+        write!(text, "\n{} {}", entry.tool, kind).expect("writing to a String cannot fail");
+    }
+    text
+}
+
+/// The `pinHash/v1` hash of every named definition in `definitions`, keyed
+/// by tool name in name order.
+///
+/// A pure convenience over [`PinSet::from_tool_definitions`] for a caller
+/// that needs the hashes themselves — e.g. to record an approved surface
+/// before any pin store exists to load it back from. Unnamed definitions
+/// are skipped; on a duplicate name the last definition wins, exactly as
+/// in [`PinSet`]. No persistence is implied: storing or loading these
+/// hashes is the caller's concern.
+pub fn pin_hashes_for_tools(definitions: &[Value]) -> BTreeMap<String, String> {
+    PinSet::from_tool_definitions(definitions)
+        .iter()
+        .map(|(name, hash)| (name.clone(), hash.clone()))
+        .collect()
+}
+
 /// The definition entries of a `tools/list` result: `{"tools": [...]}` or a
 /// bare array. Anything else yields no definitions.
 fn tool_definitions(tools_list: &Value) -> Vec<&Value> {
@@ -943,5 +984,82 @@ mod tests {
         assert_eq!(base.union(&PinSet::new()), base);
         assert_eq!(PinSet::new().union(&base), base);
         assert!(PinSet::new().union(&PinSet::new()).is_empty());
+    }
+
+    #[test]
+    fn pin_hashes_for_tools_matches_the_pin_set_and_skips_unnamed() {
+        let definitions = vec![
+            definition(),
+            other_definition(),
+            json!({"description": "No name here."}),
+        ];
+        let hashes = pin_hashes_for_tools(&definitions);
+        let pins = PinSet::from_tool_definitions(&definitions);
+
+        assert_eq!(hashes.len(), 2, "only the named definitions are hashed");
+        assert_eq!(
+            hashes.get("mem_add_fact").map(String::as_str),
+            pins.get("mem_add_fact")
+        );
+        assert_eq!(
+            hashes.get("mem_search").map(String::as_str),
+            pins.get("mem_search")
+        );
+        assert_eq!(
+            hashes.get("mem_add_fact").map(String::as_str),
+            Some(pin_hash_v1(&definition()).as_str())
+        );
+        let names: Vec<&str> = hashes.keys().map(String::as_str).collect();
+        assert_eq!(names, ["mem_add_fact", "mem_search"], "name-sorted");
+        assert!(pin_hashes_for_tools(&[]).is_empty());
+    }
+
+    fn drift(tool: &str, expected: Option<&str>, actual: Option<&str>) -> Drift {
+        Drift {
+            tool: tool.to_string(),
+            expected: expected.map(str::to_string),
+            actual: actual.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn render_drift_text_is_only_the_allowed_flag_without_drift() {
+        assert_eq!(
+            render_drift_text(&GateDecision::Allow { drift: Vec::new() }),
+            "allowed=true"
+        );
+        assert_eq!(
+            render_drift_text(&GateDecision::Refuse { drift: Vec::new() }),
+            "allowed=false"
+        );
+    }
+
+    #[test]
+    fn render_drift_text_lists_each_kind_in_decision_order() {
+        let decision = GateDecision::Refuse {
+            drift: vec![
+                drift("mem_forget", None, Some("new")),
+                drift("mem_search", Some("old"), None),
+                drift("mem_add_fact", Some("old"), Some("new")),
+            ],
+        };
+        assert_eq!(
+            render_drift_text(&decision),
+            "allowed=false\n\
+             mem_forget added\n\
+             mem_search removed\n\
+             mem_add_fact changed"
+        );
+    }
+
+    #[test]
+    fn render_drift_text_keeps_tolerated_drift_on_an_allowed_decision() {
+        let decision = GateDecision::Allow {
+            drift: vec![drift("mem_add_fact", Some("old"), Some("new"))],
+        };
+        assert_eq!(
+            render_drift_text(&decision),
+            "allowed=true\nmem_add_fact changed"
+        );
     }
 }

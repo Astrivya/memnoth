@@ -1131,6 +1131,40 @@ pub fn render_conflict_summary(summary: &ConflictSummary) -> String {
     )
 }
 
+/// Coarse severity bucket for a [`ConflictSummary`].
+///
+/// Ordered low to high so a caller can rank branches by severity; a test
+/// pins that `Low` sorts before `High`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    High,
+}
+
+/// Derive a [`Severity`] from a [`ConflictSummary`] using only its existing
+/// counts. Pure: no I/O, no clock, and the summary is borrowed, never mutated.
+///
+/// A summary is [`Severity::High`] when it reports any conflict (`total > 0`)
+/// or any blocked-vs-edited conflict (`blocked_vs_edited > 0`); otherwise it
+/// is [`Severity::Low`]. The second clause is kept explicit so a summary that
+/// carries blocked conflicts without a matching total still reads high.
+pub fn conflict_severity(summary: &ConflictSummary) -> Severity {
+    if summary.total > 0 || summary.blocked_vs_edited > 0 {
+        Severity::High
+    } else {
+        Severity::Low
+    }
+}
+
+/// Render a [`Severity`] as its stable lowercase label: `low` or `high`.
+pub fn render_severity_text(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Low => "low",
+        Severity::High => "high",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2248,5 +2282,58 @@ mod tests {
             render_conflict_summary(&empty),
             "conflicts=0 same_id=0 blocked_vs_edited=0"
         );
+    }
+
+    #[test]
+    fn conflict_severity_mixed_summary_is_high() {
+        let conflicts = vec![
+            BranchConflict {
+                id: "svc.port".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("9090")),
+                b_hash: Some(ContentHash::from_text("7070")),
+            },
+            BranchConflict {
+                id: "svc.host".to_string(),
+                kind: BranchConflictKind::SameIdDifferentContent,
+                a_hash: Some(ContentHash::from_text("2")),
+                b_hash: Some(ContentHash::from_text("3")),
+            },
+            BranchConflict {
+                id: "a".to_string(),
+                kind: BranchConflictKind::BlockedVsEdited,
+                a_hash: None,
+                b_hash: Some(ContentHash::from_text("9")),
+            },
+        ];
+        let summary = summarize_conflicts(&conflicts);
+        assert_eq!(conflict_severity(&summary), Severity::High);
+        assert_eq!(render_severity_text(conflict_severity(&summary)), "high");
+    }
+
+    #[test]
+    fn conflict_severity_empty_summary_is_low() {
+        let summary = summarize_conflicts(&[]);
+        assert_eq!(conflict_severity(&summary), Severity::Low);
+        assert_eq!(render_severity_text(conflict_severity(&summary)), "low");
+    }
+
+    #[test]
+    fn conflict_severity_high_when_only_blocked_vs_edited_is_positive() {
+        // The predicate is the OR of both counts: even a summary whose
+        // total is zero but which carries a blocked conflict reads high.
+        let summary = ConflictSummary {
+            total: 0,
+            same_id_different_content: 0,
+            blocked_vs_edited: 1,
+        };
+        assert_eq!(conflict_severity(&summary), Severity::High);
+    }
+
+    #[test]
+    fn severity_variant_order_is_pinned_low_before_high() {
+        assert!(Severity::Low < Severity::High);
+        assert_eq!(render_severity_text(Severity::Low), "low");
+        assert_eq!(render_severity_text(Severity::High), "high");
     }
 }
