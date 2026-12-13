@@ -691,9 +691,18 @@ pub fn render_index_delta(added: usize, changed: usize, removed: usize) -> Strin
     format!("index added={added} changed={changed} removed={removed}")
 }
 
+/// Total number of paths touched by a reconcile delta.
+///
+/// Pure arithmetic: no state, no I/O, no clock. The sum saturates at
+/// [`usize::MAX`] rather than wrapping, so a delta with absurd counts still
+/// reports a meaningful upper bound.
+pub fn index_delta_total(added: usize, changed: usize, removed: usize) -> usize {
+    added.saturating_add(changed).saturating_add(removed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::render_index_delta;
+    use super::{index_delta_total, render_index_delta};
 
     #[test]
     fn render_index_delta_all_zero() {
@@ -732,5 +741,26 @@ mod tests {
         let rendered = render_index_delta(4, 5, 6);
         assert!(!rendered.contains('\n'));
         assert!(!rendered.contains('\r'));
+    }
+
+    #[test]
+    fn index_delta_total_table_driven() {
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (0, 0, 0, 0),
+            (3, 7, 2, 12),
+            (1_000, 0, 42, 1_042),
+            (usize::MAX, 0, 0, usize::MAX),
+            (usize::MAX, 1, 0, usize::MAX),
+            (0, usize::MAX, 1, usize::MAX),
+            (1, 1, usize::MAX, usize::MAX),
+            (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+        ];
+        for &(added, changed, removed, expected) in cases {
+            assert_eq!(
+                index_delta_total(added, changed, removed),
+                expected,
+                "index_delta_total({added}, {changed}, {removed})"
+            );
+        }
     }
 }

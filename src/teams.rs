@@ -678,6 +678,21 @@ pub fn state_counts(rows: &[(usize, usize)]) -> StateCounts {
     counts
 }
 
+/// The total number of rows a [`StateCounts`] tally partitions.
+///
+/// Pure: no I/O, no clock, no state. It composes the four disjoint fields with
+/// chained `saturating_add`, so an extreme field saturates to `usize::MAX`
+/// instead of wrapping the total. For a tally built by [`state_counts`] the
+/// four fields partition the table, so this is the row count absent an
+/// impossible overflow.
+pub fn state_total(counts: &StateCounts) -> usize {
+    counts
+        .empty
+        .saturating_add(counts.blocked)
+        .saturating_add(counts.ready)
+        .saturating_add(counts.active)
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -1357,6 +1372,87 @@ mod tests {
                 ready: 1,
                 active: 2,
             }
+        );
+    }
+
+    #[test]
+    fn state_total_sums_the_four_fields_without_overflow() {
+        // (counts, expected total) — chained saturating_add, so an extreme
+        // field saturates to usize::MAX instead of wrapping to a small number.
+        let cases: [(StateCounts, usize); 6] = [
+            (StateCounts::default(), 0), // empty: all four fields zero
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ),
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                1,
+            ), // a single field
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                9,
+            ), // mixed: all four fields, no extremes
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 1,
+                    ready: 1,
+                    active: 1,
+                },
+                usize::MAX,
+            ), // one max field saturates the total
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                usize::MAX,
+            ), // all max fields still saturate, never wrap
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(state_total(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn state_total_composes_with_state_counts_for_a_real_tally() {
+        // The four counters from a real tally partition the rows, so their
+        // composed total is exactly the row count — the composition the helper
+        // exists to provide, without re-deriving any label or count.
+        let rows = [
+            (0usize, 0usize),
+            (0, 7),
+            (1, 0),
+            (10, 0),
+            (5, 2),
+            (usize::MAX, 1),
+            (5, 5),
+            (1, usize::MAX),
+            (5, 6),
+        ];
+        let counts = state_counts(&rows);
+        assert_eq!(state_total(&counts), rows.len());
+        assert_eq!(
+            state_total(&counts),
+            counts.empty + counts.blocked + counts.ready + counts.active
         );
     }
 
