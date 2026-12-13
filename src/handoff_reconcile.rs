@@ -500,8 +500,9 @@ mod tests {
         let strs =
             |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
 
+        type DeltaCase = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
         // (planned, actual, expected missing, expected extra)
-        let cases: Vec<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = vec![
+        let cases: Vec<DeltaCase> = vec![
             // empty on both sides
             (strs(&[]), strs(&[]), strs(&[]), strs(&[])),
             // identical sets, both orders preserved with no difference

@@ -1531,9 +1531,11 @@ mod tests {
         use OrgIncognitoPolicy as Org;
         use SessionMode as Mode;
 
+        type IncognitoCase<'a> = (Option<Org>, Option<&'a str>, Option<Mode>, Option<Mode>);
+
         // `(org policy, env value, explicit flag, expected)`; `None` expected
         // means resolution must refuse (an error), never a mode.
-        let cases: [(Option<Org>, Option<&str>, Option<Mode>, Option<Mode>); 20] = [
+        let cases: [IncognitoCase<'_>; 20] = [
             // Nothing anywhere: the default is a recorded session.
             (None, None, None, Some(Mode::Normal)),
             (None, None, Some(Mode::Normal), Some(Mode::Normal)),

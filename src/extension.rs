@@ -439,7 +439,7 @@ pub fn average_name_length(names: &[String]) -> usize {
         total += name.chars().count();
         count += 1;
     }
-    if count == 0 { 0 } else { total / count }
+    total.checked_div(count).unwrap_or(0)
 }
 
 #[cfg(test)]
