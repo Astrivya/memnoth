@@ -16,6 +16,10 @@
 //! The doc-only class requires the kind and the signature hash to be
 //! unchanged and the doc hashes to differ. An observation with the symbol
 //! absent on both sides is no change, whatever its hashes say.
+//!
+//! [`classify_changes`] applies [`classify_change`] to a batch while
+//! keeping each result paired with its original index, and
+//! [`summarize_classes`] reduces such pairs to per-class counts.
 
 /// The class of a single graph change to one symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,5 +103,132 @@ pub fn classify_change(observation: &ChangeObservation) -> Option<ChangeClass> {
             Some(ChangeClass::DocOnlyChanged)
         }
         _ => None,
+    }
+}
+
+/// Classify a batch of observations, keeping each changed observation's
+/// original index.
+///
+/// Observations for which [`classify_change`] returns `None` are skipped,
+/// so the returned pairs are in input order but their indices may have
+/// gaps where nothing changed.
+pub fn classify_changes(observations: &[ChangeObservation]) -> Vec<(usize, ChangeClass)> {
+    observations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, observation)| classify_change(observation).map(|class| (index, class)))
+        .collect()
+}
+
+/// Count classified pairs per [`ChangeClass`].
+///
+/// The counts are returned in [`ChangeClass`] declaration order
+/// (`AddedSymbol`, `RemovedSymbol`, `SignatureChanged`, `MovedSymbol`,
+/// `DocOnlyChanged`), regardless of the order of `pairs`, and classes
+/// with a zero count are omitted. The indices in `pairs` are ignored:
+/// they only tie each class back to its observation.
+pub fn summarize_classes(pairs: &[(usize, ChangeClass)]) -> Vec<(ChangeClass, usize)> {
+    const DECLARATION_ORDER: [ChangeClass; 5] = [
+        ChangeClass::AddedSymbol,
+        ChangeClass::RemovedSymbol,
+        ChangeClass::SignatureChanged,
+        ChangeClass::MovedSymbol,
+        ChangeClass::DocOnlyChanged,
+    ];
+    DECLARATION_ORDER
+        .iter()
+        .copied()
+        .filter_map(|class| {
+            let count = pairs
+                .iter()
+                .filter(|(_, pair_class)| *pair_class == class)
+                .count();
+            (count > 0).then_some((class, count))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn present(kind: &str) -> ChangeObservation {
+        ChangeObservation {
+            before_kind: Some(kind.to_string()),
+            after_kind: Some(kind.to_string()),
+            before_signature_hash: Some("sig".to_string()),
+            after_signature_hash: Some("sig".to_string()),
+            before_doc_hash: Some("doc".to_string()),
+            after_doc_hash: Some("doc".to_string()),
+            ..ChangeObservation::default()
+        }
+    }
+
+    #[test]
+    fn batch_classification_skips_unchanged_and_keeps_original_indices() {
+        let observations = vec![
+            present("fn"),
+            ChangeObservation {
+                after_kind: Some("fn".to_string()),
+                ..ChangeObservation::default()
+            },
+            ChangeObservation {
+                before_doc_hash: Some("before".to_string()),
+                after_doc_hash: Some("after".to_string()),
+                ..present("fn")
+            },
+            ChangeObservation {
+                before_kind: Some("fn".to_string()),
+                ..ChangeObservation::default()
+            },
+            ChangeObservation::default(),
+            ChangeObservation {
+                moved: true,
+                ..present("fn")
+            },
+            ChangeObservation {
+                after_signature_hash: Some("other".to_string()),
+                ..present("fn")
+            },
+        ];
+
+        assert_eq!(
+            classify_changes(&observations),
+            vec![
+                (1, ChangeClass::AddedSymbol),
+                (2, ChangeClass::DocOnlyChanged),
+                (3, ChangeClass::RemovedSymbol),
+                (5, ChangeClass::MovedSymbol),
+                (6, ChangeClass::SignatureChanged),
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_counts_follow_declaration_order_and_omit_zero_classes() {
+        let pairs = vec![
+            (5, ChangeClass::MovedSymbol),
+            (0, ChangeClass::AddedSymbol),
+            (3, ChangeClass::DocOnlyChanged),
+            (1, ChangeClass::AddedSymbol),
+            (9, ChangeClass::MovedSymbol),
+            (2, ChangeClass::SignatureChanged),
+        ];
+
+        assert_eq!(
+            summarize_classes(&pairs),
+            vec![
+                (ChangeClass::AddedSymbol, 2),
+                (ChangeClass::SignatureChanged, 1),
+                (ChangeClass::MovedSymbol, 2),
+                (ChangeClass::DocOnlyChanged, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_input_yields_empty_output() {
+        assert!(classify_changes(&[]).is_empty());
+        assert!(summarize_classes(&[]).is_empty());
     }
 }
