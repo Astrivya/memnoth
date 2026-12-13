@@ -108,6 +108,28 @@ fn disabled(value: Option<&str>) -> bool {
     matches!(value, Some("off") | Some("0") | Some("false"))
 }
 
+/// Render the one-line LLM configuration used in diagnostics: `llm model=<model>
+/// base_url=<url|none>`.
+///
+/// Pure: it reads no environment and performs no I/O, so the exact bytes are a
+/// fact of the two arguments and can be asserted without touching process state.
+/// A blank model is reported as `none` rather than as an empty field, and a
+/// missing base URL likewise — a line with an empty value is indistinguishable
+/// from a typo in a log.
+///
+/// The exact-output tests below are its callers today; keeping the formatter
+/// directly testable means no diagnostic caller is required for it to be useful.
+#[allow(dead_code)]
+fn render_llm_config(model: &str, base_url: Option<&str>) -> String {
+    let model = if model.trim().is_empty() {
+        "none"
+    } else {
+        model
+    };
+    let base_url = base_url.unwrap_or("none");
+    format!("llm model={model} base_url={base_url}")
+}
+
 /// The system prompt. Constrained hard on purpose: a listwise reranker that
 /// *answers the question* instead of *ordering the passages* is the failure mode
 /// that makes an assisted number unreproducible, so it is told to emit nothing but
@@ -518,5 +540,42 @@ mod tests {
         // Unset is not disabled: `client()` still requires a key, so the decision to
         // run assisted remains "a key is present and nobody said off".
         assert!(!disabled(None));
+    }
+
+    /// The rendered line is a single line with exactly two fields, in that order.
+    #[test]
+    fn render_llm_config_has_the_exact_shape() {
+        let line = render_llm_config("alpha-model", Some("https://api.example.test/v1"));
+        assert_eq!(
+            line,
+            "llm model=alpha-model base_url=https://api.example.test/v1"
+        );
+        assert!(!line.contains('\n'), "the configuration is one line");
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    /// A missing base URL renders as `none`, not as an empty value.
+    #[test]
+    fn render_llm_config_renders_a_missing_base_url_as_none() {
+        assert_eq!(
+            render_llm_config("alpha-model", None),
+            "llm model=alpha-model base_url=none"
+        );
+    }
+
+    /// Blank model — empty or whitespace-only — collapses to `none` while the
+    /// base URL field is left untouched.
+    #[test]
+    fn render_llm_config_renders_a_blank_model_as_none() {
+        for blank in ["", " ", "\t", " \t\n "] {
+            assert_eq!(
+                render_llm_config(blank, None),
+                "llm model=none base_url=none"
+            );
+            assert_eq!(
+                render_llm_config(blank, Some("https://api.example.test/v1")),
+                "llm model=none base_url=https://api.example.test/v1"
+            );
+        }
     }
 }

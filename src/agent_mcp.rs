@@ -53,6 +53,16 @@ pub fn all(ctx: &AppContext) -> Result<Vec<ServerConfig>> {
     load(ctx)
 }
 
+/// One stable line describing the agent's MCP state for callers that want a
+/// compact, machine-readable summary rather than the prompt hint.
+///
+/// Pure and side-effect free: the caller supplies the enabled flag and server
+/// count, so rendering never touches a file or the process environment. The
+/// boolean is the lowercase `Display` form (`true` / `false`).
+pub fn render_agent_mcp_state(enabled: bool, servers: usize) -> String {
+    format!("agent_mcp enabled={enabled} servers={servers}")
+}
+
 /// Add or replace one server, enabled.
 ///
 /// Replacing by name is deliberate: a model that retries `mcp_add` after a
@@ -468,6 +478,38 @@ fn describe_server(name: &str, tools: Option<&Vec<String>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_agent_mcp_state_is_one_exact_line() {
+        assert_eq!(
+            render_agent_mcp_state(true, 0),
+            "agent_mcp enabled=true servers=0"
+        );
+        assert_eq!(
+            render_agent_mcp_state(false, 0),
+            "agent_mcp enabled=false servers=0"
+        );
+        assert_eq!(
+            render_agent_mcp_state(true, 3),
+            "agent_mcp enabled=true servers=3"
+        );
+        assert_eq!(
+            render_agent_mcp_state(false, 42),
+            "agent_mcp enabled=false servers=42"
+        );
+        // Lowercase bool, single line, no trailing whitespace or newline.
+        for rendered in [
+            render_agent_mcp_state(true, 0),
+            render_agent_mcp_state(false, 1),
+        ] {
+            assert!(!rendered.contains('\n'));
+            assert_eq!(rendered.trim_end(), rendered);
+            assert!(
+                rendered.to_lowercase().contains("enabled=true")
+                    || rendered.to_lowercase().contains("enabled=false")
+            );
+        }
+    }
 
     fn config_at(dir: &Path) -> AppContext {
         // `AppContext::resolve` reads the process environment for home. Build
