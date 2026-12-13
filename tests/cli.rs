@@ -262,6 +262,137 @@ fn kg_indexes_a_fixture_and_impact_finds_the_caller_and_the_test() {
 }
 
 #[test]
+fn kg_semdiff_reports_added_removed_and_changed_between_two_revisions() {
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    let sandbox = Sandbox::new();
+    let root = sandbox.root();
+
+    // v1: `stable` and the fixture's own `it_works` survive both revisions,
+    // `gone` exists only here, and `callee` only moves down the file.
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn stable() -> u32 {\n    1\n}\n\npub fn gone() -> u32 {\n    2\n}\n\npub fn callee(value: u32) -> u32 {\n    value + 1\n}\n",
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "semdiff@example.invalid"]);
+    git(&root, &["config", "user.name", "Semdiff Test"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "v1"]);
+    git(&root, &["tag", "v1"]);
+
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn stable() -> u32 {\n    1\n}\n\npub fn newbie() -> u32 {\n    3\n}\n\n\npub fn callee(value: u32) -> u32 {\n    value + 1\n}\n\npub fn caller() -> u32 {\n    callee(1)\n}\n",
+    )
+    .unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "v2"]);
+    git(&root, &["tag", "v2"]);
+
+    let root_arg = sandbox.root_arg();
+
+    let run = sandbox.run(&["kg", "semdiff", "v1", "v2", "--root", &root_arg, "--json"]);
+    assert_eq!(
+        run.code(),
+        0,
+        "stdout:\n{}\nstderr:\n{}",
+        run.text(),
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    let value = run.json();
+    assert_eq!(value["command"], "kg.semdiff");
+    let data = &value["data"];
+    assert_eq!(data["base_label"], "v1");
+    assert_eq!(data["head_label"], "v2");
+
+    let counts = &data["counts"];
+    assert_eq!(counts["added"], 2);
+    assert_eq!(counts["removed"], 1);
+    assert_eq!(counts["changed"], 1);
+    assert_eq!(counts["unchanged"], 2);
+    assert_eq!(counts["skipped"], 0);
+    assert_eq!(counts["total"], 6);
+    assert_eq!(counts["offered"], 6);
+    assert_eq!(counts["base_symbols"], 4);
+    assert_eq!(counts["head_symbols"], 5);
+
+    let added: Vec<&str> = data["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(added, ["caller", "newbie"]);
+    let removed: Vec<&str> = data["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|symbol| symbol["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(removed, ["gone"]);
+    let changed = &data["changed"][0];
+    assert_eq!(changed["identity"]["name"], "callee");
+    assert_eq!(
+        changed["changed_fields"],
+        serde_json::json!(["line", "end_line"])
+    );
+    assert_eq!(changed["position_only"], true);
+    assert_eq!(
+        data["impact"].as_array().unwrap().len(),
+        4,
+        "one mention-delta row per added, removed or changed symbol"
+    );
+    assert_eq!(data["content_hash"].as_str().unwrap().len(), 64);
+
+    // The human summary carries the same counts and names.
+    let human = sandbox.run(&["kg", "semdiff", "v1", "v2", "--root", &root_arg]);
+    assert_eq!(human.code(), 0, "{}", human.text());
+    let text = human.text();
+    assert!(text.contains("semdiff · v1 -> v2"), "{text}");
+    assert!(text.contains("2 added"), "{text}");
+    assert!(text.contains("newbie"), "{text}");
+    assert!(text.contains("gone"), "{text}");
+
+    // Both snapshot worktrees were removed again: only the main checkout
+    // remains registered.
+    let worktrees = git(&root, &["worktree", "list"]);
+    assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+
+    // A revision that does not resolve is an error naming it, never an
+    // empty side read as "everything was added".
+    let missing = sandbox.run(&[
+        "kg",
+        "semdiff",
+        "v1",
+        "no-such-ref",
+        "--root",
+        &root_arg,
+        "--json",
+    ]);
+    assert_ne!(missing.code(), 0);
+    let error = missing.error_json();
+    assert!(
+        error["error"].as_str().unwrap().contains("no-such-ref"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_unknown_symbol_is_reported_as_unresolved_not_as_a_crash() {
     let sandbox = Sandbox::new();
     sandbox.index();

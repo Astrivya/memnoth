@@ -176,7 +176,7 @@ fn run_update(
         // explicit request for it; everything else the updater checks (the
         // signature, the per-target checksum, the artifact's existence and the
         // version it reports) is checked again before the swap.
-        return rollback_from_release(&running, &config);
+        return rollback_from_release(&running, &config, &update_history_path(&ctx.home));
     }
 
     if args.check {
@@ -240,6 +240,7 @@ fn newest_version(versions: &[String]) -> Option<String> {
 fn rollback_from_release(
     current_exe: &Path,
     config: &UpdateConfig,
+    history_path: &Path,
 ) -> Result<Outcome, ErrorOutcome> {
     let available = available_rollback_versions(config).map_err(failure)?;
     let Some(target) = newest_version(&available) else {
@@ -250,7 +251,15 @@ fn rollback_from_release(
             config.dist_base_url
         )));
     };
-    rollback_to_version(current_exe, config, &target, true, false).map_err(failure)?;
+    rollback_to_version_with_history(
+        current_exe,
+        config,
+        &target,
+        true,
+        false,
+        Some(history_path),
+    )
+    .map_err(failure)?;
     Ok(Outcome::text(format!(
         "Rolled back to memnoth {target} from the release directory.\n\
          Start it again to run that build. Available versions: {}",
@@ -279,6 +288,26 @@ pub fn rollback_to_version(
     version: &str,
     allow_downgrade: bool,
     no_verify: bool,
+) -> Result<()> {
+    rollback_to_version_with_history(
+        current_exe,
+        config,
+        version,
+        allow_downgrade,
+        no_verify,
+        None,
+    )
+}
+
+/// [`rollback_to_version`] with history recording: a successful rollback
+/// appends a `kind: "rollback"` entry to `history_path` when one is given.
+fn rollback_to_version_with_history(
+    current_exe: &Path,
+    config: &UpdateConfig,
+    version: &str,
+    allow_downgrade: bool,
+    no_verify: bool,
+    history_path: Option<&Path>,
 ) -> Result<()> {
     let wanted = version.trim().trim_start_matches('v').to_string();
     if wanted.is_empty() {
@@ -345,15 +374,52 @@ pub fn rollback_to_version(
     // checksum, target-platform and `--version` checks before swapping.
     memnoth_update::apply_update_to(current_exe, config, &manifest, true, &dir, no_verify)?;
 
+    // The rollback has landed, so a history write that fails must not turn it
+    // into an error — the same bargain `apply` makes for its cache. Only a
+    // successful rollback reaches this line, so a refused one records nothing.
+    if let Some(path) = history_path {
+        let _ = record_rollback_history(path, &manifest.version, manifest.channel.dist_subdir());
+    }
+
     Ok(())
 }
 
-/// One successful update, as recorded by [`append_update_history`].
+/// What kind of change one history line records.
+const HISTORY_KIND_UPDATE: &str = "update";
+const HISTORY_KIND_ROLLBACK: &str = "rollback";
+
+fn default_history_kind() -> String {
+    HISTORY_KIND_UPDATE.to_string()
+}
+
+/// One successful update or rollback, as recorded by [`append_update_history`].
+///
+/// `kind` was added after the first history files were written, so it defaults
+/// to `"update"` when a line has no `kind` field: every line written before
+/// rollbacks were recorded still reads as the update it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UpdateHistoryEntry {
     version: String,
     channel: String,
     applied_at: String,
+    #[serde(default = "default_history_kind")]
+    kind: String,
+}
+
+impl UpdateHistoryEntry {
+    fn is_rollback(&self) -> bool {
+        self.kind.trim().eq_ignore_ascii_case(HISTORY_KIND_ROLLBACK)
+    }
+
+    /// The canonical kind: a rollback, or an update for anything else —
+    /// including a line written before `kind` existed.
+    fn normalized_kind(&self) -> &'static str {
+        if self.is_rollback() {
+            HISTORY_KIND_ROLLBACK
+        } else {
+            HISTORY_KIND_UPDATE
+        }
+    }
 }
 
 /// Where recorded updates live: one JSON object per line beside the config,
@@ -384,25 +450,35 @@ fn load_update_history(path: &Path) -> Result<Vec<UpdateHistoryEntry>> {
         if line.trim().is_empty() {
             continue;
         }
-        let entry: UpdateHistoryEntry = serde_json::from_str(line).map_err(|error| {
+        let mut entry: UpdateHistoryEntry = serde_json::from_str(line).map_err(|error| {
             anyhow!(
                 "{} line {} is not a recorded update: {error}",
                 path.display(),
                 index + 1
             )
         })?;
+        entry.kind = entry.normalized_kind().to_string();
         entries.push(entry);
     }
     Ok(entries)
 }
 
 fn record_update_history(path: &Path, version: &str, channel: &str) -> Result<()> {
+    record_history(path, version, channel, HISTORY_KIND_UPDATE)
+}
+
+fn record_rollback_history(path: &Path, version: &str, channel: &str) -> Result<()> {
+    record_history(path, version, channel, HISTORY_KIND_ROLLBACK)
+}
+
+fn record_history(path: &Path, version: &str, channel: &str, kind: &str) -> Result<()> {
     append_update_history(
         path,
         &UpdateHistoryEntry {
             version: version.trim_start_matches('v').to_string(),
             channel: channel.to_string(),
             applied_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            kind: kind.to_string(),
         },
     )
 }
@@ -430,6 +506,7 @@ fn load_history_for_home(home: &Path) -> Result<Vec<UpdateHistoryEntry>> {
             version,
             channel: String::new(),
             applied_at: String::new(),
+            kind: default_history_kind(),
         }]);
     }
     Ok(Vec::new())
@@ -459,11 +536,12 @@ fn format_update_history(
         } else {
             entry.applied_at.as_str()
         };
+        let kind = entry.normalized_kind();
         if entry.channel.is_empty() {
-            lines.push(format!("  {when}  {}", entry.version));
+            lines.push(format!("  {when}  {kind}  {}", entry.version));
         } else {
             lines.push(format!(
-                "  {when}  {}  (channel: {})",
+                "  {when}  {kind}  {}  (channel: {})",
                 entry.version, entry.channel
             ));
         }
@@ -1742,11 +1820,13 @@ mod tests {
             version: "0.2.8".to_string(),
             channel: "stable".to_string(),
             applied_at: "2026-12-13T10:00:00Z".to_string(),
+            kind: HISTORY_KIND_UPDATE.to_string(),
         };
         let second = UpdateHistoryEntry {
             version: "0.2.9".to_string(),
             channel: "beta".to_string(),
             applied_at: "2026-12-13T11:00:00Z".to_string(),
+            kind: HISTORY_KIND_UPDATE.to_string(),
         };
         append_update_history(&path, &first).unwrap();
         append_update_history(&path, &second).unwrap();
@@ -1763,6 +1843,7 @@ mod tests {
         assert!(text.contains("0.2.8"), "{text}");
         assert!(text.contains("channel: beta"), "{text}");
         assert_eq!(data["entries"][1]["version"], "0.2.9");
+        assert_eq!(data["entries"][1]["kind"], "update");
     }
 
     #[test]
@@ -1780,10 +1861,113 @@ mod tests {
         assert_eq!(entries[0].version, "0.2.7");
         assert!(entries[0].channel.is_empty());
         assert!(entries[0].applied_at.is_empty());
+        assert_eq!(entries[0].kind, HISTORY_KIND_UPDATE);
 
         let (text, _) = format_update_history(&entries, &update_history_path(dir.path()));
         assert!(text.contains("unknown time"), "{text}");
         assert!(text.contains("0.2.7"), "{text}");
+    }
+
+    #[test]
+    fn a_rollback_is_recorded_in_the_history_file_and_shown_as_a_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-history.jsonl");
+        record_update_history(&path, "0.2.9", "stable").unwrap();
+        record_rollback_history(&path, "v0.2.8", "stable").unwrap();
+
+        let entries = load_update_history(&path).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, HISTORY_KIND_UPDATE);
+        assert_eq!(entries[1].version, "0.2.8");
+        assert_eq!(entries[1].channel, "stable");
+        assert_eq!(entries[1].kind, HISTORY_KIND_ROLLBACK);
+        assert!(!entries[1].applied_at.is_empty());
+
+        // On disk the rollback line carries its kind explicitly.
+        let raw = fs::read_to_string(&path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(raw.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["kind"], "rollback");
+        assert_eq!(parsed["version"], "0.2.8");
+
+        let (text, data) = format_update_history(&entries, &path);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("update") && line.contains("0.2.9")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("rollback") && line.contains("0.2.8")),
+            "{text}"
+        );
+        assert_eq!(data["entries"][1]["kind"], "rollback");
+    }
+
+    #[test]
+    fn lines_written_before_kind_existed_still_read_as_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-history.jsonl");
+        // The shape written before rollbacks were recorded: no `kind` field.
+        fs::write(
+            &path,
+            concat!(
+                "{\"version\":\"0.2.8\",\"channel\":\"stable\",\
+                 \"applied_at\":\"2026-12-13T10:00:00Z\"}\n",
+                "{\"version\":\"0.2.7\",\"channel\":\"beta\",\
+                 \"applied_at\":\"2026-12-12T10:00:00Z\"}\n",
+            ),
+        )
+        .unwrap();
+        record_rollback_history(&path, "0.2.6", "stable").unwrap();
+
+        let entries = load_update_history(&path).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].kind, HISTORY_KIND_UPDATE);
+        assert_eq!(entries[1].kind, HISTORY_KIND_UPDATE);
+        assert_eq!(entries[2].kind, HISTORY_KIND_ROLLBACK);
+        assert_eq!(entries[2].version, "0.2.6");
+
+        let (text, data) = format_update_history(&entries, &path);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("update") && line.contains("0.2.8")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("rollback") && line.contains("0.2.6")),
+            "{text}"
+        );
+        assert_eq!(data["entries"][0]["kind"], "update");
+    }
+
+    #[test]
+    fn a_refused_rollback_records_no_history() {
+        // The fixture advertises no previous versions, so the target is
+        // refused before anything is fetched or swapped — and nothing may be
+        // appended for a rollback that never landed.
+        let dir = stage_fixture_manifest("0.2.4", FIXTURE_V0_2_4);
+        let history = dir.path().join("update-history.jsonl");
+        let config = UpdateConfig {
+            dist_base_url: dir.path().to_string_lossy().to_string(),
+            current_version: "0.2.9".into(),
+            ..Default::default()
+        };
+        let error = rollback_to_version_with_history(
+            &dir.path().join("memnoth"),
+            &config,
+            "0.2.4",
+            true,
+            true,
+            Some(&history),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("previous_versions"), "{error}");
+        assert!(
+            !history.exists(),
+            "a refused rollback must not append a history line"
+        );
+        assert!(load_update_history(&history).unwrap().is_empty());
     }
 
     #[test]
