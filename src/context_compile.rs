@@ -474,6 +474,45 @@ pub fn check_exact_preservation(task: &TaskIr, plan: &CompilePlan) -> Result<(),
     }
 }
 
+/// A compact integrity verdict for one plan against its task.
+///
+/// Both fields are derived from the task's exact facts, enumerated in
+/// candidate (`task_refs`) order, so the report does not depend on the
+/// order of `exact_fact_ids` and ignores any id that is not a candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegrityReport {
+    /// Whether every exact fact is kept verbatim — the same fail-closed
+    /// check `retarget` applies before it trusts a plan.
+    pub exact_preserved: bool,
+    /// How many of the task's exact-fact candidates are present in the
+    /// plan's kept list.
+    pub kept_count: usize,
+}
+
+/// Summarise the integrity of `plan` against `task` without changing
+/// either — a pure read of the two inputs.
+///
+/// `exact_preserved` delegates to [`check_exact_preservation`], so this
+/// verdict cannot drift from the invariant the rest of the module
+/// enforces: an exact fact that is missing, dropped, or duplicated
+/// makes it false. Exact facts are walked in candidate (`task_refs`)
+/// order — the order a plan keeps them — and `kept_count` counts only
+/// ids that are both candidates and exact facts and appear among the
+/// kept pieces. A task with no exact facts is trivially preserved, with
+/// a kept count of zero.
+pub fn plan_integrity(plan: &CompilePlan, task: &TaskIr) -> IntegrityReport {
+    let kept_count = task
+        .task_refs
+        .iter()
+        .filter(|piece_ref| task.is_exact_fact(piece_ref.as_str()))
+        .filter(|piece_ref| plan.piece_ids.iter().any(|kept| kept == *piece_ref))
+        .count();
+    IntegrityReport {
+        exact_preserved: check_exact_preservation(task, plan).is_ok(),
+        kept_count,
+    }
+}
+
 /// Lower `task` for `target` under `budget_tokens`, using `estimate`.
 ///
 /// Order of operations is the contract:
@@ -1360,6 +1399,56 @@ mod tests {
              decision-1\n\
              narrative-b\n\
              kept=3"
+        );
+    }
+
+    #[test]
+    fn plan_integrity_reports_a_valid_plan_as_preserved() {
+        let (task, pieces) = task_and_pieces();
+        let plan = compile(&task, &pieces, &target(1_000), 12, quarter_tokens).unwrap();
+        assert_eq!(
+            plan_integrity(&plan, &task),
+            IntegrityReport {
+                exact_preserved: true,
+                kept_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_integrity_reports_a_corrupt_plan_as_not_preserved() {
+        let (task, _) = task_and_pieces();
+        // Accounting is intact (every candidate appears once), but the
+        // exact fact decision-1 was dropped: the invariant must fail closed.
+        let corrupt = CompilePlan {
+            piece_ids: vec!["narrative-a".to_string()],
+            estimated_tokens: 2,
+            tokenizer_id: "ratio-test-4.0".to_string(),
+            budget_tokens: 12,
+            dropped: vec![DroppedPiece {
+                piece_id: "decision-1".to_string(),
+                reason: DropReason::OverBudget,
+            }],
+        };
+        assert_eq!(
+            plan_integrity(&corrupt, &task),
+            IntegrityReport {
+                exact_preserved: false,
+                kept_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_integrity_of_an_empty_task_is_trivially_preserved() {
+        let task = TaskIr::new(vec![], vec![]);
+        let plan = compile(&task, &[], &target(1_000), 0, quarter_tokens).unwrap();
+        assert_eq!(
+            plan_integrity(&plan, &task),
+            IntegrityReport {
+                exact_preserved: true,
+                kept_count: 0,
+            }
         );
     }
 }

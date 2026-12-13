@@ -100,6 +100,24 @@ impl PromptHistory {
         &self.entries
     }
 
+    /// Find entries containing `needle`, case-insensitively.
+    ///
+    /// Returns `(index, entry)` pairs in storage order (oldest first).
+    /// A blank needle matches nothing.
+    pub fn search_history(&self, needle: &str) -> Vec<(usize, &str)> {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle = needle.to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.to_lowercase().contains(&needle))
+            .map(|(index, entry)| (index, entry.as_str()))
+            .collect()
+    }
+
     /// Render the history as numbered lines, oldest first.
     ///
     /// Each line is `1. <entry>`, `2. <entry>`, and so on, joined by
@@ -145,5 +163,46 @@ mod tests {
             history.render_history_text(),
             "1. first\n2. second\n3. third"
         );
+    }
+
+    #[test]
+    fn search_history_mixed() {
+        let mut history = PromptHistory::new();
+        history.submit("first alpha prompt");
+        history.submit("second beta");
+        history.submit("third alpha again");
+        history.submit("last gamma");
+        assert_eq!(
+            history.search_history("alpha"),
+            vec![(0, "first alpha prompt"), (2, "third alpha again")]
+        );
+    }
+
+    #[test]
+    fn search_history_case_insensitive() {
+        let mut history = PromptHistory::new();
+        history.submit("Hello World");
+        history.submit("goodbye");
+        history.submit("HELLO again");
+        assert_eq!(
+            history.search_history("hello"),
+            vec![(0, "Hello World"), (2, "HELLO again")]
+        );
+        assert_eq!(history.search_history("WORLD"), vec![(0, "Hello World")]);
+    }
+
+    #[test]
+    fn search_history_blank_needle() {
+        let mut history = PromptHistory::new();
+        history.submit("something");
+        assert!(history.search_history("   \t ").is_empty());
+    }
+
+    #[test]
+    fn search_history_empty_needle_and_empty_history() {
+        let mut history = PromptHistory::new();
+        assert!(history.search_history("anything").is_empty());
+        history.submit("something");
+        assert!(history.search_history("").is_empty());
     }
 }
