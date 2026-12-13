@@ -60,6 +60,17 @@ pub struct Header {
     /// attribution load with `None` rather than being refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Whether this session is incognito. Additive and defaulted: files
+    /// written before the field existed load as `false`. A live incognito
+    /// session is never saved (see [`Session::save`]), so `true` reaches a
+    /// file only through an explicit export, where it keeps that transcript
+    /// self-describing. `false` is omitted so normal files stay unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incognito: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One turn's context receipt, as written to the session log.
@@ -314,14 +325,77 @@ impl ApprovalRecord {
     }
 }
 
+/// One compaction loss record, as written to the session log (format v7).
+///
+/// Compaction throws part of a history away; this row is the record of what
+/// it threw, kept beside the conversation it acted on so a dropped decision
+/// can be diffed against later instead of reconstructed from memory.
+///
+/// The payload is the serialised compaction-loss record
+/// (`mn-compaction-loss/1`), carried as JSON and never interpreted here: the
+/// record's shape is owned by the crate that compacts, and this crate's job
+/// is only to carry the row verbatim — chain fields included — across a
+/// save, so the hash chain the writer stamped survives a reload unchanged.
+/// Re-stamping is the writer's job before the row is appended (see
+/// [`Session::append_loss_record`]); a row this crate rewrote would hash
+/// differently from the id it carries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompactionLossRow {
+    /// Discriminator, so `load` can tell this row from the other shapes
+    /// without guessing at field names.
+    #[serde(default = "compaction_loss_kind")]
+    pub record: String,
+    /// The compaction-loss record itself, as a JSON object.
+    pub loss: Value,
+}
+
+fn compaction_loss_kind() -> String {
+    CompactionLossRow::KIND.to_string()
+}
+
+impl CompactionLossRow {
+    /// The discriminator value written on every compaction loss row.
+    pub const KIND: &'static str = "compaction_loss";
+
+    /// Wrap one serialised compaction-loss record.
+    pub fn new(loss: Value) -> Self {
+        Self {
+            record: Self::KIND.to_string(),
+            loss,
+        }
+    }
+
+    /// The record's content hash, when the payload carries one.
+    pub fn record_id(&self) -> Option<&str> {
+        self.loss.get("record_id").and_then(Value::as_str)
+    }
+
+    /// The record's position in the session's chain, when stamped.
+    pub fn seq_in_session(&self) -> Option<usize> {
+        self.loss
+            .get("seq_in_session")
+            .and_then(Value::as_u64)
+            .and_then(|seq| usize::try_from(seq).ok())
+    }
+
+    /// The previous record's id in the chain, when stamped.
+    pub fn prev_hash(&self) -> Option<&str> {
+        self.loss.get("prev_hash").and_then(Value::as_str)
+    }
+}
+
 /// The version this build writes, and the newest it can read.
 ///
 /// 1 → messages only, 2 → `TurnReceipt` rows, 3 → `WriteReceipt` rows,
-/// 4 → checkpoints, 5 → `ApprovalRecord` rows, 6 → `SubagentRecord` rows.
-/// Reading is additive: an older file has fewer row kinds and needs no
-/// migration. A *newer* file is refused by name rather than by a parse error
-/// halfway through, which is the difference between "upgrade" and "corrupt".
-pub const FORMAT_VERSION: u32 = 6;
+/// 4 → checkpoints, 5 → `ApprovalRecord` rows, 6 → `SubagentRecord` rows,
+/// 7 → `CompactionLossRow` rows. Reading is additive: an older file has fewer
+/// row kinds and needs no migration. A *newer* file is refused by name rather
+/// than by a parse error halfway through, which is the difference between
+/// "upgrade" and "corrupt". Every row-kind addition bumps the version for
+/// exactly that reason: without the bump an older build would meet the new
+/// row, classify it by shape, and fail with a parse error. A merely additive
+/// *field* with a serde default does not bump it.
+pub const FORMAT_VERSION: u32 = 7;
 
 /// A conversation with the model, plus the two counters the status bar shows.
 #[derive(Clone, Debug)]
@@ -342,6 +416,9 @@ pub struct Session {
     /// The delegated fleet this conversation spawned. A resumed session gets
     /// its Deck back from this row set, not from a process-local mirror.
     pub subagents: Vec<SubagentRecord>,
+    /// One row per compaction that discarded part of this history, in the
+    /// order they were appended. Files older than version 7 have none.
+    pub compaction_losses: Vec<CompactionLossRow>,
     /// Totals reported by the provider; zero until a transport is wired.
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -350,6 +427,167 @@ pub struct Session {
     /// unassigned queue shows, and the reason `mn stats` prints a project row
     /// only when it has one.
     pub project_id: Option<String>,
+    /// Whether this session is incognito: held in memory only, never written
+    /// by [`Session::save`]. `false` for every session created through
+    /// [`Session::new`]; see [`Session::new_incognito`].
+    pub incognito: bool,
+}
+
+/// What a tolerant load recovered, and what it left behind.
+///
+/// Produced by [`Session::load_tolerant`]. The two counts use different units
+/// on purpose: turns are conversation turns in the recovered prefix, the
+/// dropped tail is counted in file lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// User turns in the recovered prefix — the same count as
+    /// [`Session::turns`] on the returned session. A turn whose prompt row
+    /// survived counts even when its answer row is the damaged one.
+    pub recovered_turns: usize,
+    /// Non-empty lines from the first damaged line to end of file,
+    /// inclusive. Lines after the first bad one are dropped even when they
+    /// would parse on their own: what is missing between them and the good
+    /// prefix cannot be known, so the prefix is the only safe recovery.
+    /// Blank lines are never counted here.
+    pub dropped_tail_lines: usize,
+    /// 1-based physical line number of the first damaged body line, or
+    /// `None` when the whole file parsed. Blank lines count toward the
+    /// numbering (a line number should locate the line in the file as
+    /// written) even though they are otherwise ignored.
+    pub first_error_line: Option<usize>,
+}
+
+impl LoadReport {
+    /// Whether the file parsed cleanly — nothing was dropped.
+    pub fn is_clean(&self) -> bool {
+        self.first_error_line.is_none() && self.dropped_tail_lines == 0
+    }
+}
+
+/// One parsed body row, before it joins the session's per-kind lists.
+enum BodyRow {
+    Message(Message),
+    Receipt(TurnReceipt),
+    Write(WriteReceipt),
+    Checkpoint(Checkpoint),
+    Approval(ApprovalRecord),
+    Subagent(SubagentRecord),
+    CompactionLoss(CompactionLossRow),
+}
+
+/// The per-kind lists a body is parsed into, shared by the strict and
+/// tolerant loaders so the two cannot drift apart on row classification.
+#[derive(Default)]
+struct BodyRows {
+    messages: Vec<Message>,
+    receipts: Vec<TurnReceipt>,
+    writes: Vec<WriteReceipt>,
+    checkpoints: Vec<Checkpoint>,
+    approvals: Vec<ApprovalRecord>,
+    subagents: Vec<SubagentRecord>,
+    compaction_losses: Vec<CompactionLossRow>,
+}
+
+impl BodyRows {
+    fn push(&mut self, row: BodyRow) {
+        match row {
+            BodyRow::Message(message) => self.messages.push(message),
+            BodyRow::Receipt(receipt) => self.receipts.push(receipt),
+            BodyRow::Write(write) => self.writes.push(write),
+            BodyRow::Checkpoint(checkpoint) => self.checkpoints.push(checkpoint),
+            BodyRow::Approval(approval) => self.approvals.push(approval),
+            BodyRow::Subagent(subagent) => self.subagents.push(subagent),
+            BodyRow::CompactionLoss(loss) => self.compaction_losses.push(loss),
+        }
+    }
+
+    fn into_session(self, header: Header) -> Session {
+        // The totals are the receipts' own numbers, not extra state: a resumed
+        // session has to show the same spend it showed before it was closed,
+        // and a file from before receipts existed simply has none. In a
+        // tolerant load they cover the recovered receipts only.
+        let input_tokens = self
+            .receipts
+            .iter()
+            .map(|receipt| receipt.input_tokens)
+            .sum();
+        let output_tokens = self
+            .receipts
+            .iter()
+            .map(|receipt| receipt.output_tokens)
+            .sum();
+        Session {
+            id: header.id,
+            model: header.model,
+            created_ms: header.created_ms,
+            project_id: header.project_id,
+            incognito: header.incognito,
+            messages: self.messages,
+            receipts: self.receipts,
+            writes: self.writes,
+            checkpoints: self.checkpoints,
+            approvals: self.approvals,
+            subagents: self.subagents,
+            compaction_losses: self.compaction_losses,
+            input_tokens,
+            output_tokens,
+        }
+    }
+}
+
+/// Parse and classify one body line.
+///
+/// Rows are told apart by shape (and by the `record` marker for the two that
+/// share fields): a message has a `role`, a turn receipt has a `prefix_hash`,
+/// a write receipt has both sides, a checkpoint has `turn_id` and `label`.
+/// That keeps older files readable without a migration.
+fn parse_body_line(line: &str, path: &Path) -> Result<BodyRow> {
+    let value: Value = serde_json::from_str(line)
+        .with_context(|| format!("malformed line in {}", path.display()))?;
+    if value.get("record").and_then(Value::as_str) == Some(ApprovalRecord::KIND) {
+        Ok(BodyRow::Approval(
+            serde_json::from_value(value)
+                .with_context(|| format!("malformed approval line in {}", path.display()))?,
+        ))
+    } else if value.get("record").and_then(Value::as_str) == Some(SubagentRecord::KIND) {
+        Ok(BodyRow::Subagent(
+            serde_json::from_value(value)
+                .with_context(|| format!("malformed subagent line in {}", path.display()))?,
+        ))
+    } else if value.get("record").and_then(Value::as_str) == Some(CompactionLossRow::KIND) {
+        let row: CompactionLossRow = serde_json::from_value(value).with_context(|| {
+            format!("malformed compaction loss line in {}", path.display())
+        })?;
+        // The payload is opaque here, but it is a record object or it is
+        // nothing this crate can carry honestly: a bare string under `loss`
+        // would load as a row no reader could ever interpret.
+        if !row.loss.is_object() {
+            anyhow::bail!(
+                "malformed compaction loss line in {}: `loss` is not a JSON object",
+                path.display()
+            );
+        }
+        Ok(BodyRow::CompactionLoss(row))
+    } else if value.get("before").is_some() && value.get("after").is_some() {
+        Ok(BodyRow::Write(serde_json::from_value(value).with_context(
+            || format!("malformed write receipt line in {}", path.display()),
+        )?))
+    } else if value.get("prefix_hash").is_some() && value.get("role").is_none() {
+        Ok(BodyRow::Receipt(
+            serde_json::from_value(value)
+                .with_context(|| format!("malformed receipt line in {}", path.display()))?,
+        ))
+    } else if value.get("turn_id").is_some() && value.get("label").is_some() {
+        Ok(BodyRow::Checkpoint(
+            serde_json::from_value(value)
+                .with_context(|| format!("malformed checkpoint line in {}", path.display()))?,
+        ))
+    } else {
+        Ok(BodyRow::Message(
+            serde_json::from_value(value)
+                .with_context(|| format!("malformed message line in {}", path.display()))?,
+        ))
+    }
 }
 
 /// A session id: the creation millisecond, then 128 bits of operating-system
@@ -396,10 +634,35 @@ impl Session {
             checkpoints: Vec::new(),
             approvals: Vec::new(),
             subagents: Vec::new(),
+            compaction_losses: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             project_id: None,
+            incognito: false,
         }
+    }
+
+    /// A new incognito session: identical to [`Session::new`] except that
+    /// [`Session::is_incognito`] is `true` and [`Session::save`] refuses to
+    /// persist it. The session lives only in memory; losing the process
+    /// loses it, by design.
+    pub fn new_incognito(model: impl Into<String>) -> Self {
+        Self::new(model).with_incognito(true)
+    }
+
+    /// Set the incognito flag on a session being built, builder-style, so a
+    /// constructor that cannot take the flag (such as [`Session::from_rows`])
+    /// can still produce an incognito session:
+    /// `Session::from_rows(...).with_incognito(true)`.
+    pub fn with_incognito(mut self, incognito: bool) -> Self {
+        self.incognito = incognito;
+        self
+    }
+
+    /// Whether this session is incognito: kept only in memory, and refused
+    /// by [`Session::save`] rather than written to disk.
+    pub fn is_incognito(&self) -> bool {
+        self.incognito
     }
 
     /// Record one completed file edit.
@@ -410,6 +673,25 @@ impl Session {
     /// Record one approval decision.
     pub fn record_approval(&mut self, approval: ApprovalRecord) {
         self.approvals.push(approval);
+    }
+
+    /// Append one compaction loss record, carried verbatim.
+    ///
+    /// The payload must already carry its chain fields (`seq_in_session`,
+    /// `prev_hash`, and the `record_id` hashed over them): stamping is the
+    /// compacting writer's job, because only it can recompute the id. This
+    /// crate appends the row as given, so what was stamped is what a reload
+    /// reads back.
+    pub fn append_loss_record(&mut self, row: CompactionLossRow) {
+        self.compaction_losses.push(row);
+    }
+
+    /// Every compaction loss record this session carries, in append order.
+    ///
+    /// Termination is the caller's to interpret: this returns the rows, each
+    /// payload still owned by whichever crate compacted.
+    pub fn compaction_losses(&self) -> &[CompactionLossRow] {
+        &self.compaction_losses
     }
 
     /// Decisions recorded for one turn.
@@ -520,9 +802,11 @@ impl Session {
             checkpoints: Vec::new(),
             approvals: Vec::new(),
             subagents: Vec::new(),
+            compaction_losses: Vec::new(),
             input_tokens: 0,
             output_tokens: 0,
             project_id: None,
+            incognito: false,
         }
     }
 
@@ -654,20 +938,35 @@ impl Session {
     }
 
     /// Write the session, creating the directory if needed. Returns the path written.
+    ///
+    /// An incognito session ([`Session::is_incognito`]) is refused with an
+    /// error before anything touches the filesystem — no directory is
+    /// created and no file is written — so a caller that forgets to check
+    /// cannot persist one by accident. The refusal is an error rather than
+    /// a silent no-op so the caller notices: silently "succeeding" at not
+    /// saving is how a session the user expected to resume vanishes.
     pub fn save(&self, sessions_dir: &Path) -> Result<PathBuf> {
+        if self.incognito {
+            anyhow::bail!(
+                "incognito session {} is not saved: incognito sessions stay in memory and are never written to disk",
+                self.id
+            );
+        }
         fs::create_dir_all(sessions_dir)
             .with_context(|| format!("cannot create {}", sessions_dir.display()))?;
         let path = self.path(sessions_dir);
         let mut out = String::new();
         out.push_str(&serde_json::to_string(&Header {
-            // 4 added checkpoints. A reader accepts 1, 2, 3: `load` classifies each line by shape,
-            // so an older file keeps loading — and a *newer* one is refused by version instead of
-            // being mistaken for a corrupt one.
+            // Each row kind past messages bumped the version (see
+            // `FORMAT_VERSION`): `load` classifies each line by shape, so an
+            // older file keeps loading — and a *newer* one is refused by
+            // version instead of being mistaken for a corrupt one.
             version: FORMAT_VERSION,
             id: self.id.clone(),
             model: self.model.clone(),
             created_ms: self.created_ms,
             project_id: self.project_id.clone(),
+            incognito: self.incognito,
         })?);
         out.push('\n');
         for message in &self.messages {
@@ -692,6 +991,10 @@ impl Session {
         }
         for subagent in &self.subagents {
             out.push_str(&serde_json::to_string(subagent)?);
+            out.push('\n');
+        }
+        for loss in &self.compaction_losses {
+            out.push_str(&serde_json::to_string(loss)?);
             out.push('\n');
         }
         // Write-then-rename: a crash mid-save leaves the previous session intact rather
@@ -725,74 +1028,103 @@ impl Session {
                 FORMAT_VERSION
             );
         }
-        let mut messages = Vec::new();
-        let mut receipts: Vec<TurnReceipt> = Vec::new();
-        let mut writes = Vec::new();
-        let mut checkpoints = Vec::new();
-        let mut approvals = Vec::new();
-        let mut subagents = Vec::new();
+        let mut rows = BodyRows::default();
         for line in lines {
-            // Rows are told apart by shape (and by the `record` marker for the
-            // two that share fields): a message has a `role`, a turn receipt has
-            // a `prefix_hash`, a write receipt has both sides, a checkpoint has
-            // `turn_id` and `label`. That keeps older files readable without a
-            // migration.
-            let value: Value = serde_json::from_str(line)
-                .with_context(|| format!("malformed line in {}", path.display()))?;
-            if value.get("record").and_then(Value::as_str) == Some(ApprovalRecord::KIND) {
-                approvals.push(
-                    serde_json::from_value(value).with_context(|| {
-                        format!("malformed approval line in {}", path.display())
-                    })?,
-                );
-            } else if value.get("record").and_then(Value::as_str) == Some(SubagentRecord::KIND) {
-                subagents.push(
-                    serde_json::from_value(value).with_context(|| {
-                        format!("malformed subagent line in {}", path.display())
-                    })?,
-                );
-            } else if value.get("before").is_some() && value.get("after").is_some() {
-                writes.push(serde_json::from_value(value).with_context(|| {
-                    format!("malformed write receipt line in {}", path.display())
-                })?);
-            } else if value.get("prefix_hash").is_some() && value.get("role").is_none() {
-                receipts
-                    .push(serde_json::from_value(value).with_context(|| {
-                        format!("malformed receipt line in {}", path.display())
-                    })?);
-            } else if value.get("turn_id").is_some() && value.get("label").is_some() {
-                checkpoints.push(
-                    serde_json::from_value(value).with_context(|| {
-                        format!("malformed checkpoint line in {}", path.display())
-                    })?,
-                );
-            } else {
-                messages
-                    .push(serde_json::from_value(value).with_context(|| {
-                        format!("malformed message line in {}", path.display())
-                    })?);
+            rows.push(parse_body_line(line, path)?);
+        }
+        Ok(rows.into_session(header))
+    }
+
+    /// Read a session back, keeping the complete prefix when a body line is
+    /// damaged.
+    ///
+    /// Lines are parsed in order and the first line that cannot be parsed —
+    /// torn JSON, or well-formed JSON of the wrong shape — stops the load:
+    /// the session built from every complete line before it is returned with
+    /// a [`LoadReport`] naming the damage, instead of losing the whole file
+    /// to one bad line. Lines after the first bad one are dropped even when
+    /// they would parse, because what is missing between them and the good
+    /// prefix cannot be known.
+    ///
+    /// Tolerance covers body lines only. An unreadable file, an empty one,
+    /// an invalid header, and a header written by a newer format still fail
+    /// exactly as in [`Session::load`]: without a trustworthy header there
+    /// is no session identity to recover into. Blank lines are ignored, as
+    /// in `load`.
+    ///
+    /// Saving the returned session rewrites the file without the dropped
+    /// tail, so a caller that saves should surface the report first. That is
+    /// why there is deliberately no tolerant variant that discards the
+    /// report: the caller decides what the loss means before it becomes
+    /// permanent.
+    pub fn load_tolerant(path: &Path) -> Result<(Self, LoadReport)> {
+        let text =
+            fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let lines: Vec<&str> = text.lines().collect();
+        let mut index = 0;
+        while index < lines.len() && lines[index].trim().is_empty() {
+            index += 1;
+        }
+        let Some(header_line) = lines.get(index) else {
+            anyhow::bail!("session file is empty");
+        };
+        let header: Header =
+            serde_json::from_str(header_line).context("session header is not valid JSON")?;
+        if header.version > FORMAT_VERSION {
+            anyhow::bail!(
+                "{} was written by a newer memnoth (format {}); this build reads up to {}",
+                path.display(),
+                header.version,
+                FORMAT_VERSION
+            );
+        }
+        index += 1;
+
+        let mut rows = BodyRows::default();
+        let mut first_error_line = None;
+        let mut dropped_tail_lines = 0;
+        while index < lines.len() {
+            let line = lines[index];
+            if line.trim().is_empty() {
+                index += 1;
+                continue;
+            }
+            match parse_body_line(line, path) {
+                Ok(row) => {
+                    rows.push(row);
+                    index += 1;
+                }
+                Err(_) => {
+                    first_error_line = Some(index + 1);
+                    dropped_tail_lines = lines[index..]
+                        .iter()
+                        .filter(|damaged| !damaged.trim().is_empty())
+                        .count();
+                    break;
+                }
             }
         }
-        // The totals are the receipts' own numbers, not extra state: a resumed
-        // session has to show the same spend it showed before it was closed,
-        // and a file from before receipts existed simply has none.
-        let input_tokens = receipts.iter().map(|receipt| receipt.input_tokens).sum();
-        let output_tokens = receipts.iter().map(|receipt| receipt.output_tokens).sum();
-        Ok(Self {
-            id: header.id,
-            model: header.model,
-            created_ms: header.created_ms,
-            project_id: header.project_id,
-            messages,
-            receipts,
-            writes,
-            checkpoints,
-            approvals,
-            subagents,
-            input_tokens,
-            output_tokens,
-        })
+
+        let session = rows.into_session(header);
+        let report = LoadReport {
+            recovered_turns: session.turns().len(),
+            dropped_tail_lines,
+            first_error_line,
+        };
+        Ok((session, report))
     }
+}
+
+/// Load only the compaction loss rows from the session file at `path`, in
+/// append order.
+///
+/// For a caller that wants the loss chain without taking the whole session:
+/// the file is read exactly as [`Session::load`] reads it, so a missing,
+/// malformed or newer-than-supported file fails the same way here. A file
+/// written before `CompactionLossRow` rows existed (format v7) yields an
+/// empty vec, not an error.
+pub fn load_loss_records(path: &Path) -> Result<Vec<CompactionLossRow>> {
+    Ok(Session::load(path)?.compaction_losses().to_vec())
 }
 
 /// Milliseconds since the epoch.
@@ -1404,5 +1736,443 @@ mod tests {
         assert_eq!(back.subagents[0].status, "done");
         assert_eq!(back.subagents[0].usage.unwrap().tokens, 2_100);
         assert_eq!(back.messages.len(), 0, "a subagent row is not a message");
+    }
+
+    fn loss_row(record_id: &str, seq: usize, prev_hash: Option<&str>) -> CompactionLossRow {
+        CompactionLossRow::new(serde_json::json!({
+            "schema": "mn-compaction-loss/1",
+            "record_id": record_id,
+            "seq_in_session": seq,
+            "prev_hash": prev_hash,
+            "session_id": "sess-1",
+            "counts": { "summarised": 1, "dropped": 0 },
+        }))
+    }
+
+    #[test]
+    fn compaction_loss_rows_round_trip_with_their_chain_across_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("m");
+        session.user("first");
+        session.assistant("one");
+        let first = loss_row("id-a", 0, None);
+        let second = loss_row("id-b", 1, Some("id-a"));
+        session.append_loss_record(first.clone());
+        session.append_loss_record(second.clone());
+        assert_eq!(session.compaction_losses(), &[first.clone(), second.clone()]);
+
+        let path = session.save(dir.path()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\":7"), "{raw}");
+        assert!(
+            raw.contains("\"record\":\"compaction_loss\""),
+            "the rows carry their discriminator: {raw}"
+        );
+
+        let back = Session::load(&path).unwrap();
+        assert_eq!(back.compaction_losses(), &[first, second]);
+        assert_eq!(back.messages.len(), 2, "a loss row is not a message");
+        let losses = back.compaction_losses();
+        assert_eq!(losses[0].seq_in_session(), Some(0));
+        assert_eq!(losses[0].prev_hash(), None);
+        assert_eq!(losses[0].record_id(), Some("id-a"));
+        assert_eq!(losses[1].seq_in_session(), Some(1));
+        assert_eq!(
+            losses[1].prev_hash(),
+            Some("id-a"),
+            "the chain link survives the reload"
+        );
+        assert_eq!(losses[1].record_id(), Some("id-b"));
+        assert_eq!(
+            losses[1].loss["counts"]["summarised"],
+            serde_json::json!(1),
+            "the payload is carried verbatim, nested fields included"
+        );
+    }
+
+    #[test]
+    fn a_file_written_before_compaction_loss_rows_existed_loads_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.jsonl");
+        std::fs::write(
+            &path,
+            "{\"version\":6,\"id\":\"old\",\"model\":\"m\",\"created_ms\":1}\n\
+             {\"role\":\"user\",\"content\":\"hi\",\"at_ms\":1}\n\
+             {\"at_ms\":2,\"total_tokens\":10,\"prefix_hash\":\"0\",\"layer_tokens\":[0,0,0,10],\
+             \"pieces\":1,\"input_tokens\":5,\"output_tokens\":5,\"cache_read_tokens\":0,\
+             \"cache_write_tokens\":0}\n",
+        )
+        .unwrap();
+        let session = Session::load(&path).unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.receipts.len(), 1, "v6 rows still classify");
+        assert!(
+            session.compaction_losses().is_empty(),
+            "no loss rows before v7, and none are invented"
+        );
+        assert!(load_loss_records(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_loss_records_reads_the_rows_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("m");
+        session.user("hi");
+        session.append_loss_record(loss_row("id-a", 0, None));
+
+        let path = session.save(dir.path()).unwrap();
+        let rows = load_loss_records(&path).unwrap();
+        assert_eq!(rows, session.compaction_losses());
+        assert_eq!(rows[0].record, CompactionLossRow::KIND);
+    }
+
+    #[test]
+    fn a_compaction_loss_line_without_an_object_payload_is_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-loss.jsonl");
+        std::fs::write(
+            &path,
+            "{\"version\":7,\"id\":\"s\",\"model\":\"m\",\"created_ms\":1}\n\
+             {\"record\":\"compaction_loss\",\"loss\":\"not a record\"}\n",
+        )
+        .unwrap();
+        let error = format!("{:#}", Session::load(&path).unwrap_err());
+        assert!(error.contains("compaction loss"), "{error}");
+    }
+
+    const HEADER_LINE: &str = "{\"version\":7,\"id\":\"s1\",\"model\":\"m\",\"created_ms\":1}\n";
+
+    fn session_file(dir: &tempfile::TempDir, name: &str, contents: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn tolerant_load_recovers_the_prefix_before_a_torn_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(
+            &dir,
+            "torn-tail.jsonl",
+            &format!(
+                "{HEADER_LINE}\
+                 {{\"role\":\"user\",\"content\":\"hello\",\"at_ms\":1}}\n\
+                 {{\"role\":\"assistant\",\"content\":\"hi\",\"at_ms\":2}}\n\
+                 {{\"role\":\"user\",\"content\":\"hel"
+            ),
+        );
+
+        assert!(
+            Session::load(&path).is_err(),
+            "the strict load still refuses the whole file"
+        );
+
+        let (session, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[1].content, "hi");
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(report.dropped_tail_lines, 1);
+        assert_eq!(report.first_error_line, Some(4));
+        assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn tolerant_load_stops_at_a_torn_middle_line_and_keeps_only_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(
+            &dir,
+            "torn-middle.jsonl",
+            &format!(
+                "{HEADER_LINE}\
+                 {{\"role\":\"user\",\"content\":\"first\",\"at_ms\":1}}\n\
+                 {{\"role\":\"assistant\",\"content\":\"ans\n\
+                 {{\"role\":\"assistant\",\"content\":\"one\",\"at_ms\":2}}\n\
+                 {{\"role\":\"user\",\"content\":\"second\",\"at_ms\":3}}\n\
+                 {{\"role\":\"assistant\",\"content\":\"two\",\"at_ms\":4}}\n"
+            ),
+        );
+
+        let (session, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(
+            session.messages.len(),
+            1,
+            "later lines are dropped even though they would parse: the prefix is all that is known good"
+        );
+        assert_eq!(session.messages[0].content, "first");
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(
+            report.dropped_tail_lines, 4,
+            "the torn line and everything after it"
+        );
+        assert_eq!(report.first_error_line, Some(3));
+    }
+
+    #[test]
+    fn tolerant_load_refuses_an_empty_file_like_the_strict_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(&dir, "empty.jsonl", "");
+
+        let err = Session::load_tolerant(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+    }
+
+    #[test]
+    fn tolerant_load_of_an_all_valid_file_reports_no_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("m");
+        session.user("first");
+        session.assistant("one");
+        session.user("second");
+        session.assistant("two");
+        session.record_receipt(receipt(1, Some(10)));
+        let path = session.save(dir.path()).unwrap();
+
+        let (loaded, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(loaded.messages, session.messages);
+        assert_eq!(loaded.receipts, session.receipts);
+        assert_eq!(report.recovered_turns, 2);
+        assert_eq!(report.dropped_tail_lines, 0);
+        assert_eq!(report.first_error_line, None);
+        assert!(report.is_clean());
+        assert_eq!(
+            loaded.messages.len(),
+            Session::load(&path).unwrap().messages.len(),
+            "a clean tolerant load agrees with the strict one"
+        );
+    }
+
+    #[test]
+    fn tolerant_load_recovers_the_prefix_before_json_truncated_at_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(
+            &dir,
+            "truncated.jsonl",
+            &format!(
+                "{HEADER_LINE}\
+                 {{\"role\":\"user\",\"content\":\"hello\",\"at_ms\":1}}\n\
+                 {{\"role\":\"assistant\",\"content\":\"hi\",\"at_ms\":2}}\n\
+                 {{\"role\":\"user\",\"content\":\"a question cut off mid-str"
+            ),
+        );
+
+        let (session, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(report.dropped_tail_lines, 1);
+        assert_eq!(report.first_error_line, Some(4));
+    }
+
+    #[test]
+    fn tolerant_load_stops_at_a_well_formed_line_with_the_wrong_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        // Valid JSON, but a message with neither `content` nor `at_ms`: the
+        // typed parse fails where the syntax parse succeeds, and stopping
+        // there is the same rule as for a torn line.
+        let path = session_file(
+            &dir,
+            "wrong-shape.jsonl",
+            &format!(
+                "{HEADER_LINE}\
+                 {{\"role\":\"user\",\"content\":\"first\",\"at_ms\":1}}\n\
+                 {{\"role\":\"user\"}}\n\
+                 {{\"role\":\"assistant\",\"content\":\"one\",\"at_ms\":2}}\n"
+            ),
+        );
+
+        let (session, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(report.dropped_tail_lines, 2);
+        assert_eq!(report.first_error_line, Some(3));
+    }
+
+    #[test]
+    fn tolerant_load_ignores_blank_lines_but_counts_them_in_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(
+            &dir,
+            "blanks.jsonl",
+            &format!(
+                "{HEADER_LINE}\
+                 {{\"role\":\"user\",\"content\":\"first\",\"at_ms\":1}}\n\
+                 \n\
+                 not json\n\
+                 {{\"role\":\"assistant\",\"content\":\"one\",\"at_ms\":2}}\n"
+            ),
+        );
+
+        let (session, report) = Session::load_tolerant(&path).unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(report.recovered_turns, 1);
+        assert_eq!(
+            report.dropped_tail_lines, 2,
+            "the blank line is not a dropped line"
+        );
+        assert_eq!(
+            report.first_error_line,
+            Some(4),
+            "line 3 is blank, so the bad line is physical line 4"
+        );
+    }
+
+    #[test]
+    fn tolerant_load_still_refuses_a_bad_header_and_a_newer_format() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let bad_header = session_file(&dir, "bad-header.jsonl", "not a header\n");
+        let err = Session::load_tolerant(&bad_header).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session header is not valid JSON"),
+            "{err:#}"
+        );
+
+        let future = FORMAT_VERSION + 1;
+        let newer = session_file(
+            &dir,
+            "newer.jsonl",
+            &format!("{{\"version\":{future},\"id\":\"f\",\"model\":\"m\",\"created_ms\":1}}\n"),
+        );
+        let err = Session::load_tolerant(&newer).unwrap_err();
+        assert!(format!("{err:#}").contains("newer memnoth"), "{err:#}");
+    }
+
+    fn header(incognito: bool) -> Header {
+        Header {
+            version: FORMAT_VERSION,
+            id: "s1".into(),
+            model: "m".into(),
+            created_ms: 1,
+            project_id: None,
+            incognito,
+        }
+    }
+
+    #[test]
+    fn a_new_session_is_not_incognito_and_the_header_omits_the_default() {
+        let session = Session::new("m");
+        assert!(!session.incognito);
+        assert!(!session.is_incognito());
+
+        // `false` is the default, so it is not written at all: a normal
+        // session file stays byte-for-byte what it was before the field
+        // existed, and reading it back still yields `false`.
+        let text = serde_json::to_string(&header(false)).unwrap();
+        assert!(!text.contains("incognito"), "{text}");
+        let back: Header = serde_json::from_str(&text).unwrap();
+        assert!(!back.incognito);
+    }
+
+    #[test]
+    fn an_incognito_header_round_trips_as_true() {
+        let text = serde_json::to_string(&header(true)).unwrap();
+        assert!(text.contains("\"incognito\":true"), "{text}");
+        let back: Header = serde_json::from_str(&text).unwrap();
+        assert!(back.incognito);
+    }
+
+    #[test]
+    fn incognito_constructors_mark_the_session_and_a_fork_keeps_the_mark() {
+        let via_new = Session::new_incognito("m");
+        assert!(via_new.incognito);
+        assert!(via_new.is_incognito());
+
+        let via_builder = Session::new("m").with_incognito(true);
+        assert!(via_builder.is_incognito());
+
+        let from_rows = Session::from_rows("rows-id", "m", [(Role::User, "hi".to_string())])
+            .with_incognito(true);
+        assert!(from_rows.is_incognito());
+
+        // Clearing is a construction-time choice, not a live toggle: the
+        // builder takes the value it is given.
+        assert!(
+            !Session::new_incognito("m")
+                .with_incognito(false)
+                .is_incognito()
+        );
+
+        // A fork is a copy of the same conversation, so it inherits the
+        // mark — and with it the save refusal.
+        assert!(via_new.fork("t1").is_incognito());
+    }
+
+    #[test]
+    fn saving_an_incognito_session_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // A sessions dir that does not exist yet: the refusal must happen
+        // before the save creates anything, not after.
+        let sessions_dir = dir.path().join("sessions");
+        let mut session = Session::new_incognito("m");
+        session.user("a secret that stays in memory");
+
+        let err = session.save(&sessions_dir).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("incognito"), "{message}");
+
+        assert!(
+            !sessions_dir.join(format!("{}.jsonl", session.id)).exists(),
+            "no session file may appear for an incognito session"
+        );
+        assert!(
+            !sessions_dir.exists(),
+            "the refusal precedes directory creation, so nothing is left behind"
+        );
+    }
+
+    #[test]
+    fn a_file_written_before_incognito_existed_loads_as_not_incognito() {
+        let dir = tempfile::tempdir().unwrap();
+        // No `incognito` key in the header at all — the shape every file
+        // written before this field existed has.
+        let path = session_file(
+            &dir,
+            "pre-incognito.jsonl",
+            "{\"version\":6,\"id\":\"old\",\"model\":\"m\",\"created_ms\":1}\n\
+             {\"role\":\"user\",\"content\":\"hi\",\"at_ms\":1}\n",
+        );
+
+        let session = Session::load(&path).unwrap();
+        assert!(!session.incognito);
+        assert!(!session.is_incognito());
+
+        let (tolerant, report) = Session::load_tolerant(&path).unwrap();
+        assert!(report.is_clean());
+        assert!(!tolerant.is_incognito());
+    }
+
+    #[test]
+    fn a_header_marked_incognito_loads_as_incognito_and_then_refuses_to_save() {
+        // `save` never writes such a file, but an explicitly exported
+        // transcript can carry the mark; loading it must surface the mark
+        // in memory, and saving that session must refuse in turn.
+        let dir = tempfile::tempdir().unwrap();
+        let path = session_file(
+            &dir,
+            "exported-incognito.jsonl",
+            "{\"version\":6,\"id\":\"exp\",\"model\":\"m\",\"created_ms\":1,\"incognito\":true}\n\
+             {\"role\":\"user\",\"content\":\"hi\",\"at_ms\":1}\n",
+        );
+
+        let session = Session::load(&path).unwrap();
+        assert!(session.incognito);
+        assert!(session.is_incognito());
+        assert_eq!(session.messages.len(), 1);
+
+        let out = dir.path().join("elsewhere");
+        let err = session.save(&out).unwrap_err();
+        assert!(format!("{err:#}").contains("incognito"), "{err:#}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_normal_session_still_round_trips_through_disk_as_not_incognito() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("m");
+        session.user("hi");
+        let path = session.save(dir.path()).unwrap();
+
+        let back = Session::load(&path).unwrap();
+        assert!(!back.is_incognito());
+        assert_eq!(back.messages, session.messages);
     }
 }

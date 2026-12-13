@@ -57,6 +57,22 @@ pub struct SessionSummary {
     pub modified_ms: i64,
     /// Messages on disk.
     pub messages: usize,
+    /// User turns in the recovered prefix of the file.
+    ///
+    /// Mirrors `LoadReport::recovered_turns`: for a file that parsed whole
+    /// this is the session's turn count; for a torn one it is the turns
+    /// before the first damaged line. `0` when the file could not be read
+    /// at all (no trustworthy header), which `messages` also being `0`
+    /// with an empty model distinguishes from a clean empty session.
+    pub recovered_turns: usize,
+    /// Non-empty lines dropped from the first damaged line to end of file.
+    ///
+    /// `0` for a file that parsed whole, and likewise `0` when the file
+    /// could not be read at all.
+    pub dropped_tail_lines: usize,
+    /// 1-based physical line number of the first damaged body line, or
+    /// `None` when the whole file parsed (or could not be read at all).
+    pub first_error_line: Option<usize>,
     /// The first thing the person asked, flattened and shortened.
     ///
     /// A name is a filename, so it cannot be "fix the login redirect" without
@@ -229,17 +245,28 @@ impl SessionStore {
         files
             .into_iter()
             .map(|(name, path, modified_ms)| {
-                let (model, created_ms, messages, title) = match Session::load(&path) {
-                    Ok(session) => {
+                let (
+                    model,
+                    created_ms,
+                    messages,
+                    title,
+                    recovered_turns,
+                    dropped_tail_lines,
+                    first_error_line,
+                ) = match Session::load_tolerant(&path) {
+                    Ok((session, report)) => {
                         let title = title_of(&session);
                         (
                             session.model,
                             session.created_ms,
                             session.messages.len(),
                             title,
+                            report.recovered_turns,
+                            report.dropped_tail_lines,
+                            report.first_error_line,
                         )
                     }
-                    Err(_) => (String::new(), 0, 0, String::new()),
+                    Err(_) => (String::new(), 0, 0, String::new(), 0, 0, None),
                 };
                 SessionSummary {
                     name,
@@ -248,6 +275,9 @@ impl SessionStore {
                     modified_ms,
                     messages,
                     title,
+                    recovered_turns,
+                    dropped_tail_lines,
+                    first_error_line,
                     path: path.display().to_string(),
                 }
             })
@@ -256,9 +286,12 @@ impl SessionStore {
 
     /// Every session on disk, newest first.
     ///
-    /// A file that cannot be parsed is listed with `messages: 0` rather than
-    /// skipped: a corrupted session the user can see beats one that vanished
-    /// from the picker without a word.
+    /// A torn file is listed with its recovered prefix and its drop counts
+    /// rather than as empty: the header and the complete lines before the
+    /// damage are what a person can still act on. A file that cannot be
+    /// read at all (no trustworthy header) is listed with `messages: 0`
+    /// rather than skipped: a corrupted session the user can see beats one
+    /// that vanished from the picker without a word.
     pub fn list(&self) -> Vec<SessionSummary> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -272,17 +305,28 @@ impl SessionStore {
             let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            let (model, created_ms, messages, title) = match Session::load(&path) {
-                Ok(session) => {
+            let (
+                model,
+                created_ms,
+                messages,
+                title,
+                recovered_turns,
+                dropped_tail_lines,
+                first_error_line,
+            ) = match Session::load_tolerant(&path) {
+                Ok((session, report)) => {
                     let title = title_of(&session);
                     (
                         session.model,
                         session.created_ms,
                         session.messages.len(),
                         title,
+                        report.recovered_turns,
+                        report.dropped_tail_lines,
+                        report.first_error_line,
                     )
                 }
-                Err(_) => (String::new(), 0, 0, String::new()),
+                Err(_) => (String::new(), 0, 0, String::new(), 0, 0, None),
             };
             let modified_ms = entry
                 .metadata()
@@ -298,6 +342,9 @@ impl SessionStore {
                 modified_ms,
                 messages,
                 title,
+                recovered_turns,
+                dropped_tail_lines,
+                first_error_line,
                 path: path.display().to_string(),
             });
         }
@@ -574,6 +621,46 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "broken");
         assert_eq!(rows[0].messages, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torn_tail_is_listed_with_its_recovered_prefix_and_drop_count() {
+        let dir = std::env::temp_dir().join(format!("memnoth-torn-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::new(&dir);
+        let (mut session, _) = store.load_or_create("torn").unwrap();
+        store.record(&mut session, "hello", "hi").unwrap();
+        // A write cut off mid-line at end of file: the strict load refuses
+        // the whole file, the listing keeps the complete prefix instead.
+        let path = store.path("torn").unwrap();
+        assert!(Session::load(&path).is_ok());
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"{\"role\":\"user\",\"content\":\"hel")
+                .unwrap();
+        }
+        assert!(
+            Session::load(&path).is_err(),
+            "the strict load refuses a torn tail"
+        );
+
+        let rows = store.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "torn");
+        assert_eq!(
+            rows[0].model, SESSION_MODEL,
+            "the header survives the torn tail"
+        );
+        assert_eq!(rows[0].messages, 2, "the recovered prefix, not zero");
+        assert_eq!(rows[0].title, "hello");
+        assert_eq!(rows[0].recovered_turns, 1);
+        assert_eq!(rows[0].dropped_tail_lines, 1);
+        assert_eq!(rows[0].first_error_line, Some(4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

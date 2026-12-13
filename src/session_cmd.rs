@@ -115,6 +115,34 @@ pub fn resume(ctx: &AppContext, name: &str) -> Result<Outcome> {
     Ok(Outcome::new("session.resume", text, data))
 }
 
+/// The one-line account of a torn tail: what the recovered prefix holds and
+/// what was dropped. `None` for a clean file, so a clean listing or status
+/// prints nothing extra.
+fn torn_tail_note(
+    recovered_turns: usize,
+    dropped_tail_lines: usize,
+    first_error_line: Option<usize>,
+) -> Option<String> {
+    if dropped_tail_lines == 0 {
+        return None;
+    }
+    let turns = if recovered_turns == 1 {
+        "turn"
+    } else {
+        "turns"
+    };
+    let lines = if dropped_tail_lines == 1 {
+        "tail line"
+    } else {
+        "tail lines"
+    };
+    let note = format!("recovered {recovered_turns} {turns}; dropped {dropped_tail_lines} {lines}");
+    Some(match first_error_line {
+        Some(line) => format!("{note}, first damaged line {line}"),
+        None => note,
+    })
+}
+
 /// `memnoth session list [--json]` — list all sessions.
 pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
     let store = SessionStore::new(&ctx.sessions_dir);
@@ -126,6 +154,9 @@ pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
             "model": s.model,
             "created_ms": s.created_ms,
             "messages": s.messages,
+            "recovered_turns": s.recovered_turns,
+            "dropped_tail_lines": s.dropped_tail_lines,
+            "first_error_line": s.first_error_line,
             "path": s.path,
         })).collect::<Vec<_>>(),
         "count": sessions.len(),
@@ -139,10 +170,16 @@ pub fn list(ctx: &AppContext, _json: bool) -> Result<Outcome> {
             let created = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(s.created_ms)
                 .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            lines.push(format!(
+            let mut line = format!(
                 "{}  {}  {} messages  {}",
                 s.name, created, s.messages, s.model
-            ));
+            );
+            if let Some(note) =
+                torn_tail_note(s.recovered_turns, s.dropped_tail_lines, s.first_error_line)
+            {
+                line.push_str(&format!(" ({note})"));
+            }
+            lines.push(line);
         }
         lines.join("\n")
     };
@@ -163,8 +200,10 @@ pub fn status(ctx: &AppContext, name: Option<&str>, _json: bool) -> Result<Outco
         bail!("session '{}' not found", validated);
     }
 
-    let session =
-        Session::load(&path).with_context(|| format!("cannot load session {}", path.display()))?;
+    // Read-only: nothing here saves, so a torn tail costs only the damaged
+    // lines and the report can state the loss instead of refusing the file.
+    let (session, report) = Session::load_tolerant(&path)
+        .with_context(|| format!("cannot load session {}", path.display()))?;
 
     let (spend_micros, priced_turns) = session.spend();
 
@@ -173,6 +212,9 @@ pub fn status(ctx: &AppContext, name: Option<&str>, _json: bool) -> Result<Outco
         "model": session.model,
         "created_ms": session.created_ms,
         "messages": session.messages.len(),
+        "recovered_turns": report.recovered_turns,
+        "dropped_tail_lines": report.dropped_tail_lines,
+        "first_error_line": report.first_error_line,
         "user_messages": session.messages.iter().filter(|m| m.role == Role::User).count(),
         "assistant_messages": session.messages.iter().filter(|m| m.role == Role::Assistant).count(),
         "tool_messages": session.messages.iter().filter(|m| m.role == Role::Tool).count(),
@@ -237,6 +279,15 @@ Trust: {} — {}",
             },
             crate::trust::canonical(&ctx.root).display()
         );
+
+    let text = match torn_tail_note(
+        report.recovered_turns,
+        report.dropped_tail_lines,
+        report.first_error_line,
+    ) {
+        Some(note) => format!("{text}\nNote: {note}"),
+        None => text,
+    };
 
     Ok(Outcome::new("session.status", text, data))
 }
@@ -1134,4 +1185,113 @@ fn redact_secret(text: &str) -> String {
         })
         .collect();
     redacted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_context(dir: &std::path::Path) -> AppContext {
+        AppContext {
+            root: dir.to_path_buf(),
+            previous_root: None,
+            added_roots: Vec::new(),
+            trust_folder: false,
+            home: dir.to_path_buf(),
+            vault_path: dir.join("vault.db"),
+            namespace: "default".to_string(),
+            graph_path: dir.join(".memnoth/graph.db"),
+            sessions_dir: dir.join("sessions"),
+            config_path: dir.join("config.toml"),
+            config: crate::context::Config::default(),
+            json: false,
+            quiet: true,
+            progress_tx: None,
+            exe_path: std::path::PathBuf::from("mn"),
+        }
+    }
+
+    /// One complete exchange, then a write cut off mid-line at end of file.
+    fn torn_session(ctx: &AppContext) {
+        let store = SessionStore::new(&ctx.sessions_dir);
+        let (mut session, _) = store.load_or_create("torn").unwrap();
+        store.record(&mut session, "hello", "hi").unwrap();
+        let path = store.path("torn").unwrap();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"role\":\"user\",\"content\":\"hel")
+            .unwrap();
+    }
+
+    #[test]
+    fn list_surfaces_a_torn_tail_in_text_and_json() {
+        let dir = std::env::temp_dir().join(format!("memnoth-list-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = scratch_context(&dir);
+        torn_session(&ctx);
+
+        let outcome = list(&ctx, true).unwrap();
+        assert_eq!(outcome.data["count"], 1);
+        let row = &outcome.data["sessions"][0];
+        assert_eq!(row["name"], "torn");
+        assert_eq!(row["messages"], 2, "the recovered prefix, not zero");
+        assert_eq!(row["recovered_turns"], 1);
+        assert_eq!(row["dropped_tail_lines"], 1);
+        assert_eq!(row["first_error_line"], 4);
+        assert!(
+            outcome
+                .text
+                .contains("recovered 1 turn; dropped 1 tail line, first damaged line 4"),
+            "{}",
+            outcome.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_surfaces_a_torn_tail_in_text_and_json() {
+        let dir = std::env::temp_dir().join(format!("memnoth-status-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = scratch_context(&dir);
+        torn_session(&ctx);
+
+        let outcome = status(&ctx, Some("torn"), true).unwrap();
+        assert_eq!(outcome.data["messages"], 2);
+        assert_eq!(outcome.data["recovered_turns"], 1);
+        assert_eq!(outcome.data["dropped_tail_lines"], 1);
+        assert_eq!(outcome.data["first_error_line"], 4);
+        assert!(
+            outcome
+                .text
+                .contains("Note: recovered 1 turn; dropped 1 tail line, first damaged line 4"),
+            "{}",
+            outcome.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clean_session_reports_no_drops_and_no_note() {
+        let dir = std::env::temp_dir().join(format!("memnoth-clean-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = scratch_context(&dir);
+        let store = SessionStore::new(&ctx.sessions_dir);
+        let (mut session, _) = store.load_or_create("clean").unwrap();
+        store.record(&mut session, "hello", "hi").unwrap();
+
+        let listed = list(&ctx, true).unwrap();
+        let row = &listed.data["sessions"][0];
+        assert_eq!(row["recovered_turns"], 1);
+        assert_eq!(row["dropped_tail_lines"], 0);
+        assert!(row["first_error_line"].is_null());
+        assert!(!listed.text.contains("dropped"), "{}", listed.text);
+
+        let shown = status(&ctx, Some("clean"), true).unwrap();
+        assert_eq!(shown.data["dropped_tail_lines"], 0);
+        assert!(!shown.text.contains("Note:"), "{}", shown.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
