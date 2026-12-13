@@ -16,8 +16,13 @@
 //!   the reason; re-blocking a blocked item replaces its reason.
 //!
 //! Queries: `next_pending` is the first `Pending` item in order
-//! (`Done`, `Skipped` and `Blocked` items are passed over), and
-//! `first_blocked` is the first `Blocked` item in order.
+//! (`Done`, `Skipped` and `Blocked` items are passed over),
+//! `first_blocked` is the first `Blocked` item in order, and
+//! `items_with_state` / `count_with_state` select every item in a
+//! given state, in checklist order. `completion_percent` is
+//! `done * 100 / total` by integer division, defined as 0 for an
+//! empty checklist, and `is_all_done_or_skipped` is true when no
+//! item is `Pending` or `Blocked` (vacuously true when empty).
 //!
 //! Rendering: [`render_checklist_text`] formats one line per item in
 //! order, with a `progress: <done>/<total>` footer, and no trailing
@@ -230,6 +235,17 @@ impl OnboardingChecklist {
         (done, self.items.len())
     }
 
+    /// Whole-number completion percentage: `done * 100 / total` from
+    /// [`Self::progress`], truncated by integer division. Returns 0
+    /// for an empty checklist, where there is no total to divide by.
+    pub fn completion_percent(&self) -> u32 {
+        let (done, total) = self.progress();
+        if total == 0 {
+            return 0;
+        }
+        (done * 100 / total) as u32
+    }
+
     /// The first `Pending` item in order, if any. `Done`, `Skipped`
     /// and `Blocked` items are passed over, so a blocked item is
     /// never the next pending item; use [`Self::first_blocked`] to
@@ -249,9 +265,37 @@ impl OnboardingChecklist {
             .find(|item| item.state == ChecklistState::Blocked)
     }
 
+    /// Every item in `state`, in checklist order. Empty when no item
+    /// has that state, including for an empty checklist.
+    pub fn items_with_state(&self, state: ChecklistState) -> Vec<&ChecklistItem> {
+        self.items
+            .iter()
+            .filter(|item| item.state == state)
+            .collect()
+    }
+
+    /// How many items are in `state`. Zero when no item has that
+    /// state, including for an empty checklist.
+    pub fn count_with_state(&self, state: ChecklistState) -> usize {
+        self.items.iter().filter(|item| item.state == state).count()
+    }
+
     /// True only when no item is `Pending` or `Blocked`: every item is
     /// `Done` or `Skipped` (vacuously true for an empty checklist).
     pub fn is_complete(&self) -> bool {
+        !self.items.iter().any(|item| {
+            matches!(
+                item.state,
+                ChecklistState::Pending | ChecklistState::Blocked
+            )
+        })
+    }
+
+    /// True when every item is `Done` or `Skipped`: no `Pending` and
+    /// no `Blocked` item remains. Vacuously true for an empty
+    /// checklist. Equivalent to [`Self::is_complete`], named for the
+    /// exact states it admits.
+    pub fn is_all_done_or_skipped(&self) -> bool {
         !self.items.iter().any(|item| {
             matches!(
                 item.state,
@@ -411,6 +455,72 @@ mod tests {
     }
 
     #[test]
+    fn completion_percent_at_zero_quarter_half_and_full() {
+        let mut checklist = default_checklist();
+        assert_eq!(checklist.completion_percent(), 0);
+
+        checklist.complete("connect-model-key").unwrap();
+        assert_eq!(checklist.completion_percent(), 25);
+
+        checklist.complete("index-repo").unwrap();
+        assert_eq!(checklist.completion_percent(), 50);
+
+        checklist.complete("register-mcp-host").unwrap();
+        checklist.complete("run-doctor").unwrap();
+        assert_eq!(checklist.completion_percent(), 100);
+    }
+
+    #[test]
+    fn completion_percent_truncates_by_integer_division() {
+        let mut checklist = OnboardingChecklist::new(vec![
+            ChecklistItem::new("a", "A"),
+            ChecklistItem::new("b", "B"),
+            ChecklistItem::new("c", "C"),
+        ]);
+        checklist.complete("a").unwrap();
+        assert_eq!(checklist.completion_percent(), 33);
+    }
+
+    #[test]
+    fn completion_percent_is_zero_for_empty_checklist() {
+        let checklist = OnboardingChecklist::new(vec![]);
+        assert_eq!(checklist.progress(), (0, 0));
+        assert_eq!(checklist.completion_percent(), 0);
+    }
+
+    #[test]
+    fn is_all_done_or_skipped_for_done_skipped_pending_and_blocked() {
+        let mut checklist = default_checklist();
+        assert!(!checklist.is_all_done_or_skipped());
+
+        checklist.complete("connect-model-key").unwrap();
+        checklist.skip("index-repo").unwrap();
+        checklist.complete("register-mcp-host").unwrap();
+        checklist.skip("run-doctor").unwrap();
+        assert!(checklist.is_all_done_or_skipped());
+
+        checklist.reset();
+        checklist.skip("connect-model-key").unwrap();
+        checklist.skip("index-repo").unwrap();
+        checklist.skip("register-mcp-host").unwrap();
+        checklist.skip("run-doctor").unwrap();
+        assert!(checklist.is_all_done_or_skipped(), "all skipped");
+
+        checklist.reset();
+        checklist.block("index-repo", "waiting for access").unwrap();
+        assert!(
+            !checklist.is_all_done_or_skipped(),
+            "a blocked item remains"
+        );
+    }
+
+    #[test]
+    fn is_all_done_or_skipped_is_true_for_empty_checklist() {
+        let checklist = OnboardingChecklist::new(vec![]);
+        assert!(checklist.is_all_done_or_skipped());
+    }
+
+    #[test]
     fn render_default_checklist_exact_text() {
         let checklist = default_checklist();
         assert_eq!(
@@ -440,5 +550,90 @@ mod tests {
     fn render_empty_checklist_is_progress_footer_only() {
         let checklist = OnboardingChecklist::new(vec![]);
         assert_eq!(render_checklist_text(&checklist), "progress: 0/0");
+    }
+
+    fn mixed_checklist() -> OnboardingChecklist {
+        fn item(id: &str, label: &str, state: ChecklistState) -> ChecklistItem {
+            let mut item = ChecklistItem::new(id, label);
+            item.state = state;
+            if state == ChecklistState::Blocked {
+                item.blocked_reason = Some("waiting for access".to_string());
+            }
+            item
+        }
+
+        OnboardingChecklist::new(vec![
+            item("a-pending", "A", ChecklistState::Pending),
+            item("b-done", "B", ChecklistState::Done),
+            item("c-pending", "C", ChecklistState::Pending),
+            item("d-skipped", "D", ChecklistState::Skipped),
+            item("e-blocked", "E", ChecklistState::Blocked),
+            item("f-done", "F", ChecklistState::Done),
+            item("g-pending", "G", ChecklistState::Pending),
+            item("h-blocked", "H", ChecklistState::Blocked),
+            item("i-skipped", "I", ChecklistState::Skipped),
+        ])
+    }
+
+    #[test]
+    fn items_with_state_filters_each_state_on_mixed_checklist() {
+        let checklist = mixed_checklist();
+        let cases: [(ChecklistState, Vec<&str>); 4] = [
+            (
+                ChecklistState::Pending,
+                vec!["a-pending", "c-pending", "g-pending"],
+            ),
+            (ChecklistState::Done, vec!["b-done", "f-done"]),
+            (ChecklistState::Skipped, vec!["d-skipped", "i-skipped"]),
+            (ChecklistState::Blocked, vec!["e-blocked", "h-blocked"]),
+        ];
+
+        for (state, expected) in cases {
+            let filtered = checklist.items_with_state(state);
+            let ids: Vec<&str> = filtered.iter().map(|item| item.id.as_str()).collect();
+            assert_eq!(ids, expected, "state {state}");
+            assert!(
+                filtered.iter().all(|item| item.state == state),
+                "state {state}"
+            );
+            assert_eq!(
+                checklist.count_with_state(state),
+                expected.len(),
+                "state {state}"
+            );
+            assert_eq!(checklist.count_with_state(state), filtered.len());
+        }
+    }
+
+    #[test]
+    fn items_with_state_preserves_checklist_order() {
+        let checklist = mixed_checklist();
+
+        let pending = checklist.items_with_state(ChecklistState::Pending);
+        assert!(std::ptr::eq(pending[0], &checklist.items[0]));
+        assert!(std::ptr::eq(pending[1], &checklist.items[2]));
+        assert!(std::ptr::eq(pending[2], &checklist.items[6]));
+
+        let done = checklist.items_with_state(ChecklistState::Done);
+        assert!(std::ptr::eq(done[0], &checklist.items[1]));
+        assert!(std::ptr::eq(done[1], &checklist.items[5]));
+    }
+
+    #[test]
+    fn items_with_state_and_count_are_zero_on_empty_checklist() {
+        let checklist = OnboardingChecklist::new(vec![]);
+
+        for state in [
+            ChecklistState::Pending,
+            ChecklistState::Done,
+            ChecklistState::Skipped,
+            ChecklistState::Blocked,
+        ] {
+            assert!(
+                checklist.items_with_state(state).is_empty(),
+                "state {state}"
+            );
+            assert_eq!(checklist.count_with_state(state), 0, "state {state}");
+        }
     }
 }

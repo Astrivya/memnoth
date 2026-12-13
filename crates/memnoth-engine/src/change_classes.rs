@@ -19,8 +19,10 @@
 //!
 //! [`classify_changes`] applies [`classify_change`] to a batch while
 //! keeping each result paired with its original index,
-//! [`summarize_classes`] reduces such pairs to per-class counts, and
-//! [`render_change_summary`] renders pairs as a plain-text summary.
+//! [`summarize_classes`] reduces such pairs to per-class counts,
+//! [`render_change_summary`] renders pairs as a plain-text summary, and
+//! [`summarize_observations`] composes the last two steps for a batch of
+//! observations.
 
 /// The class of a single graph change to one symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -174,6 +176,15 @@ pub fn render_change_summary(pairs: &[(usize, ChangeClass)]) -> String {
     rendered
 }
 
+/// Summarize a batch of observations as a plain-text summary.
+///
+/// This is exactly `render_change_summary(&classify_changes(observations))`:
+/// unchanged observations are skipped, changed ones keep their original
+/// indices, and an input with no changes renders as `no changes`.
+pub fn summarize_observations(observations: &[ChangeObservation]) -> String {
+    render_change_summary(&classify_changes(observations))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +298,67 @@ mod tests {
     fn empty_input_yields_empty_output() {
         assert!(classify_changes(&[]).is_empty());
         assert!(summarize_classes(&[]).is_empty());
+    }
+
+    #[test]
+    fn summarize_observations_matches_manual_composition_and_exact_string() {
+        let observations = vec![
+            present("fn"),
+            ChangeObservation {
+                after_kind: Some("fn".to_string()),
+                ..ChangeObservation::default()
+            },
+            ChangeObservation {
+                before_doc_hash: Some("before".to_string()),
+                after_doc_hash: Some("after".to_string()),
+                ..present("fn")
+            },
+            ChangeObservation {
+                before_kind: Some("fn".to_string()),
+                ..ChangeObservation::default()
+            },
+            ChangeObservation::default(),
+            ChangeObservation {
+                moved: true,
+                ..present("fn")
+            },
+            ChangeObservation {
+                after_signature_hash: Some("other".to_string()),
+                ..present("fn")
+            },
+        ];
+
+        let expected = "1: added_symbol\n\
+                        2: doc_only_changed\n\
+                        3: removed_symbol\n\
+                        5: moved_symbol\n\
+                        6: signature_changed\n\
+                        added_symbol: 1\n\
+                        removed_symbol: 1\n\
+                        signature_changed: 1\n\
+                        moved_symbol: 1\n\
+                        doc_only_changed: 1";
+
+        assert_eq!(summarize_observations(&observations), expected);
+        assert_eq!(
+            summarize_observations(&observations),
+            render_change_summary(&classify_changes(&observations))
+        );
+    }
+
+    #[test]
+    fn summarize_observations_of_all_unchanged_is_no_changes() {
+        let observations = vec![
+            present("fn"),
+            present("struct"),
+            ChangeObservation::default(),
+        ];
+
+        assert_eq!(summarize_observations(&observations), "no changes");
+    }
+
+    #[test]
+    fn summarize_observations_of_empty_input_is_no_changes() {
+        assert_eq!(summarize_observations(&[]), "no changes");
     }
 }
