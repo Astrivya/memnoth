@@ -16,6 +16,8 @@
 //! * [`rank_candidates`] and [`choose_candidate`] (slice 3) order the known
 //!   candidates for one subject by effective weight and pick the top one
 //!   only when its weight is positive.
+//! * [`merge_snapshots`] (slice 4) combines two snapshots pair by pair,
+//!   adding the weight buckets of any pair present in both.
 //!
 //! Everything is pure and integer-based: no clocks, no files, no network.
 //! The weight constants below are the published parameters of this slice;
@@ -404,7 +406,7 @@ pub fn load_adjusted_weight(kind: RouteKind, weight: i32, open_accepted_offers: 
     weight.saturating_sub(load_demotion(kind, open_accepted_offers))
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 /// The candidate's answer to an offer in a [`RoutingInbox`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -464,6 +466,45 @@ impl RoutingWeightsSnapshot {
     pub fn effective_weight(&self, candidate: &str, subject: &str) -> i32 {
         self.inputs_for(candidate, subject)
             .map_or(0, RoutingWeightInputs::effective_weight)
+    }
+}
+
+/// Combine two snapshots into one, pair by pair.
+///
+/// A pair present in only one snapshot carries over unchanged. A pair
+/// present in both is summed bucket by bucket — accepted, redirect, and
+/// decline weights each add separately (saturating, as elsewhere in this
+/// module) — so the merged pair records *why* its weight moved, not just
+/// the total. The result carries one input per pair, ordered by candidate
+/// then subject, whatever order the inputs stored their pairs in, and
+/// merging is commutative: swapping the arguments yields the same
+/// snapshot. Merging with an empty snapshot is the identity on a snapshot
+/// that already satisfies the ordering invariant.
+pub fn merge_snapshots(
+    a: &RoutingWeightsSnapshot,
+    b: &RoutingWeightsSnapshot,
+) -> RoutingWeightsSnapshot {
+    let mut merged: BTreeMap<(String, String), RoutingWeightInputs> = BTreeMap::new();
+    for pair in a.pairs.iter().chain(b.pairs.iter()) {
+        match merged.entry((pair.candidate.clone(), pair.subject.clone())) {
+            Entry::Vacant(slot) => {
+                slot.insert(pair.clone());
+            }
+            Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                existing.accepted_weight = existing
+                    .accepted_weight
+                    .saturating_add(pair.accepted_weight);
+                existing.redirect_weight = existing
+                    .redirect_weight
+                    .saturating_add(pair.redirect_weight);
+                existing.decline_weight =
+                    existing.decline_weight.saturating_add(pair.decline_weight);
+            }
+        }
+    }
+    RoutingWeightsSnapshot {
+        pairs: merged.into_values().collect(),
     }
 }
 
@@ -556,11 +597,18 @@ impl RoutingInbox {
             .collect()
     }
 
-    /// A snapshot of every pair's accumulated weights so far.
-    pub fn weights_snapshot(&self) -> RoutingWeightsSnapshot {
+    /// A snapshot of every pair's accumulated weights so far, ordered by
+    /// candidate then subject.
+    pub fn snapshot(&self) -> RoutingWeightsSnapshot {
         RoutingWeightsSnapshot {
             pairs: self.weights.values().cloned().collect(),
         }
+    }
+
+    /// Another name for [`RoutingInbox::snapshot`]: the accumulated pair
+    /// weights so far.
+    pub fn weights_snapshot(&self) -> RoutingWeightsSnapshot {
+        self.snapshot()
     }
 
     /// Record the candidate's response to an open offer, fold its
@@ -1233,5 +1281,118 @@ mod tests {
             choose_candidate(&snapshot, "retry-backoff"),
             Some("a.okafor".to_string())
         );
+    }
+
+    #[test]
+    fn merge_snapshots_unions_disjoint_pairs_in_sorted_order() {
+        // Stored out of order on purpose: the merged snapshot, not the
+        // inputs' storage order, decides placement. A zero pair present
+        // in only one input carries over rather than being dropped.
+        let a = snapshot_with(vec![
+            pair_with_weights("m.rivera", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("a.okafor", "webhooks", 0, REDIRECT_CREDIT_WEIGHT, 0),
+        ]);
+        let b = snapshot_with(vec![
+            pair_with_weights("a.okafor", "retry-backoff", 0, 0, DECLINE_NEVER_KNEW_WEIGHT),
+            pair_with_weights("k.zhou", "retry-backoff", 0, 0, 0),
+        ]);
+        let merged = merge_snapshots(&a, &b);
+        let expected = vec![
+            pair_with_weights("a.okafor", "retry-backoff", 0, 0, DECLINE_NEVER_KNEW_WEIGHT),
+            pair_with_weights("a.okafor", "webhooks", 0, REDIRECT_CREDIT_WEIGHT, 0),
+            pair_with_weights("k.zhou", "retry-backoff", 0, 0, 0),
+            pair_with_weights("m.rivera", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+        ];
+        assert_eq!(merged.pairs(), expected.as_slice());
+        // Argument order does not change the merged snapshot.
+        assert_eq!(merge_snapshots(&b, &a), merged);
+    }
+
+    #[test]
+    fn merge_snapshots_sums_overlapping_pairs_bucket_by_bucket() {
+        let a = snapshot_with(vec![
+            pair_with_weights("a.okafor", "retry-backoff", ACCEPTED_WEIGHT, 30, -10),
+            pair_with_weights("m.rivera", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+        ]);
+        let b = snapshot_with(vec![
+            pair_with_weights(
+                "a.okafor",
+                "retry-backoff",
+                10,
+                5,
+                DECLINE_NO_LONGER_OWNS_WEIGHT,
+            ),
+            pair_with_weights("a.okafor", "webhooks", ACCEPTED_WEIGHT, 0, 0),
+        ]);
+        let merged = merge_snapshots(&a, &b);
+        // The overlapping pair sums each bucket separately, so the
+        // merged inputs still show why the weight moved.
+        let inputs = merged
+            .inputs_for("a.okafor", "retry-backoff")
+            .expect("overlapping pair survives the merge");
+        assert_eq!(inputs.accepted_weight, ACCEPTED_WEIGHT + 10);
+        assert_eq!(inputs.redirect_weight, 35);
+        assert_eq!(inputs.decline_weight, -10 + DECLINE_NO_LONGER_OWNS_WEIGHT);
+        assert_eq!(inputs.effective_weight(), 35);
+        assert_eq!(merged.effective_weight("a.okafor", "retry-backoff"), 35);
+        // Pairs present in only one input carry over unchanged.
+        assert_eq!(
+            merged.effective_weight("m.rivera", "retry-backoff"),
+            ACCEPTED_WEIGHT
+        );
+        assert_eq!(
+            merged.effective_weight("a.okafor", "webhooks"),
+            ACCEPTED_WEIGHT
+        );
+        assert_eq!(merged.pairs().len(), 3);
+        assert_eq!(merge_snapshots(&b, &a), merged);
+    }
+
+    #[test]
+    fn merge_snapshots_with_empty_is_the_identity() {
+        let snapshot = snapshot_with(vec![
+            pair_with_weights("a.okafor", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("a.okafor", "webhooks", 0, REDIRECT_CREDIT_WEIGHT, 0),
+            pair_with_weights(
+                "m.rivera",
+                "retry-backoff",
+                0,
+                0,
+                DECLINE_NO_LONGER_OWNS_WEIGHT,
+            ),
+        ]);
+        let empty = RoutingWeightsSnapshot::default();
+        assert_eq!(merge_snapshots(&snapshot, &empty), snapshot);
+        assert_eq!(merge_snapshots(&empty, &snapshot), snapshot);
+        assert_eq!(merge_snapshots(&empty, &empty), empty);
+    }
+
+    #[test]
+    fn inbox_snapshot_reflects_accepts() {
+        let mut inbox = RoutingInbox::new();
+        assert!(inbox.snapshot().pairs().is_empty());
+        let first = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        inbox
+            .respond(&first, RoutingResponse::Accept)
+            .expect("first accept lands");
+        assert_eq!(
+            inbox
+                .snapshot()
+                .effective_weight("a.okafor", "retry-backoff"),
+            ACCEPTED_WEIGHT
+        );
+        // A second acceptance accumulates in the snapshot, not replaces.
+        let second = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+        inbox
+            .respond(&second, RoutingResponse::Accept)
+            .expect("second accept lands");
+        let snapshot = inbox.snapshot();
+        let inputs = snapshot
+            .inputs_for("a.okafor", "retry-backoff")
+            .expect("acceptances created the pair");
+        assert_eq!(inputs.accepted_weight, ACCEPTED_WEIGHT * 2);
+        assert_eq!(inputs.effective_weight(), ACCEPTED_WEIGHT * 2);
+        // `weights_snapshot` remains another name for the same snapshot.
+        assert_eq!(snapshot, inbox.weights_snapshot());
     }
 }
