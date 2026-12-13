@@ -25,6 +25,9 @@
 //!   place; running those steps is the engine slice, not this one.
 //! * [`render_plan_text`] renders a plan as numbered plain-text lines a
 //!   surface can print verbatim; it runs nothing.
+//! * [`summarize_plan`] counts a plan's steps per [`PlanStepKind`] in the
+//!   variant declaration order, omitting kinds with no steps, and
+//!   [`plan_step_count`] is the total step count; both are pure.
 
 use std::fmt;
 
@@ -715,6 +718,61 @@ pub fn render_plan_text(plan: &RetrievalPlan) -> String {
         .join("\n")
 }
 
+/// Count a plan's steps per kind, in [`PlanStepKind`] variant declaration
+/// order, omitting kinds with no steps.
+///
+/// The order is the order the variants are declared in this file —
+/// `Definitions`, `References`, `Callers`, `Callees`, `Impact`, `TestsFor` —
+/// not the order the steps appear in the plan. [`QueryOp::Explore`] expands
+/// into four of those kinds, so an explored plan counts once in each.
+///
+/// `Impact` is a single bucket: its depth is not a separate kind, so every
+/// impact step folds into one entry whatever depth it carries. The returned
+/// key uses depth 1 as a canonical representative — depth is deliberately
+/// not part of the grouping, and the key does not report the depths present.
+/// [`PlanStepKind::label`] renders that key as `impact` either way.
+///
+/// Pure: nothing is executed and the plan is not mutated. The counts always
+/// sum to [`plan_step_count`].
+pub fn summarize_plan(plan: &RetrievalPlan) -> Vec<(PlanStepKind, usize)> {
+    let mut definitions = 0;
+    let mut references = 0;
+    let mut callers = 0;
+    let mut callees = 0;
+    let mut impacts = 0;
+    let mut tests_for = 0;
+    for step in &plan.steps {
+        match step.kind {
+            PlanStepKind::Definitions => definitions += 1,
+            PlanStepKind::References => references += 1,
+            PlanStepKind::Callers => callers += 1,
+            PlanStepKind::Callees => callees += 1,
+            PlanStepKind::Impact { .. } => impacts += 1,
+            PlanStepKind::TestsFor => tests_for += 1,
+        }
+    }
+    [
+        (PlanStepKind::Definitions, definitions),
+        (PlanStepKind::References, references),
+        (PlanStepKind::Callers, callers),
+        (PlanStepKind::Callees, callees),
+        (PlanStepKind::Impact { depth: 1 }, impacts),
+        (PlanStepKind::TestsFor, tests_for),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .collect()
+}
+
+/// The total number of steps in a plan.
+///
+/// This is the length of [`RetrievalPlan::steps`] and equals the sum of the
+/// counts in [`summarize_plan`]. Pure: nothing is executed and the plan is
+/// not mutated.
+pub fn plan_step_count(plan: &RetrievalPlan) -> usize {
+    plan.steps.len()
+}
+
 /// Trim a subject part and refuse the empty result: every verb in the
 /// parent module rejects an empty symbol the same way (`bail!` on
 /// `symbol.trim().is_empty()`), and the IR keeps that refusal at build
@@ -1364,5 +1422,83 @@ mod tests {
         // hand (or deserialised); rendering still says so in one line.
         let plan = RetrievalPlan { steps: vec![] };
         assert_eq!(render_plan_text(&plan), "no steps");
+    }
+
+    #[test]
+    fn summarize_plan_counts_an_explore_plan() {
+        let plan = lower(&[SymbolQuery::from_explore("beta").unwrap()]).unwrap();
+        assert_eq!(plan_step_count(&plan), 4);
+        assert_eq!(
+            summarize_plan(&plan),
+            vec![
+                (PlanStepKind::Definitions, 1),
+                (PlanStepKind::References, 1),
+                (PlanStepKind::Callers, 1),
+                (PlanStepKind::Callees, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_plan_counts_all_impact_depths_together_under_impact() {
+        // Impact is one kind in the summary: a step's depth is not a second
+        // bucket. A depth-1 step and two depth-2 steps therefore fold into
+        // one Impact entry with count 3. The key carries depth 1 as the
+        // canonical representative — it does not report the depths present.
+        let plan = RetrievalPlan {
+            steps: vec![
+                step(PlanStepKind::Impact { depth: 1 }, "symbol:run"),
+                step(PlanStepKind::Impact { depth: 2 }, "symbol:run"),
+                step(PlanStepKind::Impact { depth: 2 }, "symbol:open_vault"),
+            ],
+        };
+        assert_eq!(plan_step_count(&plan), 3);
+        assert_eq!(
+            summarize_plan(&plan),
+            vec![(PlanStepKind::Impact { depth: 1 }, 3)]
+        );
+    }
+
+    #[test]
+    fn summarize_plan_follows_declaration_order_and_omits_absent_kinds() {
+        // Steps arrive in the order TestsFor, Callees, Impact, Definitions,
+        // Callees. The summary is in PlanStepKind's declaration order
+        // (Definitions, References, Callers, Callees, Impact, TestsFor), not
+        // step order, and kinds with no steps are absent: References and
+        // Callers are omitted here.
+        let plan = RetrievalPlan {
+            steps: vec![
+                step(PlanStepKind::TestsFor, "symbol:gamma"),
+                step(PlanStepKind::Callees, "symbol:alpha"),
+                step(PlanStepKind::Impact { depth: 2 }, "symbol:beta"),
+                step(PlanStepKind::Definitions, "symbol:beta"),
+                step(PlanStepKind::Callees, "symbol:gamma"),
+            ],
+        };
+        assert_eq!(
+            summarize_plan(&plan),
+            vec![
+                (PlanStepKind::Definitions, 1),
+                (PlanStepKind::Callees, 2),
+                (PlanStepKind::Impact { depth: 1 }, 1),
+                (PlanStepKind::TestsFor, 1),
+            ]
+        );
+        assert_eq!(
+            summarize_plan(&plan)
+                .iter()
+                .map(|(_, count)| count)
+                .sum::<usize>(),
+            plan_step_count(&plan)
+        );
+    }
+
+    #[test]
+    fn summarize_plan_and_count_on_an_empty_hand_built_plan_are_zero() {
+        // `lower` refuses an empty IR, so this plan can only be built by
+        // hand (or deserialised); both summaries report zero.
+        let plan = RetrievalPlan { steps: vec![] };
+        assert_eq!(plan_step_count(&plan), 0);
+        assert_eq!(summarize_plan(&plan), Vec::new());
     }
 }
