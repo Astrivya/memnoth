@@ -894,6 +894,36 @@ pub fn check_continuity(events: &[ContinuityEvent]) -> ContinuityReport {
     ContinuityReport::Ok
 }
 
+/// Render a [`ContinuityReport`] as one line of text, with no trailing
+/// newline.
+///
+/// The line states the verdict and, for a failure, the first failing
+/// index together with the generations that step expected or continued
+/// from, so a surface can show the break without re-deriving it from the
+/// report's variants.
+pub fn render_continuity_text(report: &ContinuityReport) -> String {
+    match *report {
+        ContinuityReport::Ok => "continuity: ok".to_owned(),
+        ContinuityReport::Gap {
+            index,
+            expected_generation,
+            found_generation,
+        } => format!(
+            "continuity: gap at index {index} expected generation {expected_generation} found {found_generation}"
+        ),
+        ContinuityReport::OutOfOrder {
+            index,
+            previous_generation,
+            found_generation,
+        } => format!(
+            "continuity: out-of-order at index {index} previous generation {previous_generation} found {found_generation}"
+        ),
+        ContinuityReport::BrokenLink { index } => {
+            format!("continuity: broken-link at index {index}")
+        }
+    }
+}
+
 /// One ambiguous-continuity refusal on an answer: the subject that could
 /// not be continued, and every candidate that claimed to continue it.
 ///
@@ -2166,6 +2196,117 @@ mod tests {
                 expected_generation: 2,
                 found_generation: 3,
             }
+        );
+    }
+
+    #[test]
+    fn continuity_report_text_renders_each_variant_exactly() {
+        let ok_events = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v2",
+                2,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+        ];
+        assert_eq!(
+            render_continuity_text(&check_continuity(&ok_events)),
+            "continuity: ok"
+        );
+
+        let gap_events = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v3",
+                3,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+        ];
+        assert_eq!(
+            render_continuity_text(&check_continuity(&gap_events)),
+            "continuity: gap at index 1 expected generation 2 found 3"
+        );
+
+        let out_of_order_events = [
+            continuity_event(version(
+                "v5",
+                5,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v4",
+                4,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-a",
+                "body-b",
+            )),
+        ];
+        assert_eq!(
+            render_continuity_text(&check_continuity(&out_of_order_events)),
+            "continuity: out-of-order at index 1 previous generation 5 found 4"
+        );
+
+        let broken_link_events = [
+            continuity_event(version(
+                "v1",
+                1,
+                "charge",
+                None,
+                "src/pay.rs",
+                10,
+                "sig-a",
+                "body-a",
+            )),
+            continuity_event(version(
+                "v2",
+                2,
+                "charge",
+                None,
+                "src/pay.rs",
+                12,
+                "sig-z",
+                "body-z",
+            )),
+        ];
+        assert_eq!(
+            render_continuity_text(&check_continuity(&broken_link_events)),
+            "continuity: broken-link at index 1"
         );
     }
 }
