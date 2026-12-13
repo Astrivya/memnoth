@@ -789,6 +789,15 @@ pub enum SkipReason {
     ExpiredEvidence,
 }
 
+impl SkipReason {
+    /// Canonical short name of this skip reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SkipReason::ExpiredEvidence => "expired_evidence",
+        }
+    }
+}
+
 /// One facet omitted from a card built from facet evidence because
 /// none of its evidence survived expiry filtering. A facet that keeps
 /// at least one live reference is not a skipped facet: it appears on
@@ -893,6 +902,28 @@ pub fn build_persona_card_from_evidence_with_report(
         operational_facets,
     })?;
     Ok(PersonaBuildReport { card, skipped })
+}
+
+/// Render a [`PersonaBuildReport`] as plain text: a first line
+/// `persona <display name> facets=<total facets across layers>`, then
+/// one `<layer> <subject_key> <reason>` line per skipped facet in
+/// stored order. Lines are joined with `\n` and there is no trailing
+/// newline, so a clean report renders as exactly its first line.
+pub fn render_build_report_text(report: &PersonaBuildReport) -> String {
+    let facets = FacetLayer::ALL
+        .iter()
+        .map(|layer| report.card.facets(*layer).len())
+        .sum::<usize>();
+    let mut out = format!("persona {} facets={}", report.card.display_name(), facets);
+    for skipped in &report.skipped {
+        out.push_str(&format!(
+            "\n{} {} {}",
+            skipped.layer.as_str(),
+            skipped.subject_key,
+            skipped.reason.as_str()
+        ));
+    }
+    out
 }
 
 /// Validate a card at `now_ms`: unexpired, scope-derived name intact,
@@ -1502,5 +1533,37 @@ mod tests {
         let report = build_persona_card_from_evidence_with_report(valid_evidence_inputs()).unwrap();
         assert!(report.skipped.is_empty());
         assert_eq!(report.card, expected_card);
+    }
+
+    #[test]
+    fn render_build_report_text_clean_report_has_no_skipped_lines() {
+        let report = build_persona_card_from_evidence_with_report(valid_evidence_inputs()).unwrap();
+        assert_eq!(
+            render_build_report_text(&report),
+            "persona payments/refunds expertise model @a1b2c3d4e5f6 facets=4"
+        );
+    }
+
+    #[test]
+    fn render_build_report_text_lists_skipped_facets_in_stored_order() {
+        let mut inputs = valid_evidence_inputs();
+        inputs.declared_facets = vec![PersonaEvidenceFacet::new(
+            "team-stale",
+            IdentityStrength::Strong,
+            vec![PersonaEvidenceRef::expiring(evidence(), BUILT_AT_MS)],
+        )];
+        inputs.attested_facets = vec![PersonaEvidenceFacet::attested(
+            "deputy-b",
+            IdentityStrength::Strong,
+            vec![PersonaEvidenceRef::expiring(evidence(), BUILT_AT_MS)],
+            "verifier-c",
+        )];
+        let report = build_persona_card_from_evidence_with_report(inputs).unwrap();
+        assert_eq!(
+            render_build_report_text(&report),
+            "persona payments/refunds expertise model @a1b2c3d4e5f6 facets=2\n\
+             declared team-stale expired_evidence\n\
+             attested deputy-b expired_evidence"
+        );
     }
 }

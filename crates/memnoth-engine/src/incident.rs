@@ -629,6 +629,11 @@ pub enum IncidentError {
         /// Scope presented at consumption.
         found: CapabilityScope,
     },
+    /// No action with this id exists in the incident packet.
+    ActionNotFound {
+        /// Action identifier that was looked up.
+        action_id: String,
+    },
     /// The input was not a parseable incident-packet JSON document.
     InvalidJson(String),
 }
@@ -706,6 +711,9 @@ impl fmt::Display for IncidentError {
                 "capability scope {}:{:?} does not cover presented scope {}:{:?}",
                 expected.write_class, expected.target, found.write_class, found.target,
             ),
+            IncidentError::ActionNotFound { action_id } => {
+                write!(f, "incident packet has no action {action_id:?}")
+            }
             IncidentError::InvalidJson(message) => {
                 write!(f, "invalid incident packet JSON: {message}")
             }
@@ -1212,6 +1220,103 @@ impl IncidentPacket {
         self.actions.iter().find(|action| action.id == action_id)
     }
 
+    /// The action with this id, mutably, if the packet carries one.
+    pub fn find_action_mut(&mut self, action_id: &str) -> Option<&mut ActionPacket> {
+        self.actions
+            .iter_mut()
+            .find(|action| action.id == action_id)
+    }
+
+    /// Approve the contained action with `action_id` by delegating to
+    /// [`ActionPacket::approve`], then re-seal the packet.
+    ///
+    /// Every approval rule is the contained action's own: only a `Draft`
+    /// can be approved, the approver must not be the action's author,
+    /// `expires_at_ms` must be after `now_ms`, and a drifted action is
+    /// moved to `Refused`. The content hash is re-sealed afterwards —
+    /// including when drift moved the action to `Refused` — so the
+    /// packet still verifies as a snapshot of the new state; the error
+    /// is returned either way. An unknown `action_id` is refused with
+    /// [`IncidentError::ActionNotFound`] and changes nothing.
+    pub fn approve_action(
+        &mut self,
+        action_id: &str,
+        approver: ActorRef,
+        now_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<(), IncidentError> {
+        let result = {
+            let action =
+                self.find_action_mut(action_id)
+                    .ok_or_else(|| IncidentError::ActionNotFound {
+                        action_id: action_id.to_string(),
+                    })?;
+            action.approve(approver, now_ms, expires_at_ms).map(|_| ())
+        };
+        self.reseal_content_hash();
+        result
+    }
+
+    /// Refuse the contained action with `action_id` by delegating to
+    /// [`ActionPacket::refuse`], then re-seal the packet.
+    ///
+    /// Only a `Draft` or `Approved` action can be refused; terminal
+    /// states refuse the refusal with
+    /// [`IncidentError::InvalidTransition`]. An unknown `action_id` is
+    /// refused with [`IncidentError::ActionNotFound`] and changes
+    /// nothing.
+    pub fn refuse_action(
+        &mut self,
+        action_id: &str,
+        reason: RefusalReason,
+        detail: impl Into<String>,
+        now_ms: i64,
+    ) -> Result<(), IncidentError> {
+        let result = {
+            let action =
+                self.find_action_mut(action_id)
+                    .ok_or_else(|| IncidentError::ActionNotFound {
+                        action_id: action_id.to_string(),
+                    })?;
+            action.refuse(reason, detail, now_ms)
+        };
+        self.reseal_content_hash();
+        result
+    }
+
+    /// Execute the contained action with `action_id` by consuming its
+    /// approval capability through [`ActionPacket::consume_capability`],
+    /// then re-seal the packet.
+    ///
+    /// The hash and scope presented are the capability's own binding —
+    /// the packet presents exactly what approval minted — so the checks
+    /// that decide the outcome are the action's drift, expiry
+    /// (`now_ms` strictly before `expires_at_ms`), and scope rules. For
+    /// an action that is not `Approved` there is no capability to
+    /// present; the presented values are then unreachable, because
+    /// consumption refuses a non-approved state before checking them.
+    /// A failed consumption from `Approved` moves the action to
+    /// `Refused` (the capability is spent by the attempt) and the
+    /// packet is re-sealed onto that state before the error is
+    /// returned. An unknown `action_id` is refused with
+    /// [`IncidentError::ActionNotFound`] and changes nothing.
+    pub fn execute_action(&mut self, action_id: &str, now_ms: i64) -> Result<(), IncidentError> {
+        let result = {
+            let action =
+                self.find_action_mut(action_id)
+                    .ok_or_else(|| IncidentError::ActionNotFound {
+                        action_id: action_id.to_string(),
+                    })?;
+            let (presented_hash, presented_scope) = match action.state.capability() {
+                Some(capability) => (capability.packet_hash.clone(), capability.scope.clone()),
+                None => (action.packet_hash.clone(), action.action.scope()),
+            };
+            action.consume_capability(&presented_hash, &presented_scope, now_ms)
+        };
+        self.reseal_content_hash();
+        result
+    }
+
     /// The canonical JSON form of the whole packet, hash included.
     pub fn to_canonical_json(&self) -> String {
         canonical_json(&serde_json::to_value(self).unwrap_or_default())
@@ -1404,6 +1509,109 @@ pub fn packet_summary(packet: &IncidentPacket) -> PacketSummary {
         }
     }
     summary
+}
+
+/// One lifecycle transition on a contained action, for
+/// [`transition_action`]: the pure counterpart of the mutating helpers
+/// [`approve_action`], [`refuse_action`], and [`execute_action`]. Each
+/// variant carries exactly the parameters the corresponding
+/// [`ActionPacket`] transition takes — no rule lives here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionTransition {
+    /// Approve a `Draft` action: the approver, the approval time, and
+    /// the capability expiry, in milliseconds since the epoch.
+    Approve {
+        /// Who approves: a named principal, never the action's author.
+        approver: ActorRef,
+        /// When approval happens, in milliseconds since the epoch.
+        now_ms: i64,
+        /// Capability expiry, in milliseconds since the epoch.
+        expires_at_ms: i64,
+    },
+    /// Refuse a `Draft` or `Approved` action, with its reason, detail,
+    /// and the refusal time in milliseconds since the epoch.
+    Refuse {
+        /// Why the action was refused.
+        reason: RefusalReason,
+        /// Human-readable detail recorded at refusal time.
+        detail: String,
+        /// When refusal happens, in milliseconds since the epoch.
+        now_ms: i64,
+    },
+    /// Execute an `Approved` action by consuming its capability.
+    Execute {
+        /// When consumption happens, in milliseconds since the epoch;
+        /// must be strictly before the capability expiry.
+        now_ms: i64,
+    },
+}
+
+/// Approve the action with `action_id` inside `packet`. Free-function
+/// form of [`IncidentPacket::approve_action`]; see it for the rules.
+pub fn approve_action(
+    packet: &mut IncidentPacket,
+    action_id: &str,
+    approver: ActorRef,
+    now_ms: i64,
+    expires_at_ms: i64,
+) -> Result<(), IncidentError> {
+    packet.approve_action(action_id, approver, now_ms, expires_at_ms)
+}
+
+/// Refuse the action with `action_id` inside `packet`. Free-function
+/// form of [`IncidentPacket::refuse_action`]; see it for the rules.
+pub fn refuse_action(
+    packet: &mut IncidentPacket,
+    action_id: &str,
+    reason: RefusalReason,
+    detail: impl Into<String>,
+    now_ms: i64,
+) -> Result<(), IncidentError> {
+    packet.refuse_action(action_id, reason, detail, now_ms)
+}
+
+/// Execute the action with `action_id` inside `packet`. Free-function
+/// form of [`IncidentPacket::execute_action`]; see it for the rules.
+pub fn execute_action(
+    packet: &mut IncidentPacket,
+    action_id: &str,
+    now_ms: i64,
+) -> Result<(), IncidentError> {
+    packet.execute_action(action_id, now_ms)
+}
+
+/// Apply one [`ActionTransition`] to the action with `action_id`,
+/// purely: clone `packet`, run the same transition the mutating
+/// helpers run on the clone, and return the clone.
+///
+/// The input packet is never changed — on success the returned packet
+/// carries the transitioned action and a re-sealed content hash, so it
+/// verifies; on refusal (illegal transition, unknown id, drift,
+/// expiry, or scope) the error is returned and the input stands. The
+/// transition rules are exactly [`ActionPacket::approve`],
+/// [`ActionPacket::refuse`], and [`ActionPacket::consume_capability`]
+/// as reached through [`IncidentPacket::approve_action`] and its
+/// siblings; nothing is re-derived here.
+pub fn transition_action(
+    packet: &IncidentPacket,
+    action_id: &str,
+    transition: ActionTransition,
+) -> Result<IncidentPacket, IncidentError> {
+    let mut cloned = packet.clone();
+    match transition {
+        ActionTransition::Approve {
+            approver,
+            now_ms,
+            expires_at_ms,
+        } => cloned.approve_action(action_id, approver, now_ms, expires_at_ms)?,
+        ActionTransition::Refuse {
+            reason,
+            detail,
+            now_ms,
+        } => cloned.refuse_action(action_id, reason, detail, now_ms)?,
+        ActionTransition::Execute { now_ms } => cloned.execute_action(action_id, now_ms)?,
+    }
+    Ok(cloned)
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -2122,5 +2330,247 @@ mod tests {
         assert_eq!(summary.draft_count + summary.approved_count, 0);
         assert_eq!(summary.executed_count + summary.refused_count, 0);
         assert_eq!(summary.oldest_expiry_ms, None);
+    }
+
+    fn packet_for_transitions() -> IncidentPacket {
+        IncidentPacket::mint("inc-1", bundle(), vec![hypothesis()], all_class_actions()).unwrap()
+    }
+
+    #[test]
+    fn approve_action_helper_approves_and_reseals() {
+        let mut packet = packet_for_transitions();
+        assert_eq!(packet_summary(&packet).draft_count, 4);
+
+        approve_action(&mut packet, "act-w1", commander(), NOW, EXPIRY).unwrap();
+        let action = packet.find_action("act-w1").unwrap();
+        assert!(matches!(action.state, ActionState::Approved { .. }));
+        let capability = action.state.capability().unwrap();
+        assert_eq!(capability.packet_hash, action.packet_hash);
+        assert_eq!(capability.expires_at_ms, EXPIRY);
+
+        // Re-sealed onto the new state: the packet still verifies.
+        packet.verify().unwrap();
+        let summary = packet_summary(&packet);
+        assert_eq!(summary.draft_count, 3);
+        assert_eq!(summary.approved_count, 1);
+        assert_eq!(summary.oldest_expiry_ms, Some(EXPIRY));
+
+        // The method form drives the same transition on another action.
+        packet
+            .approve_action("act-w2", commander(), NOW, EXPIRY + 1)
+            .unwrap();
+        packet.verify().unwrap();
+        let summary = packet_summary(&packet);
+        assert_eq!(summary.approved_count, 2);
+        assert_eq!(summary.oldest_expiry_ms, Some(EXPIRY));
+    }
+
+    #[test]
+    fn execute_and_refuse_helpers_drive_the_lifecycle() {
+        let mut packet = packet_for_transitions();
+        approve_action(&mut packet, "act-w1", commander(), NOW, EXPIRY).unwrap();
+        execute_action(&mut packet, "act-w1", NOW + 1).unwrap();
+        assert!(matches!(
+            packet.find_action("act-w1").unwrap().state,
+            ActionState::Executed {
+                executed_at_ms
+            } if executed_at_ms == NOW + 1
+        ));
+        packet.verify().unwrap();
+
+        refuse_action(
+            &mut packet,
+            "act-w2",
+            RefusalReason::RejectedByCommander,
+            "blast too wide",
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(
+            packet.find_action("act-w2").unwrap().state,
+            ActionState::Refused {
+                reason: RefusalReason::RejectedByCommander,
+                ..
+            }
+        ));
+        packet.verify().unwrap();
+
+        let summary = packet_summary(&packet);
+        assert_eq!(summary.executed_count, 1);
+        assert_eq!(summary.refused_count, 1);
+        assert_eq!(summary.draft_count, 2);
+        assert_eq!(summary.approved_count, 0);
+        assert_eq!(summary.oldest_expiry_ms, None);
+    }
+
+    #[test]
+    fn transition_action_clones_and_leaves_the_original_draft() {
+        let packet = packet_for_transitions();
+        let transitioned = transition_action(
+            &packet,
+            "act-w3",
+            ActionTransition::Approve {
+                approver: commander(),
+                now_ms: NOW,
+                expires_at_ms: EXPIRY,
+            },
+        )
+        .unwrap();
+
+        // The input packet is untouched and still verifies as minted.
+        assert_eq!(
+            packet.find_action("act-w3").unwrap().state,
+            ActionState::Draft
+        );
+        assert_eq!(packet_summary(&packet).draft_count, 4);
+        packet.verify().unwrap();
+
+        // The returned packet carries the transition and verifies.
+        assert!(matches!(
+            transitioned.find_action("act-w3").unwrap().state,
+            ActionState::Approved { .. }
+        ));
+        let summary = packet_summary(&transitioned);
+        assert_eq!(summary.approved_count, 1);
+        assert_eq!(summary.draft_count, 3);
+        assert_eq!(summary.oldest_expiry_ms, Some(EXPIRY));
+        transitioned.verify().unwrap();
+    }
+
+    #[test]
+    fn helpers_refuse_illegal_transitions_per_action_rules() {
+        let mut packet = packet_for_transitions();
+
+        // The author-as-approver rule is the action's own, via the helper.
+        let self_approval = ActorRef::new("fixer-1", CommanderRole::Commander, "sess-other");
+        let err = approve_action(&mut packet, "act-w1", self_approval, NOW, EXPIRY).unwrap_err();
+        assert!(
+            matches!(err, IncidentError::AuthorIsApprover { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            packet.find_action("act-w1").unwrap().state,
+            ActionState::Draft
+        );
+
+        // Executing a draft has no capability to spend.
+        let err = execute_action(&mut packet, "act-w1", NOW + 1).unwrap_err();
+        assert!(
+            matches!(err, IncidentError::InvalidTransition { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            packet.find_action("act-w1").unwrap().state,
+            ActionState::Draft
+        );
+
+        // Approving an already-approved action is illegal.
+        approve_action(&mut packet, "act-w1", commander(), NOW, EXPIRY).unwrap();
+        let err = approve_action(&mut packet, "act-w1", commander(), NOW, EXPIRY).unwrap_err();
+        assert!(
+            matches!(err, IncidentError::InvalidTransition { .. }),
+            "{err:?}"
+        );
+
+        // Terminal states refuse every further transition.
+        execute_action(&mut packet, "act-w1", NOW + 1).unwrap();
+        let err = refuse_action(
+            &mut packet,
+            "act-w1",
+            RefusalReason::RejectedByCommander,
+            "too late",
+            NOW,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IncidentError::InvalidTransition { .. }),
+            "{err:?}"
+        );
+        let err = execute_action(&mut packet, "act-w1", NOW + 2).unwrap_err();
+        assert!(
+            matches!(err, IncidentError::InvalidTransition { .. }),
+            "{err:?}"
+        );
+        packet.verify().unwrap();
+
+        // The pure form refuses the same illegal transition and
+        // leaves its input untouched.
+        let packet = packet_for_transitions();
+        let err = transition_action(
+            &packet,
+            "act-w1",
+            ActionTransition::Execute { now_ms: NOW + 1 },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IncidentError::InvalidTransition { .. }),
+            "{err:?}"
+        );
+        assert_eq!(packet_summary(&packet).draft_count, 4);
+    }
+
+    #[test]
+    fn execute_at_expiry_is_refused_and_counts_as_refused() {
+        let mut packet = packet_for_transitions();
+        approve_action(&mut packet, "act-w1", commander(), NOW, EXPIRY).unwrap();
+        let err = execute_action(&mut packet, "act-w1", EXPIRY).unwrap_err();
+        assert!(
+            matches!(err, IncidentError::ExpiredCapability { .. }),
+            "{err:?}"
+        );
+        assert!(matches!(
+            packet.find_action("act-w1").unwrap().state,
+            ActionState::Refused {
+                reason: RefusalReason::ExpiredCapability,
+                ..
+            }
+        ));
+        // The failed attempt spent the capability, and the packet was
+        // re-sealed onto that refusal.
+        let summary = packet_summary(&packet);
+        assert_eq!(summary.refused_count, 1);
+        assert_eq!(summary.approved_count, 0);
+        assert_eq!(summary.oldest_expiry_ms, None);
+        packet.verify().unwrap();
+    }
+
+    #[test]
+    fn helpers_refuse_unknown_action_ids() {
+        let mut packet = packet_for_transitions();
+        let errors = [
+            approve_action(&mut packet, "missing", commander(), NOW, EXPIRY).unwrap_err(),
+            refuse_action(
+                &mut packet,
+                "missing",
+                RefusalReason::RejectedByCommander,
+                "gone",
+                NOW,
+            )
+            .unwrap_err(),
+            execute_action(&mut packet, "missing", NOW).unwrap_err(),
+        ];
+        for err in errors {
+            assert!(
+                matches!(err, IncidentError::ActionNotFound { ref action_id } if action_id == "missing"),
+                "{err:?}"
+            );
+        }
+        let err = transition_action(
+            &packet,
+            "missing",
+            ActionTransition::Refuse {
+                reason: RefusalReason::RejectedByCommander,
+                detail: "gone".to_string(),
+                now_ms: NOW,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IncidentError::ActionNotFound { .. }),
+            "{err:?}"
+        );
+        // Nothing changed and the packet still verifies as minted.
+        assert_eq!(packet_summary(&packet).draft_count, 4);
+        packet.verify().unwrap();
     }
 }
