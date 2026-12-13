@@ -25,6 +25,10 @@
 //! whose verifier pin mismatches the policy pin, elects via
 //! [`elect_winner`], and retains drafted lessons for gated-out entrants
 //! only. It runs no processes; collecting scorecards is the caller's job.
+//!
+//! [`render_tournament_text`] renders a [`TournamentOutcome`] as
+//! deterministic plain text: election summary, then refusals, then
+//! lessons.
 
 use std::collections::BTreeMap;
 
@@ -613,6 +617,52 @@ pub fn run_tournament(
     }
 }
 
+/// Render a [`TournamentOutcome`] as deterministic plain text: the
+/// election summary first, then one refusal line per tamper refusal,
+/// then one lesson line per retained lesson, each in stored order.
+///
+/// Lines are joined with `\n` and there is no trailing newline:
+///
+/// ```text
+/// winner: clean
+/// refusal sneaky expected=pin-1 actual=pin-other
+/// lesson sneaky no_tamper
+/// ```
+///
+/// The election line is `winner: <branch>`, `needs round 2: <branches>`
+/// (branches joined with `, `), or `no winner (<n> gated out)` with the
+/// knockout count. A refusal line is
+/// `refusal <branch> expected=<hash> actual=<hash>`. A lesson line is
+/// `lesson <branch> <gates>` with its failed gates joined with `, `, or
+/// `none` when the lesson carries no failed gate. Pure: identical
+/// outcomes render identically.
+pub fn render_tournament_text(outcome: &TournamentOutcome) -> String {
+    let mut out = match &outcome.election {
+        ElectionOutcome::Winner(winner) => format!("winner: {}", winner.branch),
+        ElectionOutcome::NeedsRound2(tie) => {
+            format!("needs round 2: {}", tie.branches.join(", "))
+        }
+        ElectionOutcome::NoWinner { knockouts } => {
+            format!("no winner ({} gated out)", knockouts.len())
+        }
+    };
+    for refusal in &outcome.refusals {
+        out.push_str(&format!(
+            "\nrefusal {} expected={} actual={}",
+            refusal.branch, refusal.expected_verifier_hash, refusal.actual_verifier_hash
+        ));
+    }
+    for lesson in &outcome.lessons {
+        let gates = if lesson.failed_gates.is_empty() {
+            "none".to_string()
+        } else {
+            lesson.failed_gates.join(", ")
+        };
+        out.push_str(&format!("\nlesson {} {}", lesson.branch, gates));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,5 +1008,57 @@ mod tests {
         assert!(outcome.refusals.is_empty());
         assert_eq!(outcome.lessons.len(), 1);
         assert_eq!(outcome.lessons[0].branch, "unscored");
+    }
+
+    #[test]
+    fn render_tournament_text_matches_winner_refusal_fixture_exactly() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![
+            entrant_with_pin("clean", "pin-1"),
+            entrant_with_pin("sneaky", "pin-other"),
+        ];
+        let scorecards = vec![
+            passing(&[("bench", 0.2, 1.0)]),
+            passing(&[("bench", 1.0, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            render_tournament_text(&outcome),
+            "winner: clean\nrefusal sneaky expected=pin-1 actual=pin-other\nlesson sneaky no_tamper"
+        );
+    }
+
+    #[test]
+    fn render_tournament_text_matches_tie_fixture_exactly() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            tie_margin: 0.05,
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![entrant("w1"), entrant("w2")];
+        let scorecards = vec![
+            passing(&[("bench", 0.5, 1.0)]),
+            passing(&[("bench", 0.5, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(render_tournament_text(&outcome), "needs round 2: w1, w2");
+    }
+
+    #[test]
+    fn render_tournament_text_matches_no_winner_fixture_exactly() {
+        let policy = ElectionPolicy::default();
+        let entrants = vec![entrant("broken-a"), entrant("broken-b")];
+        let scorecards = vec![
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            render_tournament_text(&outcome),
+            "no winner (2 gated out)\nlesson broken-a verifier\nlesson broken-b verifier"
+        );
     }
 }
