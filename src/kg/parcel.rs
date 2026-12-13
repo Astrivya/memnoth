@@ -784,6 +784,29 @@ pub fn verify_closure(plan: &ParcelPlan, present_files: &BTreeSet<String>) -> Ve
         .collect()
 }
 
+/// Render a closure verification report as plain text.
+///
+/// Pure formatting over [`verify_closure`]: the first line is
+/// `closure ok=<bool>`, where `ok` is true exactly when nothing is missing.
+/// Each missing entry then renders as `missing <kind> <path>` with the
+/// snake_case kind name (`taken` or `stubbed`), in the sorted order
+/// [`verify_closure`] returns. An empty missing set renders as the header
+/// alone with `ok=true`. Lines are joined by `\n` with no trailing newline.
+pub fn render_closure_report(plan: &ParcelPlan, present: &BTreeSet<String>) -> String {
+    let missing = verify_closure(plan, present);
+    let ok = missing.is_empty();
+    let mut lines = Vec::with_capacity(missing.len() + 1);
+    lines.push(format!("closure ok={ok}"));
+    for missing_file in &missing {
+        let kind = match missing_file.kind {
+            MissingKind::Taken => "taken",
+            MissingKind::Stubbed => "stubbed",
+        };
+        lines.push(format!("missing {kind} {}", missing_file.path));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1367,5 +1390,64 @@ copy alpha.rs -> parcel/alpha.rs
 write receipt"
         );
         assert_eq!(rendered.lines().last(), Some("write receipt"));
+    }
+
+    #[test]
+    fn render_closure_report_of_clean_plan_is_header_only() {
+        let edges = vec![
+            e("auth", "core", EdgeRule::Reference, EdgeTargetKind::File),
+            e(
+                "core",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            ),
+        ];
+        let plan = plan_parcel(&roots(&["auth"]), &edges, &ParcelOptions::default());
+        let present: BTreeSet<String> = ["auth", "core", "ext.tool"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        assert_eq!(render_closure_report(&plan, &present), "closure ok=true");
+        // An empty plan with an empty present set verifies clean as well.
+        let empty = plan_parcel(&roots(&[]), &[], &ParcelOptions::default());
+        assert_eq!(
+            render_closure_report(&empty, &BTreeSet::new()),
+            "closure ok=true"
+        );
+    }
+
+    #[test]
+    fn render_closure_report_lists_missing_lines_in_sorted_order() {
+        let edges = vec![
+            e("auth", "core", EdgeRule::Reference, EdgeTargetKind::File),
+            e(
+                "core",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            ),
+            // Absent by design: open crossings are never reported missing.
+            e(
+                "auth",
+                "secrets",
+                EdgeRule::Manifest,
+                EdgeTargetKind::Denied,
+            ),
+            e(
+                "auth",
+                "mystery",
+                EdgeRule::Reference,
+                EdgeTargetKind::Unresolved,
+            ),
+        ];
+        let plan = plan_parcel(&roots(&["auth"]), &edges, &ParcelOptions::default());
+        let present: BTreeSet<String> = ["auth"].iter().map(|s| s.to_string()).collect();
+
+        assert_eq!(
+            render_closure_report(&plan, &present),
+            "closure ok=false\nmissing taken core\nmissing stubbed ext.tool"
+        );
     }
 }

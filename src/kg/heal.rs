@@ -874,9 +874,9 @@ pub struct ReextractCandidate {
 }
 
 /// Outcome of one [`execute_plan`] run. Every action in the plan is
-/// accounted exactly once across the applied counts,
-/// `already_applied`, `blocked_tombstones`, `failed`, and
-/// `reextract_candidates`.
+/// accounted exactly once across the applied ops (also recorded in
+/// `applied_ops`), `already_applied`, `blocked_tombstones`, `failed`,
+/// and `reextract_candidates`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HealReport {
     /// Edges demoted by this run.
@@ -885,6 +885,10 @@ pub struct HealReport {
     pub quarantined: usize,
     /// Edges tombstoned by this run.
     pub tombstoned: usize,
+    /// Mutating ops applied by this run, in execution (plan) order.
+    /// The three counts above are the per-kind totals of this list;
+    /// `render_heal_report` lists it in this order.
+    pub applied_ops: Vec<RepairAction>,
     /// Actions already in effect in the sink; the mutating op was
     /// not called again.
     pub already_applied: usize,
@@ -901,7 +905,8 @@ pub struct HealReport {
 }
 
 impl HealReport {
-    /// Mutating ops applied by this run.
+    /// Mutating ops applied by this run; equals `applied_ops.len()`
+    /// for a report produced by [`execute_plan`].
     pub fn applied(&self) -> usize {
         self.demoted + self.quarantined + self.tombstoned
     }
@@ -919,6 +924,53 @@ impl HealReport {
     pub fn reconciles(&self, plan: &HealPlan) -> bool {
         self.accounted() == plan.actions.len()
     }
+}
+
+/// Render one [`HealReport`] as deterministic plain text.
+///
+/// Every line is newline-terminated. The first line is the header
+/// `heal applied=<n> skipped=<n> candidates=<n>`: `applied` is
+/// [`HealReport::applied`], `skipped` is every action not applied this
+/// run — `already_applied` plus `blocked_tombstones` and `failed` — so
+/// the three counts partition [`HealReport::accounted`] together, and
+/// `candidates` is the number of re-extraction candidates.
+///
+/// One line per applied op follows in execution (plan) order, as
+/// `<kind> <target>`: the lower-case op kind (`demote`, `quarantine`,
+/// `tombstone`, or `reextract`) and the target node of the edge it
+/// acted on. Then one line per re-extraction candidate in report order,
+/// as `candidate <id>` where `<id>` is the edge subject
+/// `source->target:kind`. An empty report renders exactly the header
+/// with three zeroes and no rows.
+///
+/// Pure: no I/O, no clock, and no mutation of the report.
+pub fn render_heal_report(report: &HealReport) -> String {
+    fn kind(action: &RepairAction) -> &'static str {
+        match action {
+            RepairAction::Demote { .. } => "demote",
+            RepairAction::Quarantine { .. } => "quarantine",
+            RepairAction::Reextract { .. } => "reextract",
+            RepairAction::Tombstone { .. } => "tombstone",
+        }
+    }
+
+    let skipped = report.already_applied + report.blocked_tombstones.len() + report.failed.len();
+    let mut out = format!(
+        "heal applied={} skipped={} candidates={}\n",
+        report.applied(),
+        skipped,
+        report.reextract_candidates.len()
+    );
+    for action in &report.applied_ops {
+        out.push_str(&format!("{} {}\n", kind(action), action.edge().target));
+    }
+    for candidate in &report.reextract_candidates {
+        out.push_str(&format!(
+            "candidate {}->{}:{}\n",
+            candidate.edge.source, candidate.edge.target, candidate.edge.kind
+        ));
+    }
+    out
 }
 
 /// Apply a plan to a sink, in plan order, and report what happened.
@@ -969,6 +1021,7 @@ pub fn execute_plan(plan: &HealPlan, sink: &dyn EdgeSink) -> HealReport {
                     *to_resolution,
                 ) {
                     report.demoted += 1;
+                    report.applied_ops.push(action.clone());
                 } else {
                     report.failed.push(action.clone());
                 }
@@ -978,6 +1031,7 @@ pub fn execute_plan(plan: &HealPlan, sink: &dyn EdgeSink) -> HealReport {
                     report.already_applied += 1;
                 } else if sink.quarantine(edge, *reason) {
                     report.quarantined += 1;
+                    report.applied_ops.push(action.clone());
                 } else {
                     report.failed.push(action.clone());
                 }
@@ -1001,6 +1055,7 @@ pub fn execute_plan(plan: &HealPlan, sink: &dyn EdgeSink) -> HealReport {
                     report.already_applied += 1;
                 } else if sink.tombstone(edge, *reason) {
                     report.tombstoned += 1;
+                    report.applied_ops.push(action.clone());
                 } else {
                     report.failed.push(action.clone());
                 }
@@ -2255,5 +2310,160 @@ mod tests {
         assert!(report.reconciles(&plan), "{:?}", report);
         assert_eq!(sink.call_count(), 0);
         assert!(sink.demoted.borrow().is_empty());
+    }
+
+    #[test]
+    fn render_heal_report_empty_is_exact_zeros() {
+        assert_eq!(
+            render_heal_report(&HealReport::default()),
+            "heal applied=0 skipped=0 candidates=0\n"
+        );
+    }
+
+    #[test]
+    fn render_heal_report_lists_applied_ops_in_plan_order() {
+        let ghost = StoredEdge::new(proof(
+            "ghost",
+            "tgt-ghost",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let unreadable = StoredEdge::new(proof(
+            "unreadable",
+            "tgt-unreadable",
+            HealPrecision::Lexical,
+            HealResolution::Likely,
+        ));
+        let pruned = StoredEdge::new(proof(
+            "pruned",
+            "tgt-pruned",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let strong = StoredEdge::new(proof(
+            "dup",
+            "tgt-dup",
+            HealPrecision::TreeSitter,
+            HealResolution::Likely,
+        ));
+        let weak_duplicate = StoredEdge::new(proof(
+            "dup",
+            "tgt-dup",
+            HealPrecision::Lexical,
+            HealResolution::Candidate,
+        ));
+        let stored = vec![
+            ghost.clone(),
+            unreadable.clone(),
+            pruned.clone(),
+            strong.clone(),
+            weak_duplicate,
+        ];
+        let observations = vec![
+            clean_observation(&ghost).with_target_declared(false),
+            EdgeObservation::new(unreadable.proof.identity.clone()).mark_unreadable(),
+            clean_observation(&pruned)
+                .with_parser_found(false)
+                .with_token_found(false),
+            clean_observation(&strong),
+        ];
+        let plan = heal_plan(&stored, &observations, None, HealPolicy::with_prune());
+        let sink = MemorySink::seeded(&[
+            ghost.proof.identity.clone(),
+            unreadable.proof.identity.clone(),
+            pruned.proof.identity.clone(),
+            identity("dup", "tgt-dup"),
+        ]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(report.applied_ops.len(), report.applied());
+        assert_eq!(
+            render_heal_report(&report),
+            "heal applied=4 skipped=0 candidates=0\n\
+             tombstone tgt-dup\n\
+             demote tgt-ghost\n\
+             tombstone tgt-pruned\n\
+             quarantine tgt-unreadable\n"
+        );
+    }
+
+    #[test]
+    fn render_heal_report_lists_reextract_candidates() {
+        let row = StoredEdge::new(proof(
+            "a",
+            "b",
+            HealPrecision::Lexical,
+            HealResolution::Likely,
+        ));
+        let observation = EdgeObservation::new(row.proof.identity.clone())
+            .with_hashes("src-changed", "tgt-b")
+            .with_derived(derived(HealPrecision::Scip, HealResolution::Resolved));
+        let plan = heal_plan(&[row], &[observation], None, HealPolicy::default());
+        let sink = MemorySink::seeded(&[identity("a", "b")]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(
+            render_heal_report(&report),
+            "heal applied=0 skipped=0 candidates=1\ncandidate a->b:calls\n"
+        );
+    }
+
+    #[test]
+    fn render_heal_report_counts_skipped_actions() {
+        let pruned = StoredEdge::new(proof(
+            "pruned",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let strong = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Likely,
+        ));
+        let weak_duplicate = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::Lexical,
+            HealResolution::Candidate,
+        ));
+        let observations = vec![
+            clean_observation(&pruned)
+                .with_parser_found(false)
+                .with_token_found(false),
+            clean_observation(&strong),
+        ];
+        let mut plan = heal_plan(
+            &[pruned.clone(), strong, weak_duplicate],
+            &observations,
+            None,
+            HealPolicy::with_prune(),
+        );
+        plan.policy = HealPolicy::detect_only();
+        let sink = MemorySink::seeded(&[pruned.proof.identity.clone(), identity("dup", "x")]);
+        let report = execute_plan(&plan, &sink);
+        // The duplicate copy applied; the sole-edge prune was blocked.
+        assert_eq!(
+            render_heal_report(&report),
+            "heal applied=1 skipped=1 candidates=0\ntombstone x\n"
+        );
+
+        // A second run of an all-applied plan counts every op as
+        // skipped (already applied) and renders no op rows.
+        let ghost = StoredEdge::new(proof(
+            "ghost",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let stored = vec![ghost.clone()];
+        let observations = vec![clean_observation(&ghost).with_target_declared(false)];
+        let plan = heal_plan(&stored, &observations, None, HealPolicy::default());
+        let sink = MemorySink::seeded(&[ghost.proof.identity.clone()]);
+        assert_eq!(execute_plan(&plan, &sink).applied(), 1);
+        let second = execute_plan(&plan, &sink);
+        assert_eq!(
+            render_heal_report(&second),
+            "heal applied=0 skipped=1 candidates=0\n"
+        );
     }
 }
