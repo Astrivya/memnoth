@@ -237,6 +237,27 @@ pub fn non_blank_extensions(names: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Count entries whose exact non-blank name has already appeared earlier in
+/// the slice. Pure — it only reads its input, with no store access, I/O, or
+/// clock. Comparison is case-sensitive and uses the exact string, with no
+/// trimming or normalization: only an entry exactly equal to an earlier entry
+/// counts. Blank (empty or whitespace-only) entries are ignored entirely —
+/// they are neither counted nor added to the set of seen names — and the first
+/// occurrence of a name is never counted.
+pub fn duplicate_extension_count(names: &[String]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicates = 0usize;
+    for name in names {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(name.as_str()) {
+            duplicates += 1;
+        }
+    }
+    duplicates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +370,67 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(non_blank_extensions(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn duplicate_extension_count_table_driven() {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            ("empty", vec![], 0),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                0,
+            ),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                1,
+            ),
+            (
+                "repeated many",
+                vec!["alpha".into(), "alpha".into(), "alpha".into()],
+                2,
+            ),
+            (
+                "blanks",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                0,
+            ),
+            (
+                "blanks ignored between duplicates",
+                vec!["alpha".into(), "".into(), "   ".into(), "alpha".into()],
+                1,
+            ),
+            (
+                "case-sensitive",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alpha".into(),
+                ],
+                1,
+            ),
+            (
+                "exact no trim",
+                vec![" alpha".into(), "alpha ".into(), " alpha".into()],
+                1,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                    "日本語".into(),
+                ],
+                2,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(duplicate_extension_count(&names), expected, "case: {label}");
         }
     }
 }

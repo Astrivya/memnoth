@@ -708,6 +708,77 @@ pub fn arm_totals(experiments: &[Experiment]) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+/// Total run counts per real [`TaskKind`] label across several experiments.
+///
+/// Pure and deterministic: labels come only from [`TaskKind::ALL`] /
+/// [`TaskKind::as_str`] and counts come only from stored [`QueryRun::task`]
+/// fields — no I/O, no clock, no model and no invented label. Tasks with a
+/// zero total are omitted; the remaining rows follow [`TaskKind::ALL`]
+/// declaration order. Addition saturates via [`saturating_total`], so a
+/// corrupt count cannot wrap into a small, plausible-looking value.
+pub fn task_totals(experiments: &[Experiment]) -> Vec<(&'static str, usize)> {
+    TaskKind::ALL
+        .iter()
+        .filter_map(|&kind| {
+            let counts: Vec<usize> = experiments
+                .iter()
+                .map(|experiment| {
+                    experiment
+                        .runs
+                        .iter()
+                        .filter(|run| run.task == kind)
+                        .count()
+                })
+                .collect();
+            let total = saturating_total(&counts);
+            (total > 0).then(|| (kind.as_str(), total))
+        })
+        .collect()
+}
+
+/// Total run counts per real [`RouteChoice`] label across several experiments.
+///
+/// Pure and deterministic: labels come only from [`RouteChoice::ALL`] /
+/// [`RouteChoice::as_str`] and counts come only from stored [`QueryRun::task`]
+/// fields mapped through [`preferred_choice`] (the frozen, named mode for each
+/// task type) — no I/O, no clock, no model and no invented label. Routes with a
+/// zero total are omitted; the remaining rows follow [`RouteChoice::ALL`]
+/// declaration order. Addition saturates via [`saturating_total`], so a corrupt
+/// count cannot wrap into a small, plausible-looking value.
+pub fn route_totals(experiments: &[Experiment]) -> Vec<(&'static str, usize)> {
+    RouteChoice::ALL
+        .iter()
+        .filter_map(|&choice| {
+            let counts: Vec<usize> = experiments
+                .iter()
+                .map(|experiment| {
+                    experiment
+                        .runs
+                        .iter()
+                        .filter(|run| preferred_choice(run.task) == choice)
+                        .count()
+                })
+                .collect();
+            let total = saturating_total(&counts);
+            (total > 0).then(|| (choice.as_str(), total))
+        })
+        .collect()
+}
+
+/// Total number of stored [`QueryRun`]s across several experiments.
+///
+/// Pure and deterministic: counts come only from stored [`Experiment::runs`]
+/// lengths — no I/O, no clock, no model and no invented metric. Addition
+/// saturates via [`saturating_total`], so a corrupt count cannot wrap into a
+/// small, plausible-looking value.
+pub fn run_count(experiments: &[Experiment]) -> usize {
+    let counts: Vec<usize> = experiments
+        .iter()
+        .map(|experiment| experiment.runs.len())
+        .collect();
+    saturating_total(&counts)
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1220,6 +1291,200 @@ mod tests {
             ("overflow", vec![max, max, 1], max),
         ];
         for (name, counts, expected) in cases {
+            assert_eq!(saturating_total(&counts), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn task_totals_are_exact_for_empty_single_mixed_and_overflow() {
+        let full = run_experiment(&fixture(), &Budget::default());
+
+        // Clone a stored run per chosen task so a synthetic experiment carries
+        // only those task kinds: zero omission and declaration order are
+        // checked, not just the arithmetic.
+        fn only_tasks(template: &Experiment, tasks: &[TaskKind]) -> Experiment {
+            let runs = tasks
+                .iter()
+                .map(|&kind| {
+                    let mut run = template.runs[0].clone();
+                    run.task = kind;
+                    run
+                })
+                .collect();
+            Experiment {
+                runs,
+                ..template.clone()
+            }
+        }
+
+        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+            ("empty", Vec::new(), Vec::new()),
+            (
+                "single",
+                vec![full.clone()],
+                vec![("lexical", 8), ("graph", 8), ("dense", 8)],
+            ),
+            (
+                "mixed",
+                vec![
+                    only_tasks(
+                        &full,
+                        &[TaskKind::Lexical, TaskKind::Dense, TaskKind::Dense],
+                    ),
+                    only_tasks(&full, &[TaskKind::Graph, TaskKind::Graph]),
+                ],
+                vec![("lexical", 1), ("graph", 2), ("dense", 2)],
+            ),
+        ];
+        for (name, experiments, expected) in cases {
+            let totals = task_totals(&experiments);
+            assert_eq!(totals, expected, "{name}");
+            // Labels are real task labels, never invented and never repeated.
+            let distinct: BTreeSet<&str> = totals.iter().map(|&(label, _)| label).collect();
+            assert_eq!(distinct.len(), totals.len(), "{name}: duplicate label");
+            for &(label, _) in &totals {
+                assert!(
+                    TaskKind::ALL.iter().any(|kind| kind.as_str() == label),
+                    "{name}: invented label {label}"
+                );
+            }
+        }
+
+        // A task count cannot realistically reach usize::MAX through real
+        // runs, so the saturation path is exercised at the shared reduction
+        // that task_totals folds its per-experiment counts through.
+        let max = usize::MAX;
+        let overflow_cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("exact", vec![2, 3, 3], 8),
+            ("equal-to-max", vec![max - 1, 1], max),
+            ("overflow", vec![max, max, 1], max),
+        ];
+        for (name, counts, expected) in overflow_cases {
+            assert_eq!(saturating_total(&counts), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn route_totals_are_exact_for_empty_single_mixed_and_overflow() {
+        let full = run_experiment(&fixture(), &Budget::default());
+
+        // The frozen policy names one mode per task type, so a synthetic run's
+        // route is determined by its stored task. Clone a stored run per chosen
+        // route so zero omission and declaration order are checked, not just
+        // the arithmetic.
+        fn task_for_choice(choice: RouteChoice) -> TaskKind {
+            match choice {
+                RouteChoice::Lexical => TaskKind::Lexical,
+                RouteChoice::Graph => TaskKind::Graph,
+                RouteChoice::Dense => TaskKind::Dense,
+            }
+        }
+
+        fn only_routes(template: &Experiment, choices: &[RouteChoice]) -> Experiment {
+            let runs = choices
+                .iter()
+                .map(|&choice| {
+                    let mut run = template.runs[0].clone();
+                    run.task = task_for_choice(choice);
+                    run
+                })
+                .collect();
+            Experiment {
+                runs,
+                ..template.clone()
+            }
+        }
+
+        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+            ("empty", Vec::new(), Vec::new()),
+            (
+                "single",
+                vec![full.clone()],
+                vec![("lexical", 8), ("graph", 8), ("dense", 8)],
+            ),
+            (
+                "mixed",
+                vec![
+                    only_routes(
+                        &full,
+                        &[RouteChoice::Lexical, RouteChoice::Dense, RouteChoice::Dense],
+                    ),
+                    only_routes(&full, &[RouteChoice::Graph, RouteChoice::Graph]),
+                ],
+                vec![("lexical", 1), ("graph", 2), ("dense", 2)],
+            ),
+        ];
+        for (name, experiments, expected) in cases {
+            let totals = route_totals(&experiments);
+            assert_eq!(totals, expected, "{name}");
+            // Labels are real route labels, never invented and never repeated.
+            let distinct: BTreeSet<&str> = totals.iter().map(|&(label, _)| label).collect();
+            assert_eq!(distinct.len(), totals.len(), "{name}: duplicate label");
+            for &(label, _) in &totals {
+                assert!(
+                    RouteChoice::ALL
+                        .iter()
+                        .any(|choice| choice.as_str() == label),
+                    "{name}: invented label {label}"
+                );
+            }
+        }
+
+        // A route count cannot realistically reach usize::MAX through real
+        // runs, so the saturation path is exercised at the shared reduction
+        // that route_totals folds its per-experiment counts through.
+        let max = usize::MAX;
+        let overflow_cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("exact", vec![2, 3, 3], 8),
+            ("equal-to-max", vec![max - 1, 1], max),
+            ("overflow", vec![max, max, 1], max),
+        ];
+        for (name, counts, expected) in overflow_cases {
+            assert_eq!(saturating_total(&counts), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn run_count_is_exact_for_empty_single_mixed_and_overflow() {
+        let full = run_experiment(&fixture(), &Budget::default());
+
+        // Clone stored runs so a synthetic experiment carries only a chosen
+        // number of runs; the total must be the sum of the stored lengths.
+        fn with_run_count(template: &Experiment, count: usize) -> Experiment {
+            let runs = (0..count).map(|_| template.runs[0].clone()).collect();
+            Experiment {
+                runs,
+                ..template.clone()
+            }
+        }
+
+        let cases: Vec<(&str, Vec<Experiment>, usize)> = vec![
+            ("empty", Vec::new(), 0),
+            ("single", vec![full.clone()], full.runs.len()),
+            (
+                "mixed",
+                vec![
+                    with_run_count(&full, 3),
+                    with_run_count(&full, 5),
+                    with_run_count(&full, 0),
+                ],
+                8,
+            ),
+        ];
+        for (name, experiments, expected) in cases {
+            assert_eq!(run_count(&experiments), expected, "{name}");
+        }
+
+        // A run count cannot realistically reach usize::MAX through stored
+        // runs, so the saturation path is exercised at the shared reduction
+        // that run_count folds its per-experiment counts through.
+        let max = usize::MAX;
+        let overflow_cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("exact", vec![2, 3, 3], 8),
+            ("equal-to-max", vec![max - 1, 1], max),
+            ("overflow", vec![max, max, 1], max),
+        ];
+        for (name, counts, expected) in overflow_cases {
             assert_eq!(saturating_total(&counts), expected, "{name}");
         }
     }
