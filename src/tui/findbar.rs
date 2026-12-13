@@ -14,6 +14,11 @@
 //! it. An empty query matches nothing: the bar can be open with nothing
 //! searched for yet. Nothing is trimmed — a query of spaces searches
 //! for spaces.
+//!
+//! [`highlight_spans`] gives the char-index ranges of every
+//! non-overlapping occurrence of the query inside one line, for
+//! highlighting; [`FindBar::spans_for_line`] is that lookup gated on
+//! [`FindBar::matches`].
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -96,6 +101,29 @@ impl FindBar {
             .and_then(|index| self.matches.get(index).copied())
     }
 
+    /// Highlight spans for `line_idx` in `lines`, or empty when that
+    /// line is not one of [`FindBar::matches`].
+    ///
+    /// The gate is `matches`, not a fresh search of the line: a line
+    /// handed in here that was not a match when [`FindBar::set_query`]
+    /// last ran yields no spans even if its text contains the query,
+    /// and a matching index past the end of `lines` yields none (the
+    /// slice changed under the bar). For a gated-in line the spans are
+    /// [`highlight_spans`] of the line against the current query, so
+    /// they inherit its per-char lowercase limitation.
+    pub fn spans_for_line(
+        &self,
+        line_idx: usize,
+        lines: &[impl AsRef<str>],
+    ) -> Vec<(usize, usize)> {
+        if !self.matches.contains(&line_idx) {
+            return Vec::new();
+        }
+        lines
+            .get(line_idx)
+            .map_or_else(Vec::new, |line| highlight_spans(line.as_ref(), &self.query))
+    }
+
     /// Step to the next match, wrapping from the last back to the
     /// first. With no selection yet the first match becomes current.
     /// Returns the line stepped to, or `None` when nothing matches.
@@ -141,5 +169,172 @@ impl FindBar {
     pub fn close(&mut self) -> Option<usize> {
         self.open = false;
         self.selected_line()
+    }
+}
+
+/// Char-index ranges `(start, end)` of every occurrence of `query`
+/// in `line`, for highlighting a matching line.
+///
+/// Ranges count chars of `line`, not bytes, and `end` is exclusive:
+/// `start` is the char position the match begins at and the match
+/// covers `end - start` chars, always the query's char count. An
+/// empty query yields no spans, as does a query longer than the line
+/// or one that never occurs. Nothing is trimmed.
+///
+/// Matches are found left to right and never overlap: after a match
+/// the search resumes just past its end, so `"aa"` in `"aaa"` yields
+/// only `(0, 2)` — the overlapping candidate at char 1 is skipped —
+/// and in `"aaaa"` yields `(0, 2)` and `(2, 4)`.
+///
+/// Comparison is case-insensitive per char: each char of the line and
+/// of the query is keyed by its whole `char::to_lowercase` expansion
+/// and keys are compared as units, so no byte index is ever taken
+/// inside a multi-byte char. Limitation: because expansions are
+/// atomic per char, a char whose lowercase expansion is several chars
+/// does not match the sequence of chars that expansion spells (nor
+/// does that sequence match it), and context-sensitive mappings are
+/// not applied — e.g. a capital sigma keys as `σ` wherever it stands,
+/// unlike `str::to_lowercase`. A line can therefore be a
+/// [`FindBar::matches`] entry (which searches with `str` lowercasing)
+/// yet yield few or no spans here in those exotic cases.
+pub fn highlight_spans(line: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let line_keys: Vec<Vec<char>> = line.chars().map(|c| c.to_lowercase().collect()).collect();
+    let query_keys: Vec<Vec<char>> = query.chars().map(|c| c.to_lowercase().collect()).collect();
+    if query_keys.is_empty() || query_keys.len() > line_keys.len() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start + query_keys.len() <= line_keys.len() {
+        if line_keys[start..start + query_keys.len()] == query_keys[..] {
+            spans.push((start, start + query_keys.len()));
+            start += query_keys.len();
+        } else {
+            start += 1;
+        }
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_match() {
+        assert_eq!(highlight_spans("hello world", "world"), vec![(6, 11)]);
+        assert_eq!(highlight_spans("hello", "hell"), vec![(0, 4)]);
+        assert_eq!(highlight_spans("hello", "hello"), vec![(0, 5)]);
+    }
+
+    #[test]
+    fn multiple_matches() {
+        assert_eq!(highlight_spans("foo bar foo", "foo"), vec![(0, 3), (8, 11)]);
+        assert_eq!(highlight_spans("a a a", "a"), vec![(0, 1), (2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn matches_do_not_overlap_and_scan_left_to_right() {
+        // `aa` in `aaa`: the match at 0..2 wins; the search resumes at
+        // char 2, where only one `a` remains, so there is no second span.
+        assert_eq!(highlight_spans("aaa", "aa"), vec![(0, 2)]);
+        assert_eq!(highlight_spans("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        assert_eq!(highlight_spans("aaaaa", "aa"), vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert_eq!(
+            highlight_spans("HeLLo hello", "hello"),
+            vec![(0, 5), (6, 11)]
+        );
+        assert_eq!(highlight_spans("hello", "HELLO"), vec![(0, 5)]);
+        assert_eq!(
+            highlight_spans("FOO foo Foo", "fOo"),
+            vec![(0, 3), (4, 7), (8, 11)]
+        );
+    }
+
+    #[test]
+    fn empty_query_yields_no_spans() {
+        assert!(highlight_spans("hello", "").is_empty());
+        assert!(highlight_spans("", "").is_empty());
+        assert!(highlight_spans("", "x").is_empty());
+    }
+
+    #[test]
+    fn no_match_and_longer_query_yield_no_spans() {
+        assert!(highlight_spans("hello", "z").is_empty());
+        assert!(highlight_spans("hi", "hello").is_empty());
+    }
+
+    #[test]
+    fn unicode_line_uses_char_indices_not_bytes() {
+        // `é` is two bytes and `🌍` is four, but each is one char, so
+        // the second `héllo` starts at char 7, not at its byte offset.
+        assert_eq!(
+            highlight_spans("héllo 🌍héllo", "héllo"),
+            vec![(0, 5), (7, 12)]
+        );
+        assert_eq!(highlight_spans("héllo 🌍héllo", "🌍h"), vec![(6, 8)]);
+    }
+
+    #[test]
+    fn unicode_case_folding_matches_per_char() {
+        assert_eq!(
+            highlight_spans("Äpfel äPFEL", "äpfel"),
+            vec![(0, 5), (6, 11)]
+        );
+        // `ẞ` lowercases to the single char `ß`, so the pair matches.
+        assert_eq!(highlight_spans("ẞ", "ß"), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn multi_char_lowercase_expansion_is_atomic() {
+        // `İ` lowercases to two chars (`i` + combining dot above).
+        // Expansions are compared as whole per-char units, so that
+        // sequence does not match the single char it expands from,
+        // and vice versa — the documented limitation.
+        assert!(highlight_spans("İ", "i").is_empty());
+        assert!(highlight_spans("i\u{307}", "İ").is_empty());
+        // The identical char still matches itself.
+        assert_eq!(highlight_spans("İxİ", "İ"), vec![(0, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn spans_for_line_only_when_line_is_a_match() {
+        let lines = ["foo bar", "nope", "bar foo foo"];
+        let mut bar = FindBar::default();
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.spans_for_line(0, &lines), vec![(0, 3)]);
+        assert!(bar.spans_for_line(1, &lines).is_empty());
+        assert_eq!(bar.spans_for_line(2, &lines), vec![(4, 7), (8, 11)]);
+    }
+
+    #[test]
+    fn spans_for_line_is_gated_on_matches_not_a_fresh_search() {
+        let mut bar = FindBar::default();
+        bar.set_query("foo", &["alpha", "beta"]);
+        assert!(bar.matches.is_empty());
+        // The handed-in line contains the query, but it is not in
+        // `matches`, so it yields no spans.
+        assert!(bar.spans_for_line(0, &["foo here"]).is_empty());
+    }
+
+    #[test]
+    fn spans_for_line_handles_stale_and_empty_cases() {
+        let mut bar = FindBar::default();
+        bar.set_query("foo", &["foo here"]);
+        // Matching index, but the slice handed in no longer has that line.
+        assert!(bar.spans_for_line(0, &[] as &[&str]).is_empty());
+        assert!(bar.spans_for_line(9, &["foo here"]).is_empty());
+
+        let mut empty = FindBar::default();
+        empty.set_query("", &["foo here"]);
+        assert!(empty.spans_for_line(0, &["foo here"]).is_empty());
     }
 }
