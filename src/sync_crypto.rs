@@ -315,6 +315,15 @@ pub fn crypto_key_eq(a: Option<&str>, b: Option<&str>) -> bool {
     crypto_key_label(a) == crypto_key_label(b)
 }
 
+/// Logical AND of two real encryption-state booleans.
+///
+/// Pure: it takes two `bool` values — never key bytes or a recovery phrase —
+/// and returns `true` exactly when both are `true`. No I/O, no clock. The
+/// result is `a && b`, driven by the same booleans [`encrypted_label`] reports.
+pub fn both_encrypted(a: bool, b: bool) -> bool {
+    a && b
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -977,6 +986,38 @@ mod tests {
                 crypto_key_label(*a) == crypto_key_label(*b),
                 "a={a:?}, b={b:?}"
             );
+        }
+    }
+
+    /// Exact, table-driven semantics for `both_encrypted`: logical AND over
+    /// all four boolean combinations. No I/O, clock or key material involved.
+    #[test]
+    fn both_encrypted_exact_cases() {
+        // (a, b, expected logical AND).
+        let cases: &[(bool, bool, bool)] = &[
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(both_encrypted(*a, *b), *expected, "a={a}, b={b}");
+        }
+    }
+
+    /// `both_encrypted` agrees with `encrypted_label`: the label of the result
+    /// is `encrypted` exactly when both inputs are true, otherwise `plaintext`.
+    /// The expected label uses an independent `a && b` oracle, not the function
+    /// under test.
+    #[test]
+    fn both_encrypted_agrees_with_encrypted_label() {
+        let cases: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+        for (a, b) in cases {
+            let both = both_encrypted(*a, *b);
+            // Independent oracle: hard-coded from the input booleans.
+            let expected_label = if *a && *b { "encrypted" } else { "plaintext" };
+            assert_eq!(both, *a && *b, "a={a}, b={b}");
+            assert_eq!(encrypted_label(both), expected_label, "a={a}, b={b}");
         }
     }
 }
