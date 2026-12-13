@@ -83,6 +83,9 @@ pub enum Verb {
     Ask(AskArgs),
     /// Create, read, and correct the temporal vault.
     Vault(VaultArgs),
+    /// Import an external memory export as vault proposals.
+    #[command(hide = true)]
+    Import(ImportArgs),
     /// Build and query the code graph.
     Kg(KgArgs),
     /// Serve the graph over MCP, and register clients for it.
@@ -309,6 +312,69 @@ pub struct CdArgs {
 /// previous directory when there is one).
 #[derive(Debug, Args, Default)]
 pub struct PwdArgs {}
+
+/// Arguments for `mn import …`: an external memory export importer.
+///
+/// The source subcommand is the functional interoperability name of the
+/// external service. The action subcommand is optional: omitting it is a
+/// dry run, which writes nothing.
+#[derive(Debug, Args, Default)]
+pub struct ImportArgs {
+    #[command(subcommand)]
+    pub source: Option<ImportSourceCommand>,
+    #[command(flatten)]
+    pub shared: ExternalImportOptions,
+}
+
+/// External import sources. The subcommand name is the external service's
+/// own name, kept only as the parsed verb argument.
+#[derive(Debug, Subcommand)]
+pub enum ImportSourceCommand {
+    /// Import from an external memory export.
+    #[command(name = "supermemory")]
+    External(ExternalImportArgs),
+}
+
+/// Arguments for the external import source: shared options plus an action.
+/// With no action, the verb is a dry run.
+#[derive(Debug, Args, Default)]
+pub struct ExternalImportArgs {
+    #[command(flatten)]
+    pub shared: ExternalImportOptions,
+    #[command(subcommand)]
+    pub action: Option<ExternalImportAction>,
+}
+
+/// Actions for the external importer.
+#[derive(Debug, Subcommand)]
+pub enum ExternalImportAction {
+    /// Read the source and report its shape and counts; writes nothing.
+    #[command(name = "probe")]
+    Probe(ExternalImportOptions),
+    /// Report what an apply would do; writes nothing. This is the default.
+    #[command(name = "dry-run")]
+    DryRun(ExternalImportOptions),
+    /// Create review proposals for imported memories and profile lines.
+    #[command(name = "apply")]
+    Apply(ExternalImportOptions),
+}
+
+/// Options shared by every action of the external importer. They may be
+/// written before or after the action word; the nearer one wins.
+#[derive(Debug, Args, Default, Clone)]
+pub struct ExternalImportOptions {
+    /// External export JSON file to read.
+    #[arg(long = "from-file", visible_alias = "from", value_name = "FILE")]
+    pub from_file: Option<PathBuf>,
+    /// Base URL of the external API. Probe only in this slice.
+    #[arg(long = "api-base", value_name = "URL")]
+    pub api_base: Option<String>,
+    /// External namespace to read over the API. Named `--external-namespace`
+    /// because `--namespace` already selects the vault namespace globally;
+    /// the field name differs for the same reason (clap binds by field id).
+    #[arg(long = "external-namespace", value_name = "NAME")]
+    pub external_namespace: Option<String>,
+}
 
 /// Arguments for `mn drift`.
 #[derive(Debug, Args)]
@@ -2671,8 +2737,16 @@ pub struct UpdateArgs {
     pub no_verify: bool,
 
     /// Restore the binary the last update replaced, from `<exe>.old`.
-    #[arg(long, conflicts_with_all = ["check", "version"])]
+    #[arg(long, conflicts_with_all = ["check", "version", "list", "history"])]
     pub rollback: bool,
+
+    /// List the versions this release host advertises, without installing.
+    #[arg(long, conflicts_with_all = ["check", "version", "rollback", "history"])]
+    pub list: bool,
+
+    /// Show the updates recorded on this machine, without installing.
+    #[arg(long, conflicts_with_all = ["check", "version", "rollback", "list"])]
+    pub history: bool,
 }
 
 /// `mn install` — install this build into the install directory.
@@ -3235,6 +3309,18 @@ pub enum KgCommand {
         #[arg(long)]
         staged: bool,
     },
+    /// Structural diff between two git revisions.
+    ///
+    /// Each revision is indexed fresh from a temporary worktree, then the
+    /// two snapshots are compared by declaration identity: symbols added,
+    /// removed or changed, with how each one's mentions moved. Uncommitted
+    /// changes are in neither snapshot.
+    Semdiff {
+        /// Base revision: a branch, tag, or sha.
+        base: String,
+        /// Head revision: a branch, tag, or sha.
+        head: String,
+    },
     /// Shortest call path between two symbols.
     Callpath {
         /// Source symbol.
@@ -3356,7 +3442,7 @@ pub enum McpCommand {
         /// Name of an env var the host should read the token from, for hosts
         /// with a documented indirection (Codex). Avoids writing the token into
         /// the client's config file.
-        #[arg(long, value_name = "ENV", requires = "url")]
+        #[arg(long, value_name = "ENV")]
         token_env: Option<String>,
         /// Register a local stdio server against this vault instead of the
         /// cloud endpoint. No account or token is needed.

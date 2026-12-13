@@ -247,6 +247,23 @@ pub fn render_cd_result_text(from: &str, to: &str, ok: bool) -> String {
     format!("cd {from} -> {to} {}", if ok { "ok" } else { "failed" })
 }
 
+/// Render a session's `cd` history as one `cd <step>` per line, in input order.
+///
+/// Pure formatting: no filesystem, no context. Steps are used verbatim — no
+/// trimming, no deduplication, no path work — so the text mirrors exactly what
+/// the session recorded, including repeats. An empty history names that fact
+/// instead of rendering a blank string. The result has no trailing newline.
+pub fn render_cd_history(steps: &[String]) -> String {
+    if steps.is_empty() {
+        return "no cd history".to_string();
+    }
+    steps
+        .iter()
+        .map(|step| format!("cd {step}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Expand a leading environment variable (`%NAME%…`, `$NAME…`, `${NAME}…`).
 ///
 /// Only the first component expands: a `$` or `%…%` later in the path is the
@@ -1590,6 +1607,31 @@ mod tests {
             render_cd_result_text("", "", false),
         ] {
             assert!(!text.contains('\n'), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn render_cd_history_is_one_cd_step_per_line_in_order() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("empty", &[], "no cd history"),
+            ("single", &["/a"], "cd /a"),
+            (
+                "mixed",
+                &["/a", "relative/dir", "~/home"],
+                "cd /a\ncd relative/dir\ncd ~/home",
+            ),
+            ("duplicate", &["/a", "/a", "/b"], "cd /a\ncd /a\ncd /b"),
+            (
+                "unicode",
+                &["/café", "/日本語/ディレクトリ"],
+                "cd /café\ncd /日本語/ディレクトリ",
+            ),
+        ];
+        for (name, steps, expected) in cases {
+            let owned: Vec<String> = steps.iter().map(|s| s.to_string()).collect();
+            let rendered = render_cd_history(&owned);
+            assert_eq!(rendered, *expected, "{name}");
+            assert!(!rendered.ends_with('\n'), "{name}: trailing newline");
         }
     }
 }

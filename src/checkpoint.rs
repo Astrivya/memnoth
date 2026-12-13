@@ -229,6 +229,23 @@ pub fn render_checkpoint_summary(name: &str, files: usize, at_ms: i64) -> String
     format!("checkpoint {name} files={files} at_ms={at_ms}")
 }
 
+/// Render the file list shown for a checkpoint, one `file <path>` line each.
+///
+/// Pure: no clock, no filesystem, no I/O. Paths are emitted verbatim and in the
+/// order supplied, duplicates included; the caller owns any sorting or dedup.
+/// An empty list renders the single line `no files`. No trailing newline is
+/// appended — the caller decides where the output ends.
+pub fn render_checkpoint_files(files: &[String]) -> String {
+    if files.is_empty() {
+        return "no files".to_string();
+    }
+    files
+        .iter()
+        .map(|path| format!("file {path}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +365,42 @@ mod tests {
         let line = render_checkpoint_summary("x", 1, 2);
         assert_eq!(line, "checkpoint x files=1 at_ms=2");
         assert!(!line.contains('\n'), "one line, no newline added");
+    }
+
+    #[test]
+    fn render_checkpoint_files_is_exact() {
+        let cases: &[(&[&str], &str)] = &[
+            // Empty renders the single fallback line.
+            (&[], "no files"),
+            // One file is a single `file <path>` line.
+            (&["src/main.rs"], "file src/main.rs"),
+            // Mixed paths keep their input order, one per line.
+            (
+                &["src/main.rs", "docs/guide.md", "CLI/Cargo.toml"],
+                "file src/main.rs\nfile docs/guide.md\nfile CLI/Cargo.toml",
+            ),
+            // Duplicates are preserved verbatim, not deduplicated.
+            (&["a.rs", "a.rs", "b.rs"], "file a.rs\nfile a.rs\nfile b.rs"),
+            // Unicode paths pass through unchanged.
+            (
+                &["日本語/ファイル.rs", "café/naïve.txt", "🚀/ship.rs"],
+                "file 日本語/ファイル.rs\nfile café/naïve.txt\nfile 🚀/ship.rs",
+            ),
+        ];
+        for (files, expected) in cases {
+            let owned: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+            assert_eq!(
+                render_checkpoint_files(&owned),
+                *expected,
+                "input {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_checkpoint_files_adds_no_trailing_newline() {
+        let lines = render_checkpoint_files(&["a".to_string(), "b".to_string()]);
+        assert_eq!(lines, "file a\nfile b");
+        assert!(!lines.ends_with('\n'), "no trailing newline added");
     }
 }
