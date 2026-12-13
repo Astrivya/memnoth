@@ -516,6 +516,20 @@ pub fn visible_middle_count(tools: &[String]) -> usize {
     visible_pair_middle(tools).len()
 }
 
+/// The first `(index, name)` pair from [`visible_tool_pairs`], or `None` when
+/// `tools` is empty.
+///
+/// The pair is the element at position 0: the index is `0` and the name borrows
+/// that first element byte-for-byte. Nothing is filtered, trimmed, case folded,
+/// Unicode-normalized, de-duplicated or reordered — a blank is a real name at
+/// position 0, a whitespace-only string is a name in its own right, and a repeat
+/// is just its first occurrence. Pure composition over `tools`: no I/O, no
+/// clock, no invented placeholders.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_first_pair(tools: &[String]) -> Option<(usize, &str)> {
+    visible_tool_pairs(tools).into_iter().next()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2150,6 +2164,77 @@ mod tests {
                 "{label}: middle parity"
             );
             assert_eq!(got, tools.len().saturating_sub(2), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn visible_first_pair_is_the_first_pair_from_visible_tool_pairs() {
+        // (label, input, expected) — the first (index, name) pair: None for an
+        // empty slice, otherwise Some((0, tools[0])) with the name borrowed
+        // byte-for-byte. Nothing is filtered, trimmed, case folded,
+        // Unicode-normalized, de-duplicated or reordered — blanks, whitespace
+        // and repeats are treated exactly like any other first element.
+        let cases: &[(&str, Vec<String>, Option<(usize, &str)>)] = &[
+            ("empty literal", vec![], None),
+            ("empty owned", Vec::new(), None),
+            ("single", vec!["only".into()], Some((0, "only"))),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                Some((0, "kg_search")),
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                Some((0, "x")),
+            ),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                Some((0, "a")),
+            ),
+            (
+                "blank first is a real name",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                Some((0, "")),
+            ),
+            ("all blanks", vec!["".into(), "".into()], Some((0, ""))),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                Some((0, " ")),
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                Some((0, "café")),
+            ),
+            (
+                "unicode duplicates keep the first position",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                Some((0, "工具")),
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_first_pair(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: this is exactly the first pair of
+            // visible_tool_pairs. A Some pair has index 0 and borrows tools[0];
+            // None means the slice is empty — nothing is invented, trimmed,
+            // reordered or deduplicated.
+            assert_eq!(
+                got,
+                visible_tool_pairs(tools).into_iter().next(),
+                "{label}: composition invariant"
+            );
+            match got {
+                Some((index, name)) => {
+                    assert_eq!(index, 0, "{label}: index is zero");
+                    assert_eq!(name, tools[0].as_str(), "{label}: borrowed");
+                    assert!(!tools.is_empty(), "{label}: non-empty");
+                }
+                None => assert!(tools.is_empty(), "{label}: empty"),
+            }
         }
     }
 }

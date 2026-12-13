@@ -1065,6 +1065,20 @@ pub fn gate_label_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// Number of distinct in-range gate label pairs from [`gate_label_pairs`].
+///
+/// Pure composition: this delegates entirely to [`gate_label_pairs`] and counts
+/// its pairs, so the count can never disagree with the pairs about how many
+/// distinct in-range gates the indices name. No I/O, no clock, and no duplicated
+/// gate logic — the pair rule lives in exactly one place. Out-of-range indices
+/// are skipped and duplicate indices collapse to one pair exactly as in
+/// [`gate_label_pairs`], so neither can inflate the count. Every counted pair
+/// uses a label from the real [`GATE_NAMES`] constant via [`gate_label`]. An
+/// empty input or all-out-of-range indices yields `0`.
+pub fn gate_pair_count(indices: &[usize]) -> usize {
+    gate_label_pairs(indices).len()
+}
+
 /// [`gate_label_pairs`] rendered as `<index>=<label>` lines, in declaration
 /// order.
 ///
@@ -2650,6 +2664,82 @@ mod tests {
         mutated[0] = (usize::MAX, "overwritten");
         assert_eq!(second[0], (1, GATE_NAMES[1]));
         assert_eq!(gate_label_pairs(&[3, 1, 3, 4, 1])[0], (1, GATE_NAMES[1]));
+    }
+
+    #[test]
+    fn gate_pair_count_matches_exact_table() {
+        // Table-driven exact expectations: the count is the number of distinct
+        // in-range (index, label) pairs from gate_label_pairs, so out-of-range
+        // indices are skipped and duplicates collapse into a single pair.
+        let cases: Vec<(Vec<usize>, usize)> = vec![
+            // empty: no indices, no pairs
+            (vec![], 0),
+            // valid: every real index, five distinct pairs
+            (vec![0, 1, 2, 3, 4], 5),
+            // mixed valid/invalid: only the three in-range indices survive
+            (vec![0, 5, 2, 99, 4], 3),
+            // duplicates: three distinct pairs from six indices
+            (vec![0, 0, 2, 2, 4, 4], 3),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], 0),
+        ];
+
+        for (indices, expected) in cases {
+            let count = gate_pair_count(&indices);
+            assert_eq!(count, expected, "indices: {indices:?}");
+            // Composition invariant: the count is exactly the length of
+            // gate_label_pairs, so the two helpers can never disagree.
+            assert_eq!(
+                count,
+                gate_label_pairs(&indices).len(),
+                "indices: {indices:?}"
+            );
+            // It counts the same distinct in-range set as gate_label_count,
+            // reached through a different composition path.
+            assert_eq!(count, gate_label_count(&indices), "indices: {indices:?}");
+            assert!(
+                count <= gate_count(),
+                "count exceeds gate_count: {indices:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_pair_count_agrees_with_gate_label_pairs() {
+        // Composition invariants over representative inputs: the count equals
+        // the number of distinct real pairs, never the raw input length when
+        // duplicates or out-of-range indices are present.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+            vec![4, 2, 0, 4, 2, 0, 3, 1],
+        ] {
+            let pairs = gate_label_pairs(&indices);
+            assert_eq!(
+                gate_pair_count(&indices),
+                pairs.len(),
+                "indices: {indices:?}"
+            );
+            let distinct_in_range: std::collections::HashSet<usize> = indices
+                .iter()
+                .copied()
+                .filter(|index| gate_label(*index).is_some())
+                .collect();
+            assert_eq!(
+                gate_pair_count(&indices),
+                distinct_in_range.len(),
+                "indices: {indices:?}"
+            );
+        }
+        // A single real index counts once; repeating it still counts once.
+        assert_eq!(gate_pair_count(&[2]), 1);
+        assert_eq!(gate_pair_count(&[2, 2, 2]), 1);
+        // Out-of-range indices never add to the count.
+        assert_eq!(gate_pair_count(&[usize::MAX, usize::MAX]), 0);
     }
 
     #[test]
