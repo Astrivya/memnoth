@@ -532,6 +532,75 @@ pub fn pending_ratio(members: usize, pending: usize) -> u32 {
     percent.min(100) as u32
 }
 
+/// The blocked share: the integer percentage of members still holding a
+/// pending invitation, which is the headcount form of the `blocked` state in
+/// [`team_state`].
+///
+/// Pure: no I/O, no clock, no state. The multiply and divide run through a
+/// `u128` so `pending * 100` cannot overflow even at `usize::MAX`. A zero
+/// member count is defined as zero rather than a divide-by-zero, and the
+/// result is clamped to 100 so inconsistent counts (more pending than
+/// members) never report more than the whole team.
+pub fn blocked_ratio(members: usize, pending: usize) -> u32 {
+    if members == 0 {
+        return 0;
+    }
+    let percent = (pending as u128) * 100 / (members as u128);
+    percent.min(100) as u32
+}
+
+/// The integer percentage of members whose invitations are no longer pending.
+///
+/// Pure: no I/O, no clock, no state. The complement of [`pending_ratio`], but
+/// computed directly as `(members - pending) / members` so it stays an exact
+/// integer percent: truncation, not rounding. The multiply and divide run
+/// through a `u128` so `(members - pending) * 100` cannot overflow even at
+/// `usize::MAX`. A zero member count is defined as zero rather than a
+/// divide-by-zero, a pending count above the member count saturates to zero
+/// complete (never an unsigned underflow or a negative share), and the result
+/// is clamped to 100.
+pub fn complete_ratio(members: usize, pending: usize) -> u32 {
+    if members == 0 {
+        return 0;
+    }
+    let complete = (members as u128).saturating_sub(pending as u128);
+    let percent = complete * 100 / (members as u128);
+    percent.min(100) as u32
+}
+
+/// The state of a team from its two headcounts alone.
+///
+/// Pure: no I/O, no clock, no state. The result is one of exactly four labels,
+/// decided in this order so the first match wins: `empty` when `members == 0`
+/// (whatever `pending` is); `blocked` when `pending >= members`; `ready` when
+/// `pending == 0`; otherwise `active`. The order matters — an empty team is
+/// `empty` even when `pending` would satisfy a later branch, and a team with
+/// every seat pending is `blocked` before `ready` could apply.
+///
+/// Only `==` and `>=` are used, so every `usize` input, `usize::MAX` included,
+/// is safe: no arithmetic, no overflow, no divide-by-zero.
+pub fn team_state(members: usize, pending: usize) -> &'static str {
+    if members == 0 {
+        "empty"
+    } else if pending >= members {
+        "blocked"
+    } else if pending == 0 {
+        "ready"
+    } else {
+        "active"
+    }
+}
+
+/// A team's state label, spelled as a composition of [`team_state`].
+///
+/// Pure: no I/O, no clock, no state. It delegates to [`team_state`] verbatim and
+/// duplicates none of its comparisons, so it cannot disagree with the canonical
+/// label: `empty`, `blocked`, `ready`, or `active`, in that match order. Safe for
+/// every `usize` input, `usize::MAX` included.
+pub fn team_state_label(members: usize, pending: usize) -> &'static str {
+    team_state(members, pending)
+}
+
 /// The list, or a sentence that says what to do next.
 ///
 /// An empty table is indistinguishable from a broken one, so an org with no
@@ -761,6 +830,133 @@ mod tests {
                 pending_ratio(members, pending),
                 expected,
                 "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_ratio_is_an_exact_integer_percent() {
+        // (members, pending, expected percent) — truncation, not rounding.
+        let cases = [
+            (0usize, 0usize, 0u32), // empty: no divide-by-zero
+            (0, 7, 0),              // empty: pending alone forms no ratio
+            (10, 0, 0),             // none blocked
+            (10, 1, 10),            // partial
+            (3, 1, 33),             // truncates 33.33 → 33
+            (3, 2, 66),             // truncates 66.66 → 66
+            (4, 1, 25),
+            (10, 10, 100),                 // full: every seat blocked
+            (10, 15, 100),                 // over: clamped to 100
+            (1, usize::MAX, 100),          // over: u128 intermediate avoids overflow
+            (usize::MAX, usize::MAX, 100), // max/max = exactly 100
+            (usize::MAX, 1, 0),            // tiny fraction of max truncates to 0
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                blocked_ratio(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_ratio_is_an_exact_integer_percent() {
+        // (members, pending, expected percent) — complement of pending,
+        // truncated rather than rounded.
+        let cases = [
+            (0usize, 0usize, 0u32), // empty: no divide-by-zero
+            (0, 7, 0),              // empty: no members form a ratio
+            (10, 0, 100),           // none pending: everyone complete
+            (10, 1, 90),            // partial
+            (3, 1, 66),             // truncates 66.66 → 66
+            (3, 2, 33),             // truncates 33.33 → 33
+            (4, 1, 75),
+            (10, 10, 0),                 // all pending: nobody complete
+            (10, 15, 0),                 // over: saturates to 0, not an underflow
+            (1, usize::MAX, 0),          // over: u128 intermediate avoids overflow
+            (usize::MAX, usize::MAX, 0), // all pending at max = 0 complete
+            (usize::MAX, 1, 99),         // one pending of max truncates 99.99 → 99
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                complete_ratio(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_state_covers_every_boundary() {
+        // (members, pending, expected label) — first matching branch wins.
+        let cases = [
+            (0usize, 0usize, "empty"), // empty wins even with nothing pending
+            (0, 1, "empty"),           // empty wins over blocked/ready/active
+            (0, 7, "empty"),
+            (1, 0, "ready"),   // a lone member, none pending
+            (1, 1, "blocked"), // pending == members
+            (1, 2, "blocked"), // pending > members
+            (5, 0, "ready"),
+            (5, 1, "active"), // just below the blocked boundary
+            (5, 4, "active"),
+            (5, 5, "blocked"), // exactly at the boundary
+            (5, 6, "blocked"), // just past it
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                team_state(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_state_is_exact_at_usize_max() {
+        // Only == and >= are used, so the extremes cannot overflow.
+        let cases = [
+            (0usize, usize::MAX, "empty"), // empty wins even at max pending
+            (1, usize::MAX, "blocked"),    // max pending >= one member
+            (usize::MAX, 0, "ready"),      // nothing pending, max members
+            (usize::MAX, 1, "active"),     // one pending of max
+            (usize::MAX, usize::MAX - 1, "active"), // just below the boundary
+            (usize::MAX, usize::MAX, "blocked"), // pending == members at max
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                team_state(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_state_label_composes_team_state_for_every_state() {
+        // (members, pending, expected label) — one row per state, plus the
+        // usize::MAX extremes. The label must equal team_state exactly.
+        let cases = [
+            (0usize, 0usize, "empty"),           // empty
+            (0, usize::MAX, "empty"),            // empty wins even at max pending
+            (1, 0, "ready"),                     // a lone member, none pending
+            (usize::MAX, 0, "ready"),            // ready at max members
+            (5, 2, "active"),                    // some pending, below the blocked boundary
+            (usize::MAX, 1, "active"),           // active at max members
+            (5, 5, "blocked"),                   // pending == members, at the boundary
+            (5, 6, "blocked"),                   // pending > members
+            (usize::MAX, usize::MAX, "blocked"), // pending == members at max
+        ];
+        for (members, pending, expected) in cases {
+            assert_eq!(
+                team_state_label(members, pending),
+                expected,
+                "members={members} pending={pending}"
+            );
+            assert_eq!(
+                team_state_label(members, pending),
+                team_state(members, pending),
+                "label must compose team_state: members={members} pending={pending}"
             );
         }
     }

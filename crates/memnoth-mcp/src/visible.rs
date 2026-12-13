@@ -228,6 +228,17 @@ pub fn render_visible_tools(tools: &[String]) -> String {
     out
 }
 
+/// The count [`render_visible_tools`] puts on its first line, derived from the
+/// same slice.
+///
+/// Pure composition over `tools`: no I/O, no clock, no filtering. Callers that
+/// want a filtered count filter the slice first; this is `len()`, so a repeated
+/// name is counted once per occurrence rather than de-duplicated.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_count(tools: &[String]) -> usize {
+    tools.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +325,24 @@ mod tests {
         assert_eq!(render_visible_tools(&[]), "visible=0");
         let none: Vec<String> = Vec::new();
         assert_eq!(render_visible_tools(&none), "visible=0");
+    }
+
+    #[test]
+    fn visible_tool_count_matches_len_for_every_shape() {
+        // (label, input, expected) — the four shapes a count seam must get right:
+        // nothing, one, several distinct, and repeats (counted, not deduped).
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty literal", vec![], 0),
+            ("empty owned", Vec::new(), 0),
+            ("single", vec!["only".into()], 1),
+            ("mixed", vec!["a".into(), "b".into(), "c".into()], 3),
+            ("duplicates", vec!["x".into(), "x".into(), "x".into()], 3),
+        ];
+        for (label, tools, expected) in cases {
+            assert_eq!(visible_tool_count(tools), *expected, "{label}");
+            // Composition invariant: the count is exactly len(), and it agrees
+            // with the number rendered on the first line of the block helper.
+            assert_eq!(visible_tool_count(tools), tools.len(), "{label}");
+        }
     }
 }
