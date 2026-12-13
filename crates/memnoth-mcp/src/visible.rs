@@ -343,6 +343,25 @@ pub fn visible_tool_head(tools: &[String], n: usize) -> Vec<&str> {
     tools[..end].iter().map(String::as_str).collect()
 }
 
+/// The names in `tools` between the first and the last, in original order.
+///
+/// The window is the half-open `[1, len - 1)`, so an empty slice and a single
+/// element both yield no names, and two elements yield no names (the first and
+/// last are the whole slice). Every returned `&str` borrows an actual element
+/// byte-for-byte — no trimming, case folding, Unicode normalization,
+/// de-duplication or invented placeholders — so repeats appear once per
+/// occurrence. Pure composition over `tools`: no I/O, no clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_middle(tools: &[String]) -> Vec<&str> {
+    if tools.len() < 2 {
+        return Vec::new();
+    }
+    tools[1..tools.len() - 1]
+        .iter()
+        .map(String::as_str)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,6 +1222,59 @@ mod tests {
             assert_eq!(got.len(), width, "{label}: width");
             for (offset, name) in got.iter().enumerate() {
                 assert_eq!(*name, tools[offset].as_str(), "{label}: borrowed");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_tool_middle_excludes_first_and_last() {
+        // (label, input, expected) — the names between the first and the last,
+        // in original order: empty and single-element slices yield nothing, two
+        // elements yield nothing, and longer slices drop only the two ends. No
+        // trimming, case folding, dedup or normalization: each returned &str
+        // borrows a real element byte-for-byte, once per occurrence.
+        let cases: &[(&str, Vec<String>, Vec<&str>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec![]),
+            ("two", vec!["a".into(), "b".into()], vec![]),
+            ("three", vec!["a".into(), "b".into(), "c".into()], vec!["b"]),
+            (
+                "many",
+                vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+                vec!["b", "c", "d"],
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into(), "x".into()],
+                vec!["x", "x"],
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "a".into()],
+                vec!["b", "a", "c"],
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "b".into(), "".into()],
+                vec!["a", "b"],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into(), "a".into()],
+                vec!["工具", "κόσμος"],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_tool_middle(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: width is len.saturating_sub(2) and every
+            // returned name borrows the element at position 1..len-1 — nothing
+            // is invented, trimmed, reordered or deduplicated.
+            let width = tools.len().saturating_sub(2);
+            assert_eq!(got.len(), width, "{label}: width");
+            for (offset, name) in got.iter().enumerate() {
+                assert_eq!(*name, tools[offset + 1].as_str(), "{label}: borrowed");
             }
         }
     }

@@ -1168,6 +1168,18 @@ pub fn render_connect_status(connected: bool, target: &str) -> String {
     format!("connect {state} target={target}")
 }
 
+/// Blank-safe label for a connect target, used wherever a target is shown on
+/// its own rather than inside [`render_connect_status`]'s fixed sentence.
+///
+/// A target that is empty or whitespace-only has no spelling of its own, so
+/// callers are given the sentinel `none` instead of inventing one. Any other
+/// target is returned trimmed, byte for byte otherwise. Pure: no I/O, no clock,
+/// no context — the only literal here is the blank sentinel.
+pub fn connect_target_label(target: &str) -> &str {
+    let trimmed = target.trim();
+    if trimmed.is_empty() { "none" } else { trimmed }
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -1826,6 +1838,32 @@ mod tests {
         assert_eq!(line, "connect disconnected target=gateway.example");
         assert_eq!(line.lines().count(), 1);
         assert!(!line.ends_with('\n'));
+    }
+
+    #[test]
+    fn connect_target_label_exact_cases() {
+        // (input, expected) — exact outputs, no rounding or case folding.
+        let cases: &[(&str, &str)] = &[
+            ("provider-a", "provider-a"),             // normal: verbatim
+            ("gateway.example", "gateway.example"),   // normal: another shape
+            ("  provider-a  ", "provider-a"),         // padded: trimmed both sides
+            ("\tprovider-a\t", "provider-a"),         // padded: tabs
+            ("", "none"),                             // empty
+            (" ", "none"),                            // one space
+            ("   ", "none"),                          // many spaces
+            ("\t\n", "none"),                         // mixed ASCII whitespace
+            ("\u{3000}provider\u{3000}", "provider"), // unicode whitespace padding
+            ("\u{3000}", "none"),                     // unicode whitespace only
+            ("café", "café"),                         // non-ASCII target: verbatim
+            ("网关", "网关"),                         // CJK target: verbatim
+        ];
+        for &(input, expected) in cases {
+            assert_eq!(
+                connect_target_label(input),
+                expected,
+                "connect_target_label({input:?})"
+            );
+        }
     }
 
     #[test]

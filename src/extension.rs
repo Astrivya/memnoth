@@ -344,6 +344,34 @@ pub fn count_with_suffix(names: &[String], suffix: &str) -> usize {
         .count()
 }
 
+/// Count exact, non-blank entries that contain `needle` as a case-sensitive
+/// substring. Pure — it only reads its input, with no store access, I/O, or
+/// clock. Comparison is case-sensitive and uses the exact strings, with no
+/// trimming or normalization on either side: an entry is counted only when its
+/// exact stored form contains `needle`, wherever the substring occurs.
+/// Blank (empty or whitespace-only) entries are ignored entirely — they are
+/// never counted. An empty `needle` therefore matches every non-blank entry;
+/// a whitespace-only `needle` matches only non-blank entries that literally
+/// contain that whitespace.
+pub fn count_containing(names: &[String], needle: &str) -> usize {
+    names
+        .iter()
+        .filter(|name| !name.trim().is_empty() && name.contains(needle))
+        .count()
+}
+
+/// Count entries whose trimmed form is non-empty. Pure — it only reads its
+/// input, with no store access, I/O, or clock. An entry counts once as long as
+/// anything other than whitespace remains after trimming; empty and
+/// whitespace-only entries do not count. Duplicates count individually: this
+/// composes `non_blank_extensions` and takes its length, so the result equals
+/// the number of entries that helper retains. Unicode whitespace (for example
+/// U+2003, U+00A0, U+3000) blanks an entry just as ASCII whitespace does;
+/// non-blank unicode text counts normally.
+pub fn nonblank_count(names: &[String]) -> usize {
+    non_blank_extensions(names).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,6 +989,163 @@ mod tests {
         ];
         for (label, names, suffix, expected) in cases {
             assert_eq!(count_with_suffix(&names, suffix), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn count_containing_table_driven() {
+        let cases: Vec<(&str, Vec<String>, &str, usize)> = vec![
+            ("empty", vec![], "alpha", 0),
+            (
+                "mixed",
+                vec![
+                    "zeta".into(),
+                    "alpha".into(),
+                    "mid".into(),
+                    "beta-alpha".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "blank needle matches every non-blank entry",
+                vec!["alpha".into(), "beta".into(), "".into(), "   ".into()],
+                "",
+                2,
+            ),
+            (
+                "whitespace-only needle is not normalized",
+                vec!["x y".into(), "xy".into(), "y ".into(), "\tx".into()],
+                " ",
+                2,
+            ),
+            (
+                "duplicates each count",
+                vec![
+                    "alpha-a".into(),
+                    "alpha-a".into(),
+                    "alpha-b".into(),
+                    "beta".into(),
+                ],
+                "alpha",
+                3,
+            ),
+            (
+                "blanks ignored",
+                vec![
+                    "alpha".into(),
+                    "".into(),
+                    "   ".into(),
+                    "\t".into(),
+                    "beta-alpha".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "case-sensitive",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alphabet".into(),
+                ],
+                "alpha",
+                2,
+            ),
+            (
+                "case-sensitive uppercase needle",
+                vec![
+                    "alpha".into(),
+                    "Alpha".into(),
+                    "ALPHA".into(),
+                    "alphabet".into(),
+                ],
+                "ALPHA",
+                1,
+            ),
+            (
+                "needle with leading whitespace is literal",
+                vec![" alpha".into(), "alpha ".into(), "alpha".into()],
+                " alpha",
+                1,
+            ),
+            (
+                "needle longer than every entry",
+                vec!["a".into(), "bb".into(), "ccc".into()],
+                "abcd",
+                0,
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "journal-café".into(),
+                    "日本".into(),
+                    "日本語".into(),
+                ],
+                "café",
+                2,
+            ),
+            (
+                "unicode needle",
+                vec!["日本".into(), "日本語".into(), "café".into()],
+                "語",
+                1,
+            ),
+        ];
+        for (label, names, needle, expected) in cases {
+            assert_eq!(count_containing(&names, needle), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn nonblank_count_table_driven() {
+        let cases: Vec<(&str, Vec<String>, usize)> = vec![
+            ("empty", vec![], 0),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                3,
+            ),
+            (
+                "duplicates each count",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                3,
+            ),
+            (
+                "blanks",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                1,
+            ),
+            (
+                "all blanks",
+                vec!["".into(), "   ".into(), "\t".into(), "\n".into()],
+                0,
+            ),
+            (
+                "unicode whitespace is blank",
+                vec!["\u{2003}".into(), "\u{00A0}".into(), "\u{3000}".into()],
+                0,
+            ),
+            (
+                "unicode text",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                ],
+                3,
+            ),
+            (
+                "leading and trailing whitespace trimmed but still counts",
+                vec!["  alpha  ".into(), "\tbeta\t".into()],
+                2,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(nonblank_count(&names), expected, "case: {label}");
         }
     }
 }
