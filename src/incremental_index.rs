@@ -786,11 +786,26 @@ pub fn render_delta_label(added: usize, removed: usize) -> String {
     )
 }
 
+/// Render a complete one-line summary of a reconcile delta.
+///
+/// Pure formatting: no state, no I/O, no clock, no new arithmetic. The text is
+/// `added=<a> removed=<r> delta=<magnitude> state=<label>`; the magnitude comes
+/// from [`delta_magnitude`] and the direction label from [`index_delta_label`]
+/// applied to [`index_delta_signed`], so this composes existing helpers rather
+/// than duplicating their logic.
+pub fn delta_summary(added: usize, removed: usize) -> String {
+    format!(
+        "added={added} removed={removed} delta={} state={}",
+        delta_magnitude(added, removed),
+        index_delta_label(index_delta_signed(added, removed))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_sign, index_delta_label, index_delta_signed, index_delta_total,
-        render_delta_label, render_delta_magnitude, render_index_delta,
+        delta_magnitude, delta_sign, delta_summary, index_delta_label, index_delta_signed,
+        index_delta_total, render_delta_label, render_delta_magnitude, render_index_delta,
     };
 
     #[test]
@@ -976,6 +991,59 @@ mod tests {
                 render_delta_label(added, removed),
                 expected,
                 "render_delta_label({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn delta_summary_table_driven() {
+        let cases: &[(usize, usize, String)] = &[
+            (
+                0,
+                0,
+                "added=0 removed=0 delta=0 state=unchanged".to_string(),
+            ), // zero
+            (5, 0, "added=5 removed=0 delta=5 state=added".to_string()), // growth
+            (3, 8, "added=3 removed=8 delta=8 state=removed".to_string()), // shrink
+            (
+                4,
+                4,
+                "added=4 removed=4 delta=4 state=unchanged".to_string(),
+            ), // equal
+            (
+                usize::MAX,
+                0,
+                format!(
+                    "added={} removed=0 delta={} state=added",
+                    usize::MAX,
+                    usize::MAX
+                ),
+            ), // usize::MAX growth
+            (
+                0,
+                usize::MAX,
+                format!(
+                    "added=0 removed={} delta={} state=removed",
+                    usize::MAX,
+                    usize::MAX
+                ),
+            ), // usize::MAX shrink
+            (
+                usize::MAX,
+                usize::MAX,
+                format!(
+                    "added={} removed={} delta={} state=unchanged",
+                    usize::MAX,
+                    usize::MAX,
+                    usize::MAX
+                ),
+            ), // usize::MAX equal
+        ];
+        for &(added, removed, ref expected) in cases {
+            assert_eq!(
+                delta_summary(added, removed),
+                *expected,
+                "delta_summary({added}, {removed})"
             );
         }
     }

@@ -431,6 +431,19 @@ pub fn visible_pair_names(tools: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// The number of names [`visible_pair_names`] projects from `tools`.
+///
+/// Pure composition over `tools`: this is [`visible_pair_names`]`(...).len()`,
+/// so there is exactly one name per element — a blank is counted, whitespace is
+/// a name in its own right, and a repeat is counted once per occurrence. No
+/// I/O, no clock, no filtering, de-duplication, normalization or reordering. It
+/// agrees with [`visible_pair_count`], [`visible_tool_count`] and `tools.len()`,
+/// the one-name-per-element counts this projection is built from.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_names_count(tools: &[String]) -> usize {
+    visible_pair_names(tools).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,6 +1640,63 @@ mod tests {
                 "{label}: count parity"
             );
             assert_eq!(got.len(), tools.len(), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn visible_names_count_is_the_number_of_projected_names() {
+        // (label, input, expected) — the length of the name projection: nothing
+        // for an empty slice, one for a single element, and one per occurrence
+        // afterwards. Blanks, whitespace and repeats are real names and each
+        // contributes a count; no filtering, dedup or normalization happens.
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty literal", vec![], 0),
+            ("empty owned", Vec::new(), 0),
+            ("single", vec!["only".into()], 1),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                3,
+            ),
+            ("duplicates", vec!["x".into(), "x".into(), "x".into()], 3),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                5,
+            ),
+            (
+                "blanks are counted too",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                4,
+            ),
+            ("all blanks", vec!["".into(), "".into()], 2),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                3,
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                3,
+            ),
+            (
+                "unicode duplicates keep their positions",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                3,
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_names_count(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: the count is exactly the length of the
+            // projected name vector, which is one per element, and it agrees
+            // with visible_pair_count, visible_tool_count and tools.len() —
+            // nothing is invented, trimmed, reordered or deduplicated.
+            assert_eq!(got, visible_pair_names(tools).len(), "{label}: names count");
+            assert_eq!(got, visible_pair_count(tools), "{label}: pair count");
+            assert_eq!(got, visible_tool_count(tools), "{label}: count parity");
+            assert_eq!(got, tools.len(), "{label}: width");
         }
     }
 }
