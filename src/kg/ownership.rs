@@ -193,6 +193,154 @@ impl OwnerCandidate {
     }
 }
 
+/// Kind of touch a [`TouchRecord`] records, mirroring the per-signal
+/// counters on [`Basis`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TouchKind {
+    /// A commit authoring or touching the subject.
+    Author,
+    /// A test authored for the subject.
+    Test,
+    /// A typed decision recorded on the subject.
+    VaultDecision,
+    /// An imported approval; present only when a review source exists.
+    Review,
+}
+
+/// One touch of a subject by a person, as read from a single source.
+///
+/// A touch is raw input to derivation: it contributes to exactly one
+/// [`Basis`] counter by its [`TouchKind::kind`], plus its line counts to
+/// the surviving and excluded totals. Callers set the line fields to
+/// `None` / 0 for kinds with no line attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TouchRecord {
+    /// Opaque record id, carried onto the candidate as an evidence ref.
+    pub id: String,
+    /// Canonical person identifier; never a merged display name.
+    pub person_id: String,
+    /// Path or symbol cohort touched.
+    pub subject: String,
+    /// What kind of touch this is.
+    pub kind: TouchKind,
+    /// When the touch happened, in milliseconds since the epoch.
+    pub at_ms: i64,
+    /// Lines from this touch still attributed to the person, or `None`
+    /// when not measured for this touch. `None` contributes zero.
+    pub lines_surviving: Option<u64>,
+    /// Lines from this touch excluded before scoring (bot, generated,
+    /// or vendored).
+    pub excluded_lines: u64,
+    /// How strongly the person identifier is bound to this touch.
+    pub identity_strength: IdentityStrength,
+}
+
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Aggregate touches into ownership candidates, one per `(subject,
+/// person)` pair, under [`DERIVATION_V1`].
+///
+/// Pure function of its input: no clock, no I/O. The derivation
+/// reference time is the latest `at_ms` across the whole slice, so
+/// `last_touch_days` is the whole days between a group's most recent
+/// touch and that reference. Per group: `Author` touches count towards
+/// `touches`, `Test` towards `tests_authored`, `VaultDecision` towards
+/// `vault_decisions`; every touch adds its surviving and excluded lines
+/// to those totals. `review_approvals` is `Some(count)` only when the
+/// group holds at least one `Review` touch — absent evidence is never a
+/// zero count. Identity strength is `Strong` when any touch in the
+/// group is `Strong`, otherwise `Weak`.
+///
+/// Each touch becomes one [`EvidenceRef`] carrying its record id:
+/// `Author` touches with surviving lines are `SurvivingAuthorship`,
+/// other `Author` touches are `Touch`, and the remaining kinds map to
+/// their matching evidence kinds. Evidence is sorted by kind, then
+/// reference. Candidates are sorted by subject, then person identifier,
+/// because grouping uses a `BTreeMap` keyed on exactly that pair.
+/// Empty input yields no candidates.
+pub fn generate_candidates(touches: &[TouchRecord]) -> Vec<OwnerCandidate> {
+    use std::collections::BTreeMap;
+
+    let Some(reference_ms) = touches.iter().map(|touch| touch.at_ms).max() else {
+        return Vec::new();
+    };
+    let mut groups: BTreeMap<(&str, &str), Vec<&TouchRecord>> = BTreeMap::new();
+    for touch in touches {
+        groups
+            .entry((touch.subject.as_str(), touch.person_id.as_str()))
+            .or_default()
+            .push(touch);
+    }
+
+    groups
+        .into_iter()
+        .map(|((subject, person_id), group)| {
+            let count = |kind: TouchKind| {
+                group
+                    .iter()
+                    .filter(|touch| touch.kind == kind)
+                    .fold(0u64, |count, _| count.saturating_add(1))
+            };
+            let review_count = count(TouchKind::Review);
+            let last_touch_ms = group
+                .iter()
+                .map(|touch| touch.at_ms)
+                .max()
+                .unwrap_or(reference_ms);
+            let days_since_touch = reference_ms.saturating_sub(last_touch_ms).max(0) / MS_PER_DAY;
+
+            let mut evidence: Vec<EvidenceRef> = group
+                .iter()
+                .map(|touch| {
+                    let kind = match touch.kind {
+                        TouchKind::Author if touch.lines_surviving.unwrap_or(0) > 0 => {
+                            EvidenceKind::SurvivingAuthorship
+                        }
+                        TouchKind::Author => EvidenceKind::Touch,
+                        TouchKind::Test => EvidenceKind::TestAuthorship,
+                        TouchKind::VaultDecision => EvidenceKind::VaultDecision,
+                        TouchKind::Review => EvidenceKind::ReviewApproval,
+                    };
+                    EvidenceRef::new(kind, touch.id.clone())
+                })
+                .collect();
+            evidence.sort_by(|a, b| {
+                a.kind
+                    .cmp(&b.kind)
+                    .then_with(|| a.reference.cmp(&b.reference))
+            });
+
+            OwnerCandidate {
+                subject: subject.to_string(),
+                person_id: person_id.to_string(),
+                evidence,
+                basis: Basis {
+                    surviving_lines: group.iter().fold(0u64, |total, touch| {
+                        total.saturating_add(touch.lines_surviving.unwrap_or(0))
+                    }),
+                    touches: count(TouchKind::Author),
+                    tests_authored: count(TouchKind::Test),
+                    vault_decisions: count(TouchKind::VaultDecision),
+                    review_approvals: (review_count > 0).then_some(review_count),
+                    last_touch_days: Some(u32::try_from(days_since_touch).unwrap_or(u32::MAX)),
+                    excluded_lines: group.iter().fold(0u64, |total, touch| {
+                        total.saturating_add(touch.excluded_lines)
+                    }),
+                    identity_strength: if group
+                        .iter()
+                        .any(|touch| touch.identity_strength == IdentityStrength::Strong)
+                    {
+                        IdentityStrength::Strong
+                    } else {
+                        IdentityStrength::Weak
+                    },
+                },
+                derivation_version: DERIVATION_V1.version,
+            }
+        })
+        .collect()
+}
+
 /// Why ranking abstained instead of returning candidates.
 ///
 /// Stored on the answer, never on an edge: abstention creates nothing.
@@ -650,6 +798,26 @@ mod tests {
         }
     }
 
+    fn touch_record(
+        id: &str,
+        person_id: &str,
+        subject: &str,
+        kind: TouchKind,
+        at_ms: i64,
+        lines_surviving: Option<u64>,
+    ) -> TouchRecord {
+        TouchRecord {
+            id: id.to_string(),
+            person_id: person_id.to_string(),
+            subject: subject.to_string(),
+            kind,
+            at_ms,
+            lines_surviving,
+            excluded_lines: 0,
+            identity_strength: IdentityStrength::Strong,
+        }
+    }
+
     fn rank_config() -> RankConfig {
         RankConfig {
             profile: DERIVATION_V1,
@@ -728,6 +896,194 @@ mod tests {
             candidate_rank(&[weak], "src/a.rs", &rank_config()),
             RankOutcome::Abstain(AbstainReason::IdentityAmbiguous)
         );
+    }
+
+    #[test]
+    fn generate_candidates_aggregates_touches_per_subject_and_person() {
+        const DAY_MS: i64 = 86_400_000;
+        // Latest touch overall is day 20, so it is the derivation
+        // reference: day-19 touches report one day since touch.
+        let touches = vec![
+            touch_record(
+                "b1",
+                "person-b",
+                "src/a.rs",
+                TouchKind::Author,
+                20 * DAY_MS,
+                Some(5),
+            ),
+            touch_record(
+                "a2",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Author,
+                19 * DAY_MS,
+                Some(60),
+            ),
+            TouchRecord {
+                excluded_lines: 10,
+                ..touch_record(
+                    "a1",
+                    "person-a",
+                    "src/a.rs",
+                    TouchKind::Author,
+                    10 * DAY_MS,
+                    Some(40),
+                )
+            },
+            touch_record(
+                "a3",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Test,
+                11 * DAY_MS,
+                None,
+            ),
+            TouchRecord {
+                identity_strength: IdentityStrength::Weak,
+                ..touch_record(
+                    "a4",
+                    "person-a",
+                    "src/a.rs",
+                    TouchKind::VaultDecision,
+                    12 * DAY_MS,
+                    None,
+                )
+            },
+            touch_record(
+                "a5",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Review,
+                13 * DAY_MS,
+                None,
+            ),
+            touch_record(
+                "a6",
+                "person-a",
+                "src/a.rs",
+                TouchKind::Review,
+                14 * DAY_MS,
+                None,
+            ),
+            touch_record(
+                "c1",
+                "person-a",
+                "src/b.rs",
+                TouchKind::Author,
+                20 * DAY_MS,
+                Some(7),
+            ),
+        ];
+
+        let candidates = generate_candidates(&touches);
+        // Sorted by subject, then person, regardless of input order.
+        let keys: Vec<(&str, &str)> = candidates
+            .iter()
+            .map(|candidate| (candidate.subject.as_str(), candidate.person_id.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("src/a.rs", "person-a"),
+                ("src/a.rs", "person-b"),
+                ("src/b.rs", "person-a"),
+            ]
+        );
+
+        let mut reversed = touches.clone();
+        reversed.reverse();
+        assert_eq!(generate_candidates(&reversed), candidates);
+
+        let first = &candidates[0];
+        assert_eq!(first.derivation_version, DERIVATION_V1.version);
+        assert_eq!(
+            first.basis,
+            Basis {
+                surviving_lines: 100,
+                touches: 2,
+                tests_authored: 1,
+                vault_decisions: 1,
+                review_approvals: Some(2),
+                last_touch_days: Some(1),
+                excluded_lines: 10,
+                identity_strength: IdentityStrength::Strong,
+            }
+        );
+        let evidence_kinds: Vec<(EvidenceKind, &str)> = first
+            .evidence
+            .iter()
+            .map(|reference| (reference.kind, reference.reference.as_str()))
+            .collect();
+        assert_eq!(
+            evidence_kinds,
+            [
+                (EvidenceKind::SurvivingAuthorship, "a1"),
+                (EvidenceKind::SurvivingAuthorship, "a2"),
+                (EvidenceKind::TestAuthorship, "a3"),
+                (EvidenceKind::VaultDecision, "a4"),
+                (EvidenceKind::ReviewApproval, "a5"),
+                (EvidenceKind::ReviewApproval, "a6"),
+            ]
+        );
+
+        // No review touch in this group: absent, never a zero count.
+        assert_eq!(candidates[1].basis.review_approvals, None);
+        assert_eq!(candidates[1].basis.last_touch_days, Some(0));
+        assert_eq!(
+            candidates[2].basis.identity_strength,
+            IdentityStrength::Strong
+        );
+    }
+
+    #[test]
+    fn generated_bot_dominated_candidate_abstains_in_ranking() {
+        const DAY_MS: i64 = 86_400_000;
+        let mut touches = vec![
+            touch_record(
+                "bot-1",
+                "person-bot",
+                "src/a.rs",
+                TouchKind::Author,
+                20 * DAY_MS,
+                Some(10),
+            ),
+            touch_record(
+                "bot-2",
+                "person-bot",
+                "src/a.rs",
+                TouchKind::Author,
+                20 * DAY_MS,
+                Some(10),
+            ),
+            touch_record(
+                "bot-3",
+                "person-bot",
+                "src/a.rs",
+                TouchKind::Author,
+                20 * DAY_MS,
+                Some(10),
+            ),
+        ];
+        for touch in &mut touches {
+            touch.excluded_lines = 330;
+        }
+
+        let candidates = generate_candidates(&touches);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].basis.surviving_lines, 30);
+        assert_eq!(candidates[0].basis.excluded_lines, 990);
+        assert!(candidates[0].basis.excluded_permille() > 500);
+
+        assert_eq!(
+            candidate_rank(&candidates, "src/a.rs", &rank_config()),
+            RankOutcome::Abstain(AbstainReason::BotDominated)
+        );
+    }
+
+    #[test]
+    fn generate_candidates_from_empty_input_is_empty() {
+        assert!(generate_candidates(&[]).is_empty());
     }
 
     #[test]
