@@ -220,6 +220,15 @@ pub fn latest_session(sessions_dir: &Path) -> Result<String> {
     })
 }
 
+/// Render the one-line summary shown for a checkpoint.
+///
+/// Pure: no clock, no filesystem, no I/O. Every value is supplied by the caller
+/// so identical inputs always produce an identical line. No trailing newline is
+/// appended — the caller decides where the line ends.
+pub fn render_checkpoint_summary(name: &str, files: usize, at_ms: i64) -> String {
+    format!("checkpoint {name} files={files} at_ms={at_ms}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +325,28 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_session(sessions.path(), "newer", 1);
         assert_eq!(latest_session(sessions.path()).unwrap(), "newer");
+    }
+
+    #[test]
+    fn render_checkpoint_summary_is_exact() {
+        assert_eq!(
+            render_checkpoint_summary("payments", 4, 1_700_000_000_000),
+            "checkpoint payments files=4 at_ms=1700000000000"
+        );
+        assert_eq!(
+            render_checkpoint_summary("before the rename", 0, -1),
+            "checkpoint before the rename files=0 at_ms=-1"
+        );
+        assert_eq!(
+            render_checkpoint_summary("", 1, 0),
+            "checkpoint  files=1 at_ms=0"
+        );
+    }
+
+    #[test]
+    fn render_checkpoint_summary_adds_no_trailing_newline() {
+        let line = render_checkpoint_summary("x", 1, 2);
+        assert_eq!(line, "checkpoint x files=1 at_ms=2");
+        assert!(!line.contains('\n'), "one line, no newline added");
     }
 }

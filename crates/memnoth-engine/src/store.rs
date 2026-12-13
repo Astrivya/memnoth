@@ -424,6 +424,38 @@ pub fn utc_day(ms: i64) -> i64 {
     ms.div_euclid(86_400_000)
 }
 
+/// Component counts of a store snapshot, plus their combined total.
+///
+/// Produced by [`store_counts`]. Every field is `usize`; `total` is computed
+/// with saturating addition so it never overflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreCounts {
+    /// Beliefs held by the store.
+    pub beliefs: usize,
+    /// Episodes recorded by the store.
+    pub episodes: usize,
+    /// Edges recorded by the store.
+    pub edges: usize,
+    /// Saturating sum of the three component counts.
+    pub total: usize,
+}
+
+/// Fold three store component counts into a [`StoreCounts`].
+///
+/// Pure and allocation-free: it touches no connection and reads no clock, so
+/// the result depends only on the three inputs. `total` uses saturating
+/// addition, so counting components at or near `usize::MAX` saturates at
+/// `usize::MAX` rather than panicking in debug builds or wrapping in release.
+pub fn store_counts(beliefs: usize, episodes: usize, edges: usize) -> StoreCounts {
+    let total = beliefs.saturating_add(episodes).saturating_add(edges);
+    StoreCounts {
+        beliefs,
+        episodes,
+        edges,
+        total,
+    }
+}
+
 /// A temporal property-graph vault.
 ///
 /// # Audit destination
@@ -1257,3 +1289,49 @@ pub mod invariants;
 pub mod proposals;
 mod scoring;
 mod search;
+
+#[cfg(test)]
+mod store_counts_tests {
+    use super::*;
+
+    #[test]
+    fn sums_three_components_exactly() {
+        let c = store_counts(2, 3, 4);
+        assert_eq!(c.beliefs, 2);
+        assert_eq!(c.episodes, 3);
+        assert_eq!(c.edges, 4);
+        assert_eq!(c.total, 9);
+    }
+
+    #[test]
+    fn all_zero_is_zero() {
+        assert_eq!(
+            store_counts(0, 0, 0),
+            StoreCounts {
+                beliefs: 0,
+                episodes: 0,
+                edges: 0,
+                total: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn saturates_when_all_components_are_max() {
+        // usize::MAX in every slot must not panic (debug) or wrap (release).
+        let c = store_counts(usize::MAX, usize::MAX, usize::MAX);
+        assert_eq!(c.beliefs, usize::MAX);
+        assert_eq!(c.episodes, usize::MAX);
+        assert_eq!(c.edges, usize::MAX);
+        assert_eq!(c.total, usize::MAX);
+    }
+
+    #[test]
+    fn saturates_on_partial_overflow() {
+        assert_eq!(store_counts(usize::MAX, 1, 0).total, usize::MAX);
+        assert_eq!(store_counts(0, usize::MAX, 1).total, usize::MAX);
+        assert_eq!(store_counts(1, 0, usize::MAX).total, usize::MAX);
+        // Just below the boundary still adds exactly.
+        assert_eq!(store_counts(usize::MAX - 1, 1, 0).total, usize::MAX);
+    }
+}
