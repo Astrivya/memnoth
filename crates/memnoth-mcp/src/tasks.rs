@@ -325,9 +325,35 @@ pub fn client_declared(params: &Value) -> bool {
         .is_some()
 }
 
+/// One-line diagnostic summary of the task registry: `tasks pending=<p> done=<d>`.
+///
+/// Pure — it takes the two counts and touches no global state — so callers can
+/// render it anywhere (logs, TUI status, tests) without holding the registry lock.
+pub fn render_task_summary(pending: usize, done: usize) -> String {
+    format!("tasks pending={pending} done={done}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_task_summary_exact_cases() {
+        assert_eq!(render_task_summary(0, 0), "tasks pending=0 done=0");
+        assert_eq!(render_task_summary(1, 2), "tasks pending=1 done=2");
+        assert_eq!(render_task_summary(3, 7), "tasks pending=3 done=7");
+        assert_eq!(render_task_summary(12, 0), "tasks pending=12 done=0");
+        assert_eq!(render_task_summary(0, 12), "tasks pending=0 done=12");
+        assert_eq!(render_task_summary(100, 200), "tasks pending=100 done=200");
+    }
+
+    #[test]
+    fn render_task_summary_is_single_line() {
+        let out = render_task_summary(2, 4);
+        assert_eq!(out.lines().count(), 1);
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\r'));
+    }
 
     #[test]
     fn create_result_is_flat_and_discriminated() {
