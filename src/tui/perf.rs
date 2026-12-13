@@ -8,11 +8,12 @@
 //! These counters are the smallest useful version of that visibility:
 //! operation counts the loop can assert on, recorded where the work happens.
 //!
-//! This module is counting only. It takes no part in scheduling, drawing or
-//! reporting; recording is a single relaxed atomic increment per event, with
-//! no allocation, locking or formatting, so a caller may record on the frame
-//! path without changing what the frame does. Reporting the counts (a debug
-//! line, a log file, a test assertion) is the caller's separate step.
+//! Recording is counting only: a single relaxed atomic increment per event,
+//! with no allocation, locking or formatting, so a caller may record on
+//! the frame path without changing what the frame does. Turning a snapshot
+//! into a line of text is a separate, pure step ([`format_snapshot`]) that
+//! does no I/O; whether that line reaches a debug line, a log file or a
+//! test assertion remains the caller's choice.
 //!
 //! The ordering is `Relaxed` throughout, matching the session screen's
 //! existing atomic flag: the counts synchronise nothing, they only ever need
@@ -116,6 +117,11 @@ pub(crate) fn record_draw() {
     FRAME_COUNTERS.record_draw();
 }
 
+/// Record one draw skipped as redundant or coalesced in the process counters.
+pub(crate) fn record_coalesced_skip() {
+    FRAME_COUNTERS.record_coalesced_skip();
+}
+
 /// The process counters as they stand now.
 pub(crate) fn snapshot() -> PerfSnapshot {
     FRAME_COUNTERS.snapshot()
@@ -143,6 +149,35 @@ pub(crate) struct PerfSnapshot {
     pub vault_opens: u64,
     /// Graph status walks.
     pub graph_walks: u64,
+}
+
+impl PerfSnapshot {
+    /// Every recorded event in this reading, across all five counts.
+    pub(crate) fn total_events(&self) -> u64 {
+        self.draws
+            .saturating_add(self.coalesced_skips)
+            .saturating_add(self.rewraps)
+            .saturating_add(self.vault_opens)
+            .saturating_add(self.graph_walks)
+    }
+}
+
+/// Every recorded event in `snapshot`, across all five counts.
+pub(crate) fn total_events(snapshot: &PerfSnapshot) -> u64 {
+    snapshot.total_events()
+}
+
+/// One deterministic line for `snapshot`, in field order, with no trailing
+/// newline: `draws=N coalesced_skips=N rewraps=N vault_opens=N graph_walks=N`.
+pub(crate) fn format_snapshot(snapshot: &PerfSnapshot) -> String {
+    format!(
+        "draws={} coalesced_skips={} rewraps={} vault_opens={} graph_walks={}",
+        snapshot.draws,
+        snapshot.coalesced_skips,
+        snapshot.rewraps,
+        snapshot.vault_opens,
+        snapshot.graph_walks
+    )
 }
 
 #[cfg(test)]
@@ -252,5 +287,43 @@ mod tests {
         assert!(json.contains("\"graph_walks\":1"), "{json}");
         let round_trip: PerfSnapshot = serde_json::from_str(&json).expect("snapshot deserialises");
         assert_eq!(round_trip, snapshot);
+    }
+
+    #[test]
+    fn format_snapshot_of_zero_snapshot_is_exact() {
+        assert_eq!(
+            format_snapshot(&PerfSnapshot::default()),
+            "draws=0 coalesced_skips=0 rewraps=0 vault_opens=0 graph_walks=0"
+        );
+    }
+
+    #[test]
+    fn format_snapshot_lists_populated_counts_in_field_order() {
+        let snapshot = PerfSnapshot {
+            draws: 12,
+            coalesced_skips: 3,
+            rewraps: 7,
+            vault_opens: 5,
+            graph_walks: 9,
+        };
+        assert_eq!(
+            format_snapshot(&snapshot),
+            "draws=12 coalesced_skips=3 rewraps=7 vault_opens=5 graph_walks=9"
+        );
+    }
+
+    #[test]
+    fn total_events_sums_every_count() {
+        assert_eq!(PerfSnapshot::default().total_events(), 0);
+        assert_eq!(total_events(&PerfSnapshot::default()), 0);
+        let snapshot = PerfSnapshot {
+            draws: 12,
+            coalesced_skips: 3,
+            rewraps: 7,
+            vault_opens: 5,
+            graph_walks: 9,
+        };
+        assert_eq!(snapshot.total_events(), 36);
+        assert_eq!(total_events(&snapshot), 36);
     }
 }
