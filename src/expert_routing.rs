@@ -1,10 +1,10 @@
-//! Expert routing, slice 1: the pure offer and outcome core.
+//! Expert routing: the pure offer, outcome, inbox, and ranking core.
 //!
 //! A route is an *offer*, not an assignment: one candidate person is offered
 //! a question about a subject, with the evidence references behind the
 //! choice attached, and that person answers by accepting, declining with a
 //! reason, or redirecting to someone else. This module holds only that
-//! shape plus the two deterministic computations built on it:
+//! shape plus the deterministic computations built on it:
 //!
 //! * [`learn_outcome`] turns a decided offer into signed adjustments to the
 //!   routing-weight inputs of the affected `(person, subject)` pairs.
@@ -13,14 +13,17 @@
 //! * [`RoutingInbox`] (slice 2) holds the offers, dedupes an open
 //!   `(subject, candidate)` pair, applies a response through
 //!   [`learn_outcome`], and snapshots the accumulated pair weights.
+//! * [`rank_candidates`] and [`choose_candidate`] (slice 3) order the known
+//!   candidates for one subject by effective weight and pick the top one
+//!   only when its weight is positive.
 //!
-//! Everything is pure and integer-based: no clocks, no files, no network,
-//! no ranking of people. The weight constants below are the published
-//! parameters of this slice; changing one changes outcomes, so a change is
-//! a derivation change, never a silent re-tune. A decline demotes only the
-//! `(candidate, subject)` pair it was answered on — never the person
-//! globally — and no type here exports a ranked list of people or any
-//! per-person productivity measure.
+//! Everything is pure and integer-based: no clocks, no files, no network.
+//! The weight constants below are the published parameters of this slice;
+//! changing one changes outcomes, so a change is a derivation change, never
+//! a silent re-tune. A decline demotes only the `(candidate, subject)` pair
+//! it was answered on — never the person globally — and ranking is scoped
+//! to a single subject: it never aggregates a person's pairs across
+//! subjects into a person-wide score or productivity measure.
 
 /// The temperaments an offer can take. One offer shape, four kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -609,6 +612,66 @@ impl RoutingInbox {
     }
 }
 
+/// One candidate's standing for a single subject in a
+/// [`RoutingWeightsSnapshot`]: the candidate's id and the pair's effective
+/// weight.
+///
+/// Carries no evidence count: [`RoutingWeightInputs`] stores weighted
+/// buckets, not a per-pair evidence count, so there is no count field to
+/// report here in this slice.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RankedCandidate {
+    /// The candidate person this row ranks.
+    pub id: String,
+    /// The `(candidate, subject)` pair's effective weight.
+    pub effective_weight: i32,
+}
+
+/// Rank every candidate known for `subject` in `snapshot`, by effective
+/// weight descending, then candidate id ascending.
+///
+/// Deterministic: the same snapshot and subject always yield the same
+/// order, whatever order the snapshot stored the pairs in. Only pairs for
+/// `subject` appear — a candidate's weight on any other subject neither
+/// ranks them here nor lifts them — and every known pair for the subject
+/// is listed, including zero and negative weights, so a caller can see the
+/// whole standing before deciding whether to act on it. A subject no pair
+/// names yields an empty list. Relies on the snapshot invariant of one
+/// input per `(candidate, subject)` pair, as built by [`RoutingInbox`].
+pub fn rank_candidates(snapshot: &RoutingWeightsSnapshot, subject: &str) -> Vec<RankedCandidate> {
+    let mut ranked: Vec<RankedCandidate> = snapshot
+        .pairs()
+        .iter()
+        .filter(|pair| pair.subject == subject)
+        .map(|pair| RankedCandidate {
+            id: pair.candidate.clone(),
+            effective_weight: pair.effective_weight(),
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.effective_weight
+            .cmp(&a.effective_weight)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ranked
+}
+
+/// Choose the candidate to offer `subject` to: the top of
+/// [`rank_candidates`], but only when its effective weight is positive.
+///
+/// Abstains — returns `None` — when no candidate is known for the subject
+/// or when the top weight is zero or negative. Abstaining makes no offer
+/// rather than routing a question to somebody the accumulated outcomes do
+/// not support for this subject.
+pub fn choose_candidate(snapshot: &RoutingWeightsSnapshot, subject: &str) -> Option<String> {
+    let top = rank_candidates(snapshot, subject).into_iter().next()?;
+    if top.effective_weight > 0 {
+        Some(top.id)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,5 +1051,187 @@ mod tests {
             .collect();
         assert_eq!(open_for_other, vec![theirs.as_str()]);
         assert!(inbox.open_for("nobody").is_empty());
+    }
+
+    fn pair_with_weights(
+        candidate: &str,
+        subject: &str,
+        accepted_weight: i32,
+        redirect_weight: i32,
+        decline_weight: i32,
+    ) -> RoutingWeightInputs {
+        let mut pair = RoutingWeightInputs::new(candidate, subject);
+        pair.accepted_weight = accepted_weight;
+        pair.redirect_weight = redirect_weight;
+        pair.decline_weight = decline_weight;
+        pair
+    }
+
+    fn snapshot_with(pairs: Vec<RoutingWeightInputs>) -> RoutingWeightsSnapshot {
+        RoutingWeightsSnapshot { pairs }
+    }
+
+    #[test]
+    fn rank_orders_by_weight_descending_for_one_subject_only() {
+        // Stored out of order on purpose: the ranking, not the storage
+        // order, decides placement. A heavy pair on another subject and
+        // for the same person must not leak into this subject's ranking.
+        let snapshot = snapshot_with(vec![
+            pair_with_weights("n.low", "retry-backoff", 0, 0, DECLINE_NEVER_KNEW_WEIGHT),
+            pair_with_weights("a.top", "retry-backoff", ACCEPTED_WEIGHT * 2, 0, 0),
+            pair_with_weights("m.mid", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("a.top", "webhooks", ACCEPTED_WEIGHT * 9, 0, 0),
+            pair_with_weights("z.unrelated", "webhooks", ACCEPTED_WEIGHT * 9, 0, 0),
+        ]);
+        let ranked = rank_candidates(&snapshot, "retry-backoff");
+        assert_eq!(
+            ranked,
+            vec![
+                RankedCandidate {
+                    id: "a.top".to_string(),
+                    effective_weight: ACCEPTED_WEIGHT * 2,
+                },
+                RankedCandidate {
+                    id: "m.mid".to_string(),
+                    effective_weight: ACCEPTED_WEIGHT,
+                },
+                RankedCandidate {
+                    id: "n.low".to_string(),
+                    effective_weight: DECLINE_NEVER_KNEW_WEIGHT,
+                },
+            ]
+        );
+        assert_eq!(
+            choose_candidate(&snapshot, "retry-backoff"),
+            Some("a.top".to_string())
+        );
+        // Ranking is deterministic: the same snapshot ranks the same twice.
+        assert_eq!(rank_candidates(&snapshot, "retry-backoff"), ranked);
+    }
+
+    #[test]
+    fn rank_breaks_weight_ties_by_candidate_id_ascending() {
+        let snapshot = snapshot_with(vec![
+            pair_with_weights("m.rivera", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("a.okafor", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("k.zhou", "retry-backoff", 0, ACCEPTED_WEIGHT, 0),
+        ]);
+        let ranked = rank_candidates(&snapshot, "retry-backoff");
+        let ids: Vec<&str> = ranked.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["a.okafor", "k.zhou", "m.rivera"]);
+        assert!(
+            ranked
+                .iter()
+                .all(|row| row.effective_weight == ACCEPTED_WEIGHT)
+        );
+        assert_eq!(
+            choose_candidate(&snapshot, "retry-backoff"),
+            Some("a.okafor".to_string())
+        );
+    }
+
+    #[test]
+    fn choose_abstains_when_the_top_weight_is_zero_or_negative() {
+        // Zero: a pair exists but no outcome has moved it.
+        let zero = snapshot_with(vec![pair_with_weights(
+            "a.okafor",
+            "retry-backoff",
+            0,
+            0,
+            0,
+        )]);
+        assert_eq!(
+            rank_candidates(&zero, "retry-backoff"),
+            vec![RankedCandidate {
+                id: "a.okafor".to_string(),
+                effective_weight: 0,
+            }]
+        );
+        assert_eq!(choose_candidate(&zero, "retry-backoff"), None);
+        // Negative: every known candidate sits at or below zero, so the
+        // top row still sorts first but no choice is made.
+        let negative = snapshot_with(vec![
+            pair_with_weights(
+                "a.okafor",
+                "retry-backoff",
+                0,
+                0,
+                DECLINE_NO_LONGER_OWNS_WEIGHT,
+            ),
+            pair_with_weights("m.rivera", "retry-backoff", 0, 0, DECLINE_NEVER_KNEW_WEIGHT),
+        ]);
+        let ranked = rank_candidates(&negative, "retry-backoff");
+        assert_eq!(ranked[0].id, "a.okafor");
+        assert_eq!(ranked[0].effective_weight, DECLINE_NO_LONGER_OWNS_WEIGHT);
+        assert_eq!(choose_candidate(&negative, "retry-backoff"), None);
+        // Buckets can cancel to exactly zero; that abstains too.
+        let cancelled = snapshot_with(vec![pair_with_weights(
+            "a.okafor",
+            "retry-backoff",
+            ACCEPTED_WEIGHT,
+            0,
+            -ACCEPTED_WEIGHT,
+        )]);
+        assert_eq!(choose_candidate(&cancelled, "retry-backoff"), None);
+    }
+
+    #[test]
+    fn unknown_subject_ranks_nobody_and_abstains() {
+        let snapshot = snapshot_with(vec![pair_with_weights(
+            "a.okafor",
+            "retry-backoff",
+            ACCEPTED_WEIGHT,
+            0,
+            0,
+        )]);
+        assert!(rank_candidates(&snapshot, "webhooks").is_empty());
+        assert_eq!(choose_candidate(&snapshot, "webhooks"), None);
+        let empty = RoutingWeightsSnapshot::default();
+        assert!(rank_candidates(&empty, "retry-backoff").is_empty());
+        assert_eq!(choose_candidate(&empty, "retry-backoff"), None);
+    }
+
+    #[test]
+    fn an_accept_through_the_inbox_raises_the_candidates_rank() {
+        let mut inbox = RoutingInbox::new();
+        // Before any outcome, nobody is supported for the subject.
+        assert_eq!(
+            choose_candidate(&inbox.weights_snapshot(), "retry-backoff"),
+            None
+        );
+        let first = inbox.offer("retry-backoff", "b.second", vec![]).id.clone();
+        inbox
+            .respond(&first, RoutingResponse::Accept)
+            .expect("first accept lands");
+        let lead = inbox.weights_snapshot();
+        assert_eq!(
+            choose_candidate(&lead, "retry-backoff"),
+            Some("b.second".to_string())
+        );
+        // Two acceptances lift a.okafor above b.second's single one.
+        for _ in 0..2 {
+            let offer = inbox.offer("retry-backoff", "a.okafor", vec![]).id.clone();
+            inbox
+                .respond(&offer, RoutingResponse::Accept)
+                .expect("accept lands");
+        }
+        let snapshot = inbox.weights_snapshot();
+        assert_eq!(
+            rank_candidates(&snapshot, "retry-backoff"),
+            vec![
+                RankedCandidate {
+                    id: "a.okafor".to_string(),
+                    effective_weight: ACCEPTED_WEIGHT * 2,
+                },
+                RankedCandidate {
+                    id: "b.second".to_string(),
+                    effective_weight: ACCEPTED_WEIGHT,
+                },
+            ]
+        );
+        assert_eq!(
+            choose_candidate(&snapshot, "retry-backoff"),
+            Some("a.okafor".to_string())
+        );
     }
 }
