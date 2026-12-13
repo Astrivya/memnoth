@@ -796,6 +796,18 @@ pub fn gate_index(name: &str) -> Option<usize> {
     gate_names().iter().position(|candidate| *candidate == name)
 }
 
+/// Real gate label at declaration index `index` in [`gate_names`], or `None`
+/// when `index` is out of range.
+///
+/// Pure: indexes into the fresh vector from [`gate_names`] and returns one of
+/// its borrowed `&'static str` labels — no I/O, no clock, no invented strings.
+/// Out-of-range indices return `None` rather than panicking. The canonical gate
+/// set lives in exactly one place, so this label can never drift from
+/// [`GATE_NAMES`].
+pub fn gate_label(index: usize) -> Option<&'static str> {
+    gate_names().get(index).copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,6 +1257,54 @@ mod tests {
                 assert_eq!(gate_names()[index], name);
                 assert!(index < gate_count());
             }
+        }
+    }
+
+    #[test]
+    fn gate_label_matches_exact_table() {
+        // Exact label at each real declaration index; out-of-range -> None.
+        let cases: [(usize, Option<&'static str>); 8] = [
+            (0, Some("handshake")),
+            (1, Some("tools_list_stability")),
+            (2, Some("call_latency")),
+            (3, Some("read_only_denial")),
+            (4, Some("config_parity")),
+            (5, None),
+            (6, None),
+            (usize::MAX, None),
+        ];
+        for (index, expected) in cases {
+            assert_eq!(gate_label(index), expected, "index: {index}");
+            // Agreement with gate_names and the constant: a real index points
+            // exactly at that label; an out-of-range index has no label. No
+            // invented string can be returned.
+            assert_eq!(gate_label(index), gate_names().get(index).copied());
+            assert_eq!(gate_label(index), GATE_NAMES.get(index).copied());
+            if let Some(label) = gate_label(index) {
+                assert!(GATE_NAMES.contains(&label), "invented label: {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn gate_label_agrees_with_gate_index() {
+        // Round trip over every real label: index -> label -> index and back.
+        for (index, name) in GATE_NAMES.iter().enumerate() {
+            assert_eq!(gate_label(index), Some(*name));
+            assert_eq!(gate_index(name), Some(index));
+            assert_eq!(
+                gate_index(gate_label(index).expect("real index")),
+                Some(index)
+            );
+            assert_eq!(
+                gate_label(gate_index(name).expect("real name")),
+                Some(*name)
+            );
+        }
+        // Out-of-range indices have no label and lie beyond the count.
+        for index in [GATE_NAMES.len(), GATE_NAMES.len() + 1, usize::MAX] {
+            assert_eq!(gate_label(index), None, "index: {index}");
+            assert!(index >= gate_count());
         }
     }
 }

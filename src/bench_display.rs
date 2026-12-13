@@ -376,6 +376,28 @@ pub fn average_attempted(observations: &[Observation]) -> usize {
     total_attempted(observations) / observations.len()
 }
 
+/// The inclusive `(minimum, maximum)` of the real `observation.total` values.
+///
+/// Pure and deterministic: only each real `observation.total` is read — no I/O,
+/// clock, global state or floating-point arithmetic is touched, and nothing is
+/// invented (a row contributes its recorded `total` verbatim, even when other
+/// fields are malformed). No addition is performed, so saturating arithmetic is
+/// unnecessary — both extremes are always real recorded values. An empty slice
+/// has no extremes and yields `(0, 0)` rather than a sentinel from an invented
+/// row.
+pub fn attempted_range(observations: &[Observation]) -> (usize, usize) {
+    let Some(first) = observations.first() else {
+        return (0, 0);
+    };
+    let mut min_total = first.total;
+    let mut max_total = first.total;
+    for observation in &observations[1..] {
+        min_total = min_total.min(observation.total);
+        max_total = max_total.max(observation.total);
+    }
+    (min_total, max_total)
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -1003,5 +1025,63 @@ mod average_attempted_tests {
         obs.dataset.clear();
         obs.ci_method = "";
         assert_eq!(average_attempted(&[obs]), 500);
+    }
+}
+
+#[cfg(test)]
+mod attempted_range_tests {
+    use super::*;
+
+    fn observation(total: usize) -> Observation {
+        Observation {
+            solved: 0,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_ranges_for_empty_single_mixed_and_max() {
+        // (totals, expected (min, max)) — the real extremes of `total`.
+        let cases: [(&[usize], (usize, usize)); 6] = [
+            (&[], (0, 0)),                                         // empty slice
+            (&[500], (500, 500)),                                  // single observation
+            (&[47, 500, 1, 0], (0, 500)),                          // mixed totals
+            (&[7, 7, 7], (7, 7)),                                  // repeated equal totals
+            (&[usize::MAX, 0], (0, usize::MAX)),                   // full range including max
+            (&[usize::MAX, usize::MAX], (usize::MAX, usize::MAX)), // repeated max
+        ];
+
+        for (totals, expected) in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            assert_eq!(
+                attempted_range(&observations),
+                expected,
+                "totals={totals:?}"
+            );
+            // Deterministic: the same slice gives the same extremes.
+            assert_eq!(
+                attempted_range(&observations),
+                attempted_range(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn uses_only_the_real_total_field_not_other_fields() {
+        // A row contributes its recorded `total` verbatim; no other field,
+        // including a malformed solved > total, changes the range.
+        let mut obs = observation(500);
+        obs.solved = usize::MAX;
+        obs.seed = None;
+        obs.dataset.clear();
+        assert_eq!(attempted_range(&[obs]), (500, 500));
     }
 }
