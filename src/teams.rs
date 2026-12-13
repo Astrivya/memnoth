@@ -20,6 +20,7 @@ use crate::output::Outcome;
 use memnoth_cloud_client::{
     AcceptInviteResponse, Team, TeamDetail, TeamMember, TeamProject, TeamsResponse,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -255,15 +256,16 @@ pub fn remove_member(
 
 /// One local project space: a named grouping of projects owned by one team.
 ///
-/// Slice 1 is the local type and its pure rules only — nothing here is
-/// persisted, synced, or shown yet. A space *references* its projects by id
+/// Slice 1 is the local type and its pure rules; slice 2 adds local
+/// persistence (`save_space` / `load_space` / `list_spaces` below). Nothing
+/// here is synced or shown yet. A space *references* its projects by id
 /// in `project_refs`; it never copies a project's vault or graph. The full
 /// hosted design (manifest versions, pins, policy) lands in later slices.
 ///
 /// `owner_team` is the owning team's name, not its id: local team vaults are
 /// keyed by name (`<home>/teams/<name>/vault.db`), and a space's vault nests
 /// under its owner's directory so the two never collide.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSpace {
     /// Caller-assigned identity of the space. Opaque to this module beyond
     /// being one non-empty component: uniqueness is the caller's store's job.
@@ -381,6 +383,128 @@ fn space_component<'a>(value: &'a str, what: &str) -> Result<&'a str> {
         "{what} must be a single name, not a path: `{value}`"
     );
     Ok(value)
+}
+
+/* --------------------------- project space store --------------------------- */
+
+/// The directory one space lives in: `<home>/teams/<owner>/spaces/<name>/`.
+fn space_dir(home: &Path, owner_team: &str, name: &str) -> Result<PathBuf> {
+    let owner_team = space_component(owner_team, "an owner team")?;
+    let name = space_component(name, "a name")?;
+    Ok(home
+        .join("teams")
+        .join(owner_team)
+        .join("spaces")
+        .join(name))
+}
+
+/// The directory holding every space of one owner team:
+/// `<home>/teams/<owner>/spaces/`.
+fn spaces_dir(home: &Path, owner_team: &str) -> Result<PathBuf> {
+    let owner_team = space_component(owner_team, "an owner team")?;
+    Ok(home.join("teams").join(owner_team).join("spaces"))
+}
+
+/// The file a space is persisted as, inside [`space_dir`].
+fn space_file_path(home: &Path, owner_team: &str, name: &str) -> Result<PathBuf> {
+    Ok(space_dir(home, owner_team, name)?.join("space.json"))
+}
+
+/// Persist one space as `<home>/teams/<owner_team>/spaces/<name>/space.json`,
+/// beside the `vault.db` [`ProjectSpace::vault_path`] derives, and return
+/// that path.
+///
+/// Validation runs first, before any directory is created, so a refused
+/// space leaves nothing behind. The write is temp-then-rename with a
+/// pid-bearing temp name (the pattern `save_cwd` in `session.rs` uses), so a
+/// crash leaves the previous `space.json` intact instead of a half-written
+/// one, and a failed rename removes the temp file rather than littering.
+pub fn save_space(home: &Path, space: &ProjectSpace) -> Result<PathBuf> {
+    space.validate()?;
+    let path = space_file_path(home, &space.owner_team, &space.name)?;
+    let parent = path
+        .parent()
+        .context("a project space path has no parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create {}", parent.display()))?;
+    let bytes = serde_json::to_vec_pretty(space).context("cannot serialise project space")?;
+    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&temporary, &bytes)
+        .with_context(|| format!("cannot write {}", temporary.display()))?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("cannot replace {}", path.display()));
+    }
+    Ok(path)
+}
+
+/// Load the space named `name` under `owner_team`, as [`save_space`] wrote it.
+///
+/// The owner team and name are checked as single path components before the
+/// path is built, and the loaded space must pass
+/// [`ProjectSpace::validate`] and name the space that was asked for — a file
+/// that was moved, renamed, or hand-edited to describe a different space is
+/// refused rather than silently returned under the requested name.
+pub fn load_space(home: &Path, owner_team: &str, name: &str) -> Result<ProjectSpace> {
+    let owner_team = space_component(owner_team, "an owner team")?;
+    let name = space_component(name, "a name")?;
+    let path = space_file_path(home, owner_team, name)?;
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let space: ProjectSpace = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not a valid project space", path.display()))?;
+    space.validate()?;
+    anyhow::ensure!(
+        space.owner_team.trim() == owner_team && space.name.trim() == name,
+        "project space file {} names a different space ({} / {})",
+        path.display(),
+        space.owner_team,
+        space.name
+    );
+    Ok(space)
+}
+
+/// Every space persisted for one owner team, sorted by name.
+///
+/// A missing spaces directory is an empty list — no space has been saved for
+/// this team yet, which is the ordinary first-use case. Anything else that
+/// cannot be read or parsed propagates as an error rather than being
+/// silently skipped, so a corrupt or half-written entry cannot masquerade as
+/// a shorter, plausible-looking list. Entries that are not directories are
+/// not spaces and are ignored.
+pub fn list_spaces(home: &Path, owner_team: &str) -> Result<Vec<ProjectSpace>> {
+    let owner_team = space_component(owner_team, "an owner team")?;
+    let dir = spaces_dir(home, owner_team)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", dir.display()));
+        }
+    };
+
+    let mut spaces = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot read {}", dir.display()))?;
+        let is_dir = entry
+            .file_type()
+            .with_context(|| format!("cannot read {}", entry.path().display()))?
+            .is_dir();
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_str().with_context(|| {
+            format!(
+                "directory {} is not a valid project space name",
+                entry.path().display()
+            )
+        })?;
+        spaces.push(load_space(home, owner_team, name)?);
+    }
+    spaces.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(spaces)
 }
 
 /* ---------------------------------- views ---------------------------------- */
@@ -786,6 +910,85 @@ mod tests {
             space
                 .vault_path(std::path::Path::new("/home/dev/.memnoth"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_saved_space_loads_back_from_a_temp_home() {
+        let home = tempfile::tempdir().expect("temp home");
+        let mut space = a_space("payments");
+        space.add_project("proj-1").expect("add");
+        space.add_project("proj-2").expect("add");
+
+        let path = save_space(home.path(), &space).expect("save");
+        assert_eq!(
+            path,
+            home.path()
+                .join("teams")
+                .join("platform")
+                .join("spaces")
+                .join("payments")
+                .join("space.json")
+        );
+        assert!(path.is_file());
+
+        // Saving again replaces the file through the same temp-then-rename.
+        space.add_project("proj-3").expect("add third");
+        save_space(home.path(), &space).expect("re-save");
+
+        let loaded = load_space(home.path(), "platform", "payments").expect("load");
+        assert_eq!(loaded, space);
+
+        // The rename leaves nothing behind beside the space file itself.
+        let dir = path.parent().expect("space dir");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read space dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["space.json".to_string()]);
+    }
+
+    #[test]
+    fn a_space_with_a_traversal_name_is_refused_and_writes_nothing() {
+        let home = tempfile::tempdir().expect("temp home");
+        let mut space = a_space("payments");
+        space.name = "../escape".into();
+        assert!(save_space(home.path(), &space).is_err());
+        assert!(
+            !home.path().join("teams").exists(),
+            "validation runs before any directory is created"
+        );
+        // Loading or listing by a traversal name is refused the same way.
+        assert!(load_space(home.path(), "platform", "../escape").is_err());
+        assert!(list_spaces(home.path(), "../platform").is_err());
+    }
+
+    #[test]
+    fn list_spaces_is_sorted_by_name_and_empty_before_any_save() {
+        let home = tempfile::tempdir().expect("temp home");
+        assert!(
+            list_spaces(home.path(), "platform")
+                .expect("a missing spaces dir is an empty list")
+                .is_empty()
+        );
+        for name in ["zeta", "alpha", "mid"] {
+            save_space(home.path(), &a_space(name)).expect("save");
+        }
+        let names: Vec<String> = list_spaces(home.path(), "platform")
+            .expect("list")
+            .into_iter()
+            .map(|space| space.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["alpha".to_string(), "mid".to_string(), "zeta".to_string()]
         );
     }
 }
