@@ -659,6 +659,42 @@ pub struct Experiment {
     pub runs: Vec<QueryRun>,
 }
 
+/// A one-line summary of labelled counts.
+///
+/// Pure and deterministic: every label and count is supplied by the caller
+/// from real fields, so nothing is inferred, no I/O or clock is read, and no
+/// metric is invented. The total uses saturating arithmetic, so a corrupt
+/// count cannot wrap into a small, plausible-looking value. The result never
+/// contains a newline; the labels are the module's real report labels (arm,
+/// task and route mode, split), carried through verbatim.
+pub fn count_summary_line(parts: &[(&str, usize)]) -> String {
+    let mut total = 0usize;
+    let mut rendered = Vec::with_capacity(parts.len());
+    for &(label, count) in parts {
+        total = total.saturating_add(count);
+        rendered.push(format!("{label}={count}"));
+    }
+    format!("{} runs [{}]", total, rendered.join(" "))
+}
+
+impl Experiment {
+    /// One-line summary built only from this experiment's stored runs: one
+    /// count per real [`Arm`] label. Same purity contract as
+    /// [`count_summary_line`] — no I/O, no clock, no model, no invented metric.
+    pub fn summary_line(&self) -> String {
+        let parts: Vec<(&str, usize)> = Arm::ALL
+            .iter()
+            .map(|&arm| {
+                (
+                    arm.as_str(),
+                    self.runs.iter().filter(|run| run.arm == arm).count(),
+                )
+            })
+            .collect();
+        count_summary_line(&parts)
+    }
+}
+
 /// The retrieval mode a learned-routing decision can select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RouteChoice {
@@ -1021,5 +1057,63 @@ pub fn decide(experiment: &Experiment) -> DecisionReport {
         held_out_best,
         verdict,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_summary_line_is_exact_for_zero_mixed_and_overflow() {
+        let max = usize::MAX;
+        let cases: Vec<(&str, Vec<(&str, usize)>, String)> = vec![
+            ("zero", Vec::new(), "0 runs []".to_string()),
+            (
+                "mixed",
+                vec![("bm25", 2), ("graph", 1)],
+                "3 runs [bm25=2 graph=1]".to_string(),
+            ),
+            (
+                "overflow",
+                vec![("bm25", max), ("graph", max)],
+                format!("{max} runs [bm25={max} graph={max}]"),
+            ),
+        ];
+        for (name, parts, expected) in cases {
+            let line = count_summary_line(&parts);
+            assert_eq!(line, expected, "{name}");
+            assert!(!line.contains('\n'), "{name}: a summary must be one line");
+        }
+    }
+
+    #[test]
+    fn count_summary_line_uses_each_real_precision_label() {
+        // Recall/precision in this module is always labelled by the mode that
+        // produced it. Every real label is passed through verbatim, never
+        // renamed or invented.
+        let labels = Arm::ALL
+            .iter()
+            .map(|arm| arm.as_str())
+            .chain(TaskKind::ALL.iter().map(|kind| kind.as_str()))
+            .chain(RouteChoice::ALL.iter().map(|choice| choice.as_str()))
+            .chain(["tuning", "held-out"]);
+        for label in labels {
+            assert_eq!(
+                count_summary_line(&[(label, 7)]),
+                format!("7 runs [{label}=7]"),
+                "label {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn experiment_summary_line_counts_each_real_arm_from_stored_runs() {
+        let experiment = run_experiment(&fixture(), &Budget::default());
+        assert_eq!(
+            experiment.summary_line(),
+            "24 runs [bm25=6 rrf=6 weighted-calibrated-fusion=6 graph=6]"
+        );
+        assert_eq!(experiment.summary_line(), experiment.summary_line());
     }
 }

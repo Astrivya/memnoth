@@ -629,6 +629,12 @@ fn append_log(ctx: Option<&AppContext>, line: &str) {
     }
 }
 
+/// A one-line summary of a reporting run: counts only, never paths, model names
+/// or transcript text, so it can be shown anywhere without a privacy gate.
+pub fn render_report_summary(sections: usize, warnings: usize) -> String {
+    format!("report sections={sections} warnings={warnings}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +880,31 @@ mod tests {
         assert_eq!(
             summary["first_user_msg"].as_str().unwrap().chars().count(),
             QUOTE_LIMIT
+        );
+    }
+
+    #[test]
+    fn report_summary_renders_exact_counts() {
+        assert_eq!(render_report_summary(3, 1), "report sections=3 warnings=1");
+        assert_eq!(render_report_summary(0, 0), "report sections=0 warnings=0");
+        assert_eq!(
+            render_report_summary(12, 0),
+            "report sections=12 warnings=0"
+        );
+        assert_eq!(render_report_summary(0, 7), "report sections=0 warnings=7");
+    }
+
+    #[test]
+    fn report_summary_is_a_single_line() {
+        let line = render_report_summary(usize::MAX, usize::MAX);
+        assert!(!line.contains('\n'), "the summary is one line");
+        assert!(
+            !line.contains('\r'),
+            "the summary carries no carriage return"
+        );
+        assert_eq!(
+            line,
+            format!("report sections={} warnings={}", usize::MAX, usize::MAX)
         );
     }
 }
