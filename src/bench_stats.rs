@@ -472,6 +472,29 @@ pub fn win_count(counts: &VerdictCounts) -> usize {
     counts.win
 }
 
+/// No-win count accessor over a [`VerdictCounts`] tally.
+///
+/// Defined purely by composition as `counts.no_win`: the exact number of
+/// [`Verdict::NoWin`] reports in the tally, returned verbatim as a `usize`.
+/// There is no arithmetic, saturation, floating point, clock, randomness or
+/// I/O, so the result is exact even at [`usize::MAX`] — no overflow is possible
+/// because the value is copied, never computed. Pure and deterministic.
+pub fn no_win_count(counts: &VerdictCounts) -> usize {
+    counts.no_win
+}
+
+/// Total number of verdicts in a [`VerdictCounts`] tally.
+///
+/// Defined purely by composition as
+/// `win_count(counts).saturating_add(no_win_count(counts))`: the exact sum of
+/// the [`Verdict::Win`] and [`Verdict::NoWin`] tallies. Saturating addition is
+/// used instead of `+` so an absurd tally cannot wrap — at [`usize::MAX`] on
+/// both sides the total saturates to [`usize::MAX`] rather than overflowing.
+/// Pure and deterministic: no clock, randomness, floating point or I/O.
+pub fn verdict_total(counts: &VerdictCounts) -> usize {
+    win_count(counts).saturating_add(no_win_count(counts))
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -809,6 +832,88 @@ mod tests {
                 win_count(counts),
                 counts.win,
                 "case '{name}' did not just return counts.win"
+            );
+        }
+    }
+
+    #[test]
+    fn no_win_count_table_driven() {
+        let cases: &[(&str, VerdictCounts, usize)] = &[
+            ("empty / zero", VerdictCounts { win: 0, no_win: 0 }, 0),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, 0),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, 4),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, 2),
+            (
+                "no-win at usize::MAX cannot overflow",
+                VerdictCounts {
+                    win: 0,
+                    no_win: usize::MAX,
+                },
+                usize::MAX,
+            ),
+            (
+                "both at usize::MAX cannot overflow",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                usize::MAX,
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            assert_eq!(
+                no_win_count(counts),
+                *expected,
+                "case '{name}' returned a different no-win count"
+            );
+            // Composition: the accessor must return the tally's `no_win` field
+            // verbatim, with no arithmetic or clamping.
+            assert_eq!(
+                no_win_count(counts),
+                counts.no_win,
+                "case '{name}' did not just return counts.no_win"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_total_table_driven() {
+        let cases: &[(&str, VerdictCounts, usize)] = &[
+            ("empty / zero", VerdictCounts { win: 0, no_win: 0 }, 0),
+            ("all win", VerdictCounts { win: 3, no_win: 0 }, 3),
+            ("all no-win", VerdictCounts { win: 0, no_win: 4 }, 4),
+            ("mixed", VerdictCounts { win: 3, no_win: 2 }, 5),
+            (
+                "win at usize::MAX saturates",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: 1,
+                },
+                usize::MAX,
+            ),
+            (
+                "both at usize::MAX saturate instead of overflowing",
+                VerdictCounts {
+                    win: usize::MAX,
+                    no_win: usize::MAX,
+                },
+                usize::MAX,
+            ),
+        ];
+
+        for (name, counts, expected) in cases {
+            assert_eq!(
+                verdict_total(counts),
+                *expected,
+                "case '{name}' returned a different total"
+            );
+            // Composition: the total is exactly win_count + no_win_count,
+            // combined with saturating addition so no case can wrap.
+            assert_eq!(
+                verdict_total(counts),
+                win_count(counts).saturating_add(no_win_count(counts)),
+                "case '{name}' was not the saturating composition of the counts"
             );
         }
     }

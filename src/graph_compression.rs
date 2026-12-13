@@ -250,6 +250,29 @@ pub fn median_saved(summaries: &[CompressionSummary]) -> u64 {
     }
 }
 
+/// Report the total saved alongside the largest single saving as
+/// `(total, maximum)`.
+///
+/// Pure: it composes [`total_saved`] with the maximum half of [`saved_range`]
+/// and performs no fold or comparison of its own, no I/O and no clock read,
+/// and reads no field other than what those helpers read. An empty slice
+/// yields `(0, 0)` because both composed helpers return zero for an empty
+/// slice.
+pub fn saved_total_range(summaries: &[CompressionSummary]) -> (u64, u64) {
+    (total_saved(summaries), saved_range(summaries).1)
+}
+
+/// Count the number of [`CompressionSummary`] values in a slice.
+///
+/// Pure: it is a composition of the slice's own `len`, reads no summary field,
+/// performs no I/O and no clock read, and needs no arithmetic beyond what `len`
+/// already provides. The count is exact for any slice: an empty slice yields
+/// zero, a single summary yields one, and no overflow is possible because the
+/// length is already a [`usize`].
+pub fn summary_count(summaries: &[CompressionSummary]) -> usize {
+    summaries.len()
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1227,6 +1250,70 @@ mod tests {
         for (before, after, expected) in cases {
             let summary = compression_summary(before, after);
             assert_eq!(render_compression_verdict(&summary), expected);
+        }
+    }
+
+    #[test]
+    fn saved_total_range_composes_total_and_max_case() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let with_max = [saved_80, grew, saved_max];
+        let overflow = [saved_max, saved_150];
+
+        let cases: [(&[CompressionSummary], (u64, u64)); 5] = [
+            (&empty, (0, 0)),
+            (&single, (150, 150)),
+            (&mixed, (230, 150)), // total 230, largest single saving 150
+            (&with_max, (u64::MAX, u64::MAX)), // saturating total, max u64::MAX
+            (&overflow, (u64::MAX, u64::MAX)), // saturating total, max u64::MAX
+        ];
+        for (summaries, expected) in cases {
+            assert_eq!(saved_total_range(summaries), expected);
+        }
+    }
+
+    #[test]
+    fn saved_total_range_agrees_with_total_and_range_composition() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+        let saved_max = compression_summary(u64::MAX, 0);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+        let positive_only = [saved_150, saved_80];
+        let with_max = [saved_max, saved_150];
+
+        let cases: [&[CompressionSummary]; 5] =
+            [&empty, &single, &mixed, &positive_only, &with_max];
+        for summaries in cases {
+            assert_eq!(
+                saved_total_range(summaries),
+                (total_saved(summaries), saved_range(summaries).1)
+            );
+        }
+    }
+
+    #[test]
+    fn summary_count_counts_all_cases() {
+        let saved_150 = compression_summary(200, 50);
+        let grew = compression_summary(50, 200);
+        let saved_80 = compression_summary(100, 20);
+
+        let empty: [CompressionSummary; 0] = [];
+        let single = [saved_150];
+        let mixed = [saved_150, grew, saved_80];
+
+        let cases: [(&[CompressionSummary], usize); 3] = [(&empty, 0), (&single, 1), (&mixed, 3)];
+        for (summaries, expected) in cases {
+            assert_eq!(summary_count(summaries), expected);
         }
     }
 }

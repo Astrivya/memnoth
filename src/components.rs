@@ -90,6 +90,17 @@ pub fn component_inventory(names: &[String]) -> Vec<(String, usize)> {
     counts.into_iter().collect()
 }
 
+/// Number of distinct names reported by [`component_inventory`].
+///
+/// Pure composition: the count is the inventory's length, so it inherits exact
+/// matching and deduplication from that helper with no second counting rule to
+/// drift. No I/O and no clock. An empty input is zero; because the inventory
+/// matches names exactly, a blank string is one distinct name like any other
+/// (real component names from [`installed`] are non-blank labels).
+pub fn component_name_count(names: &[String]) -> usize {
+    component_inventory(names).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +178,42 @@ mod tests {
     fn inventory_of_empty_names_is_empty() {
         let names: Vec<String> = Vec::new();
         assert!(component_inventory(&names).is_empty());
+    }
+
+    #[test]
+    fn component_name_count_matches_inventory_length_table_driven() {
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty", vec![], 0),
+            ("mixed", vec!["cli".into(), "mcp".into(), "kg".into()], 3),
+            (
+                "duplicates",
+                vec!["cli".into(), "mcp".into(), "cli".into(), "cli".into()],
+                2,
+            ),
+            (
+                "blanks",
+                vec!["".into(), "   ".into(), "".into(), "cli".into()],
+                3,
+            ),
+            (
+                "unicode",
+                vec![
+                    "cli".into(),
+                    "clï".into(),
+                    "cli".into(),
+                    "МСП".into(),
+                    "mcp".into(),
+                ],
+                4,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(component_name_count(names), *expected, "case: {label}");
+            assert_eq!(
+                component_name_count(names),
+                component_inventory(names).len(),
+                "case: {label}"
+            );
+        }
     }
 }
