@@ -894,6 +894,38 @@ pub fn render_outcome_batch(tiers: &[&str]) -> String {
     lines.join("\n")
 }
 
+/// Outcome tallies for a batch of tier labels, as `(deny, ask, allow)`.
+///
+/// One counter per outcome, in that exact order. Every input label is
+/// projected through [`outcome_for_tier`], so the three buckets are precisely
+/// the three words that helper emits: a label outside the typed vocabulary
+/// fails closed to `deny` there and is counted as a denial here, never as an
+/// ask or an allow. The emitted word is read back through
+/// [`DecisionOutcome::from_label`] rather than re-spelled, so no new label is
+/// invented and the three verdict words keep their single home in
+/// [`DecisionOutcome::as_str`].
+///
+/// Duplicates count once per occurrence, and an empty batch yields `(0, 0, 0)`.
+/// Counts use saturating addition, so even an absurdly large batch cannot
+/// overflow a counter in a debug build.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn outcome_counts(tiers: &[&str]) -> (usize, usize, usize) {
+    let mut deny = 0usize;
+    let mut ask = 0usize;
+    let mut allow = 0usize;
+    for &tier in tiers {
+        let outcome =
+            DecisionOutcome::from_label(outcome_for_tier(tier)).unwrap_or(DecisionOutcome::Deny);
+        match outcome {
+            DecisionOutcome::Deny => deny = deny.saturating_add(1),
+            DecisionOutcome::Ask => ask = ask.saturating_add(1),
+            DecisionOutcome::Allow => allow = allow.saturating_add(1),
+        }
+    }
+    (deny, ask, allow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2223,5 +2255,85 @@ mod tests {
             .join("\n");
         assert_eq!(rendered, expected);
         assert_eq!(rendered, render_outcome_batch(&tiers));
+    }
+
+    #[test]
+    fn outcome_counts_empty_and_each_single_tier() {
+        // Tuple order is (deny, ask, allow): T0 denies, T1/T2 ask, T3 allows.
+        let cases: [(&[&str], (usize, usize, usize)); 5] = [
+            (&[], (0, 0, 0)),
+            (&["T0"], (1, 0, 0)),
+            (&["T1"], (0, 1, 0)),
+            (&["T2"], (0, 1, 0)),
+            (&["T3"], (0, 0, 1)),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(outcome_counts(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_counts_mixed_tiers_tallies_each_bucket_exactly() {
+        // The sum of the three buckets is exactly the number of input tiers.
+        let cases: [(&[&str], (usize, usize, usize)); 4] = [
+            (&["T0", "T1", "T2", "T3"], (1, 2, 1)),
+            (&["T3", "T0", "T3", "T2"], (1, 1, 2)),
+            (&["T2", "T2", "T0", "T1", "T3"], (1, 3, 1)),
+            (&["T3", "T2", "T1", "T0", "bogus"], (2, 2, 1)),
+        ];
+        for (tiers, expected) in cases {
+            let counts = outcome_counts(tiers);
+            assert_eq!(counts, expected, "tiers={tiers:?}");
+            assert_eq!(
+                counts.0 + counts.1 + counts.2,
+                tiers.len(),
+                "tiers={tiers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_counts_keeps_duplicates_counts_per_occurrence() {
+        // One tally per input occurrence, regardless of where it came from.
+        let cases: [(&[&str], (usize, usize, usize)); 3] = [
+            (&["T1", "T1", "T1"], (0, 3, 0)),
+            (&["T3", "T3"], (0, 0, 2)),
+            (&["T4", "T4", "T4"], (3, 0, 0)),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(outcome_counts(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_counts_unknown_blank_and_case_variants_all_deny() {
+        // Exactly the labels that outcome_for_tier fails closed to deny on.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated",
+        ];
+        let expected = (inputs.len(), 0, 0);
+        assert_eq!(outcome_counts(&inputs), expected);
+        for input in inputs {
+            assert_eq!(outcome_counts(&[input]), (1, 0, 0), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_counts_agrees_with_outcome_for_tier_and_is_pure() {
+        // Every count is the number of tiers whose projected outcome lands in
+        // that bucket; a second call returns the same tuple (no I/O/clock/state).
+        let tiers = ["T0", "T1", "T2", "T3", "T4", "", "t0", "deny", "T0 ", "T1"];
+        let mut expected = (0usize, 0usize, 0usize);
+        for &tier in &tiers {
+            match DecisionOutcome::from_label(outcome_for_tier(tier)) {
+                Ok(DecisionOutcome::Deny) => expected.0 += 1,
+                Ok(DecisionOutcome::Ask) => expected.1 += 1,
+                Ok(DecisionOutcome::Allow) => expected.2 += 1,
+                Err(_) => unreachable!("outcome_for_tier emits only typed outcome labels"),
+            }
+        }
+        assert_eq!(outcome_counts(&tiers), expected);
+        assert_eq!(outcome_counts(&tiers), outcome_counts(&tiers));
     }
 }

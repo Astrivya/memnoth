@@ -136,6 +136,18 @@ pub fn native_label(index: usize) -> Option<&'static str> {
     native_targets().get(index).copied()
 }
 
+/// The native target labels for a sequence of declaration indices, composed
+/// from `native_label` — one label per in-range index, out-of-range indices
+/// skipped, input order and duplicates preserved. This is the sequence view of
+/// the same live vector `native_index` and `native_label` read, so there is no
+/// second table to drift. No I/O, no clock.
+pub fn native_sequence(indices: &[usize]) -> Vec<&'static str> {
+    indices
+        .iter()
+        .filter_map(|index| native_label(*index))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +665,55 @@ mod tests {
         assert_eq!(native_label(usize::MAX), None);
         assert_eq!(native_label(canonical_count()), None);
         assert_eq!(native_index(native_label(0).unwrap()), Some(0));
+    }
+
+    #[test]
+    fn native_sequence_maps_indices_exactly() {
+        // (description, indices, expected labels) — one row per behavior.
+        let cases: [(&str, &[usize], Vec<&str>); 5] = [
+            ("empty", &[], vec![]),
+            (
+                "valid",
+                &[0, 1, 2],
+                vec!["mem_ingest", "mem_search", "mem_add_fact"],
+            ),
+            ("mixed", &[1, 99, 0], vec!["mem_search", "mem_ingest"]),
+            ("all-invalid", &[3, 4, 9, usize::MAX], vec![]),
+            (
+                "duplicates",
+                &[0, 0, 2, 2, 0],
+                vec![
+                    "mem_ingest",
+                    "mem_ingest",
+                    "mem_add_fact",
+                    "mem_add_fact",
+                    "mem_ingest",
+                ],
+            ),
+        ];
+        for (description, indices, expected) in cases {
+            assert_eq!(
+                native_sequence(indices),
+                expected,
+                "native_sequence failed for {description}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_sequence_agrees_with_native_label() {
+        // The composed helper must report exactly the labels native_label gives,
+        // in order, with no invented label and no skipped in-range index.
+        let indices = [2, 0, usize::MAX, 1, 2, 7, 0];
+        let expected: Vec<&str> = indices
+            .iter()
+            .filter_map(|index| native_label(*index))
+            .collect();
+        assert_eq!(native_sequence(&indices), expected);
+        assert_eq!(native_sequence(&indices).len(), 5);
+        // Every reported label is a declared native target.
+        for label in native_sequence(&indices) {
+            assert!(NATIVE_TARGETS.contains(&label));
+        }
     }
 }
