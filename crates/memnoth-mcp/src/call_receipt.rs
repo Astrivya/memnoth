@@ -13,6 +13,12 @@
 //! whole tail, or anchoring the head somewhere the editor cannot reach,
 //! needs signatures and checkpoints, which are later slices.
 //!
+//! Rotation is planned, not yet performed on files: [`plan_rotation`]
+//! decides how much of the tail stays beside the genesis anchor, and
+//! [`verify_tail_after_rotation`] checks that anchored shape. A rotated
+//! kept file is not a plain chain [`verify_receipts`] accepts — the gap
+//! after the anchor is expected there, and is a break everywhere else.
+//!
 //! Storage follows the existing evidence-receipt layout: a `receipts`
 //! directory beside the vault (`<vault parent>/receipts/`), holding
 //! `mcp-call-receipts.jsonl`. `MEMNOTH_MCP_CALL_RECEIPT_PATH` names the file
@@ -356,8 +362,7 @@ fn last_line(path: &Path) -> Result<Option<String>> {
         let _ = lines.next();
     }
     Ok(lines
-        .filter(|line| !line.trim().is_empty())
-        .last()
+        .rfind(|line| !line.trim().is_empty())
         .map(str::to_string))
 }
 
@@ -402,8 +407,18 @@ pub fn verify_path(path: &Path) -> Result<VerifyReport> {
 /// `receipt_hash`; each `receipt_hash` recomputes from the stored fields.
 /// An empty chain verifies as empty (count 0, genesis head).
 pub fn verify_receipts(receipts: &[CallReceipt]) -> Result<VerifyReport> {
-    let mut expected_seq: u64 = 1;
-    let mut expected_prev = GENESIS_HASH.to_string();
+    verify_chain_from(receipts, 1, GENESIS_HASH.to_string())
+}
+
+/// The contiguous-chain checks of [`verify_receipts`], seeded at an
+/// arbitrary expected sequence and predecessor. This is the shared core:
+/// a rotated tail is a contiguous chain, it just does not start at the
+/// genesis receipt the public verifier is defined from.
+fn verify_chain_from(
+    receipts: &[CallReceipt],
+    mut expected_seq: u64,
+    mut expected_prev: String,
+) -> Result<VerifyReport> {
     for receipt in receipts {
         if receipt.schema != SCHEMA {
             bail!(
@@ -445,6 +460,122 @@ pub fn verify_receipts(receipts: &[CallReceipt]) -> Result<VerifyReport> {
         count: receipts.len(),
         head_seq,
         head_hash,
+    })
+}
+
+/// How a chain over `max_lines` lines would be split for rotation.
+///
+/// Pure planning only: nothing here moves lines between files. The split
+/// this plan describes is three parts:
+///
+/// - the genesis anchor, `origin_seq` 1, which stays in the active file;
+/// - the archived prefix, `origin_seq` 2 through the last receipt before
+///   the kept tail;
+/// - the kept tail, the most recent [`RotationPlan::keep_tail`] receipts.
+///
+/// The anchor is kept because the hashes leave no other honest shape: a
+/// plain tail starts at `origin_seq` > 1 with `prev_hash` naming an
+/// archived receipt, so [`verify_receipts`] — which is defined from
+/// genesis — rejects it, and a `[genesis, tail...]` file breaks its
+/// expected sequence and predecessor at the first tail receipt. Keeping
+/// line 1 in the active file at least lets the anchor verify on its own
+/// (see [`verify_tail_after_rotation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationPlan {
+    /// Number of most-recent receipts kept after the genesis anchor.
+    ///
+    /// For a non-empty chain the retained lines are `1 + keep_tail`
+    /// (anchor plus tail): `receipts_count - 1` when no rotation is
+    /// needed, `max_lines - 1` when one is. `max_lines` of 0 or 1 both
+    /// leave only the anchor (`keep_tail` 0); a 0 limit cannot be met
+    /// while the anchor is retained, and such a kept file ends at the
+    /// anchor, so appending to it would restart at `origin_seq` 2 — a
+    /// live rotation needs a limit of at least 2 to keep a tail receipt
+    /// whose successor [`append_call`] can chain from.
+    pub keep_tail: usize,
+    /// Name of the archive file that receives the prefix between the
+    /// anchor and the kept tail, or `None` when no rotation is needed
+    /// (`receipts_count <= max_lines`).
+    pub archive: Option<String>,
+}
+
+/// Plan a rotation for a chain of `receipts_count` receipts capped at
+/// `max_lines` lines in the active file. See [`RotationPlan`] for the
+/// three-part split and the meaning of `keep_tail`.
+pub fn plan_rotation(receipts_count: usize, max_lines: usize, archive_name: &str) -> RotationPlan {
+    if receipts_count == 0 {
+        return RotationPlan {
+            keep_tail: 0,
+            archive: None,
+        };
+    }
+    if receipts_count <= max_lines {
+        RotationPlan {
+            keep_tail: receipts_count - 1,
+            archive: None,
+        }
+    } else {
+        RotationPlan {
+            keep_tail: max_lines.saturating_sub(1),
+            archive: Some(archive_name.to_string()),
+        }
+    }
+}
+
+/// Render a [`RotationPlan`] as a single stable, greppable line:
+/// `keep_tail=<n> archive=<name|none>`. `archive` is `none` when the plan
+/// needs no rotation. Pure: it reads only the plan's fields.
+pub fn render_rotation_plan(plan: &RotationPlan) -> String {
+    format!(
+        "keep_tail={} archive={}",
+        plan.keep_tail,
+        plan.archive.as_deref().unwrap_or("none")
+    )
+}
+
+/// Verify a chain in the shape [`plan_rotation`] leaves behind: the
+/// genesis anchor, then either nothing more, a contiguous continuation,
+/// or the kept tail after a gap where the archived prefix was.
+///
+/// A plain tail and an anchored tail both fail [`verify_receipts`] by
+/// construction — it expects `origin_seq` 1 chained from [`GENESIS_HASH`],
+/// then each step linked to its predecessor — so this verifier splits
+/// the input instead. A contiguous input delegates to
+/// [`verify_receipts`] unchanged. An anchored input with a gap verifies
+/// the anchor alone through `verify_receipts(&receipts[..1])`, then the
+/// tail as a contiguous chain seeded by its first receipt's
+/// `origin_seq` and `prev_hash`: within the tail, sequence steps,
+/// predecessor links and every recomputed receipt hash are still
+/// checked, at the first bad `origin_seq`.
+///
+/// The one link this cannot check is the junction: the first tail
+/// receipt's `prev_hash` names the last archived receipt, whose fields
+/// are not in this slice, so it is taken as given. Proving that junction
+/// needs the archive — its last `receipt_hash` must equal that
+/// `prev_hash`, with the archive itself chained from the anchor. The
+/// report's `count` includes the anchor; `head_seq` and `head_hash`
+/// describe the last receipt overall.
+pub fn verify_tail_after_rotation(receipts: &[CallReceipt]) -> Result<VerifyReport> {
+    if receipts.len() <= 1 || receipts[1].origin_seq == 2 {
+        return verify_receipts(receipts);
+    }
+    let tail = &receipts[1..];
+    if tail[0].origin_seq <= 2 {
+        // `origin_seq` 2 was handled above as a (possibly broken)
+        // contiguous chain; a rotated tail starts strictly after the
+        // archived prefix, so 0 or 1 here is a duplicated genesis, not
+        // a gap.
+        bail!(
+            "chain break at origin_seq {}: expected origin_seq 2 after the genesis anchor, or a rotated tail starting past the archived prefix",
+            tail[0].origin_seq
+        );
+    }
+    verify_receipts(&receipts[..1])?;
+    let report = verify_chain_from(tail, tail[0].origin_seq, tail[0].prev_hash.clone())?;
+    Ok(VerifyReport {
+        count: receipts.len(),
+        head_seq: report.head_seq,
+        head_hash: report.head_hash,
     })
 }
 
@@ -699,5 +830,170 @@ mod tests {
             definition_hash_for_tool("no_such_tool"),
             hash_value(&json!({"name": "no_such_tool"}))
         );
+    }
+
+    #[test]
+    fn rotation_plan_keeps_everything_at_or_under_the_limit() {
+        // Under the limit, and exactly at it, nothing archives: the tail
+        // after the genesis anchor is every receipt but the first.
+        assert_eq!(
+            plan_rotation(0, 4, "archive.jsonl"),
+            RotationPlan {
+                keep_tail: 0,
+                archive: None,
+            }
+        );
+        assert_eq!(
+            plan_rotation(3, 4, "archive.jsonl"),
+            RotationPlan {
+                keep_tail: 2,
+                archive: None,
+            }
+        );
+        assert_eq!(
+            plan_rotation(4, 4, "archive.jsonl"),
+            RotationPlan {
+                keep_tail: 3,
+                archive: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rotation_plan_archives_the_prefix_beyond_the_limit() {
+        // Over the limit the active file would hold the anchor plus
+        // `max_lines - 1` tail receipts; everything between them is the
+        // prefix the archive file receives.
+        let plan = plan_rotation(10, 4, "mcp-call-receipts-0001.jsonl");
+        assert_eq!(plan.keep_tail, 3);
+        assert_eq!(
+            plan.archive.as_deref(),
+            Some("mcp-call-receipts-0001.jsonl")
+        );
+        let archived = 10 - (1 + plan.keep_tail);
+        assert_eq!(archived, 6, "origin_seq 2 through 7 would archive");
+
+        // A limit of 1 leaves room for the anchor alone.
+        let anchor_only = plan_rotation(10, 1, "mcp-call-receipts-0001.jsonl");
+        assert_eq!(anchor_only.keep_tail, 0);
+        assert!(anchor_only.archive.is_some());
+    }
+
+    #[test]
+    fn render_rotation_plan_without_rotation_is_exact() {
+        let plan = plan_rotation(3, 4, "archive.jsonl");
+        assert_eq!(render_rotation_plan(&plan), "keep_tail=2 archive=none");
+
+        let empty = plan_rotation(0, 4, "archive.jsonl");
+        assert_eq!(render_rotation_plan(&empty), "keep_tail=0 archive=none");
+    }
+
+    #[test]
+    fn render_rotation_plan_with_rotation_is_exact() {
+        let plan = plan_rotation(10, 4, "mcp-call-receipts-0001.jsonl");
+        assert_eq!(
+            render_rotation_plan(&plan),
+            "keep_tail=3 archive=mcp-call-receipts-0001.jsonl"
+        );
+
+        let anchor_only = plan_rotation(10, 1, "mcp-call-receipts-0001.jsonl");
+        assert_eq!(
+            render_rotation_plan(&anchor_only),
+            "keep_tail=0 archive=mcp-call-receipts-0001.jsonl"
+        );
+    }
+
+    #[test]
+    fn anchored_tail_verifies_after_rotation() {
+        let (dir, path) = tmp_chain("rotation");
+        for index in 1..=6 {
+            append_sample(
+                &path,
+                "mem_search",
+                &json!({"query": index}),
+                &json!({"hits": index}),
+                index * 1_000,
+            );
+        }
+        let receipts = read_receipts(&path).unwrap();
+        verify_receipts(&receipts).expect("the unrotated chain verifies");
+
+        let plan = plan_rotation(receipts.len(), 3, "mcp-call-receipts-0001.jsonl");
+        assert_eq!(plan.keep_tail, 2);
+        assert!(plan.archive.is_some());
+        let archived: Vec<u64> = receipts[1..receipts.len() - plan.keep_tail]
+            .iter()
+            .map(|receipt| receipt.origin_seq)
+            .collect();
+        assert_eq!(
+            archived,
+            vec![2, 3, 4],
+            "the prefix between anchor and tail"
+        );
+
+        // The shape rotation leaves behind: genesis anchor, then the
+        // kept tail. Neither this nor the plain tail passes the plain
+        // genesis verifier, which is why rotation needs its own check.
+        let mut anchored = vec![receipts[0].clone()];
+        anchored.extend(receipts[receipts.len() - plan.keep_tail..].iter().cloned());
+        let plain_error =
+            verify_receipts(&anchored).expect_err("an anchored tail is not a plain chain");
+        assert!(
+            format!("{plain_error:#}").contains("expected origin_seq 2"),
+            "{plain_error:#}"
+        );
+        let tail_error = verify_receipts(&receipts[receipts.len() - plan.keep_tail..])
+            .expect_err("a plain tail is not a chain from genesis");
+        assert!(
+            format!("{tail_error:#}").contains("expected origin_seq 1"),
+            "{tail_error:#}"
+        );
+
+        let report = verify_tail_after_rotation(&anchored).expect("the anchored tail verifies");
+        assert_eq!(report.count, 3, "anchor plus the two kept tail receipts");
+        assert_eq!(report.head_seq, 6);
+        assert_eq!(report.head_hash, receipts[5].receipt_hash);
+
+        // An unrotated chain is still accepted by the same entry point.
+        assert_eq!(verify_tail_after_rotation(&receipts).unwrap().count, 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn anchored_tail_verification_rejects_tampering() {
+        let (dir, path) = tmp_chain("rotation-tamper");
+        for index in 1..=5 {
+            append_sample(
+                &path,
+                "now",
+                &json!({}),
+                &json!({"now_ms": index}),
+                index * 1_000,
+            );
+        }
+        let receipts = read_receipts(&path).unwrap();
+        let anchored = |receipts: &[CallReceipt]| {
+            let mut kept = vec![receipts[0].clone()];
+            kept.extend(receipts[receipts.len() - 2..].iter().cloned());
+            kept
+        };
+
+        // Editing a kept tail receipt breaks its own recomputed hash.
+        let mut kept = anchored(&receipts);
+        kept[2].tool_name = "now_tampered".to_string();
+        let error = verify_tail_after_rotation(&kept).expect_err("a tampered tail must not verify");
+        let message = format!("{error:#}");
+        assert!(message.contains("origin_seq 5"), "{message}");
+        assert!(message.contains("receipt_hash mismatch"), "{message}");
+
+        // Editing the anchor itself is caught by verifying it alone.
+        let mut kept = anchored(&receipts);
+        kept[0].tool_name = "now_tampered".to_string();
+        let error =
+            verify_tail_after_rotation(&kept).expect_err("a tampered anchor must not verify");
+        let message = format!("{error:#}");
+        assert!(message.contains("origin_seq 1"), "{message}");
+        assert!(message.contains("receipt_hash mismatch"), "{message}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

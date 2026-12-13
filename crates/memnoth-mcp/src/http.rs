@@ -1,5 +1,6 @@
 //! Experimental StreamableHTTP transport for the memnoth MCP server (P1.4 spike).
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -355,6 +356,10 @@ struct HttpRequest {
     /// revision (SEP-2243), validated against the body in `handle_post`.
     mcp_method: Option<String>,
     mcp_name: Option<String>,
+    /// `Mcp-Session-Id`: only a legacy `initialize` mints one. Modern
+    /// stateless requests carry none, and one presented here is honoured
+    /// only while it names a live legacy session (see `LegacySessions`).
+    session_id: Option<String>,
     /// `Origin`: browser callers send it, non-browser clients do not. A
     /// present value that is neither the `Host` origin nor allowlisted is
     /// refused before dispatch (see `origin_allowed`).
@@ -364,6 +369,95 @@ struct HttpRequest {
     /// the default; browser-driven callers can be forced to prove same-origin.
     csrf: Option<String>,
     body: Vec<u8>,
+}
+
+/// Live legacy sessions, minted by a legacy HTTP `initialize` and recognised
+/// on later requests that carry the id back. Bounded: minting past the cap
+/// evicts the oldest session, whose next request then reads as unknown.
+///
+/// A session id is not a credential in this transport: every request still
+/// passes the authenticator before dispatch, so the id only selects the
+/// legacy response envelope. It is nevertheless derived from OS entropy
+/// where the platform exposes it (time, pid and a counter are mixed in on
+/// every platform) and hashed, so ids are neither sequential nor guessable
+/// from a neighbouring one.
+struct LegacySessions {
+    state: std::sync::Mutex<LegacySessionState>,
+}
+
+struct LegacySessionState {
+    order: VecDeque<String>,
+    live: HashSet<String>,
+}
+
+/// Most live legacy sessions one server process tracks. A legacy initialize
+/// beyond the cap evicts the oldest session rather than growing without bound.
+const MAX_LEGACY_SESSIONS: usize = 1024;
+
+impl LegacySessions {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(LegacySessionState {
+                order: VecDeque::new(),
+                live: HashSet::new(),
+            }),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut LegacySessionState) -> R) -> R {
+        f(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Mint, record and return a fresh session id (128-bit digest, hex).
+    fn mint(&self) -> String {
+        let id = mint_legacy_session_id();
+        self.with(|state| {
+            state.order.push_back(id.clone());
+            state.live.insert(id.clone());
+            while state.live.len() > MAX_LEGACY_SESSIONS {
+                let Some(oldest) = state.order.pop_front() else {
+                    break;
+                };
+                state.live.remove(&oldest);
+            }
+        });
+        id
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.with(|state| state.live.contains(id))
+    }
+
+    /// Drop one session. `false` when the id was not live.
+    fn remove(&self, id: &str) -> bool {
+        self.with(|state| state.live.remove(id))
+    }
+}
+
+fn mint_legacy_session_id() -> String {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut input = Vec::with_capacity(48);
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 16];
+        if file.read_exact(&mut bytes).is_ok() {
+            input.extend_from_slice(&bytes);
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    input.extend_from_slice(&now.as_nanos().to_le_bytes());
+    input.extend_from_slice(&std::process::id().to_le_bytes());
+    input.extend_from_slice(&sequence.to_le_bytes());
+    input.extend_from_slice(&(&SEQUENCE as *const AtomicU64 as usize).to_le_bytes());
+    let digest = sha2::Sha256::digest(&input);
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The server's whole context is passed once, at startup: every value is a handle the listener
@@ -385,6 +479,11 @@ pub(crate) async fn serve_http(
     // held for the dispatch phase only — never while a request is being read,
     // which is what stops a stalled client from parking the server.
     let store: SharedStore = Arc::new(tokio::sync::Mutex::new((engine, coord)));
+    // Legacy sessions live for this server's lifetime and are shared across
+    // its connections, which is what lets a later request on a new
+    // connection (every response here closes its connection) carry the id
+    // a legacy `initialize` minted.
+    let legacy_sessions = Arc::new(LegacySessions::new());
     // Owned, because each connection task outlives this borrow.
     let vault = vault.map(Path::to_path_buf);
     if tenants.enabled() {
@@ -408,6 +507,7 @@ pub(crate) async fn serve_http(
             }
         };
         let store = Arc::clone(&store);
+        let legacy_sessions = Arc::clone(&legacy_sessions);
         let tenants = Arc::clone(&tenants);
         let auth = auth.clone();
         let agent = agent.clone();
@@ -428,6 +528,7 @@ pub(crate) async fn serve_http(
                     open,
                     agent.as_deref(),
                     &tenants,
+                    &legacy_sessions,
                 ),
             )
             .await;
@@ -460,6 +561,7 @@ async fn handle_connection(
     open: bool,
     agent: Option<&crate::AgentBridge>,
     tenants: &TenantVaults,
+    legacy_sessions: &LegacySessions,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let Some(request) = read_request(&mut reader).await? else {
@@ -621,6 +723,7 @@ async fn handle_connection(
         agent,
         principal.as_deref(),
         granted,
+        legacy_sessions,
     )
     .await
 }
@@ -636,6 +739,7 @@ async fn dispatch(
     agent: Option<&crate::AgentBridge>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
+    legacy_sessions: &LegacySessions,
 ) -> Result<()> {
     let require_csrf = std::env::var("MEMNOTH_MCP_REQUIRE_CSRF").is_ok_and(|v| v == "1");
     if request.method == "POST" && !csrf_ok(require_csrf, request.csrf.as_deref()) {
@@ -651,7 +755,16 @@ async fn dispatch(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/mcp") => {
             handle_post(
-                engine, coord, profile, vault, reader, request, agent, principal, scopes,
+                engine,
+                coord,
+                profile,
+                vault,
+                reader,
+                request,
+                agent,
+                principal,
+                scopes,
+                legacy_sessions,
             )
             .await
         }
@@ -669,17 +782,26 @@ async fn dispatch(
             )
             .await
         }
-        // Stateless: there is no session to terminate. A DELETE here used to
-        // revoke a session id minted by `initialize`; that era is removed.
+        // A DELETE naming a live legacy session terminates it. The stateless
+        // modern transport has no session, so an unaccompanied DELETE (or one
+        // naming a session this process never minted) keeps the 405.
         ("DELETE", "/mcp") => {
-            respond(
-                reader,
-                405,
-                "Method Not Allowed",
-                &[("Allow", "POST".into())],
-                b"the stateless 2026-07-28 transport has no session to terminate",
-            )
-            .await
+            if request
+                .session_id
+                .as_deref()
+                .is_some_and(|id| legacy_sessions.remove(id))
+            {
+                respond(reader, 204, "No Content", &[], b"").await
+            } else {
+                respond(
+                    reader,
+                    405,
+                    "Method Not Allowed",
+                    &[("Allow", "POST".into())],
+                    b"the stateless 2026-07-28 transport has no session to terminate",
+                )
+                .await
+            }
         }
         _ => respond(reader, 404, "Not Found", &[], b"only /mcp is served").await,
     }
@@ -698,6 +820,7 @@ async fn handle_post<W>(
     agent: Option<&crate::AgentBridge>,
     principal: Option<&str>,
     scopes: Option<&[String]>,
+    legacy_sessions: &LegacySessions,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -879,13 +1002,77 @@ where
         }
     }
 
+    // Era detection. A request that declares the modern revision (header or
+    // `_meta`, already checked for agreement) stays on the stateless path
+    // below, unchanged. Anything else is legacy-era traffic: an `initialize`
+    // is answered by the same validation and result the stdio transport
+    // uses, with a minted session id the client carries on later requests;
+    // a later request naming a live session is served below with the modern
+    // validators skipped and its reply downgraded to the legacy envelope.
+    // A request naming a session this process did not mint (or has since
+    // terminated or evicted) is refused 404, so a stale client re-runs
+    // `initialize` instead of silently landing on the modern path.
+    let declared = header_version.or(meta_version);
+    let modern_declared =
+        declared.is_some_and(|version| crate::MODERN_PROTOCOL_VERSIONS.contains(&version));
+    let legacy_session = !modern_declared
+        && request
+            .session_id
+            .as_deref()
+            .is_some_and(|id| legacy_sessions.contains(id));
+    if body_method == "initialize" && !modern_declared {
+        // `legacy_initialize` answers `None` only for a notification-shaped
+        // initialize (no request id); that falls through to the modern
+        // validator like any other malformed modern request.
+        if let Some(reply) = crate::legacy_initialize(&message) {
+            if reply.get("result").is_some() {
+                let session_id = legacy_sessions.mint();
+                return respond(
+                    writer,
+                    200,
+                    "OK",
+                    &[("Mcp-Session-Id", session_id)],
+                    reply.to_string().as_bytes(),
+                )
+                .await;
+            }
+            return respond(
+                writer,
+                400,
+                "Bad Request",
+                &[],
+                reply.to_string().as_bytes(),
+            )
+            .await;
+        }
+    }
+    if !modern_declared
+        && !legacy_session
+        && body_method != "initialize"
+        && request.session_id.is_some()
+    {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": message.get("id").cloned().unwrap_or(Value::Null),
+            "error": {
+                "code": -32601,
+                "message": "unknown session: no live legacy session with this Mcp-Session-Id; send `initialize` to start a new one",
+            },
+        });
+        return respond(writer, 404, "Not Found", &[], body.to_string().as_bytes()).await;
+    }
+
     // Stateless: every request except the `server/discover` probe must
     // declare the named revision, in the `MCP-Protocol-Version` header or
     // `_meta` (they must agree, checked above). A declared but unsupported
     // revision is refused here as well as in the dispatcher, so a header-only
     // client cannot smuggle an unknown version past a meta-less body.
-    // Authentication is enforced above this function.
-    let declared = header_version.or(meta_version);
+    // Authentication is enforced above this function. Legacy-session
+    // requests are exempt from both declaration checks: they declared
+    // their era at `initialize` and carry the session id instead. The
+    // filter drops a legacy declaration for the unsupported check; the
+    // missing-declaration check below guards on `legacy_session` itself.
+    let declared = declared.filter(|_| !legacy_session);
     if let Some(version) = declared
         && !crate::MODERN_PROTOCOL_VERSIONS.contains(&version)
     {
@@ -911,7 +1098,7 @@ where
         )
         .await;
     }
-    if body_method != "server/discover" && declared.is_none() {
+    if !legacy_session && body_method != "server/discover" && declared.is_none() {
         return respond(
             writer,
             400,
@@ -943,7 +1130,9 @@ where
     // intermediary routes on: `Mcp-Method` on every request, `Mcp-Name` on
     // the methods that name a target. `server/discover` is the probe that
     // teaches the revision, so it stays exempt, as do notifications.
-    if is_request && body_method != "server/discover" {
+    // Legacy-session requests predate the routing headers and stay exempt
+    // too; a mismatch in one they did send was already refused above.
+    if !legacy_session && is_request && body_method != "server/discover" {
         if decoded_method.is_none() {
             return respond(
                 writer,
@@ -987,6 +1176,11 @@ where
 
     // Agent tools are async and answered before the synchronous dispatcher.
     if let Some(reply) = crate::maybe_agent_response(profile, agent, &message).await {
+        let reply = if legacy_session {
+            crate::legacy_response(reply)
+        } else {
+            reply
+        };
         return respond(writer, 200, "OK", &[], reply.to_string().as_bytes()).await;
     }
 
@@ -994,6 +1188,11 @@ where
     {
         Some(reply) => reply,
         None => return respond(writer, 202, "Accepted", &[], b"").await,
+    };
+    let reply = if legacy_session {
+        crate::legacy_response(reply)
+    } else {
+        reply
     };
 
     // Safety net for the unknown-method pre-check: if the dispatcher ever
@@ -1290,6 +1489,7 @@ where
     let mut protocol_version = None;
     let mut mcp_method = None;
     let mut mcp_name = None;
+    let mut session_id = None;
     let mut origin = None;
     let mut csrf = None;
     let mut content_length = 0usize;
@@ -1305,6 +1505,7 @@ where
             "mcp-protocol-version" => protocol_version = Some(value.to_string()),
             "mcp-method" => mcp_method = Some(value.to_string()),
             "mcp-name" => mcp_name = Some(value.to_string()),
+            "mcp-session-id" => session_id = Some(value.to_string()),
             "origin" => origin = Some(value.to_string()),
             "x-memnoth-csrf" => csrf = Some(value.to_string()),
             "content-length" => {
@@ -1335,6 +1536,7 @@ where
         protocol_version,
         mcp_method,
         mcp_name,
+        session_id,
         origin,
         csrf,
         body,
@@ -2249,6 +2451,169 @@ mod tests {
         )
         .await;
         assert!(del.starts_with("HTTP/1.1 405"), "{del}");
+    }
+
+    /// Legacy-era HTTP: a plain `initialize` (no modern version declaration
+    /// and no routing headers) is answered the way stdio answers it, mints
+    /// a session id, and later requests naming that id are served in the
+    /// legacy envelope until DELETE terminates the session.
+    #[tokio::test]
+    async fn legacy_initialize_over_http_mints_a_session_and_serves_legacy_responses() {
+        let addr = start_server(Some("tok123".into()));
+        let auth = "Host: localhost\r\nAuthorization: Bearer tok123\r\n";
+
+        let init_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "legacy-fixture", "version": "1.0"},
+            },
+        })
+        .to_string();
+        let init = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        )
+        .await;
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        let session_id = init
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("legacy initialize must mint a session id");
+        assert_eq!(session_id.len(), 32, "128-bit hex id: {session_id}");
+        let parsed: Value = serde_json::from_str(init.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(parsed["result"]["serverInfo"]["name"], "memnoth");
+        assert!(parsed["result"]["capabilities"]["tools"].is_object());
+        assert!(
+            parsed["result"]["instructions"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(parsed["result"].get("resultType").is_none());
+        assert!(parsed["result"].get("_meta").is_none());
+
+        // The initialized notification naming the session is acknowledged.
+        let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{notification}",
+                notification.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 202"), "{resp}");
+
+        // tools/list under the session needs no modern declaration and comes
+        // back in the legacy envelope: no modern-only result fields.
+        let list_raw = post_body(2, "tools/list");
+        let listed = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{list_raw}",
+                list_raw.len()
+            ),
+        )
+        .await;
+        assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+        let listed_body: Value =
+            serde_json::from_str(listed.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(listed_body["result"]["tools"].as_array().unwrap().len(), 49);
+        for field in ["resultType", "_meta", "ttlMs", "cacheScope"] {
+            assert!(
+                listed_body["result"].get(field).is_none(),
+                "legacy result must not carry {field}: {listed_body}"
+            );
+        }
+
+        // Declaring the legacy era in the header instead of only in the
+        // params is the same branch, and mints a different session.
+        let init2 = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}MCP-Protocol-Version: 2025-11-25\r\n\
+                 Content-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        )
+        .await;
+        assert!(init2.starts_with("HTTP/1.1 200"), "{init2}");
+        let second_id = init2
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("second legacy initialize must mint a session id");
+        assert_ne!(second_id, session_id);
+
+        // DELETE terminates the session; reuse after that is an unknown
+        // session (404), not a silent fall-through to the modern path.
+        let del = exchange(
+            addr,
+            &format!(
+                "DELETE /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(del.starts_with("HTTP/1.1 204"), "{del}");
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\n{auth}Mcp-Session-Id: {session_id}\r\n\
+                 Content-Length: {}\r\n\r\n{list_raw}",
+                list_raw.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+    }
+
+    /// A malformed legacy `initialize` gets the same JSON-RPC refusal stdio
+    /// returns, carried as HTTP 400, and mints no session.
+    #[tokio::test]
+    async fn legacy_initialize_missing_client_info_is_400_without_a_session() {
+        let addr = start_server(Some("tok123".into()));
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+            },
+        })
+        .to_string();
+        let resp = exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        assert!(
+            !resp.to_ascii_lowercase().contains("mcp-session-id:"),
+            "a refused initialize must not mint a session: {resp}"
+        );
+        let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602, "{parsed}");
     }
 
     #[tokio::test]
