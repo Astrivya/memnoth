@@ -71,6 +71,15 @@ pub fn automation_label(jobs: usize, running: usize) -> &'static str {
     }
 }
 
+/// Render the coarse automation label as a single prefixed line.
+///
+/// Pure: a composition of [`automation_label`] only — the result depends on
+/// `jobs` and `running` alone, with no I/O, no clock and no new arithmetic.
+/// The output is `automation: <label>` (for example `automation: busy`).
+pub fn render_automation_label(jobs: usize, running: usize) -> String {
+    format!("automation: {}", automation_label(jobs, running))
+}
+
 /// `mn hooks install` — install pre-commit hook for kg index.
 fn hook(ctx: &AppContext, args: &HookArgs) -> Result<Outcome> {
     match &args.action {
@@ -623,7 +632,10 @@ fn ci_index(ctx: &AppContext, args: &CiIndexArgs) -> Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::{automation_label, idle_share, render_automation_state, running_share};
+    use super::{
+        automation_label, idle_share, render_automation_label, render_automation_state,
+        running_share,
+    };
 
     #[test]
     fn render_automation_state_exact_cases() {
@@ -766,6 +778,46 @@ mod tests {
                 automation_label(jobs, running),
                 expected,
                 "automation_label({jobs}, {running})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_automation_label_exact_cases() {
+        // (jobs, running, expected line) — exact idle/busy/full boundaries.
+        let cases: &[(usize, usize, &str)] = &[
+            // idle: nothing running, regardless of the job count
+            (0, 0, "automation: idle"),
+            (1, 0, "automation: idle"),
+            (usize::MAX, 0, "automation: idle"),
+            // idle: no jobs at all, even with a nonzero running count
+            (0, 1, "automation: idle"),
+            (0, usize::MAX, "automation: idle"),
+            // busy: strictly between zero and the job count
+            (2, 1, "automation: busy"),
+            (3, 2, "automation: busy"),
+            (1000, 999, "automation: busy"),
+            (usize::MAX, usize::MAX - 1, "automation: busy"),
+            // full: every job running, exact boundary
+            (1, 1, "automation: full"),
+            (3, 3, "automation: full"),
+            (usize::MAX, usize::MAX, "automation: full"),
+            // full: over-count clamps to full
+            (1, 2, "automation: full"),
+            (3, 5, "automation: full"),
+        ];
+        for &(jobs, running, expected) in cases {
+            let rendered = render_automation_label(jobs, running);
+            assert_eq!(
+                rendered, expected,
+                "render_automation_label({jobs}, {running})"
+            );
+            assert!(!rendered.contains('\n'));
+            assert!(!rendered.contains('\r'));
+            // The renderer is a pure composition of the label helper.
+            assert_eq!(
+                rendered,
+                format!("automation: {}", automation_label(jobs, running))
             );
         }
     }

@@ -147,6 +147,29 @@ pub fn bytes_per_row(rows: &[(usize, usize)]) -> usize {
     bytes_per_chunk(stream_row_count(rows), stream_total_bytes(rows))
 }
 
+/// Integer percent of a finished set of streams that was bytes rather than
+/// chunks: the byte total divided by bytes plus chunks, times 100, truncated
+/// to a whole percent. Pure composition of [`stream_total_bytes`] and a
+/// saturating chunk total — no I/O, clock, or floats. There is no shared
+/// chunk-total helper, so the chunk halves are summed inline with the same
+/// saturating addition that `stream_total_bytes` and [`average_chunks`] use.
+/// The multiply and divide run in `u128`, so two `usize::MAX` halves cannot
+/// overflow before the result is clamped to 100. An empty slice, or one whose
+/// byte and chunk sums are both zero, has no share, so it is defined to be
+/// zero rather than dividing by zero.
+pub fn byte_ratio(rows: &[(usize, usize)]) -> u32 {
+    let bytes = stream_total_bytes(rows) as u128;
+    let chunks = rows.iter().fold(0usize, |total, &(chunks, _bytes)| {
+        total.saturating_add(chunks)
+    }) as u128;
+    let total = bytes + chunks;
+    if total == 0 {
+        0
+    } else {
+        ((bytes * 100) / total).min(100) as u32
+    }
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1201,6 +1224,34 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(bytes_per_row(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn byte_ratio_is_exact_for_empty_mixed_zero_and_overflow() {
+        // (rows of (chunks, bytes), expected integer percent bytes/(bytes+chunks))
+        // — byte halves come from `stream_total_bytes`, chunk halves are summed
+        // with saturating addition, then the ratio is taken in u128 and clamped
+        // to 100. An empty slice or one with both sums zero has no share, so it
+        // is defined to be zero rather than dividing by zero.
+        let cases: &[(&[(usize, usize)], u32)] = &[
+            (&[], 0),                                  // empty: no sums, defined as zero
+            (&[(0, 0), (0, 0)], 0),                    // zero: both sums zero, defined as zero
+            (&[(5, 0), (3, 0)], 0),                    // zero bytes with chunks: 0 / 8 = 0
+            (&[(0, 10)], 100),                         // bytes only: 10 / 10 = 100 (clamp)
+            (&[(0, 10), (0, 5)], 100),                 // bytes only, multiple rows: 15 / 15 = 100
+            (&[(usize::MAX, 0)], 0),                   // chunks only: 0 / MAX = 0
+            (&[(3, 1)], 25),                           // mixed: 1 / 4 = 25
+            (&[(1, 3)], 75),                           // mixed: 3 / 4 = 75
+            (&[(3, 10), (2, 20), (0, 5)], 87),         // mixed: 35 / 40 = 87.5 -> 87 (truncation)
+            (&[(1, 1000)], 99), // mixed truncating just under 100: 1000 / 1001 = 99
+            (&[(usize::MAX, usize::MAX)], 50), // overflow: MAX / (MAX + MAX) = 50 in u128
+            (&[(1, usize::MAX)], 99), // overflow, bytes dominant: MAX / (MAX + 1) = 99
+            (&[(usize::MAX, 0), (0, usize::MAX)], 50), // overflow split across rows: 50
+            (&[(usize::MAX, usize::MAX), (0, 1)], 50), // saturation of both totals: 50
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(byte_ratio(rows), *expected, "rows={rows:?}");
         }
     }
 
