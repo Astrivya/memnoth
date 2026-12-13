@@ -80,6 +80,17 @@ pub fn alias_pairs() -> Vec<(&'static str, &'static str)> {
     aliases().to_vec()
 }
 
+/// The alias keys as a sorted, deduplicated owned vector, composed from
+/// `alias_pairs()` — built fresh on every call from that live vector, so there
+/// is no second table to drift. Order is ascending by alias key; duplicates
+/// are removed. No I/O, no clock, and no key that is not already in the table.
+pub fn alias_set() -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = alias_pairs().into_iter().map(|(rival, _)| rival).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The native target labels as an owned vector, in declaration order. Every call
 /// builds a fresh vector from the real `NATIVE_TARGETS` table — no I/O, no clock,
 /// and no targets that are not already declared above. For callers that need to
@@ -325,6 +336,75 @@ mod tests {
                 Some(native),
                 "resolve({rival}) disagrees with alias_pairs"
             );
+        }
+    }
+
+    #[test]
+    fn alias_set_pins_the_sorted_distinct_list() {
+        // (sorted position, exact alias key) — one row per distinct alias key.
+        let cases: [(usize, &str); 6] = [
+            (0, "add_memory"),
+            (1, "create_entities"),
+            (2, "recall"),
+            (3, "retain"),
+            (4, "search_memory"),
+            (5, "search_nodes"),
+        ];
+        let set = alias_set();
+        assert_eq!(set.len(), cases.len(), "set size changed silently");
+        for (position, key) in cases {
+            assert_eq!(set[position], key, "alias_set[{position}] is wrong");
+        }
+        // The whole list is pinned too, not just its individual rows.
+        let expected: Vec<&str> = cases.iter().map(|(_, key)| *key).collect();
+        assert_eq!(set, expected);
+    }
+
+    #[test]
+    fn alias_set_is_a_fresh_vector_each_call() {
+        let expected = alias_set();
+        let mut first = alias_set();
+        let second = alias_set();
+        assert_eq!(first, second);
+        assert_eq!(first, expected);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, expected);
+        assert_eq!(second, alias_set());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), expected.len());
+    }
+
+    #[test]
+    fn alias_set_agrees_with_alias_count_and_is_alias() {
+        let set = alias_set();
+        // Derive the expected set independently from the live alias pairs.
+        let mut expected: Vec<&str> = alias_pairs().into_iter().map(|(rival, _)| rival).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(set, expected);
+
+        // The set is sorted ascending with no duplicates.
+        let mut sorted = set.clone();
+        sorted.sort_unstable();
+        assert_eq!(set, sorted, "set must be sorted ascending");
+        sorted.dedup();
+        assert_eq!(set.len(), sorted.len(), "set must be distinct");
+
+        // One distinct key per alias, so the set size equals the alias count.
+        assert_eq!(set.len(), alias_count());
+
+        // Every set member is an exact alias; no invented key.
+        for key in &set {
+            assert!(is_alias(key), "{key} in set is not an alias");
+        }
+        // Every real alias key appears in the set.
+        for (rival, _) in alias_pairs() {
+            assert!(set.contains(&rival), "alias {rival} missing from set");
         }
     }
 

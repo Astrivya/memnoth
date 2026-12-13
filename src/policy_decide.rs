@@ -885,6 +885,26 @@ pub fn strictest_tier() -> &'static str {
     default_tier()
 }
 
+/// The outcome label of the default tier, `deny` — a pure composition of
+/// [`outcome_label`] over [`default_tier`], with no rule of its own.
+///
+/// `allowed_outcome_label()` *is* `outcome_label(default_tier())`. The default
+/// tier is [`Tier::T0`], the strictest tier that never runs, and [`outcome_label`]
+/// projects `T0` to the deny outcome — so the result is the `deny` word through
+/// [`DecisionOutcome::as_str`], reached only through existing helpers. No
+/// outcome word is re-spelled here, no label is invented, and no input is
+/// consulted: a caller that has no tier yet gets the outcome that permits
+/// nothing until a real floor raises it.
+///
+/// Because it composes [`outcome_label`] and [`default_tier`], its answer agrees
+/// with `outcome_for_tier(default_tier())` and with `outcome_for_tier("")`, both
+/// of which resolve to `T0` and deny.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn allowed_outcome_label() -> &'static str {
+    outcome_label(default_tier())
+}
+
 /// Render several tiers as one `<tier>: <outcome>` line per tier, in input
 /// order, joined by `\n`.
 ///
@@ -2310,6 +2330,56 @@ mod tests {
         // the same bytes on every call and identical to default_tier().
         assert_eq!(strictest_tier(), strictest_tier());
         assert_eq!(strictest_tier(), default_tier());
+    }
+
+    #[test]
+    fn allowed_outcome_label_pins_the_exact_deny_label() {
+        // Table-driven with one row: the default-derived outcome is a single
+        // value, but the literal is spelled out so neither the word nor its
+        // resolution can drift. The expected word comes from the typed
+        // vocabulary; the literal pins the exact bytes.
+        let cases: [(&str, &str); 1] = [(allowed_outcome_label(), DecisionOutcome::Deny.as_str())];
+        for (label, expected) in cases {
+            assert_eq!(label, expected, "allowed outcome label");
+            assert_eq!(label, "deny", "the default tier denies");
+            assert_eq!(
+                DecisionOutcome::from_label(label),
+                Ok(DecisionOutcome::Deny),
+                "label names deny"
+            );
+        }
+    }
+
+    #[test]
+    fn allowed_outcome_label_agrees_with_default_tier_and_outcome_for_tier() {
+        // Table of (allowed, outcome_label(default), outcome_for_tier(default),
+        // outcome_for_tier("")). The helper is outcome_label(default_tier()), so
+        // it must equal that composition; and because default_tier is
+        // fail_closed_tier("") == T0, every projection denies, matching
+        // outcome_for_tier("").
+        let default = default_tier();
+        let cases: [(&str, &str, &str, &str); 1] = [(
+            allowed_outcome_label(),
+            outcome_label(default),
+            outcome_for_tier(default),
+            outcome_for_tier(""),
+        )];
+        for (allowed, via_label, via_outcome_for_tier, via_empty) in cases {
+            assert_eq!(allowed, via_label, "is outcome_label(default_tier())");
+            assert_eq!(default, Tier::T0.as_str(), "default resolves to T0");
+            assert_eq!(
+                via_label, via_outcome_for_tier,
+                "outcome_label agrees with outcome_for_tier on the default"
+            );
+            assert_eq!(allowed, via_empty, "agrees with outcome_for_tier(\"\")");
+            assert_eq!(
+                allowed,
+                DecisionOutcome::Deny.as_str(),
+                "the default denies"
+            );
+        }
+        // Purity: no I/O, clock, or state leaks into the answer.
+        assert_eq!(allowed_outcome_label(), allowed_outcome_label());
     }
 
     #[test]
