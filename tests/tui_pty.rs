@@ -35,6 +35,17 @@ const COLS: u16 = 80;
 /// "terminal too small" guard in `tui::ui::draw` lets the real screen through.
 const NARROW_COLS: u16 = 40;
 
+/// Poll cadence for screen waits. Matches the tick `wait_for_any` already
+/// used, so a stable wait samples the same frames an any-needle wait did.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How long a predicate must hold continuously for `wait_stable` to pass.
+/// 300 ms spans more than one redraw tick (the TUI redraws on that order,
+/// animating or idle), so a half-redrawn frame that shows the prompt for a
+/// single poll cannot pass. The two-poll check this replaces ran at a
+/// 250 ms cadence and required a 250 ms hold, so this is no weaker.
+const STABLE_SETTLE: Duration = Duration::from_millis(300);
+
 /// This round trip drives a deck seeded with a pending attention request and a
 /// completed child. Its exact focus/detail/steer state depends on a real,
 /// interactive terminal's timing; on a headless CI runner (ConPTY / forkpty
@@ -72,6 +83,40 @@ fn ensure_console() {
 
 #[cfg(not(windows))]
 fn ensure_console() {}
+
+/// Which needles must be on screen for a screen predicate to hold.
+#[derive(Clone, Copy)]
+enum Present<'a> {
+    /// At least one needle is present.
+    Any(&'a [&'a str]),
+    /// Every needle is present.
+    All(&'a [&'a str]),
+}
+
+/// A typed requirement on the parsed screen: some needles present, others
+/// absent. Stating the contract this way (rather than "any of these strings
+/// appeared once") is what lets `wait_stable` reject transient frames.
+#[derive(Clone, Copy)]
+struct ScreenPredicate<'a> {
+    present: Present<'a>,
+    /// Needles that must NOT be on screen. An absence-only predicate is
+    /// rejected by `holds`: it would pass on a blank screen.
+    absent: &'a [&'a str],
+}
+
+impl ScreenPredicate<'_> {
+    fn holds(&self, screen: &str) -> bool {
+        let present = match self.present {
+            Present::Any(needles) => {
+                !needles.is_empty() && needles.iter().any(|n| screen.contains(n))
+            }
+            Present::All(needles) => {
+                !needles.is_empty() && needles.iter().all(|n| screen.contains(n))
+            }
+        };
+        present && self.absent.iter().all(|n| !screen.contains(n))
+    }
+}
 
 impl Session {
     fn open(args: &[&str]) -> Self {
@@ -175,6 +220,35 @@ impl Session {
         needles.iter().any(|n| self.text().contains(n))
     }
 
+    /// Polls until `predicate` holds continuously for `settle`, or `limit`
+    /// elapses. A single poll where the predicate does not hold resets the
+    /// settle clock, so one transient frame cannot satisfy the wait the way
+    /// an any-needle-once check can. Returns `false` on timeout; callers
+    /// assert with `diagnose()` as they do for `wait_for_any`.
+    fn wait_stable(
+        &mut self,
+        predicate: ScreenPredicate<'_>,
+        settle: Duration,
+        limit: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut held_since: Option<Instant> = None;
+        loop {
+            if predicate.holds(&self.text()) {
+                let since = *held_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= settle {
+                    return true;
+                }
+            } else {
+                held_since = None;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     /// First run: the tour is on top and swallows keys, so a test that presses
     /// a key before leaving it is testing the tour, not the screen. Esc leaves
     /// the tour from every stage (its footer says so on every page), but the
@@ -190,22 +264,37 @@ impl Session {
         // chat screen — `Ask Memnoth` is already on it while the tour has not
         // been painted yet. Returning on that frame sends the next command to
         // the tour, which swallows it (2026-12-11: `/org` on macos-3). Require
-        // that the tour was actually seen, then that the prompt is stable for
-        // two polls after the last Esc so a half-redrawn frame cannot pass.
+        // that the tour was actually seen, then that the prompt is stable —
+        // footer absent AND prompt present, held for the settle window —
+        // after the last Esc so a half-redrawn frame cannot pass.
         let mut saw_tour = false;
-        let mut clear_polls = 0;
         loop {
             let text = self.text();
             let tour = text.contains("esc exit tour");
             saw_tour |= tour;
-            let prompt = text.contains("Ask Memnoth")
-                || text.contains("type message")
-                || text.contains("enter run");
             if tour {
-                clear_polls = 0;
-            } else if saw_tour && prompt {
-                clear_polls += 1;
-                if clear_polls >= 2 {
+                self.send(&esc);
+            } else if saw_tour
+                && (text.contains("Ask Memnoth")
+                    || text.contains("type message")
+                    || text.contains("enter run"))
+            {
+                // Tour seen and gone, prompt on screen: hand over to
+                // `wait_stable` with the same contract stated as a typed
+                // predicate — prompt present (any of its shapes) AND the
+                // tour footer absent — held continuously for the settle
+                // window. The slice is short so that if the tour reappears
+                // the outer loop re-sends Esc instead of waiting out the
+                // deadline inside the stable wait.
+                let prompt_stable = ScreenPredicate {
+                    present: Present::Any(&["Ask Memnoth", "type message", "enter run"]),
+                    absent: &["esc exit tour"],
+                };
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                let slice = remaining.min(Duration::from_secs(2));
+                if self.wait_stable(prompt_stable, STABLE_SETTLE, slice) {
                     return;
                 }
             }
@@ -214,10 +303,7 @@ impl Session {
                 "the onboarding tour did not close:\n{}",
                 self.diagnose()
             );
-            if tour {
-                self.send(&esc);
-            }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(POLL_INTERVAL);
         }
     }
 
@@ -256,6 +342,33 @@ impl Session {
         let _ = self.child.kill();
         false
     }
+}
+
+#[test]
+fn screen_predicate_requires_present_and_absent_needles() {
+    let prompt_stable = ScreenPredicate {
+        present: Present::Any(&["Ask Memnoth", "type message", "enter run"]),
+        absent: &["esc exit tour"],
+    };
+    assert!(prompt_stable.holds("Ask Memnoth\n"));
+    // The footer vetoes the predicate even with a prompt shape on screen.
+    assert!(!prompt_stable.holds("esc exit tour\nAsk Memnoth\n"));
+    assert!(!prompt_stable.holds("esc exit tour\n"));
+
+    let both = ScreenPredicate {
+        present: Present::All(&["merge", "no worktree"]),
+        absent: &[],
+    };
+    assert!(both.holds("merge recorded, no worktree here"));
+    assert!(!both.holds("merge recorded"));
+
+    // Absence-only is rejected: it would pass on a blank screen.
+    let absent_only = ScreenPredicate {
+        present: Present::Any(&[]),
+        absent: &["esc exit tour"],
+    };
+    assert!(!absent_only.holds(""));
+    assert!(!absent_only.holds("some other screen"));
 }
 
 /// A failing assertion must not leave the product running: an orphaned TUI keeps
