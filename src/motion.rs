@@ -430,6 +430,14 @@ pub fn waveform_aged(buckets: &[u32], newest_age: Duration, enabled: bool) -> St
         .collect()
 }
 
+/// Render the resolved motion state as one deterministic line. The boolean is
+/// lowercase and the interval is printed verbatim: the output is a pure function
+/// of its two arguments, with no clock and no I/O, so it reads identically every
+/// time — suitable for a diagnostic surface that must be stable.
+pub fn render_motion_state(enabled: bool, interval_ms: u64) -> String {
+    format!("motion enabled={enabled} interval_ms={interval_ms}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +519,28 @@ mod tests {
         );
         assert!(DEFAULT_FRAME_INTERVAL >= Duration::from_millis(80));
         assert!(DEFAULT_FRAME_INTERVAL <= Duration::from_millis(120));
+    }
+
+    #[test]
+    fn render_motion_state_is_one_exact_lowercase_line() {
+        assert_eq!(
+            render_motion_state(true, 80),
+            "motion enabled=true interval_ms=80"
+        );
+        assert_eq!(
+            render_motion_state(false, 0),
+            "motion enabled=false interval_ms=0"
+        );
+        assert_eq!(
+            render_motion_state(true, 1234),
+            "motion enabled=true interval_ms=1234"
+        );
+        // No trailing newline or embedded line break: a single line, always.
+        for rendered in [
+            render_motion_state(true, 80),
+            render_motion_state(false, u64::MAX),
+        ] {
+            assert!(!rendered.contains('\n'), "{rendered:?}");
+        }
     }
 }

@@ -120,3 +120,67 @@ pub async fn probe(db_path: PathBuf) -> Result<Probe> {
         profile: profile_name(profile),
     })
 }
+
+/// Render a pass/fail tally as one line: `selftest passed=<p> failed=<f>`.
+///
+/// Pure and self-contained — no I/O, no environment, no clock — so the exact
+/// bytes are easy to assert and the line cannot grow a stray newline.
+pub fn render_selftest_summary(passed: usize, failed: usize) -> String {
+    format!("selftest passed={passed} failed={failed}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_selftest_summary;
+
+    #[test]
+    fn renders_zero_and_zero_exactly() {
+        assert_eq!(render_selftest_summary(0, 0), "selftest passed=0 failed=0");
+    }
+
+    #[test]
+    fn renders_a_single_pass_exactly() {
+        assert_eq!(render_selftest_summary(1, 0), "selftest passed=1 failed=0");
+    }
+
+    #[test]
+    fn renders_a_single_failure_exactly() {
+        assert_eq!(render_selftest_summary(0, 1), "selftest passed=0 failed=1");
+    }
+
+    #[test]
+    fn renders_a_mixed_tally_exactly() {
+        assert_eq!(
+            render_selftest_summary(12, 3),
+            "selftest passed=12 failed=3"
+        );
+    }
+
+    #[test]
+    fn renders_multi_digit_counts_exactly() {
+        assert_eq!(
+            render_selftest_summary(1_024, 256),
+            "selftest passed=1024 failed=256"
+        );
+    }
+
+    #[test]
+    fn summary_is_always_one_line() {
+        for (passed, failed) in [(0, 0), (1, 0), (0, 1), (12, 3), (1_024, 256)] {
+            let line = render_selftest_summary(passed, failed);
+            assert!(
+                !line.contains('\n'),
+                "summary contained a newline: {line:?}"
+            );
+            assert!(
+                !line.contains('\r'),
+                "summary contained a carriage return: {line:?}"
+            );
+            assert_eq!(
+                line.lines().count(),
+                1,
+                "summary was not one line: {line:?}"
+            );
+        }
+    }
+}
