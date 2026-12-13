@@ -114,6 +114,23 @@ pub fn component_label(name: &str) -> &str {
     if trimmed.is_empty() { "none" } else { trimmed }
 }
 
+/// Number of distinct normalized component labels, ignoring unlabeled names.
+///
+/// Pure composition: every name is normalized through [`component_label`], the
+/// `"none"` sentinel is dropped, and the surviving labels are counted through
+/// [`component_inventory`], so trimming and deduplication keep a single owner.
+/// No I/O and no clock. Only the count is read, so ordering is irrelevant: an
+/// empty input, or one made only of blank names, yields zero, and a name that
+/// is literally `"none"` is excluded just like a blank one.
+pub fn normalized_component_count(names: &[String]) -> usize {
+    let labels: Vec<String> = names
+        .iter()
+        .map(|name| component_label(name).to_string())
+        .filter(|label| label != "none")
+        .collect();
+    component_inventory(&labels).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +263,75 @@ mod tests {
         ];
         for (label, input, expected) in cases {
             assert_eq!(component_label(input), *expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn normalized_component_count_ignores_blanks_table_driven() {
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty", vec![], 0),
+            ("mixed", vec!["cli".into(), "mcp".into(), "kg".into()], 3),
+            (
+                "padded duplicates",
+                vec![
+                    "cli".into(),
+                    "  cli  ".into(),
+                    "\tcli\t".into(),
+                    "mcp".into(),
+                    "mcp ".into(),
+                ],
+                2,
+            ),
+            (
+                "blanks",
+                vec![
+                    "".into(),
+                    "   ".into(),
+                    "\u{3000}".into(),
+                    "cli".into(),
+                    " \t\n ".into(),
+                ],
+                1,
+            ),
+            (
+                "unicode",
+                vec![
+                    "cli".into(),
+                    "cl\u{ef}".into(),
+                    "cli".into(),
+                    "МСП".into(),
+                    "mcp".into(),
+                    "mcp".into(),
+                ],
+                4,
+            ),
+            (
+                "unicode whitespace padding",
+                vec!["\u{3000}cli\u{3000}".into(), "cli".into(), "\u{a0}".into()],
+                1,
+            ),
+            (
+                "literal none excluded",
+                vec!["none".into(), " none ".into(), "cli".into()],
+                1,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(
+                normalized_component_count(names),
+                *expected,
+                "case: {label}"
+            );
+            let normalized: Vec<String> = names
+                .iter()
+                .map(|name| component_label(name).to_string())
+                .filter(|value| value != "none")
+                .collect();
+            assert_eq!(
+                normalized_component_count(names),
+                component_inventory(&normalized).len(),
+                "case: {label}"
+            );
         }
     }
 }

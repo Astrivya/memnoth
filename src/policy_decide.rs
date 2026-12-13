@@ -963,6 +963,28 @@ pub fn outcome_total(tiers: &[&str]) -> usize {
     deny.saturating_add(ask).saturating_add(allow)
 }
 
+/// Render the tallies from [`outcome_counts`] as one `deny=… ask=… allow=…`
+/// line, in that exact order.
+///
+/// This is a pure composition: the three numbers are read from
+/// [`outcome_counts`] in its `(deny, ask, allow)` order, and the three labels
+/// come from [`DecisionOutcome::as_str`] through [`DecisionOutcome::Deny`],
+/// [`DecisionOutcome::Ask`] and [`DecisionOutcome::Allow`], so no label is
+/// invented here. An empty batch renders `deny=0 ask=0 allow=0`. Duplicates
+/// count once per occurrence, exactly as [`outcome_counts`] counts them, and a
+/// label outside the typed vocabulary fails closed to the deny bucket there.
+///
+/// Pure and deterministic: no I/O, no clock, no state, and no new labels.
+pub fn render_outcome_summary(tiers: &[&str]) -> String {
+    let (deny, ask, allow) = outcome_counts(tiers);
+    format!(
+        "{}={deny} {}={ask} {}={allow}",
+        DecisionOutcome::Deny.as_str(),
+        DecisionOutcome::Ask.as_str(),
+        DecisionOutcome::Allow.as_str(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2520,6 +2542,66 @@ mod tests {
                 outcome_total(tiers),
                 "tiers={tiers:?}"
             );
+        }
+    }
+
+    #[test]
+    fn render_outcome_summary_table_empty_single_mixed_unknown_and_duplicates() {
+        // Each expected line is the exact bytes: labels in (deny, ask, allow)
+        // order, numbers from outcome_counts. Unknown, blank and mis-cased
+        // labels fail closed to deny there, so they land in the deny bucket.
+        let cases: [(&[&str], &str); 13] = [
+            (&[], "deny=0 ask=0 allow=0"),
+            (&["T0"], "deny=1 ask=0 allow=0"),
+            (&["T1"], "deny=0 ask=1 allow=0"),
+            (&["T2"], "deny=0 ask=1 allow=0"),
+            (&["T3"], "deny=0 ask=0 allow=1"),
+            (&["T0", "T1", "T2", "T3"], "deny=1 ask=2 allow=1"),
+            (&["T3", "T0", "T3", "T2"], "deny=1 ask=1 allow=2"),
+            (&["T2", "T2", "T0", "T1", "T3"], "deny=1 ask=3 allow=1"),
+            (
+                &["T4", "T9", "", " ", "t0", "deny", "gated"],
+                "deny=7 ask=0 allow=0",
+            ),
+            (&["T1", "T1", "T1"], "deny=0 ask=3 allow=0"),
+            (&["T3", "T3"], "deny=0 ask=0 allow=2"),
+            (&["T4", "T4", "", "T0"], "deny=4 ask=0 allow=0"),
+            (
+                &["T0", "T1", "T2", "T3", "T4", "", "t0", "T0 "],
+                "deny=5 ask=2 allow=1",
+            ),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(render_outcome_summary(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn render_outcome_summary_is_a_pure_composition_of_outcome_counts() {
+        // The numbers are exactly outcome_counts' three buckets in order, and
+        // the labels come from the typed outcome vocabulary; a second call
+        // returns the same bytes (no I/O, clock, or state).
+        let tiers = ["T0", "T1", "T2", "T3", "T4", "", "t0", "deny", "T0 ", "T2"];
+        let (deny, ask, allow) = outcome_counts(&tiers);
+        let expected = format!(
+            "{}={deny} {}={ask} {}={allow}",
+            DecisionOutcome::Deny.as_str(),
+            DecisionOutcome::Ask.as_str(),
+            DecisionOutcome::Allow.as_str(),
+        );
+        assert_eq!(render_outcome_summary(&tiers), expected);
+        assert_eq!(
+            render_outcome_summary(&tiers),
+            render_outcome_summary(&tiers)
+        );
+        // Every emitted label is one the typed vocabulary defines.
+        let rendered = render_outcome_summary(&tiers);
+        for label in [
+            DecisionOutcome::Deny.as_str(),
+            DecisionOutcome::Ask.as_str(),
+            DecisionOutcome::Allow.as_str(),
+        ] {
+            assert!(rendered.contains(label), "label={label:?}");
         }
     }
 }
