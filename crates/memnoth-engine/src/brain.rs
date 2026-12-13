@@ -30,6 +30,14 @@ pub const BRAIN_MAX_DECISIONS: usize = 32;
 /// Max lessons in one feed.
 pub const BRAIN_MAX_LESSONS: usize = 32;
 
+/// Render a one-line Brain stats summary for the TUI:
+/// `brain facts=<f> beliefs=<b> questions=<q>`.
+///
+/// Pure formatting helper — no vault access, no I/O, no TUI dependency.
+pub fn render_brain_stats(facts: usize, beliefs: usize, questions: usize) -> String {
+    format!("brain facts={facts} beliefs={beliefs} questions={questions}")
+}
+
 /// One decision row (`title :: rationale`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrainDecision {
@@ -217,5 +225,21 @@ mod tests {
         let eng = open_in_memory().unwrap();
         let feed = eng.brain_feed().unwrap();
         assert!(feed.decisions.is_empty() && feed.lessons.is_empty());
+    }
+
+    #[test]
+    fn render_brain_stats_formats_exactly() {
+        assert_eq!(
+            super::render_brain_stats(1, 2, 3),
+            "brain facts=1 beliefs=2 questions=3"
+        );
+        assert_eq!(
+            super::render_brain_stats(0, 0, 0),
+            "brain facts=0 beliefs=0 questions=0"
+        );
+        assert_eq!(
+            super::render_brain_stats(1_204, 3_908, 42),
+            "brain facts=1204 beliefs=3908 questions=42"
+        );
     }
 }

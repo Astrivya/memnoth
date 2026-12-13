@@ -45,6 +45,19 @@ const RESERVED: [&str; 22] = [
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Render the single-line display string for a namespace path and depth.
+///
+/// Pure: no filesystem access and no validation. A path that is empty or
+/// whitespace-only is shown as `<root>`; any other path is shown verbatim.
+pub fn render_namespace(path: &str, depth: usize) -> String {
+    let shown = if path.trim().is_empty() {
+        "<root>"
+    } else {
+        path
+    };
+    format!("namespace {shown} depth={depth}")
+}
+
 /// Validate a namespace name. Pure; no filesystem access.
 ///
 /// Accepted: `[A-Za-z0-9]` first, then `[A-Za-z0-9._-]`, up to
@@ -220,6 +233,18 @@ pub fn drop_namespace(root: &Path, name: &str, force: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::EntityKind;
+
+    #[test]
+    fn render_namespace_formats_exact_single_lines() {
+        assert_eq!(render_namespace("alpha", 0), "namespace alpha depth=0");
+        assert_eq!(render_namespace("a/b", 3), "namespace a/b depth=3");
+        assert_eq!(render_namespace("team-1", 12), "namespace team-1 depth=12");
+        assert_eq!(render_namespace("", 2), "namespace <root> depth=2");
+        assert_eq!(render_namespace("   ", 5), "namespace <root> depth=5");
+        assert_eq!(render_namespace("\t\n", 0), "namespace <root> depth=0");
+        // No embedded newline: the rendering is always one line.
+        assert!(!render_namespace("alpha", 1).contains('\n'));
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("memnoth-ns-{}-{}", tag, std::process::id()));
