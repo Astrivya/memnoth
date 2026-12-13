@@ -28,7 +28,8 @@
 //! unknown row in report order, and a final gate line carrying the exit
 //! code. [`worst_verdict`] is the policy-free summary of a report: broken
 //! if any row is broken, else unknown if anything could not be verdicted,
-//! else clear.
+//! else clear. [`render_gate_line`] renders that policy-free gate line on
+//! its own, in the same form as the final line of the full text render.
 //!
 //! Two honesty rules are structural, not presentational:
 //!
@@ -1071,6 +1072,22 @@ pub fn exit_code_for(outcome: GateOutcome) -> i32 {
     }
 }
 
+/// Render only the final gate line for a report, with no policy applied.
+///
+/// The line is `gate: <label> (exit <n>)`, where the label is
+/// [`GateOutcome::as_str`] and the code is [`exit_code_for`] for
+/// [`worst_verdict`], so each mapping has a single source. For a report
+/// rendered with its worst verdict, this is exactly the final line of
+/// [`render_report_text`]. Pure: no I/O, no clock.
+pub fn render_gate_line(report: &OracleReport) -> String {
+    let outcome = worst_verdict(report);
+    format!(
+        "gate: {} (exit {})",
+        outcome.as_str(),
+        exit_code_for(outcome)
+    )
+}
+
 /// Render a report and a gate outcome as deterministic plain text.
 ///
 /// Layout (no ANSI styling, no trailing newline):
@@ -2015,5 +2032,41 @@ mod tests {
         assert_eq!(GateOutcome::Broken.severity_rank(), 2);
         assert!(GateOutcome::Clear.severity_rank() < GateOutcome::Unknown.severity_rank());
         assert!(GateOutcome::Unknown.severity_rank() < GateOutcome::Broken.severity_rank());
+    }
+
+    #[test]
+    fn render_gate_line_clear_is_exact_and_matches_final_render_line() {
+        let report = oracle_report(&base(), &base(), &[]);
+        assert_eq!(worst_verdict(&report), GateOutcome::Clear);
+
+        let line = render_gate_line(&report);
+
+        assert_eq!(line, "gate: clear (exit 0)");
+        let text = render_report_text(&report, worst_verdict(&report));
+        assert_eq!(text.lines().last(), Some(line.as_str()));
+    }
+
+    #[test]
+    fn render_gate_line_broken_is_exact_and_matches_final_render_line() {
+        let report = broken_report();
+        assert_eq!(worst_verdict(&report), GateOutcome::Broken);
+
+        let line = render_gate_line(&report);
+
+        assert_eq!(line, "gate: broken (exit 2)");
+        let text = render_report_text(&report, worst_verdict(&report));
+        assert_eq!(text.lines().last(), Some(line.as_str()));
+    }
+
+    #[test]
+    fn render_gate_line_unknown_is_exact_and_matches_final_render_line() {
+        let report = unknown_report();
+        assert_eq!(worst_verdict(&report), GateOutcome::Unknown);
+
+        let line = render_gate_line(&report);
+
+        assert_eq!(line, "gate: unknown (exit 5)");
+        let text = render_report_text(&report, worst_verdict(&report));
+        assert_eq!(text.lines().last(), Some(line.as_str()));
     }
 }

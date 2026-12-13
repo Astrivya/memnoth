@@ -1,7 +1,8 @@
 //! Remembered approvals: exact-tool grants with expiry and revocation,
 //! an in-memory grant store, a prompt budget, the pure grant/budget
 //! decision checks over them, the combined consume, and plain-text
-//! rendering of the stored grants (HA-38 slices 1-7).
+//! rendering of the stored grants and of a prompt budget (HA-38 slices
+//! 1-8).
 //!
 //! This module is a pure core. It reads no files and touches no network;
 //! its only state is the in-memory [`GrantStore`] below, and every time
@@ -75,7 +76,9 @@
 //! a grant allows the call and the budget covers the cost, and a denial
 //! on either side spends nothing. [`render_grants_text`] renders every
 //! stored grant as one plain-text line in insertion order, with its
-//! derived state at a given time.
+//! derived state at a given time. [`render_budget_text`] renders a
+//! [`PromptBudget`] as one plain-text line with its used, remaining and
+//! limit counts.
 
 /// The consent level of one concrete call, as a grant sees it.
 ///
@@ -858,6 +861,24 @@ pub fn render_grants_text(store: &GrantStore, now_ms: i64) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Render a prompt budget as one plain-text line:
+/// `budget used=<used> remaining=<remaining> limit=<limit>`.
+///
+/// Pure formatting: it changes nothing, reads no clock and does no I/O.
+/// `used` and `limit` are the stored counts ([`PromptBudget::used`] and
+/// [`PromptBudget::limit`]); `remaining` is [`PromptBudget::remaining`],
+/// so a budget whose `used` was set past its `limit` renders as
+/// `remaining=0` (the saturating value) rather than a negative count.
+/// The line has no trailing newline.
+pub fn render_budget_text(budget: &PromptBudget) -> String {
+    format!(
+        "budget used={} remaining={} limit={}",
+        budget.used,
+        budget.remaining(),
+        budget.limit
+    )
 }
 
 #[cfg(test)]
@@ -2125,6 +2146,48 @@ mod tests {
             "g-expired tool=run_command class=pattern state=revoked\n\
              g-future tool=web_fetch class=pattern state=revoked",
             "revoked wins over both expired and future"
+        );
+    }
+
+    #[test]
+    fn render_budget_text_fresh_budget_shows_full_remaining() {
+        let budget = PromptBudget::new(3);
+        assert_eq!(
+            render_budget_text(&budget),
+            "budget used=0 remaining=3 limit=3"
+        );
+    }
+
+    #[test]
+    fn render_budget_text_exhausted_budget_shows_zero_remaining() {
+        let budget = PromptBudget { used: 3, limit: 3 };
+        assert_eq!(
+            render_budget_text(&budget),
+            "budget used=3 remaining=0 limit=3"
+        );
+
+        // A zero-limit budget is exhausted from the start.
+        let zero = PromptBudget::new(0);
+        assert_eq!(
+            render_budget_text(&zero),
+            "budget used=0 remaining=0 limit=0"
+        );
+    }
+
+    #[test]
+    fn render_budget_text_partial_budget_shows_the_saturating_remaining() {
+        let budget = PromptBudget { used: 1, limit: 3 };
+        assert_eq!(
+            render_budget_text(&budget),
+            "budget used=1 remaining=2 limit=3"
+        );
+
+        // An overdrawn budget renders the saturating remaining of zero,
+        // never a negative count.
+        let overdrawn = PromptBudget { used: 5, limit: 2 };
+        assert_eq!(
+            render_budget_text(&overdrawn),
+            "budget used=5 remaining=0 limit=2"
         );
     }
 }

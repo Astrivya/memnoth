@@ -401,6 +401,29 @@ pub fn render_backtest_text(result: &BacktestResult) -> String {
     )
 }
 
+/// Render one line per subsystem, in the order given, each of the form
+/// `<id>: <render_prediction_text(predict_subsystem(...))>`.
+///
+/// Lines are joined by newlines. An empty `subsystem_ids` yields an empty
+/// string. The prediction maths is not duplicated here: every line is
+/// produced by the same [`predict_subsystem`] and [`render_prediction_text`]
+/// a caller would use on its own.
+pub fn render_subsystem_predictions(
+    ledger: &OutcomeLedger,
+    subsystem_ids: &[&str],
+    prior: BetaPrior,
+) -> String {
+    let mut lines = Vec::new();
+    for &subsystem_id in subsystem_ids {
+        let prediction = predict_subsystem(ledger, subsystem_id, prior);
+        lines.push(format!(
+            "{subsystem_id}: {}",
+            render_prediction_text(&prediction)
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Predict the adverse-outcome rate for one subsystem from a ledger's
 /// full history.
 ///
@@ -914,6 +937,57 @@ mod tests {
         assert_eq!(
             render_backtest_text(&empty),
             "scored=0 brier=0.0000 baseline=0.0000 beats=false"
+        );
+    }
+
+    #[test]
+    fn render_subsystem_predictions_matches_manual_composition_in_input_order() {
+        let mut ledger = OutcomeLedger::new();
+        ledger.record(OutcomeEntry::new("c1", "auth", OutcomeKind::Revert, 100));
+        ledger.record(OutcomeEntry::new("c2", "auth", OutcomeKind::None, 200));
+        ledger.record(OutcomeEntry::new(
+            "c3",
+            "billing",
+            OutcomeKind::Collision,
+            300,
+        ));
+        ledger.record(OutcomeEntry::new("c4", "billing", OutcomeKind::None, 400));
+        ledger.record(OutcomeEntry::new(
+            "c5",
+            "billing",
+            OutcomeKind::ReviewFriction,
+            500,
+        ));
+
+        let p = prior();
+        // Deliberately not the ledger's record order: the output must follow
+        // the order of `subsystem_ids`, not the order entries were added.
+        let ids = ["billing", "auth"];
+        let manual = format!(
+            "billing: {}\nauth: {}",
+            render_prediction_text(&predict_subsystem(&ledger, "billing", p)),
+            render_prediction_text(&predict_subsystem(&ledger, "auth", p)),
+        );
+        assert_eq!(render_subsystem_predictions(&ledger, &ids, p), manual);
+
+        // The composed fixture is exactly this (adverse 2/3 for billing,
+        // 1/2 for auth, with the prior centred on 0.2 of strength 10).
+        assert_eq!(
+            manual,
+            "billing: p=0.3077 interval=[0.2077, 0.9385] n=3\n\
+             auth: p=0.2500 interval=[0.0945, 0.9055] n=2"
+        );
+    }
+
+    #[test]
+    fn render_subsystem_predictions_with_no_ids_is_empty_string() {
+        let mut ledger = OutcomeLedger::new();
+        ledger.record(OutcomeEntry::new("c1", "auth", OutcomeKind::Revert, 100));
+        assert_eq!(render_subsystem_predictions(&ledger, &[], prior()), "");
+        // A ledger with no entries and no ids is still empty.
+        assert_eq!(
+            render_subsystem_predictions(&OutcomeLedger::new(), &[], prior()),
+            ""
         );
     }
 }
