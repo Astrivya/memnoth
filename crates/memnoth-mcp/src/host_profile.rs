@@ -1,0 +1,107 @@
+//! Generic host profile shapes: a caller-supplied shape identifier
+//! resolved to the format of a server-list config.
+//!
+//! Two shapes are recognised, the two registration formats a later slice
+//! can write without a per-host table:
+//!
+//! * `json-servers` — a JSON document holding a servers object, in a file
+//!   named `mcp.json`.
+//! * `toml` — a TOML document holding one table per server, in a file
+//!   named `config.toml`.
+//!
+//! Names are caller-supplied strings only: this module stores the name it
+//! was given (trimmed) and never resolves it against a built-in list of
+//! names, so a caller in a later slice passes its own identifier through
+//! unchanged. A blank identifier, and one that is neither shape, both
+//! resolve to `None`.
+//!
+//! Config path templates carry a `{config_dir}` placeholder and are
+//! deliberately unresolved: choosing a real directory is a later slice's
+//! job, and inventing one here would bake a layout into the pure core.
+
+/// How a registered entry reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// The host launches a local process.
+    Stdio,
+    /// The host connects to a URL.
+    Http,
+}
+
+/// The generic shape of a host's server-list config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostProfileKind {
+    /// A JSON document holding a servers object (`mcp.json`).
+    JsonServers,
+    /// A TOML document holding one table per server (`config.toml`).
+    Toml,
+}
+
+impl HostProfileKind {
+    /// The identifier [`profile_for`] accepts for this shape.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::JsonServers => "json-servers",
+            Self::Toml => "toml",
+        }
+    }
+
+    /// Resolve a caller-supplied shape identifier to its kind.
+    ///
+    /// Matching trims surrounding whitespace and ignores ASCII case,
+    /// mirroring the name parsing of the existing client registry.
+    /// Anything else — blank included — is `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(Self::JsonServers.name()) {
+            Some(Self::JsonServers)
+        } else if name.eq_ignore_ascii_case(Self::Toml.name()) {
+            Some(Self::Toml)
+        } else {
+            None
+        }
+    }
+}
+
+/// A resolved generic host profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProfile {
+    /// The caller-supplied name, trimmed. Slice 1 passes the shape
+    /// identifier through unchanged apart from that trim.
+    pub name: String,
+    /// The generic shape this profile uses.
+    pub kind: HostProfileKind,
+    /// Unresolved config path template for this shape.
+    pub config_paths_template: String,
+    /// How an entry with this profile reaches the server.
+    pub transport: Transport,
+    /// Env var naming an alternate config directory, when a shape has one.
+    pub env_override: Option<String>,
+}
+
+/// Resolve `name` to a generic [`HostProfile`].
+///
+/// `name` is a shape identifier (`json-servers` or `toml`, see
+/// [`HostProfileKind::name`]); surrounding whitespace is trimmed and ASCII
+/// case is ignored for matching, while the stored [`HostProfile::name`]
+/// keeps the caller's trimmed spelling. Blank and unknown identifiers
+/// return `None`. Both shapes default to [`Transport::Stdio`] with no env
+/// override: a template names a local config file, and no directory
+/// override is invented for a generic shape.
+pub fn profile_for(name: &str) -> Option<HostProfile> {
+    let kind = HostProfileKind::from_name(name)?;
+    let config_paths_template = match kind {
+        HostProfileKind::JsonServers => "{config_dir}/mcp.json",
+        HostProfileKind::Toml => "{config_dir}/config.toml",
+    };
+    Some(HostProfile {
+        name: name.trim().to_string(),
+        kind,
+        config_paths_template: config_paths_template.to_string(),
+        transport: Transport::Stdio,
+        env_override: None,
+    })
+}
