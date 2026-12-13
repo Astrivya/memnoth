@@ -742,10 +742,30 @@ pub fn delta_sign(delta: i64) -> i8 {
     }
 }
 
+/// Magnitude of a reconcile delta: the larger of `added` and `removed`.
+///
+/// Pure arithmetic: no state, no I/O, no clock. This is the size counterpart
+/// of [`index_delta_signed`], which carries the direction. For counts within
+/// the `i64` cap that helper uses, the value is derived from its absolute value
+/// together with [`index_delta_total`] via `max(a, b) = (a + b + |a - b|) / 2`;
+/// the sum alone is not enough. Counts above that cap fall back to a direct
+/// comparison, because the signed helper saturates there and loses the top bit.
+pub fn delta_magnitude(added: usize, removed: usize) -> usize {
+    let cap = usize::MAX.min(i64::MAX as usize);
+    if added <= cap && removed <= cap {
+        let sum = index_delta_total(added, removed, 0);
+        let diff = index_delta_signed(added, removed).unsigned_abs() as usize;
+        sum.saturating_add(diff) / 2
+    } else {
+        added.max(removed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_sign, index_delta_label, index_delta_signed, index_delta_total, render_index_delta,
+        delta_magnitude, delta_sign, index_delta_label, index_delta_signed, index_delta_total,
+        render_index_delta,
     };
 
     #[test]
@@ -866,6 +886,34 @@ mod tests {
         ];
         for &(delta, expected) in cases {
             assert_eq!(delta_sign(delta), expected, "delta_sign({delta})");
+        }
+    }
+
+    #[test]
+    fn delta_magnitude_table_driven() {
+        let cap = usize::MAX.min(i64::MAX as usize);
+        let above_cap = cap.saturating_add(1);
+        let cases: &[(usize, usize, usize)] = &[
+            (0, 0, 0),                            // zero
+            (5, 0, 5),                            // growth
+            (3, 8, 8),                            // shrink
+            (4, 4, 4),                            // equal
+            (1_000, 0, 1_000),                    // growth, larger count
+            (0, 1_000, 1_000),                    // shrink, larger count
+            (cap, 0, cap),                        // at the signed cap
+            (cap, cap, cap),                      // equal at the cap
+            (above_cap, 0, above_cap),            // above the cap
+            (usize::MAX, 0, usize::MAX),          // growth stays exact
+            (0, usize::MAX, usize::MAX),          // shrink stays exact
+            (usize::MAX, usize::MAX, usize::MAX), // equal at the top
+            (usize::MAX, 1, usize::MAX),          // cap minus a smaller side
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                delta_magnitude(added, removed),
+                expected,
+                "delta_magnitude({added}, {removed})"
+            );
         }
     }
 }

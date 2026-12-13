@@ -58,6 +58,15 @@ pub fn audit_failure_rate(records: usize, failures: usize) -> u32 {
     percent.min(100) as u32
 }
 
+/// Whole-number clean percentage for an audit pass.
+///
+/// Pure: no I/O and no clock. Defined as the exact complement of the failure
+/// rate, so the two always sum to 100 and this stays in the integer range
+/// 0..=100 without re-deriving the division.
+pub fn audit_clean_rate(records: usize, failures: usize) -> u32 {
+    100 - audit_failure_rate(records, failures)
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -279,6 +288,35 @@ mod tests {
                 audit_failure_rate(records, failures),
                 expected,
                 "records={records} failures={failures}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_clean_rate_is_the_complement_of_failure_rate() {
+        // (records, failures, expected clean percent)
+        let cases: &[(usize, usize, u32)] = &[
+            (0, 0, 100),                 // empty trail is fully clean
+            (0, 9, 100),                 // empty trail ignores stray failures
+            (1, 0, 100),                 // single success
+            (12, 3, 75),                 // mixed, exact complement of 25
+            (3, 1, 67),                  // mixed, complement of floored 33
+            (1, 1, 0),                   // all fail, single record
+            (7, 7, 0),                   // all fail
+            (4, 9, 0),                   // failures beyond records clamp failure to 100
+            (usize::MAX, 0, 100),        // huge record count, no failures
+            (usize::MAX, usize::MAX, 0), // both overflow-sized, failure clamped to 100
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_clean_rate(records, failures),
+                expected,
+                "records={records} failures={failures}"
+            );
+            assert_eq!(
+                audit_clean_rate(records, failures) + audit_failure_rate(records, failures),
+                100,
+                "clean and failure must sum to 100"
             );
         }
     }
