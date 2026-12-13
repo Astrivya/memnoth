@@ -503,6 +503,23 @@ impl Outcome {
     }
 }
 
+/// The outcome of the last `v` receipt-chain check, kept as data so the
+/// rendering is a pure formatting of it. The chain itself is checked by
+/// `doctor::receipt_chain_status` — the same verifier `mn doctor` uses — so
+/// this overlay cannot drift from the severities doctor reports. The only
+/// case that has no file to hand it is "no vault path to check".
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReceiptChainStatus {
+    /// The stored chain verified; `count` receipts were in it.
+    Verified { count: usize },
+    /// The verifier's detail for the first bad link, naming its `origin_seq`.
+    Broken { detail: String },
+    /// No chain file at the resolved path.
+    NoLog,
+    /// No vault context (or no vault parent), so there is no path to check.
+    NoContext,
+}
+
 /// One drawn line of the list: a group rule, or a selectable row by index into
 /// `rows()`. The index is what selection and clicks act on, so a rule never
 /// becomes a row the person can land on.
@@ -538,6 +555,9 @@ pub struct McpsOverlay {
     /// What the last toggle or install changed, drawn as a headline and one
     /// bullet per target instead of a paragraph of absolute paths.
     outcome: Option<Outcome>,
+    /// The last `v` receipt-chain check. Rendered as one line in the detail
+    /// block; cleared with the note so it never describes a stale row.
+    receipt_status: Option<ReceiptChainStatus>,
     show_help: bool,
     /// Endpoint Memnoth registers, and whether a token was available when the
     /// configs were last read.
@@ -704,6 +724,7 @@ impl McpsOverlay {
     fn clear_note(&mut self) {
         self.note = None;
         self.outcome = None;
+        self.receipt_status = None;
     }
 
     /// The list as drawn. The Catalog separates what this machine already has
@@ -1308,6 +1329,9 @@ impl McpsOverlay {
             out.push('\n');
             out.push_str(&view.note);
         }
+        if let Some(status) = &self.receipt_status {
+            out.push_str(&format!("\n{}", format_receipt_chain_status(status)));
+        }
         match self.tab {
             Tab::Catalog => {
                 let local = self.local_hosts(&view.title).is_some();
@@ -1542,6 +1566,17 @@ impl McpsOverlay {
                 .lines()
                 .flat_map(|line| wrap_text(line, width))
                 .map(|line| Line::from(Span::styled(line, Style::default().fg(t.warning))))
+                .collect();
+        }
+        if let Some(status) = &self.receipt_status {
+            let tone = match status {
+                ReceiptChainStatus::Verified { .. } => t.success,
+                ReceiptChainStatus::Broken { .. } => t.error,
+                _ => t.warning,
+            };
+            return wrap_text(&format_receipt_chain_status(status), width)
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, Style::default().fg(tone))))
                 .collect();
         }
         let Some(view) = self.detail_view() else {
@@ -1937,6 +1972,23 @@ impl McpsOverlay {
             .map(str::to_string)
     }
 
+    /// `v`: verify the call-receipt chain stored beside this vault. The
+    /// chain records this server's own `tools/call` dispatches, so the
+    /// selected row does not filter it — the vault context resolves the
+    /// path and the whole chain is checked.
+    fn check_receipt_chain(&mut self) {
+        self.clear_note();
+        let Some(ctx) = self.ctx.clone() else {
+            self.receipt_status = Some(ReceiptChainStatus::NoContext);
+            return;
+        };
+        let Some(path) = receipt_chain_path(&ctx.vault_path) else {
+            self.receipt_status = Some(ReceiptChainStatus::NoContext);
+            return;
+        };
+        self.receipt_status = Some(verify_receipt_chain(&path));
+    }
+
     /// `Space` switches the row's Enabled cell: a host's own enable flag on the
     /// Connect tab, and the agent's own list everywhere else, so one key means
     /// one thing on every tab.
@@ -2098,7 +2150,10 @@ impl Overlay for McpsOverlay {
                 if self.show_help {
                     self.show_help = false;
                     self.help_scroll = 0;
-                } else if self.note.is_some() || self.outcome.is_some() {
+                } else if self.note.is_some()
+                    || self.outcome.is_some()
+                    || self.receipt_status.is_some()
+                {
                     // Undo the last thing that changed before closing the
                     // screen: esc dismisses a note, the second press closes.
                     self.clear_note();
@@ -2279,6 +2334,10 @@ impl Overlay for McpsOverlay {
                 } else {
                     self.note = Some("No session context: cannot probe hosts.".into());
                 }
+                OverlayAction::None
+            }
+            KeyCode::Char('v') if !ctrl && !self.searching => {
+                self.check_receipt_chain();
                 OverlayAction::None
             }
             KeyCode::Char('X') if !ctrl && !self.searching => {
@@ -2845,9 +2904,9 @@ impl Overlay for McpsOverlay {
         );
 
         let footer = if plain {
-            "up/down move   space toggle   t host switch   enter install/copy   ? keys"
+            "up/down move   space toggle   t host switch   enter install/copy   v receipts   ? keys"
         } else {
-            "↑↓ move   space toggle   t host switch   enter install/copy   / filter   ? keys"
+            "↑↓ move   space toggle   t host switch   enter install/copy   / filter   v receipts   ? keys"
         };
         frame.render_widget(
             Paragraph::new(footer)
@@ -2877,6 +2936,7 @@ impl Overlay for McpsOverlay {
             ("u", "copy the vendor documentation URL"),
             ("p", "copy the host config path"),
             ("d", "probe registered hosts: initialize + tools/list"),
+            ("v", "verify the call-receipt chain beside the vault"),
             (
                 "X",
                 "unregister the selected host, or remove the selected agent server",
@@ -2925,6 +2985,55 @@ fn outcome_lines(outcome: &Outcome, width: usize) -> Vec<Line<'static>> {
         }
     }
     lines
+}
+
+/// The receipt-chain verdict as one line: the severity word and, for a break,
+/// the verifier's detail naming the first bad `origin_seq`. No repair command
+/// is offered — verification says what happened, not what to run next.
+fn format_receipt_chain_status(status: &ReceiptChainStatus) -> String {
+    match status {
+        ReceiptChainStatus::Verified { count: 1 } => "Ok · verified 1 receipt".to_string(),
+        ReceiptChainStatus::Verified { count } => format!("Ok · verified {count} receipts"),
+        ReceiptChainStatus::Broken { detail } => format!("Fail · {detail}"),
+        ReceiptChainStatus::NoLog => "Warn · no call receipts yet".to_string(),
+        ReceiptChainStatus::NoContext => "Warn · no vault context, no receipt path".to_string(),
+    }
+}
+
+/// Environment variable naming the receipt file explicitly. The rule is the
+/// one `doctor` documents for its call-receipt check: env override when set
+/// and non-blank, else `<vault parent>/receipts/mcp-call-receipts.jsonl`.
+const RECEIPT_CHAIN_PATH_ENV: &str = "MEMNOTH_MCP_CALL_RECEIPT_PATH";
+
+/// The chain file for this vault, or `None` when the vault path has no parent.
+fn receipt_chain_path(vault: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var(RECEIPT_CHAIN_PATH_ENV) {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            return Some(std::path::PathBuf::from(explicit));
+        }
+    }
+    let parent = vault.parent()?;
+    Some(parent.join("receipts").join("mcp-call-receipts.jsonl"))
+}
+
+/// Check the chain at `path` with the same verifier `mn doctor` uses, so this
+/// overlay cannot disagree with the severity doctor reports. A missing file
+/// is `NoLog`, never a verified empty chain. The verifier's `Broken` detail
+/// is kept verbatim so the first bad link is named, not just its sequence.
+fn verify_receipt_chain(path: &std::path::Path) -> ReceiptChainStatus {
+    if !path.is_file() {
+        return ReceiptChainStatus::NoLog;
+    }
+    match crate::doctor::receipt_chain_status(path) {
+        crate::doctor::ReceiptChainStatus::Missing => ReceiptChainStatus::NoLog,
+        crate::doctor::ReceiptChainStatus::Verified { count } => {
+            ReceiptChainStatus::Verified { count }
+        }
+        crate::doctor::ReceiptChainStatus::Broken { detail } => {
+            ReceiptChainStatus::Broken { detail }
+        }
+    }
 }
 
 /// `C:\Users\me\.codex\config.toml` → `~\.codex\config.toml`. The path is
@@ -3872,6 +3981,175 @@ mod tests {
         overlay.space();
         assert!(!crate::agent_mcp::all(&ctx).unwrap()[0].enabled);
         assert_eq!(overlay.agent_enabled_cell(&name, true), "off");
+    }
+
+    /// Two sealed `mn-call/1` receipts, copied from doctor's golden vectors so
+    /// this test drives the real verifier instead of a locally re-sealed
+    /// approximation of it.
+    const VALID_RECEIPTS: &str = r#"{"schema":"mn-call/1","origin_seq":1,"prev_hash":"sha256:0000000000000000000000000000000000000000000000000000000000000000","recorded_at_ms":1000,"tool_name":"mem_search","definition_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","args_hash":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","result_hash":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","principal":"alice","session_id":"session-1","client":"test-host","ok":true,"duration_ms":3,"receipt_hash":"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee"}
+{"schema":"mn-call/1","origin_seq":2,"prev_hash":"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee","recorded_at_ms":2000,"tool_name":"now","definition_hash":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","args_hash":"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","result_hash":"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","principal":null,"session_id":null,"client":null,"ok":true,"duration_ms":1,"receipt_hash":"sha256:2c315d037d66e5d4b99784a732bbaf1c647205877bd84ec1233a0cafa3535465"}
+"#;
+
+    #[test]
+    fn receipt_status_formatting_shows_severity_and_first_bad_detail() {
+        let cases = [
+            (
+                ReceiptChainStatus::Verified { count: 3 },
+                "Ok · verified 3 receipts",
+            ),
+            (
+                ReceiptChainStatus::Verified { count: 1 },
+                "Ok · verified 1 receipt",
+            ),
+            (
+                ReceiptChainStatus::Verified { count: 0 },
+                "Ok · verified 0 receipts",
+            ),
+            (
+                ReceiptChainStatus::Broken {
+                    detail: "chain break at origin_seq 2: expected origin_seq 1".into(),
+                },
+                "Fail · chain break at origin_seq 2: expected origin_seq 1",
+            ),
+            (ReceiptChainStatus::NoLog, "Warn · no call receipts yet"),
+        ];
+        for (status, expected) in cases {
+            let line = format_receipt_chain_status(&status);
+            assert_eq!(line, expected, "{status:?}");
+            assert!(!line.contains('\n'), "{line}");
+        }
+        assert!(
+            format_receipt_chain_status(&ReceiptChainStatus::NoContext).starts_with("Warn"),
+            "no path to check is a warning, not a verified chain"
+        );
+        assert!(
+            !format_receipt_chain_status(&ReceiptChainStatus::NoLog).contains("Failed"),
+            "a missing log is not a repaired or failed chain"
+        );
+    }
+
+    #[test]
+    fn verify_receipt_chain_counts_a_valid_chain_and_names_the_first_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipts").join("mcp-call-receipts.jsonl");
+        std::fs::create_dir_all(path.parent().expect("receipts dir")).unwrap();
+        assert_eq!(verify_receipt_chain(&path), ReceiptChainStatus::NoLog);
+
+        std::fs::write(&path, VALID_RECEIPTS).unwrap();
+        assert_eq!(
+            verify_receipt_chain(&path),
+            ReceiptChainStatus::Verified { count: 2 }
+        );
+
+        // Editing a stored field breaks that receipt's own hash. The verdict
+        // carries the verifier's detail, which names the first bad seq.
+        let tampered = VALID_RECEIPTS.replace("mem_search", "mem_search_x");
+        std::fs::write(&path, tampered).unwrap();
+        let status = verify_receipt_chain(&path);
+        let ReceiptChainStatus::Broken { detail } = status else {
+            panic!("a tampered chain must be broken: {status:?}");
+        };
+        assert!(detail.contains("origin_seq 1"), "{detail}");
+        assert!(detail.contains("receipt_hash mismatch"), "{detail}");
+
+        // Rewriting a predecessor link breaks the second receipt even though
+        // its own body is internally consistent.
+        let relinked = VALID_RECEIPTS.replacen(
+            "\"origin_seq\":2,\"prev_hash\":\"sha256:54674ebe9dedd3d8b7854a24a02e3f1ba8755f1c1e9e7df9cff40c56d2e40bee\"",
+            "\"origin_seq\":2,\"prev_hash\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+            1,
+        );
+        std::fs::write(&path, relinked).unwrap();
+        let status = verify_receipt_chain(&path);
+        let ReceiptChainStatus::Broken { detail } = status else {
+            panic!("a rewired predecessor must break the chain: {status:?}");
+        };
+        assert!(detail.contains("origin_seq 2"), "{detail}");
+    }
+
+    #[test]
+    fn v_key_verifies_the_chain_beside_the_vault_and_shows_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = agent_context(dir.path());
+        let path = dir
+            .path()
+            .join("state")
+            .join("receipts")
+            .join("mcp-call-receipts.jsonl");
+        std::fs::create_dir_all(path.parent().expect("receipts dir")).unwrap();
+        std::fs::write(&path, VALID_RECEIPTS).unwrap();
+
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ctx: Some(ctx),
+            ..Default::default()
+        };
+        assert!(
+            overlay.help_text().iter().any(|(key, _)| *key == "v"),
+            "the key page must document v"
+        );
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert_eq!(
+            overlay.receipt_status,
+            Some(ReceiptChainStatus::Verified { count: 2 })
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("Ok · verified 2 receipts"), "{text}");
+
+        // A break renders as Fail with the verifier's first-bad detail, not a
+        // bare sequence number and not a repair command.
+        std::fs::write(&path, VALID_RECEIPTS.replace("mem_search", "mem_search_x")).unwrap();
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        let app = App::new("s", false);
+        let text = frame_text(&mut overlay, &app, 100, 30);
+        assert!(text.contains("Fail"), "{text}");
+        assert!(text.contains("origin_seq 1"), "{text}");
+        assert!(text.contains("receipt_hash mismatch"), "{text}");
+        assert!(
+            !text.contains("retry"),
+            "verify must not invent a repair: {text}"
+        );
+
+        // No chain file beside this vault yet: the screen says so instead
+        // of reporting an empty chain as verified.
+        let missing = tempfile::tempdir().unwrap();
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ctx: Some(agent_context(missing.path())),
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert_eq!(overlay.receipt_status, Some(ReceiptChainStatus::NoLog));
+        assert!(
+            overlay.detail().contains("Warn · no call receipts yet"),
+            "{}",
+            overlay.detail()
+        );
+
+        // Without a vault context there is no path to check.
+        let mut overlay = McpsOverlay {
+            visible: true,
+            ..Default::default()
+        };
+        let mut app = App::new("s", false);
+        overlay.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &mut app,
+        );
+        assert_eq!(overlay.receipt_status, Some(ReceiptChainStatus::NoContext));
     }
 
     fn agent_context(dir: &std::path::Path) -> AppContext {

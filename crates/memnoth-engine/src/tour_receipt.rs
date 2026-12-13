@@ -144,6 +144,40 @@ pub fn verify_digest(receipt: &TourReceipt) -> bool {
     receipt.verify_digest()
 }
 
+/// Outcome of verifying a batch of tour receipts at once.
+///
+/// `valid` is true only when every receipt in the batch verifies; an empty
+/// batch is vacuously valid. `invalid_ids` lists the `stop_id` of each
+/// receipt that failed, in the same order the receipts were supplied, so the
+/// caller can map failures back to their stops without reordering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptBatchVerdict {
+    /// True when every receipt in the batch verified (vacuously true when empty).
+    pub valid: bool,
+    /// `stop_id` of each failed receipt, in input order.
+    pub invalid_ids: Vec<String>,
+}
+
+/// Verify a batch of receipts, composing [`verify_digest`] over each one.
+///
+/// Pure: it performs no I/O and takes no clock. Every receipt is checked with
+/// [`verify_digest`] in the order supplied, and the ids of those that fail are
+/// collected into [`ReceiptBatchVerdict::invalid_ids`] in that same order.
+/// `valid` is true exactly when no receipt failed, so an empty slice yields
+/// `valid: true` and an empty id list.
+pub fn verify_receipts(receipts: &[TourReceipt]) -> ReceiptBatchVerdict {
+    let mut invalid_ids = Vec::new();
+    for receipt in receipts {
+        if !verify_digest(receipt) {
+            invalid_ids.push(receipt.stop_id.clone());
+        }
+    }
+    ReceiptBatchVerdict {
+        valid: invalid_ids.is_empty(),
+        invalid_ids,
+    }
+}
+
 /// Render a [`TourReceipt`] as deterministic plain text, with no trailing
 /// newline.
 ///
@@ -309,6 +343,49 @@ mod tests {
              act forget: passed absent after forget\n\
              act as-of: failed belief at T mismatched\n\
              digest: 638b74a4d7190b64377e62226f91e781206e8f6571f40cca6a24c489daad27c8"
+        );
+    }
+
+    #[test]
+    fn verify_receipts_accepts_all_valid() {
+        let receipts = vec![
+            sample_receipt(),
+            TourReceipt::new("stop-b", "2026-12-12", "abc1234", sample_acts()),
+        ];
+        let verdict = verify_receipts(&receipts);
+        assert!(verdict.valid);
+        assert!(verdict.invalid_ids.is_empty());
+    }
+
+    #[test]
+    fn verify_receipts_rejects_one_tampered() {
+        let mut tampered = sample_receipt();
+        tampered.acts[0].passed = false;
+        let receipts = vec![sample_receipt(), tampered, sample_receipt()];
+        let verdict = verify_receipts(&receipts);
+        assert!(!verdict.valid);
+        assert_eq!(verdict.invalid_ids, vec!["stop-2026-12-13".to_string()]);
+    }
+
+    #[test]
+    fn verify_receipts_empty_is_valid() {
+        let verdict = verify_receipts(&[]);
+        assert!(verdict.valid);
+        assert!(verdict.invalid_ids.is_empty());
+    }
+
+    #[test]
+    fn verify_receipts_preserves_input_order_of_invalid_ids() {
+        let mut first = TourReceipt::new("stop-a", "2026-12-11", "abc1234", sample_acts());
+        first.digest = "0".repeat(64);
+        let mut second = TourReceipt::new("stop-b", "2026-12-12", "abc1234", sample_acts());
+        second.digest = "0".repeat(64);
+        let receipts = vec![sample_receipt(), second, first, sample_receipt()];
+        let verdict = verify_receipts(&receipts);
+        assert!(!verdict.valid);
+        assert_eq!(
+            verdict.invalid_ids,
+            vec!["stop-b".to_string(), "stop-a".to_string()]
         );
     }
 }
