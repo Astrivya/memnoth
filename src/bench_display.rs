@@ -294,6 +294,19 @@ pub fn ci_method_label(observation: &Observation) -> String {
     }
 }
 
+/// Whether the observation records zero errors: every attempted trial solved.
+///
+/// Pure and deterministic: no I/O, clock or global state is read, so the same
+/// observation always yields the same answer. "Errors" means the real
+/// unsolved-trial count, computed exactly as [`summary_line`] computes the
+/// `unsolved=` figure it prints: `total.saturating_sub(solved)`. A run is clean
+/// iff that count is zero. Saturating subtraction keeps a malformed row with
+/// `solved > total` at zero errors — matching the `unsolved=0` `summary_line`
+/// reports — instead of wrapping into a fabricated positive error count.
+pub fn is_clean(observation: &Observation) -> bool {
+    observation.total.saturating_sub(observation.solved) == 0
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -528,5 +541,72 @@ mod seed_label_tests {
             "seed label must be a single line: {label:?}"
         );
         assert!(label.is_ascii(), "seed label must stay ASCII: {label:?}");
+    }
+}
+
+#[cfg(test)]
+mod is_clean_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_clean_flags_for_zero_nonzero_and_large_error_counts() {
+        // (solved, total, expected is_clean) — a run is clean iff the real
+        // unsolved count (`total.saturating_sub(solved)`) is zero.
+        let cases: [(usize, usize, bool); 10] = [
+            (0, 0, true),                        // zero trials, zero errors
+            (10, 10, true),                      // zero errors
+            (500, 500, true),                    // zero errors
+            (0, 500, false),                     // every trial errored
+            (1, 500, false),                     // one error
+            (499, 500, false),                   // one error, near the top
+            (47, 500, false),                    // mixed
+            (usize::MAX, usize::MAX, true),      // large, zero errors
+            (usize::MAX - 1, usize::MAX, false), // large, one error
+            (usize::MAX, 10, true),              // malformed row saturates to 0
+        ];
+
+        for (solved, total, expected) in cases {
+            let obs = observation(solved, total);
+            assert_eq!(is_clean(&obs), expected, "solved={solved}, total={total}");
+            // Deterministic: the same observation gives the same answer.
+            assert_eq!(is_clean(&obs), is_clean(&obs));
+        }
+    }
+
+    #[test]
+    fn agrees_with_the_unsolved_count_summary_line_reports() {
+        // No new logic: clean must be exactly "summary_line prints unsolved=0".
+        for (solved, total) in [
+            (10usize, 10usize),
+            (0, 500),
+            (499, 500),
+            (47, 500),
+            (usize::MAX, usize::MAX),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, 10),
+        ] {
+            let obs = observation(solved, total);
+            let reports_zero_errors = summary_line(&obs).contains("unsolved=0 ");
+            assert_eq!(
+                is_clean(&obs),
+                reports_zero_errors,
+                "solved={solved}, total={total}"
+            );
+        }
     }
 }

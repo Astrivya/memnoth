@@ -691,6 +691,45 @@ pub fn render_mcp_bench_summary(gates: usize, tools: usize, failures: usize) -> 
     format!("mcp gates={gates} tools={tools} failures={failures}")
 }
 
+/// The measured per-gate rows a derived MCP result summarizes. This is kept
+/// distinct from the JSON `summary` counts because labels need per-gate
+/// identity: the real failure signal is each [`Gate`]'s `passed` flag
+/// (`passed == false` means the gate failed), not a separate `failed` field.
+#[derive(Debug, Clone, Default)]
+pub struct GateSummary {
+    /// One measured gate per expected slot, in any order. A row whose name is
+    /// not in [`GATE_NAMES`] is ignored, and a gate with no row is not a
+    /// reported failure.
+    pub gates: Vec<Gate>,
+}
+
+/// Labels of the gates that failed, in [`GATE_NAMES`] declaration order.
+///
+/// Pure: reads only `Gate::passed` from `summary` and copies labels out of the
+/// real [`GATE_NAMES`] constant — no I/O, no clock, no invented strings.
+/// Duplicate, surplus or unknown rows cannot add a label; they are ignored.
+pub fn failed_gate_labels(summary: &GateSummary) -> Vec<&'static str> {
+    GATE_NAMES
+        .iter()
+        .filter(|name| {
+            summary
+                .gates
+                .iter()
+                .any(|gate| gate.name == **name && !gate.passed)
+        })
+        .copied()
+        .collect()
+}
+
+/// The [`GATE_NAMES`] labels in declaration order as a fresh, owned vector.
+///
+/// Pure: copies labels out of the real [`GATE_NAMES`] constant — no I/O, no
+/// clock, no invented strings. Each call allocates a new vector, so mutating
+/// the returned value cannot change the constant or another caller's copy.
+pub fn gate_names() -> Vec<&'static str> {
+    GATE_NAMES.to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +758,142 @@ mod tests {
             assert!(!rendered.contains('\n'), "multi-line: {rendered}");
             assert!(!rendered.contains('\r'), "carriage return: {rendered}");
         }
+    }
+
+    #[test]
+    fn failed_gate_labels_matches_exact_table() {
+        let make = |index: usize, passed: bool| Gate {
+            name: GATE_NAMES[index].to_string(),
+            passed,
+            ms: 0,
+            detail: String::new(),
+        };
+        let all = GATE_NAMES.to_vec();
+        // A row the runner never produces: it must not become a label.
+        let surplus = Gate {
+            name: "unexpected_row".to_string(),
+            passed: false,
+            ms: 0,
+            detail: String::new(),
+        };
+
+        let cases: Vec<(GateSummary, Vec<&'static str>)> = vec![
+            // zero: nothing measured yet
+            (GateSummary { gates: vec![] }, vec![]),
+            // zero: every measured gate passed
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, true)).collect(),
+                },
+                vec![],
+            ),
+            // mixed: two failures, returned in GATE_NAMES order, not input order
+            (
+                GateSummary {
+                    gates: vec![
+                        make(3, false),
+                        make(0, false),
+                        make(1, true),
+                        make(2, true),
+                        make(4, true),
+                    ],
+                },
+                vec![GATE_NAMES[0], GATE_NAMES[3]],
+            ),
+            // all failed: the full canonical set, in declaration order
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, false)).collect(),
+                },
+                all.clone(),
+            ),
+            // overflow: surplus, duplicate and unknown rows still yield only
+            // real labels, once each, in declaration order
+            (
+                GateSummary {
+                    gates: vec![
+                        make(4, false),
+                        make(4, false),
+                        surplus,
+                        make(0, false),
+                        make(1, true),
+                        make(2, true),
+                        make(3, true),
+                    ],
+                },
+                vec![GATE_NAMES[0], GATE_NAMES[4]],
+            ),
+        ];
+
+        for (summary, expected) in cases {
+            let labels = failed_gate_labels(&summary);
+            assert_eq!(labels, expected);
+            assert!(
+                labels.iter().all(|label| GATE_NAMES.contains(label)),
+                "invented label: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_names_matches_exact_table() {
+        // Each canonical label pinned to its declaration position; the length
+        // assertion also pins the set, so no name can be added or dropped.
+        let cases: [(usize, &'static str); 5] = [
+            (0, "handshake"),
+            (1, "tools_list_stability"),
+            (2, "call_latency"),
+            (3, "read_only_denial"),
+            (4, "config_parity"),
+        ];
+        let names = gate_names();
+        assert_eq!(names.len(), cases.len());
+        for (index, expected) in cases {
+            assert_eq!(names[index], expected, "label at index {index}");
+        }
+    }
+
+    #[test]
+    fn gate_names_returns_a_fresh_vector_each_call() {
+        let first = gate_names();
+        let second = gate_names();
+        // Equal contents ...
+        assert_eq!(first, second);
+        assert_eq!(first, GATE_NAMES.to_vec());
+        // ... but distinct allocations: mutating one call's result leaves the
+        // other call and the constant untouched.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = "overwritten";
+        assert_eq!(second[0], "handshake");
+        assert_eq!(GATE_NAMES[0], "handshake");
+        assert_eq!(gate_names()[0], "handshake");
+    }
+
+    #[test]
+    fn gate_names_consistent_with_failed_gate_labels() {
+        let names = gate_names();
+        let make_gate = |name: &'static str, passed: bool| Gate {
+            name: name.to_string(),
+            passed,
+            ms: 0,
+            detail: String::new(),
+        };
+        // All gates failing yields exactly the full canonical list, in order.
+        let all_failed = GateSummary {
+            gates: names.iter().map(|name| make_gate(name, false)).collect(),
+        };
+        assert_eq!(failed_gate_labels(&all_failed), names);
+        // No failures yields nothing.
+        let none_failed = GateSummary {
+            gates: names.iter().map(|name| make_gate(name, true)).collect(),
+        };
+        assert!(failed_gate_labels(&none_failed).is_empty());
+        // Every reported failure label is a real gate name.
+        assert!(
+            failed_gate_labels(&all_failed)
+                .iter()
+                .all(|label| names.contains(label))
+        );
     }
 }
