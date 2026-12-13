@@ -15,7 +15,8 @@
 
 use anyhow::{Context, Result, bail};
 use memnoth_engine::{
-    Entity, EntityKind, MemoryEngine, Relation, aliases_of, merge_entities, now_ms, vault_timeline,
+    BeliefEvent, BeliefEventColumn, Entity, EntityKind, MemoryEngine, Relation, aliases_of,
+    belief_events_where, merge_entities, now_ms, vault_timeline,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -894,7 +895,7 @@ pub fn remember(
 
 /// Who is acting: the explicit flag first, then `MEMNOTH_USER`, then the OS
 /// user. `unknown` is honest; the alternative is a fabricated name on a belief.
-fn acting_user(explicit: Option<&str>) -> String {
+pub(crate) fn acting_user(explicit: Option<&str>) -> String {
     explicit
         .map(str::to_owned)
         .or_else(|| std::env::var("MEMNOTH_USER").ok())
@@ -1407,6 +1408,474 @@ pub fn forget_with_cache_purge(
             ],
         }),
     ))
+}
+
+// ── Forget verification (offline, verify-only) ─────────────────────────────
+//
+// A forget today stores no separate receipt file. The record it leaves in
+// the vault is a trio written by the revocation path: the entity row closed
+// at the forget instant (`valid_to`, with its `content_hash`), a journal
+// row in `entity_versions` (`change_reason = "revoked: <reason>"`), and a
+// hash-chained `belief.revoked` row in the belief-events ledger. The JSON
+// [`forget_with_cache_purge`] returns (`entity`, `entity_id`, `reason`,
+// `at`) is the caller-facing copy of that record.
+//
+// The helpers below check a record in that existing shape against a vault
+// without writing anything: the trio must be present and agree with the
+// record (ids, instant, reason, and hash where the record carries one),
+// and the target must be absent from every live serving lane probed here.
+// [`ForgetVerdict::Verified`] covers exactly those enumerated lanes. It
+// makes no claim about raw storage: history rows (journal snapshots and
+// observation rows whose own window is still open) stay in the vault by
+// design so an as-of question before the forget still answers, and
+// [`ForgetLaneCounts::observation_rows_live_window`] reports that stored
+// count separately. A reader that serves observation rows without joining
+// the owning entity's validity window must not treat a verified result as
+// covering its path.
+
+/// One surface a forget verification probes. `Tombstone` is the stored
+/// revocation record itself; the rest are live serving lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetLane {
+    /// The stored revocation record (closed row, journal, ledger row).
+    Tombstone,
+    /// Entities found by exact name at the probe instant.
+    ByName,
+    /// The entity row itself, read at the probe instant.
+    EntityAt,
+    /// current-entity listing.
+    Current,
+    /// Entity full-text search at the probe instant.
+    EntityFts,
+    /// Hybrid recall search at the probe instant.
+    Hybrid,
+    /// Observations reachable through a live entity row at the probe instant.
+    Observations,
+}
+
+impl ForgetLane {
+    /// Stable label used in verification output.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ForgetLane::Tombstone => "tombstone",
+            ForgetLane::ByName => "by_name",
+            ForgetLane::EntityAt => "entity_at",
+            ForgetLane::Current => "current",
+            ForgetLane::EntityFts => "entity_fts",
+            ForgetLane::Hybrid => "hybrid",
+            ForgetLane::Observations => "observations",
+        }
+    }
+}
+
+/// What a forget verification found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetVerdict {
+    /// A matching revocation record is stored and no probed lane serves
+    /// the target.
+    Verified,
+    /// Something still serves the target, or the stored record does not
+    /// match the record presented. The lane names where it was found.
+    ResidueFound { lane: ForgetLane },
+    /// No stored revocation record backs the record presented: the entity
+    /// row, its journal row, or its ledger row is absent.
+    NoRecord,
+}
+
+impl ForgetVerdict {
+    /// The lane a residue verdict names, when there is one.
+    pub fn lane(&self) -> Option<ForgetLane> {
+        match self {
+            ForgetVerdict::Verified | ForgetVerdict::NoRecord => None,
+            ForgetVerdict::ResidueFound { lane } => Some(*lane),
+        }
+    }
+}
+
+/// Per-lane hit counts from one verification. Live lanes count rows for the
+/// target id only; every lane is expected to read zero for a verified
+/// forget. `tombstone_records` is 1 only when the full stored revocation
+/// record is present and matches the record presented.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgetLaneCounts {
+    /// 1 when closed row, journal row and ledger row all match.
+    pub tombstone_records: usize,
+    pub by_name: usize,
+    pub entity_at: usize,
+    pub current: usize,
+    pub entity_fts: usize,
+    pub hybrid: usize,
+    /// Observations served through a live entity row.
+    pub observations: usize,
+    /// Stored observation rows whose own window is open at the probe
+    /// instant, whether or not any lane serves them. Storage, not serving:
+    /// retained for as-of history, reported so a verified result is never
+    /// read as "no bytes remain".
+    pub observation_rows_live_window: usize,
+}
+
+impl ForgetLaneCounts {
+    /// Hits counted in one lane.
+    pub fn count(&self, lane: ForgetLane) -> usize {
+        match lane {
+            ForgetLane::Tombstone => self.tombstone_records,
+            ForgetLane::ByName => self.by_name,
+            ForgetLane::EntityAt => self.entity_at,
+            ForgetLane::Current => self.current,
+            ForgetLane::EntityFts => self.entity_fts,
+            ForgetLane::Hybrid => self.hybrid,
+            ForgetLane::Observations => self.observations,
+        }
+    }
+}
+
+/// A forget record in the shape stored and returned today: the fields of
+/// the `vault.forget` outcome, plus the optional hash bindings a caller
+/// may have copied from the stored rows. Absent optional fields are not
+/// checked; a present one must match the stored row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetRecord {
+    /// Entity version id the forget closed. Required: it is the only
+    /// field that names one version rather than a reusable name.
+    pub entity_id: i64,
+    /// Entity name at forget time (`entity` in the outcome).
+    pub entity_name: Option<String>,
+    /// Revocation reason (`reason` in the outcome).
+    pub reason: Option<String>,
+    /// Forget instant in epoch milliseconds (`at` in the outcome).
+    pub at: Option<i64>,
+    /// Entity `content_hash`, when the caller recorded one.
+    pub content_hash: Option<String>,
+    /// Belief-events ledger sequence of the revocation row.
+    pub ledger_seq: Option<i64>,
+    /// Belief-events ledger hash of the revocation row.
+    pub ledger_hash: Option<String>,
+}
+
+impl ForgetRecord {
+    /// Read a record from a `vault.forget` outcome's JSON data.
+    pub fn from_outcome_data(data: &Value) -> Result<Self> {
+        let entity_id = data
+            .get("entity_id")
+            .and_then(Value::as_i64)
+            .context("forget record has no integer entity_id")?;
+        Ok(Self {
+            entity_id,
+            entity_name: data
+                .get("entity")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            reason: data
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            at: data.get("at").and_then(Value::as_i64),
+            content_hash: data
+                .get("content_hash")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            ledger_seq: data
+                .get("ledger_seq")
+                .or_else(|| data.get("seq"))
+                .and_then(Value::as_i64),
+            ledger_hash: data
+                .get("ledger_hash")
+                .or_else(|| data.get("hash"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
+}
+
+/// The outcome of verifying one forget record against one vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetVerification {
+    pub verdict: ForgetVerdict,
+    /// Entity version id taken from the record presented.
+    pub entity_id: i64,
+    pub counts: ForgetLaneCounts,
+}
+
+impl ForgetVerification {
+    /// Render the verdict and per-lane counts as JSON.
+    pub fn to_value(&self) -> Value {
+        let (verdict, lane) = match &self.verdict {
+            ForgetVerdict::Verified => ("verified", Value::Null),
+            ForgetVerdict::ResidueFound { lane } => ("residue_found", json!(lane.as_str())),
+            ForgetVerdict::NoRecord => ("no_record", Value::Null),
+        };
+        json!({
+            "verdict": verdict,
+            "lane": lane,
+            "entity_id": self.entity_id,
+            "counts": {
+                "tombstone_records": self.counts.tombstone_records,
+                "by_name": self.counts.by_name,
+                "entity_at": self.counts.entity_at,
+                "current": self.counts.current,
+                "entity_fts": self.counts.entity_fts,
+                "hybrid": self.counts.hybrid,
+                "observations": self.counts.observations,
+                "observation_rows_live_window": self.counts.observation_rows_live_window,
+            },
+        })
+    }
+}
+
+/// Verify one forget record against an open vault at `probe_at`.
+///
+/// Read-only: nothing is written, migrated by hand, or repaired. Verdict
+/// precedence is fixed so a caller can rely on it: a missing stored record
+/// reads [`ForgetVerdict::NoRecord`] even when a lane still serves the
+/// target; a present record that disagrees with the record presented (or
+/// whose own hash seal fails) reads residue in the tombstone lane; only
+/// then are live lanes consulted, in declaration order.
+pub fn verify_forget_with(
+    engine: &MemoryEngine,
+    record: &ForgetRecord,
+    probe_at: i64,
+) -> Result<ForgetVerification> {
+    let conn = engine.connection();
+    // The stored entity row exactly as it stands, closed or not. The
+    // engine's typed reads hide closed rows, so the tombstone half of the
+    // check reads the row directly, as `listing_with` does.
+    let stored: Option<(String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT name, valid_to, content_hash FROM entities WHERE id = ?1",
+            [record.entity_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    // Probe terms: the name on the record first, then the stored row's.
+    let probe_name = record
+        .entity_name
+        .clone()
+        .or_else(|| stored.as_ref().map(|(name, _, _)| name.clone()));
+
+    // Live lanes, each counted for the target id only.
+    let by_name = match &probe_name {
+        Some(name) => engine
+            .find_entities_by_name(name, probe_at)?
+            .iter()
+            .filter(|entity| entity.id == record.entity_id)
+            .count(),
+        None => 0,
+    };
+    let entity_at = usize::from(engine.entity_at(record.entity_id, probe_at)?.is_some());
+    let current = engine
+        .entities_current()?
+        .iter()
+        .filter(|entity| entity.id == record.entity_id)
+        .count();
+    let entity_fts = match &probe_name {
+        Some(name) if !name.trim().is_empty() => engine
+            .search_entities(name, 50, probe_at)?
+            .iter()
+            .filter(|(entity, _)| entity.id == record.entity_id)
+            .count(),
+        _ => 0,
+    };
+    let hybrid = match &probe_name {
+        Some(name) if !name.trim().is_empty() => engine
+            .hybrid_search(name, 50, probe_at)?
+            .iter()
+            .filter(|(entity, _)| entity.id == record.entity_id)
+            .count(),
+        _ => 0,
+    };
+    // Observations as the live surfaces serve them: through the entity
+    // row, so a closed entity serves none here.
+    let observations = if entity_at == 0 {
+        0
+    } else {
+        engine.observations_for(record.entity_id, probe_at)?.len()
+    };
+    let observation_rows_live_window: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM observations \
+         WHERE entity_id = ?1 AND valid_from <= ?2 \
+           AND (valid_to IS NULL OR valid_to > ?2) \
+           AND (invalid_at IS NULL OR invalid_at > ?2) \
+           AND (forgotten_at IS NULL OR forgotten_at > ?2)",
+        params![record.entity_id, probe_at],
+        |row| row.get(0),
+    )?;
+
+    // Tombstone, part 1: the closed row must agree with the record.
+    let stored_valid_to = stored.as_ref().and_then(|(_, valid_to, _)| *valid_to);
+    let stored_matches = match &stored {
+        Some((name, valid_to, content_hash)) => {
+            valid_to.is_some()
+                && record
+                    .entity_name
+                    .as_deref()
+                    .is_none_or(|expected| expected == name)
+                && record.at.is_none_or(|expected| *valid_to == Some(expected))
+                && record
+                    .content_hash
+                    .as_ref()
+                    .is_none_or(|expected| content_hash.as_deref() == Some(expected.as_str()))
+        }
+        None => false,
+    };
+
+    // Tombstone, part 2: the journal row the revocation left behind. The
+    // probe reports the row's close instant: presence and agreement are
+    // judged separately, because a missing journal reads NoRecord while a
+    // present-but-disagreeing one is residue in the tombstone lane.
+    let journal_row = match &record.reason {
+        Some(reason) => conn
+            .query_row(
+                "SELECT valid_to FROM entity_versions \
+                 WHERE entity_id = ?1 AND change_reason = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+                params![record.entity_id, format!("revoked: {reason}")],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT valid_to FROM entity_versions \
+                 WHERE entity_id = ?1 AND substr(change_reason, 1, 8) = 'revoked:' \
+                 ORDER BY id DESC LIMIT 1",
+                [record.entity_id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?,
+    };
+    let journal_present = journal_row.is_some();
+    let journal_matches =
+        journal_present && stored_valid_to.is_some() && journal_row.flatten() == stored_valid_to;
+
+    // Tombstone, part 3: the hash-chained ledger row. The row has to
+    // exist, seal correctly, agree with the record presented (reason and
+    // instant), and link to its predecessor.
+    let events = belief_events_where(conn, BeliefEventColumn::Entity, record.entity_id, 0)?;
+    let revoked: Vec<&BeliefEvent> = events
+        .iter()
+        .filter(|event| event.action == "belief.revoked")
+        .collect();
+    let picked = match record.ledger_seq {
+        Some(seq) => revoked
+            .iter()
+            .find(|event| i64::try_from(event.seq).ok() == Some(seq)),
+        None => revoked.iter().max_by_key(|event| event.seq),
+    };
+    let ledger_present = picked.is_some();
+    let ledger_matches = match picked {
+        Some(event) => {
+            event.hash_matches()
+                && event.fields_agree()
+                && record
+                    .reason
+                    .as_deref()
+                    .is_none_or(|expected| event.reason.as_deref() == Some(expected))
+                && record.at.is_none_or(|expected| event.at == expected)
+                && record
+                    .ledger_hash
+                    .as_deref()
+                    .is_none_or(|expected| event.hash == expected)
+                && belief_event_link_ok(conn, event)?
+        }
+        None => false,
+    };
+
+    let tombstone_matches = stored_matches && journal_matches && ledger_matches;
+    let counts = ForgetLaneCounts {
+        tombstone_records: usize::from(tombstone_matches),
+        by_name,
+        entity_at,
+        current,
+        entity_fts,
+        hybrid,
+        observations,
+        observation_rows_live_window: observation_rows_live_window.max(0) as usize,
+    };
+
+    let verdict = if stored.is_none() || !journal_present || !ledger_present {
+        ForgetVerdict::NoRecord
+    } else if !tombstone_matches {
+        ForgetVerdict::ResidueFound {
+            lane: ForgetLane::Tombstone,
+        }
+    } else if let Some(lane) = [
+        ForgetLane::ByName,
+        ForgetLane::EntityAt,
+        ForgetLane::Current,
+        ForgetLane::EntityFts,
+        ForgetLane::Hybrid,
+        ForgetLane::Observations,
+    ]
+    .into_iter()
+    .find(|lane| counts.count(*lane) > 0)
+    {
+        ForgetVerdict::ResidueFound { lane }
+    } else {
+        ForgetVerdict::Verified
+    };
+
+    Ok(ForgetVerification {
+        verdict,
+        entity_id: record.entity_id,
+        counts,
+    })
+}
+
+/// The chain link into one ledger row: the first row has no predecessor,
+/// every later row must name the hash of the row before it.
+fn belief_event_link_ok(conn: &Connection, event: &BeliefEvent) -> Result<bool> {
+    if event.seq == 1 {
+        return Ok(event.prev.is_empty());
+    }
+    let previous: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM belief_events WHERE seq = ?1",
+            [event.seq as i64 - 1],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(previous.as_deref() == Some(event.prev.as_str()))
+}
+
+/// Verify a forget record against the vault at `vault_path` (the local
+/// vault database file). Opens the vault exactly as the other vault
+/// commands do and writes nothing beyond that open's own housekeeping.
+pub fn verify_forget_at_path(
+    vault_path: &Path,
+    record: &ForgetRecord,
+) -> Result<ForgetVerification> {
+    let engine = memnoth_engine::open_vault(vault_path)
+        .with_context(|| format!("cannot open the vault at {}", vault_path.display()))?;
+    let probe_at = now_ms().max(record.at.unwrap_or(i64::MIN));
+    verify_forget_with(&engine, record, probe_at)
+}
+
+/// Verify a `vault.forget` outcome's JSON data against this context's
+/// vault. The probe instant is the later of now and the forget instant on
+/// the record, so a record dated in the future is still probed as-of its
+/// own close.
+pub fn verify_forget(
+    ctx: &AppContext,
+    receipt: &Value,
+) -> Result<ForgetVerification, ErrorOutcome> {
+    let record = ForgetRecord::from_outcome_data(receipt).map_err(|e| {
+        ErrorOutcome::usage("forget receipt is not usable")
+            .with_cause(e.to_string())
+            .with_fix("pass the JSON data of a `memnoth vault forget` outcome")
+            .with_docs_url(crate::context::docs_url("vault/forget"))
+    })?;
+    let engine = ctx.open_vault().map_err(|e| {
+        ErrorOutcome::new(ExitCode::Unexpected, "failed to open vault")
+            .with_cause(e.to_string())
+            .with_fix("run `memnoth vault status` to check vault state")
+            .with_docs_url(crate::context::docs_url("vault"))
+    })?;
+    let probe_at = now_ms().max(record.at.unwrap_or(i64::MIN));
+    verify_forget_with(&engine, &record, probe_at).map_err(|e| {
+        ErrorOutcome::new(ExitCode::Unexpected, "failed to verify forget")
+            .with_cause(e.to_string())
+            .with_fix("run `memnoth vault status` to check vault state")
+            .with_docs_url(crate::context::docs_url("vault/forget"))
+    })
 }
 
 /// `memnoth vault correct` — supersede a belief with new content.
@@ -3966,6 +4435,232 @@ mod tests {
         let outcome = status(&ctx).unwrap();
         assert_eq!(outcome.data["initialised"], false);
         assert!(!ctx.vault_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_verification_passes_after_forget_and_leaves_the_sibling_live() {
+        let dir = temp("forgetverify");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        remember(
+            &ctx,
+            "canarytarget",
+            "fact",
+            None,
+            "concept",
+            &["needs".into(), "gone".into()],
+            None,
+        )
+        .unwrap();
+        remember(
+            &ctx,
+            "siblingtarget",
+            "fact",
+            None,
+            "concept",
+            &["stays".into(), "here".into()],
+            None,
+        )
+        .unwrap();
+
+        let outcome = forget(&ctx, "canarytarget", "test cleanup", true).unwrap();
+        let verification = verify_forget(&ctx, &outcome.data).unwrap();
+        assert_eq!(
+            verification.verdict,
+            ForgetVerdict::Verified,
+            "{verification:?}"
+        );
+        assert_eq!(verification.counts.tombstone_records, 1);
+        assert_eq!(verification.counts.by_name, 0);
+        assert_eq!(verification.counts.entity_at, 0);
+        assert_eq!(verification.counts.current, 0);
+        assert_eq!(verification.counts.entity_fts, 0);
+        assert_eq!(verification.counts.hybrid, 0);
+        assert_eq!(verification.counts.observations, 0);
+        // History storage is retained for as-of reads, and reported as
+        // storage rather than serving.
+        assert_eq!(verification.counts.observation_rows_live_window, 1);
+        assert_eq!(verification.to_value()["verdict"], "verified");
+
+        // The path form reaches the same verdict on the same vault.
+        let record = ForgetRecord::from_outcome_data(&outcome.data).unwrap();
+        assert_eq!(
+            verify_forget_at_path(&ctx.vault_path, &record)
+                .unwrap()
+                .verdict,
+            ForgetVerdict::Verified
+        );
+
+        // The sibling was not touched, and no record backs forgetting it.
+        let engine = ctx.open_vault().unwrap();
+        let sibling = engine
+            .find_entities_by_name("siblingtarget", now_ms())
+            .unwrap();
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(
+            engine
+                .observations_for(sibling[0].id, now_ms())
+                .unwrap()
+                .len(),
+            1
+        );
+        let sibling_record = ForgetRecord {
+            entity_id: sibling[0].id,
+            entity_name: Some("siblingtarget".into()),
+            reason: Some("test cleanup".into()),
+            at: Some(now_ms()),
+            content_hash: None,
+            ledger_seq: None,
+            ledger_hash: None,
+        };
+        assert_eq!(
+            verify_forget_with(&engine, &sibling_record, now_ms())
+                .unwrap()
+                .verdict,
+            ForgetVerdict::NoRecord
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_verification_reports_no_record_when_the_tombstone_is_missing() {
+        let dir = temp("forgetmissing");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        remember(
+            &ctx,
+            "orphantarget",
+            "fact",
+            None,
+            "concept",
+            &["never".into(), "forgotten".into()],
+            None,
+        )
+        .unwrap();
+
+        // A record presented for a fact that was never forgotten has no
+        // stored revocation behind it.
+        let engine = ctx.open_vault().unwrap();
+        let live = engine
+            .find_entities_by_name("orphantarget", now_ms())
+            .unwrap();
+        assert_eq!(live.len(), 1);
+        let fabricated = ForgetRecord {
+            entity_id: live[0].id,
+            entity_name: Some("orphantarget".into()),
+            reason: Some("never applied".into()),
+            at: Some(now_ms()),
+            content_hash: None,
+            ledger_seq: None,
+            ledger_hash: None,
+        };
+        assert_eq!(
+            verify_forget_with(&engine, &fabricated, now_ms())
+                .unwrap()
+                .verdict,
+            ForgetVerdict::NoRecord
+        );
+        drop(engine);
+
+        // Forgetting for real and then removing the stored revocation
+        // rows leaves the same verdict: the record is gone, not verified.
+        let outcome = forget(&ctx, "orphantarget", "never applied", true).unwrap();
+        let record = ForgetRecord::from_outcome_data(&outcome.data).unwrap();
+        let engine = ctx.open_vault().unwrap();
+        engine
+            .connection()
+            .execute(
+                "DELETE FROM belief_events \
+                 WHERE entity_id = ?1 AND action = 'belief.revoked'",
+                params![record.entity_id],
+            )
+            .unwrap();
+        engine
+            .connection()
+            .execute(
+                "DELETE FROM entity_versions \
+                 WHERE entity_id = ?1 AND substr(change_reason, 1, 8) = 'revoked:'",
+                params![record.entity_id],
+            )
+            .unwrap();
+        assert_eq!(
+            verify_forget_with(&engine, &record, now_ms())
+                .unwrap()
+                .verdict,
+            ForgetVerdict::NoRecord
+        );
+
+        // Receipt JSON without an entity id is not a record at all.
+        assert!(ForgetRecord::from_outcome_data(&json!({"entity": "x"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_verification_reports_residue_when_the_tombstone_is_tampered() {
+        let dir = temp("forgettamper");
+        let ctx = context(&dir);
+        init(&ctx).unwrap();
+        remember(
+            &ctx,
+            "tampertarget",
+            "fact",
+            None,
+            "concept",
+            &["handle".into(), "carefully".into()],
+            None,
+        )
+        .unwrap();
+        let outcome = forget(&ctx, "tampertarget", "cleanup", true).unwrap();
+        let record = ForgetRecord::from_outcome_data(&outcome.data).unwrap();
+
+        let engine = ctx.open_vault().unwrap();
+        assert_eq!(
+            verify_forget_with(&engine, &record, now_ms())
+                .unwrap()
+                .verdict,
+            ForgetVerdict::Verified
+        );
+
+        // Editing a sealed binding column breaks the ledger row's own
+        // agreement check, even though its hash was not recomputed.
+        engine
+            .connection()
+            .execute(
+                "UPDATE belief_events SET reason = 'tampered' \
+                 WHERE entity_id = ?1 AND action = 'belief.revoked'",
+                params![record.entity_id],
+            )
+            .unwrap();
+        let tampered = verify_forget_with(&engine, &record, now_ms()).unwrap();
+        assert_eq!(
+            tampered.verdict,
+            ForgetVerdict::ResidueFound {
+                lane: ForgetLane::Tombstone
+            },
+            "{tampered:?}"
+        );
+        engine
+            .connection()
+            .execute(
+                "UPDATE belief_events SET reason = 'cleanup' \
+                 WHERE entity_id = ?1 AND action = 'belief.revoked'",
+                params![record.entity_id],
+            )
+            .unwrap();
+
+        // A hash on the record presented that the stored row does not
+        // carry is residue in the same lane.
+        let mut wrong_hash = record.clone();
+        wrong_hash.content_hash = Some("0".repeat(64));
+        assert_eq!(
+            verify_forget_with(&engine, &wrong_hash, now_ms())
+                .unwrap()
+                .verdict,
+            ForgetVerdict::ResidueFound {
+                lane: ForgetLane::Tombstone
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
