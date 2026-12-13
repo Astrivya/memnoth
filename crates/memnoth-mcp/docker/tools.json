@@ -1,0 +1,992 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Git-diff impact: maps uncommitted changes (git diff --name-only) to the declarations they define, then reports how many files mention each one — the reachable surface of your in-progress edit. Use BEFORE committing or pushing.",
+    "inputSchema": {
+      "properties": {
+        "base": {
+          "description": "Git base ref for the diff (default HEAD)",
+          "type": "string"
+        },
+        "depth": {
+          "description": "Blast-radius hops per affected symbol (default 1)",
+          "type": "integer"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "kg_changes",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "affected_symbols": {
+          "type": "integer"
+        },
+        "changed_files": {
+          "type": "integer"
+        },
+        "guidance": {
+          "type": "string"
+        },
+        "impact": {
+          "type": "array"
+        },
+        "supported": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "supported"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Index coverage: files, declarations, references and languages the graph holds, plus a staleness pass that stats every indexed file and names the changed ones. Use to diagnose why a symbol is missing from results.",
+    "inputSchema": {
+      "properties": {
+        "max_checks": {
+          "description": "Cap on stat+hash comparisons for staleness (default 64)",
+          "type": "integer"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "kg_coverage"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "(Re)index a workspace into the code graph; omit incremental for full index, or pass a relative file path for a single-file refresh. When the workspace holds several codebases the result lists them — pass codebases to index only some. Symbols are also embedded when the server has an embedding runtime, so kg_search can rank with FTS+vector RRF; pass embed:false to skip that for this run.",
+    "inputSchema": {
+      "properties": {
+        "codebases": {
+          "description": "Index only these codebases (names or paths, as the result's `codebases` lists them); omit to index all of them",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "embed": {
+          "description": "Embed symbols for semantic search (default true when the server has an embedding runtime). Set false to build structure only — much faster, and `kg_search` stays lexical until a later run embeds.",
+          "type": "boolean"
+        },
+        "incremental": {
+          "description": "Relative path within workspace to re-index incrementally; omit for full re-index",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "kg_index",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "codebases": {
+          "type": "array"
+        },
+        "elapsed_ms": {
+          "type": "integer"
+        },
+        "engine": {
+          "type": "string"
+        },
+        "files": {
+          "type": "integer"
+        },
+        "files_indexed": {
+          "type": "integer"
+        },
+        "files_processed": {
+          "type": "integer"
+        },
+        "files_total": {
+          "type": "integer"
+        },
+        "indexed": {
+          "type": "boolean"
+        },
+        "precision": {
+          "type": "string"
+        },
+        "references": {
+          "type": "integer"
+        },
+        "relations_created": {
+          "type": "integer"
+        },
+        "stale_files": {
+          "type": "integer"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "symbols": {
+          "type": "integer"
+        },
+        "symbols_extracted": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "supported"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Symbol search over the code graph: qname, kind, file, start line, signature. Uses FTS+vector hybrid RRF when embeddings are available (vector_ranked=true), plain FTS otherwise. Use when you want a compact ranked list of matching symbols BEFORE deciding what to read in full (kg_explore returns sources; kg_search returns the index).",
+    "inputSchema": {
+      "properties": {
+        "hybrid": {
+          "description": "Use vector+RRF when embeddings exist (default true)",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Max hits, clamped to 200 (default 20)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "FTS query over symbol names/signatures (camelCase tokens split automatically)",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "kg_search",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "hits": {
+          "type": "array"
+        },
+        "instead": {
+          "type": "string"
+        },
+        "precision": {
+          "enum": [
+            "lexical",
+            "tree-sitter",
+            "lsp"
+          ],
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "supported",
+        "query",
+        "hits",
+        "precision"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Code graph staleness and generation counters for a workspace",
+    "inputSchema": {
+      "properties": {
+        "max_checks": {
+          "description": "Cap on stat+hash comparisons (default 64)",
+          "type": "integer"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "kg_status",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": true,
+      "properties": {
+        "files_indexed": {
+          "type": "integer"
+        },
+        "precision": {
+          "enum": [
+            "lexical",
+            "tree-sitter",
+            "lsp"
+          ],
+          "type": "string"
+        },
+        "references": {
+          "type": "integer"
+        },
+        "stale_files": {
+          "type": "integer"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "symbols": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "workspace": {
+          "type": "string"
+        },
+        "wrong_root": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "supported",
+        "workspace",
+        "files_indexed",
+        "symbols",
+        "references",
+        "stale_files",
+        "precision"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Resolution residue. From a `memnoth kg` graph this answers supported=false: the graph records where a name appears, not what it binds to, so an unresolved mention is indistinguishable from one never seen. `kg_impact` lists each mention with its source line.",
+    "inputSchema": {
+      "properties": {
+        "status": {
+          "description": "Filter: pending or failed (default all)",
+          "type": "string"
+        },
+        "workspace": {
+          "description": "Workspace root (default: server cwd)",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "kg_unresolved"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Attach an atomic fact to an entity, creating the entity if it does not exist",
+    "inputSchema": {
+      "properties": {
+        "content": {
+          "description": "Atomic fact text to store as an observation on the entity",
+          "type": "string"
+        },
+        "entity_name": {
+          "description": "Name of the entity to attach the fact to; auto-created when missing",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Observation kind label, e.g. \"fact\", \"decision\", \"gotcha\" (default \"fact\")",
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity_name",
+        "content"
+      ],
+      "type": "object"
+    },
+    "name": "mem_add_fact"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Vault hygiene: groups of *current* entities that are the same name in different dresses (case, separators, word order) and facts recorded more than once. Each group carries every member's id, kind, fact count and access count, so the keeper is chosen from evidence instead of guessing. Deterministic and model-free; explicitly not fuzzy (\"AuthService\" and \"AuthSvc\" are not grouped) — a wrong merge is worse than a missed one.",
+    "inputSchema": {
+      "properties": {
+        "fuzzy": {
+          "description": "Also report stem-similarity candidates (shared 4+ char token stem, e.g. AuthService/AuthSvc); never merged automatically (default false)",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Max groups per section, clamped to 200 (default 20)",
+          "type": "integer"
+        },
+        "min_group": {
+          "description": "Smallest group to report, at least 2 (default 2)",
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "mem_duplicates"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Full-text search over atomic facts (observations); returns matching fact contents with scores",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "description": "Maximum number of facts to return (default 20)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Full-text query matched against stored fact contents",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "mem_find_facts"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Retract a belief: closes the entity with a journaled reason and no successor, so it stops appearing in searches while every earlier belief state stays readable through vault_asof. Use when something is wrong rather than merely outdated — mem_supersede is the tool for replacement.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "Entity name to retract",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is no longer believed; journaled and surfaced by vault_contradictions",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "mem_forget"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Ingest a directory into the vault: code structure (tree-sitter), markdown headings, and the full text of every document as searchable facts",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "description": "Filesystem path of the directory to ingest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "mem_ingest"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Merge a duplicate vault entity into a keeper: moves its current facts (skipping ones the keeper already has), rewires its live relations to the keeper, and closes the duplicate with the reason journaled — the whole merge is visible in vault_history and reversible as history. The keeper keeps its identity; facts and graph edges are what move.",
+    "inputSchema": {
+      "properties": {
+        "keeper_id": {
+          "description": "Entity id that survives the merge and accumulates the facts",
+          "type": "integer"
+        },
+        "merge_id": {
+          "description": "Entity id to merge away; it is closed (revoked with reason), never deleted",
+          "type": "integer"
+        },
+        "reason": {
+          "description": "Why the merge is happening; journaled on the closed entity (default: 'merged duplicate')",
+          "type": "string"
+        }
+      },
+      "required": [
+        "keeper_id",
+        "merge_id"
+      ],
+      "type": "object"
+    },
+    "name": "mem_merge"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Graph neighbors of an entity via typed relations",
+    "inputSchema": {
+      "properties": {
+        "entity": {
+          "description": "Entity name whose relation edges to expand",
+          "type": "string"
+        },
+        "hops": {
+          "description": "Number of graph hops to walk, clamped to a maximum of 3 (default 1)",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entity"
+      ],
+      "type": "object"
+    },
+    "name": "mem_related"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Search the memory vault by relevance: ranked entities with the best-matching fact text for each hit",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "description": "Maximum number of results to return (default 20)",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Search text matched against entity names and graph content",
+          "type": "string"
+        },
+        "rerank": {
+          "description": "How to reorder the fused candidates before returning; the response names the method that actually ran under `ranking`. `off` keeps fusion order (default). `mmr` is a model-free MMR pass (lexical relevance + redundancy penalty, vault-native). `cross_encoder` rescores each candidate against the query jointly with a local ONNX cross-encoder — it can promote a passage that shares little vocabulary with the question, and silently falls back to fusion order when no model is installed. `llm` is an **assisted** listwise rerank: an external model orders the candidate passages and the response's `ranking` says `assisted` and names the provider and model, so a result produced with a model is never mistaken for a model-free one. Every mode except `off` is fail-open: a missing model or an unavailable provider returns the fused order and says so, never an error. A boolean is still accepted for compatibility: `true` means `mmr`, `false` means `off`.",
+          "enum": [
+            "off",
+            "mmr",
+            "cross_encoder",
+            "llm"
+          ],
+          "type": "string"
+        },
+        "text_chars": {
+          "description": "Characters of matched fact text to include per hit, taken from the observations that best match this query (default 1200; 0 returns names and scores only, which is much cheaper)",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "mem_search"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Vault counters: current and total entities, relations, observations",
+    "inputSchema": {
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "mem_stats"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Revise an entity through time: closes the current revision and opens its successor with the new name/summary/confidence, moving its facts and graph edges across and journaling why. Use for renames and re-framings instead of creating a second entity — history stays readable via vault_history and vault_asof.",
+    "inputSchema": {
+      "properties": {
+        "confidence": {
+          "description": "New confidence 0..1 for the successor",
+          "type": "number"
+        },
+        "name": {
+          "description": "Current entity name to revise",
+          "type": "string"
+        },
+        "new_name": {
+          "description": "New name for the successor (omit to keep the name and revise only summary/confidence)",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why the belief changed; journaled and returned by vault_history",
+          "type": "string"
+        },
+        "summary": {
+          "description": "New summary for the successor",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "name": "mem_supersede"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Current wall-clock time (ms epoch + ISO-ish local string). Call when the task mentions 'now', 'today', dates, or relative time — models drift without a clock.",
+    "inputSchema": {
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "now"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Recall the vault's belief state about an entity at a point in time: its name/kind/confidence then, plus facts and relations believed at that instant. Temporal reasoning no competitor MCP offers.",
+    "inputSchema": {
+      "properties": {
+        "as_of_ms": {
+          "description": "Epoch millis; use the 'now' tool to get the current instant",
+          "type": "integer"
+        },
+        "known_ms": {
+          "description": "Second clock: only facts recorded by this instant are returned. Omit for validity-time only.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Entity name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "as_of_ms"
+      ],
+      "type": "object"
+    },
+    "name": "vault_asof",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "as_of_ms": {
+          "description": "The instant asked about",
+          "type": "integer"
+        },
+        "believed_at": {
+          "description": "Entity versions whose validity window covers the instant",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "facts": {
+          "description": "Facts believed at that instant",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "known_ms": {
+          "description": "The recorded-time cut; present only when the caller supplied one",
+          "type": "integer"
+        },
+        "note": {
+          "description": "Explains an empty `believed_at` (the entity was not believed then); empty otherwise",
+          "type": "string"
+        },
+        "now_ms": {
+          "description": "Server clock when the answer was computed",
+          "type": "integer"
+        },
+        "relations": {
+          "description": "Outgoing relations believed at that instant",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity",
+        "as_of_ms",
+        "now_ms",
+        "believed_at",
+        "facts",
+        "relations",
+        "note"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Find contradicted beliefs about an entity: journaled versions that closed with a reason and revoked relations, PLUS the current belief that replaced them. Both sides are returned — `previous_*` is the belief that closed and `current_belief` is what the vault holds now (with its own fact provenance). Use before trusting a current belief: if the vault changed its mind, the reason is recorded here. Delegates to the engine so this answer and `mn vault contradictions` cannot disagree.",
+    "inputSchema": {
+      "properties": {
+        "name": {
+          "description": "Entity name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "vault_contradictions",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "contradictions": {
+          "description": "Journaled versions and revoked relations, each with when and why the vault changed its mind. The closing side carries previous_name/previous_summary.",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "current_belief": {
+          "description": "The other side of the disagreement: the still-open belief with its facts and provenance. `present:false` means every generation is closed — no current belief is invented.",
+          "type": "object"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "guidance": {
+          "description": "How to treat the current belief given what was found",
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity",
+        "contradictions",
+        "count",
+        "current_belief",
+        "guidance"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Full temporal history of an entity: every birth/rename/revoke/supersede with validity windows and change reasons, from the engine journal. Every version carries a `chain` of facts with the source -> date -> author provenance behind that belief; pass `fact` to narrow the chain to one claim and answer 'why do we believe X' without reading unrelated facts. Missing provenance is reported as null with the fields nobody recorded named in `unknown`, never invented.",
+    "inputSchema": {
+      "properties": {
+        "fact": {
+          "description": "Only keep chain facts whose text contains this substring (case-insensitive). Omit for the whole chain. Empty result means the vault recorded no such fact — not that the entity has no history.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Entity name (current or historical)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "vault_history",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "description": "Number of versions returned",
+          "type": "integer"
+        },
+        "entity": {
+          "description": "The entity name as asked",
+          "type": "string"
+        },
+        "unattributed_facts": {
+          "description": "Facts in the chain whose author nobody recorded",
+          "type": "integer"
+        },
+        "versions": {
+          "description": "Every version of the entity, oldest first, each with its validity window and change reason",
+          "items": {
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entity",
+        "versions",
+        "count",
+        "unattributed_facts"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read-only proofs of the ten vault memory invariants (MI-1..MI-10): one row per rule with pass, violation or not_modelled. A rule the current schema cannot express is never counted as a pass. Use as a gate before trusting recall or syncing a vault.",
+    "inputSchema": {
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "vault_invariants",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "gate": {
+          "enum": [
+            "pass",
+            "fail"
+          ],
+          "type": "string"
+        },
+        "has_violations": {
+          "type": "boolean"
+        },
+        "not_modelled": {
+          "type": "integer"
+        },
+        "rows": {
+          "description": "Exactly ten rows, MI-1 through MI-10, in order",
+          "items": {
+            "properties": {
+              "affected_count": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "evidence": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "pass",
+                  "violation",
+                  "not_modelled"
+                ],
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "schema": {
+          "description": "mn-invariants/1",
+          "type": "string"
+        },
+        "violations": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema",
+        "rows",
+        "has_violations",
+        "violations",
+        "not_modelled",
+        "gate"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Most-referenced entities right now, ranked by access frequency then recency (every mem_search / mem_find_facts / mem_related read feeds the counters). Use to answer 'what is the team actually working on' or to scope context injection to what matters. Pass decay_ms to rank by exponential half-life decay instead, so stale hits age out and recent ones dominate.",
+    "inputSchema": {
+      "properties": {
+        "decay_ms": {
+          "description": "Half-life in ms for exponential decay ranking (e.g. 604800000 = 7 days); omits to keep raw-count order. MEMNOTH_MCP_VAULT_TOP_DECAY_MS sets a deployment-wide default.",
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Max entities (default 10, clamped to 100)",
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "vault_top",
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "note": {
+          "description": "How the ranking is computed",
+          "type": "string"
+        },
+        "top": {
+          "description": "Entities ranked by access frequency, then recency — or by decayed score when a half-life is configured",
+          "items": {
+            "properties": {
+              "access_count": {
+                "type": "integer"
+              },
+              "decayed_score": {
+                "description": "Present only when half-life decay is active: accesses weighted by exponential decay, so recent hits count more than old ones",
+                "type": "number"
+              },
+              "entity_id": {
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "top",
+        "note"
+      ],
+      "type": "object"
+    }
+  }
+]
