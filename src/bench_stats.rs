@@ -753,6 +753,13 @@ impl XorShift64 {
 mod tests {
     use super::*;
 
+    type VerdictCase = (
+        &'static str,
+        &'static [usize],
+        &'static [&'static str],
+        Vec<&'static str>,
+    );
+
     fn sample_report() -> Report {
         Report {
             candidate: "candidate".to_string(),
@@ -1434,7 +1441,7 @@ mod tests {
 
     #[test]
     fn verdict_subset_table_driven() {
-        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+        let cases: &[VerdictCase] = &[
             ("empty indices", &[], &["win", "no-win"], vec![]),
             ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
             ("both empty", &[], &[], vec![]),
@@ -1554,7 +1561,7 @@ mod tests {
 
     #[test]
     fn verdict_subset_labels_table_driven() {
-        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+        let cases: &[VerdictCase] = &[
             ("empty indices", &[], &["win", "no-win"], vec![]),
             ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
             ("both empty", &[], &[], vec![]),
@@ -1678,7 +1685,7 @@ mod tests {
 
     #[test]
     fn verdict_subset_label_set_table_driven() {
-        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+        let cases: &[VerdictCase] = &[
             ("empty indices", &[], &["win", "no-win"], vec![]),
             ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
             ("both empty", &[], &[], vec![]),
@@ -1790,7 +1797,7 @@ mod tests {
 
     #[test]
     fn verdict_subset_set_table_driven() {
-        let cases: &[(&str, &[usize], &[&str], Vec<&'static str>)] = &[
+        let cases: &[VerdictCase] = &[
             ("empty indices", &[], &["win", "no-win"], vec![]),
             ("empty allowed keeps nothing", &[0, 1], &[], vec![]),
             ("both empty", &[], &[], vec![]),

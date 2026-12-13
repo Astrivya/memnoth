@@ -1545,11 +1545,7 @@ mod solved_rate_tests {
                 .collect();
             let solved = total_solved(&observations) as u128;
             let attempted = total_attempted(&observations) as u128;
-            let expected = if attempted == 0 {
-                0
-            } else {
-                (solved * 100 / attempted).min(100) as u32
-            };
+            let expected = (solved * 100).checked_div(attempted).unwrap_or(0).min(100) as u32;
             assert_eq!(solved_rate(&observations), expected, "rows={rows:?}");
         }
     }
@@ -1792,11 +1788,7 @@ mod solved_spread_rate_tests {
             let (_, max_attempted) = attempted_range(&observations);
             let spread = (max_solved as u128) - (min_solved as u128);
             let attempted = max_attempted as u128;
-            let expected = if attempted == 0 {
-                0
-            } else {
-                (spread * 100 / attempted).min(100) as u32
-            };
+            let expected = (spread * 100).checked_div(attempted).unwrap_or(0).min(100) as u32;
             assert_eq!(solved_spread_rate(&observations), expected, "rows={rows:?}");
             assert!(
                 solved_spread_rate(&observations) <= 100,
@@ -1927,10 +1919,11 @@ mod solved_total_range_tests {
 
     #[test]
     fn exact_ranges_for_empty_single_mixed_and_max() {
+        type RangeCase = (&'static [(usize, usize)], (usize, usize));
         // (rows of (solved, total), expected (total solved, max solved)) — the
         // first element is the saturating sum of `solved`, the second is the
         // upper extreme of those same recorded `solved` values.
-        let cases: [(&[(usize, usize)], (usize, usize)); 6] = [
+        let cases: [RangeCase; 6] = [
             (&[], (0, 0)),                                           // empty slice
             (&[(47, 500)], (47, 47)),                                // single observation
             (&[(47, 500), (3, 10), (500, 500), (0, 7)], (550, 500)), // mixed: sum 550, max 500
@@ -2163,11 +2156,10 @@ mod unsolved_rate_tests {
                 .collect();
             let unsolved = unsolved_total(&observations) as u128;
             let attempted = total_attempted(&observations) as u128;
-            let expected = if attempted == 0 {
-                0
-            } else {
-                (unsolved * 100 / attempted).min(100) as u32
-            };
+            let expected = (unsolved * 100)
+                .checked_div(attempted)
+                .unwrap_or(0)
+                .min(100) as u32;
             assert_eq!(unsolved_rate(&observations), expected, "rows={rows:?}");
         }
     }
@@ -2285,11 +2277,7 @@ mod spread_ratio_tests {
             let (min_solved, max_solved) = solved_spread(&observations);
             let spread = (max_solved as u128) - (min_solved as u128);
             let attempted = total_attempted(&observations) as u128;
-            let expected = if attempted == 0 {
-                0
-            } else {
-                (spread * 100 / attempted).min(100) as u32
-            };
+            let expected = (spread * 100).checked_div(attempted).unwrap_or(0).min(100) as u32;
             assert_eq!(spread_ratio(&observations), expected, "rows={rows:?}");
             assert!(
                 spread_ratio(&observations) <= 100,
@@ -2768,11 +2756,12 @@ mod mode_labels_tests {
 
     #[test]
     fn exact_labels_for_empty_single_mixed_clamp_and_overflow() {
+        type RowLabelsCase = (&'static [(usize, usize)], &'static [&'static str]);
         // (rows of (solved, total), expected per-row tokens) — each row is
         // classified on its own via `spread_label`, so every single-row label is
         // `none` (zero solved-count spread) regardless of what the other rows
         // say. Input order and duplicates are preserved verbatim.
-        let cases: [(&[(usize, usize)], &[&str]); 7] = [
+        let cases: [RowLabelsCase; 7] = [
             (&[], &[]),                // empty slice: no labels at all
             (&[(47, 500)], &["none"]), // single observation
             (&[(47, 500), (3, 10), (0, 0)], &["none", "none", "none"]), // mixed rows: the whole slice would read `partial`
@@ -2906,11 +2895,12 @@ mod mode_label_set_tests {
 
     #[test]
     fn exact_sets_for_empty_single_mixed_duplicates_and_clamp() {
+        type RowLabelsCase = (&'static [(usize, usize)], &'static [&'static str]);
         // (rows of (solved, total), expected distinct tokens) — each row's token
         // comes from `mode_labels`, and repeats collapse to one. A single row
         // always reads `none` (zero solved-count spread), so every non-empty
         // slice collapses to that one token whatever its rows' counts say.
-        let cases: [(&[(usize, usize)], &[&str]); 7] = [
+        let cases: [RowLabelsCase; 7] = [
             (&[], &[]),                                       // empty slice: no labels at all
             (&[(47, 500)], &["none"]),                        // single observation
             (&[(47, 500), (3, 10), (0, 0)], &["none"]),       // mixed rows collapse to one token

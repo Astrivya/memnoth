@@ -1519,10 +1519,7 @@ mod tests {
             assert_eq!(has_gate(name), expected, "name: {name:?}");
             // Composition invariant: has_gate is true exactly when the label is
             // in gate_names(), and every true case is a real GATE_NAMES entry.
-            assert_eq!(
-                has_gate(name),
-                gate_names().contains(&name)
-            );
+            assert_eq!(has_gate(name), gate_names().contains(&name));
             assert_eq!(has_gate(name), GATE_NAMES.contains(&name));
         }
     }
@@ -1708,10 +1705,11 @@ mod tests {
 
     #[test]
     fn gate_pairs_matches_exact_table() {
+        type PairCase = (Vec<usize>, Vec<(usize, &'static str)>);
         // Table-driven exact expectations: each in-range index is zipped with
         // exactly its gate_label, in input order, while out-of-range indices are
         // skipped and duplicates are preserved as separate pairs.
-        let cases: Vec<(Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+        let cases: Vec<PairCase> = vec![
             // empty: no indices, no pairs
             (vec![], vec![]),
             // valid: every real index, in declaration order
@@ -1778,10 +1776,11 @@ mod tests {
 
     #[test]
     fn gate_pair_counts_matches_exact_table() {
+        type CountCase = (Vec<usize>, Vec<(usize, usize)>);
         // Table-driven exact expectations: each in-range index is counted once,
         // with its total occurrences, ordered by first appearance in the input.
         // Out-of-range indices are skipped; duplicates fold into one entry.
-        let cases: Vec<(Vec<usize>, Vec<(usize, usize)>)> = vec![
+        let cases: Vec<CountCase> = vec![
             // empty: no indices, no counts
             (vec![], vec![]),
             // valid: every real index once, in declaration order
@@ -2581,6 +2580,7 @@ mod tests {
 
     #[test]
     fn gate_label_pairs_matches_exact_table() {
+        type PairCase = (Vec<usize>, Vec<(usize, &'static str)>);
         // Table-driven exact expectations: distinct in-range (index, label)
         // pairs from gate_label_set, ordered by declaration index (not input
         // order). Out-of-range indices are skipped; duplicates collapse to one
@@ -2592,7 +2592,7 @@ mod tests {
             (3, "read_only_denial"),
             (4, "config_parity"),
         ];
-        let cases: Vec<(Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+        let cases: Vec<PairCase> = vec![
             // empty: no indices, no pairs
             (vec![], vec![]),
             // valid: every real index, in declaration order
