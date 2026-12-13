@@ -167,6 +167,14 @@ pub(crate) fn total_events(snapshot: &PerfSnapshot) -> u64 {
     snapshot.total_events()
 }
 
+/// Every recorded event in `snapshot`, across all five counts.
+///
+/// Alias of [`total_events`] for callers that name the operation
+/// `count_events` rather than `total_events`; the arithmetic is identical.
+pub(crate) fn count_events(snapshot: &PerfSnapshot) -> u64 {
+    total_events(snapshot)
+}
+
 /// One deterministic line for `snapshot`, in field order, with no trailing
 /// newline: `draws=N coalesced_skips=N rewraps=N vault_opens=N graph_walks=N`.
 pub(crate) fn format_snapshot(snapshot: &PerfSnapshot) -> String {
@@ -178,6 +186,17 @@ pub(crate) fn format_snapshot(snapshot: &PerfSnapshot) -> String {
         snapshot.vault_opens,
         snapshot.graph_walks
     )
+}
+
+/// One deterministic line for `snapshot`, byte-for-byte identical to
+/// [`format_snapshot`].
+///
+/// A pure wrapper that gives callers a name describing the act of rendering
+/// the perf counters. It delegates straight to [`format_snapshot`], formatting
+/// the same five counts in the same field order and appending nothing, so the
+/// rendered line is exactly the snapshot's canonical line.
+pub(crate) fn render_perf_counters(snapshot: &PerfSnapshot) -> String {
+    format_snapshot(snapshot)
 }
 
 #[cfg(test)]
@@ -310,6 +329,38 @@ mod tests {
             format_snapshot(&snapshot),
             "draws=12 coalesced_skips=3 rewraps=7 vault_opens=5 graph_walks=9"
         );
+    }
+
+    #[test]
+    fn render_perf_counters_matches_format_snapshot_for_zero() {
+        let snapshot = PerfSnapshot::default();
+        assert_eq!(render_perf_counters(&snapshot), format_snapshot(&snapshot));
+    }
+
+    #[test]
+    fn render_perf_counters_matches_format_snapshot_for_populated() {
+        let snapshot = PerfSnapshot {
+            draws: 12,
+            coalesced_skips: 3,
+            rewraps: 7,
+            vault_opens: 5,
+            graph_walks: 9,
+        };
+        assert_eq!(render_perf_counters(&snapshot), format_snapshot(&snapshot));
+    }
+
+    #[test]
+    fn count_events_aliases_total_events() {
+        let zero = PerfSnapshot::default();
+        assert_eq!(count_events(&zero), total_events(&zero));
+        let snapshot = PerfSnapshot {
+            draws: 12,
+            coalesced_skips: 3,
+            rewraps: 7,
+            vault_opens: 5,
+            graph_walks: 9,
+        };
+        assert_eq!(count_events(&snapshot), total_events(&snapshot));
     }
 
     #[test]

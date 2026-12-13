@@ -883,6 +883,32 @@ pub fn run_jury(ballots: &[JurorVote], policy: &QuorumPolicy) -> JuryOutcome {
     }
 }
 
+/// Render a gate-facing text receipt for a [`JuryOutcome`]: one header
+/// line, `<kind label> admitted=<n> withheld=<n>`, followed by one
+/// `<juror> <reason>` line per dissent record in stored order. The
+/// reason is the record's preserved dissenting claim.
+///
+/// Pure: it only formats fields already present on `outcome` — no I/O,
+/// no clock reads, no recomputation. Lines are joined with `\n` and
+/// there is no trailing newline, so an outcome with no dissent is a
+/// single header line.
+pub fn render_jury_text(outcome: &JuryOutcome) -> String {
+    let mut lines = Vec::with_capacity(1 + outcome.dissent.len());
+    lines.push(format!(
+        "{} admitted={} withheld={}",
+        outcome.outcome.as_str(),
+        outcome.admitted_count(),
+        outcome.withheld_count()
+    ));
+    lines.extend(
+        outcome
+            .dissent
+            .iter()
+            .map(|record| format!("{} {}", record.juror, record.claim)),
+    );
+    lines.join("\n")
+}
+
 fn path_matches(pattern: &str, path: &str) -> bool {
     let pat = pattern.replace('\\', "/");
     let pth = path.replace('\\', "/");
@@ -1125,5 +1151,52 @@ mod tests {
         assert_eq!(outcome.withheld.len(), 3);
         assert!(outcome.dissent.is_empty());
         assert_receipt(&outcome, 3);
+    }
+
+    #[test]
+    fn render_jury_text_unanimous() {
+        // Same ballots as `unanimous_merge`: no dissent, so a single
+        // header line with the exact counts.
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(render_jury_text(&outcome), "merge admitted=3 withheld=0");
+    }
+
+    #[test]
+    fn render_jury_text_split() {
+        // A 3-2 merge split: the two block votes sit below the auto
+        // preset's P1 dissent floor, so the merge stands and both are
+        // preserved as dissent. This checks the per-dissent lines and
+        // that they follow the stored (juror-sorted) order.
+        let ballots = vec![
+            vote("ana", VoteVerdict::Merge, Severity::P2),
+            vote("ben", VoteVerdict::Merge, Severity::P2),
+            vote("cy", VoteVerdict::Merge, Severity::P2),
+            vote("dee", VoteVerdict::Block, Severity::P2),
+            vote("eli", VoteVerdict::Block, Severity::P2),
+        ];
+        let outcome = run_jury(&ballots, &QuorumPolicy::auto());
+
+        assert_eq!(
+            render_jury_text(&outcome),
+            "merge admitted=5 withheld=0\n\
+             dee block vote at severity P2 preserved as dissent\n\
+             eli block vote at severity P2 preserved as dissent"
+        );
+    }
+
+    #[test]
+    fn render_jury_text_empty() {
+        let outcome = run_jury(&[], &QuorumPolicy::auto());
+
+        assert_eq!(
+            render_jury_text(&outcome),
+            "no-quorum admitted=0 withheld=0"
+        );
     }
 }

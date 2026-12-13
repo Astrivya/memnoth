@@ -28,6 +28,9 @@
 //! * [`summarize_plan`] counts a plan's steps per [`PlanStepKind`] in the
 //!   variant declaration order, omitting kinds with no steps, and
 //!   [`plan_step_count`] is the total step count; both are pure.
+//! * [`step_labels`] pairs every [`PlanStepKind`] with the label
+//!   [`render_plan_text`] prints, in declaration order, so a surface never
+//!   keeps a second label mapping; it is pure.
 
 use std::fmt;
 
@@ -773,6 +776,30 @@ pub fn plan_step_count(plan: &RetrievalPlan) -> usize {
     plan.steps.len()
 }
 
+/// Every step kind with the label [`render_plan_text`] prints, in
+/// [`PlanStepKind`] declaration order.
+///
+/// The label is [`PlanStepKind::label`] — the same spelling rendering uses —
+/// so a surface can enumerate all kinds and know the text each renders as
+/// without keeping a second mapping in sync. `Impact` appears once with
+/// depth 1 as its canonical representative: depth is deliberately not part
+/// of a label, just as it is not part of a [`summarize_plan`] bucket.
+///
+/// Pure: nothing is executed and nothing is mutated.
+pub fn step_labels() -> Vec<(&'static str, PlanStepKind)> {
+    vec![
+        (PlanStepKind::Definitions.label(), PlanStepKind::Definitions),
+        (PlanStepKind::References.label(), PlanStepKind::References),
+        (PlanStepKind::Callers.label(), PlanStepKind::Callers),
+        (PlanStepKind::Callees.label(), PlanStepKind::Callees),
+        (
+            PlanStepKind::Impact { depth: 1 }.label(),
+            PlanStepKind::Impact { depth: 1 },
+        ),
+        (PlanStepKind::TestsFor.label(), PlanStepKind::TestsFor),
+    ]
+}
+
 /// Trim a subject part and refuse the empty result: every verb in the
 /// parent module rejects an empty symbol the same way (`bail!` on
 /// `symbol.trim().is_empty()`), and the IR keeps that refusal at build
@@ -1422,6 +1449,40 @@ mod tests {
         // hand (or deserialised); rendering still says so in one line.
         let plan = RetrievalPlan { steps: vec![] };
         assert_eq!(render_plan_text(&plan), "no steps");
+    }
+
+    #[test]
+    fn step_labels_match_render_plan_text_for_every_kind() {
+        let labels = step_labels();
+        // One entry per kind, in declaration order.
+        assert_eq!(labels.len(), 6);
+        assert_eq!(
+            labels.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec![
+                "definitions",
+                "references",
+                "callers",
+                "callees",
+                "impact",
+                "tests_for",
+            ]
+        );
+        for &(label, kind) in &labels {
+            let plan = RetrievalPlan {
+                steps: vec![PlanStep {
+                    kind,
+                    source_refs: vec!["symbol:run".to_string()],
+                }],
+            };
+            // The label is the kind's own `label()` and exactly what
+            // rendering prints — no second spelling can drift from the text.
+            assert_eq!(label, kind.label(), "kind {kind:?}");
+            assert_eq!(
+                render_plan_text(&plan),
+                format!("1. {label} symbol:run"),
+                "kind {kind:?}"
+            );
+        }
     }
 
     #[test]
