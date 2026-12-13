@@ -24,9 +24,15 @@
 
 mod extract;
 mod render;
+pub mod semdiff;
 mod store;
 mod viz;
 
+pub use semdiff::{
+    ChangedField, ChangedSymbol, GraphSnapshot, ImpactDelta, ImpactRef, RefSnapshot,
+    SemanticDiffCounts, SemanticDiffReceipt, SkipReason, SkippedSymbol, SymbolIdentity,
+    SymbolSnapshot, semantic_diff,
+};
 pub use viz::{GraphVizReport, IndexUpdate, viz};
 
 pub use render::{
