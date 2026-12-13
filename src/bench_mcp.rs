@@ -1044,6 +1044,27 @@ pub fn gate_label_count(indices: &[usize]) -> usize {
     gate_label_set(indices).len()
 }
 
+/// Distinct in-range index/label pairs from [`gate_label_set`], in declaration
+/// order.
+///
+/// Pure: delegates entirely to [`gate_label_set`] for the distinct-label set
+/// and to [`gate_index`] for each label's declaration index — no I/O, no clock,
+/// no invented indices or labels. Each distinct in-range index appears exactly
+/// once as `(index, label)`, ordered by declaration index (the same order as
+/// [`gate_label_set`]), not by input order. Out-of-range indices are skipped and
+/// duplicate indices collapse to one pair exactly as in [`gate_label_set`]. An
+/// empty input yields an empty vector; all-out-of-range indices yield an empty
+/// vector. Every label comes from the real [`GATE_NAMES`] constant via
+/// [`gate_label_set`], and every index is one for which [`gate_label`] returns
+/// that label. Each call allocates a new vector, so mutating the result cannot
+/// change the constant, another caller's copy, or a later call's result.
+pub fn gate_label_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
+    gate_label_set(indices)
+        .into_iter()
+        .filter_map(|label| gate_index(label).map(|index| (index, label)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2500,5 +2521,110 @@ mod tests {
         assert_eq!(gate_label_count(&[2, 2, 2]), 1);
         // Out-of-range indices never add to the count.
         assert_eq!(gate_label_count(&[usize::MAX, usize::MAX]), 0);
+    }
+
+    #[test]
+    fn gate_label_pairs_matches_exact_table() {
+        // Table-driven exact expectations: distinct in-range (index, label)
+        // pairs from gate_label_set, ordered by declaration index (not input
+        // order). Out-of-range indices are skipped; duplicates collapse to one
+        // pair.
+        let all: Vec<(usize, &'static str)> = vec![
+            (0, "handshake"),
+            (1, "tools_list_stability"),
+            (2, "call_latency"),
+            (3, "read_only_denial"),
+            (4, "config_parity"),
+        ];
+        let cases: Vec<(Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+            // empty: no indices, no pairs
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (vec![0, 1, 2, 3, 4], all.clone()),
+            // valid but reversed: still declaration order, not input order
+            (vec![4, 3, 2, 1, 0], all.clone()),
+            // mixed valid/invalid: out-of-range skipped, survivors in
+            // declaration order
+            (
+                vec![0, 5, 2, 99, 4],
+                vec![(0, "handshake"), (2, "call_latency"), (4, "config_parity")],
+            ),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each index appears once, in declaration order
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                vec![(0, "handshake"), (2, "call_latency"), (4, "config_parity")],
+            ),
+            // interleaved out-of-order duplicates: dedup and sort together
+            (vec![4, 2, 0, 4, 2, 0, 3, 1], all.clone()),
+        ];
+
+        for (indices, expected) in cases {
+            let pairs = gate_label_pairs(&indices);
+            assert_eq!(pairs, expected, "indices: {indices:?}");
+
+            // Distinct, real, and declaration-ordered.
+            let mut seen = std::collections::HashSet::new();
+            for (index, label) in &pairs {
+                assert!(GATE_NAMES.contains(label), "invented label: {label}");
+                assert_eq!(gate_label(*index), Some(*label));
+                assert!(seen.insert(*index), "duplicate index: {index}");
+            }
+            assert!(
+                pairs.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "not in declaration order: {pairs:?}"
+            );
+
+            // Exact agreement with the gate_label_set source: the pairs are
+            // exactly that set of labels, each zipped with its declaration index.
+            let from_set: Vec<(usize, &'static str)> = gate_label_set(&indices)
+                .into_iter()
+                .map(|label| (gate_index(label).expect("real label"), label))
+                .collect();
+            assert_eq!(pairs, from_set, "indices: {indices:?}");
+        }
+    }
+
+    #[test]
+    fn gate_label_pairs_agrees_with_gate_label_set() {
+        // Composition invariants over representative inputs: every pair's label
+        // is exactly one gate_label_set produced, the index is that label's
+        // declaration index, the count matches, and ordering is declaration
+        // order.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+            vec![4, 2, 0, 4, 2, 0, 3, 1],
+        ] {
+            let pairs = gate_label_pairs(&indices);
+            let set = gate_label_set(&indices);
+            assert_eq!(pairs.len(), set.len(), "indices: {indices:?}");
+            for (index, label) in &pairs {
+                assert!(set.contains(label), "label not in set: {label}");
+                assert_eq!(gate_index(label), Some(*index), "index: {index}");
+                assert_eq!(gate_label(*index), Some(*label), "index: {index}");
+            }
+            let positions: Vec<usize> = pairs.iter().map(|(index, _)| *index).collect();
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "not declaration order: {pairs:?}"
+            );
+        }
+
+        // Fresh vector each call: mutating one result leaves the constant and a
+        // later call untouched.
+        let first = gate_label_pairs(&[3, 1, 3, 4, 1]);
+        let second = gate_label_pairs(&[3, 1, 3, 4, 1]);
+        assert_eq!(first, second);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = (usize::MAX, "overwritten");
+        assert_eq!(second[0], (1, GATE_NAMES[1]));
+        assert_eq!(gate_label_pairs(&[3, 1, 3, 4, 1])[0], (1, GATE_NAMES[1]));
     }
 }

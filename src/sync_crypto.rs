@@ -363,6 +363,17 @@ pub fn encryption_mode(a: bool, b: bool) -> &'static str {
     }
 }
 
+/// Render the encryption mode as a loggable single-line summary.
+///
+/// Pure and display-only: this is a thin composition of [`encryption_mode`], so
+/// it takes two `bool` values — never key bytes or a recovery phrase — and
+/// performs no I/O and reads no clock. The label is exactly the one
+/// [`encryption_mode`] returns (`both`, `either` or `none`); no new labels are
+/// introduced. The output is `mode: <label>` for those two booleans.
+pub fn render_encryption_mode(a: bool, b: bool) -> String {
+    format!("mode: {}", encryption_mode(a, b))
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -1183,6 +1194,42 @@ mod tests {
             assert_eq!(both, *a && *b, "a={a}, b={b}");
             assert_eq!(either, *a || *b, "a={a}, b={b}");
             assert_eq!(neither, !(*a || *b), "a={a}, b={b}");
+        }
+    }
+
+    /// Exact, table-driven semantics for `render_encryption_mode`: `mode: <label>`
+    /// for all four boolean combinations, where the label is the one
+    /// [`encryption_mode`] produces. Expected strings are hard-coded, not derived
+    /// from the function under test. No I/O, clock or key material involved.
+    #[test]
+    fn render_encryption_mode_exact_cases() {
+        // (a, b, expected rendered line).
+        let cases: &[(bool, bool, &str)] = &[
+            (false, false, "mode: none"),
+            (false, true, "mode: either"),
+            (true, false, "mode: either"),
+            (true, true, "mode: both"),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(render_encryption_mode(*a, *b), *expected, "a={a}, b={b}");
+        }
+    }
+
+    /// `render_encryption_mode` is exactly the literal `mode: ` prefix composed
+    /// with [`encryption_mode`], and introduces no new label: the suffix is
+    /// always one of `both`, `either`, `none`. Expected values use an
+    /// independent hard-coded oracle, not the function under test.
+    #[test]
+    fn render_encryption_mode_is_mode_composition() {
+        let cases: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+        for (a, b) in cases {
+            let rendered = render_encryption_mode(*a, *b);
+            assert_eq!(rendered, format!("mode: {}", encryption_mode(*a, *b)));
+            let suffix = rendered.strip_prefix("mode: ").expect("mode: prefix");
+            assert!(
+                matches!(suffix, "both" | "either" | "none"),
+                "unexpected label: {suffix}"
+            );
         }
     }
 }
