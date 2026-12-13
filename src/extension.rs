@@ -224,6 +224,19 @@ pub fn extension_stats(names: &[String]) -> ExtensionStats {
     }
 }
 
+/// Return the trimmed, non-blank extension names in input order. Pure — it
+/// only reads its input, with no store access, I/O, or clock. Leading and
+/// trailing whitespace is trimmed from each entry; entries that are empty or
+/// whitespace-only after trimming are dropped. Duplicates and the exact
+/// unicode content of each retained name are preserved.
+pub fn non_blank_extensions(names: &[String]) -> Vec<&str> {
+    names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +308,47 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(extension_stats(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn non_blank_extensions_table_driven() {
+        let cases: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
+            ("empty", vec![], vec![]),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                vec!["zeta", "alpha", "mid"],
+            ),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                vec!["alpha", "alpha", "beta"],
+            ),
+            (
+                "blank whitespace",
+                vec![
+                    "alpha".into(),
+                    "".into(),
+                    "   ".into(),
+                    "\t".into(),
+                    "  beta  ".into(),
+                ],
+                vec!["alpha", "beta"],
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                ],
+                vec!["café", "café", "日本語"],
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(non_blank_extensions(&names), expected, "case: {label}");
         }
     }
 }

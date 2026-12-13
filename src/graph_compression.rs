@@ -97,6 +97,56 @@ pub fn render_compression_summary(summary: &CompressionSummary) -> String {
     )
 }
 
+/// Direction of a before/after byte-size change. Derived only from the real
+/// `before` and `after` fields of a [`CompressionSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The size shrank (`before > after`).
+    Shrunk,
+    /// The size did not change (`before == after`).
+    Unchanged,
+    /// The size grew (`before < after`).
+    Grew,
+}
+
+impl Verdict {
+    /// A stable, lowercase label for this verdict. Pure and clock-free.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shrunk => "shrunk",
+            Self::Unchanged => "unchanged",
+            Self::Grew => "grew",
+        }
+    }
+}
+
+/// Classify a [`CompressionSummary`] by comparing its real `before` and
+/// `after` fields.
+///
+/// Pure: it reads only those two fields, performs no I/O and no clock read,
+/// and needs no saturating arithmetic — a direct comparison decides the
+/// verdict. The derived `saved` and `ratio_percent` are deliberately ignored
+/// so the verdict always reflects the raw sizes.
+pub fn compression_verdict(summary: &CompressionSummary) -> Verdict {
+    match summary.before.cmp(&summary.after) {
+        std::cmp::Ordering::Greater => Verdict::Shrunk,
+        std::cmp::Ordering::Equal => Verdict::Unchanged,
+        std::cmp::Ordering::Less => Verdict::Grew,
+    }
+}
+
+/// Render a [`CompressionSummary`]'s verdict as one stable, single-line report.
+///
+/// Pure: it composes [`compression_verdict`] with [`Verdict::as_str`] and does
+/// no comparison of its own, performs no I/O, and reads no clock. The layout is
+/// `compression verdict=<label>`.
+pub fn render_compression_verdict(summary: &CompressionSummary) -> String {
+    format!(
+        "compression verdict={}",
+        compression_verdict(summary).as_str()
+    )
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -797,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn compression_verdict_classifies_all_cases() {
+        let cases: [(u64, u64, Verdict, &str); 7] = [
+            (200, 50, Verdict::Shrunk, "shrunk"),
+            (50, 200, Verdict::Grew, "grew"),
+            (50, 50, Verdict::Unchanged, "unchanged"),
+            (0, 0, Verdict::Unchanged, "unchanged"),
+            (0, 50, Verdict::Grew, "grew"),
+            (u64::MAX, 0, Verdict::Shrunk, "shrunk"),
+            (u64::MAX, u64::MAX, Verdict::Unchanged, "unchanged"),
+        ];
+        for (before, after, expected, label) in cases {
+            let summary = compression_summary(before, after);
+            let verdict = compression_verdict(&summary);
+            assert_eq!(verdict, expected);
+            assert_eq!(verdict.as_str(), label);
+        }
+    }
+
+    #[test]
     fn render_compression_summary_formats_all_cases() {
         let cases = [
             (
@@ -822,6 +891,23 @@ mod tests {
         for (before, after, expected) in cases {
             let summary = compression_summary(before, after);
             assert_eq!(render_compression_summary(&summary), expected);
+        }
+    }
+
+    #[test]
+    fn render_compression_verdict_formats_all_cases() {
+        let cases = [
+            (200, 50, "compression verdict=shrunk"),
+            (50, 200, "compression verdict=grew"),
+            (50, 50, "compression verdict=unchanged"),
+            (0, 0, "compression verdict=unchanged"),
+            (0, 50, "compression verdict=grew"),
+            (u64::MAX, 0, "compression verdict=shrunk"),
+            (u64::MAX, u64::MAX, "compression verdict=unchanged"),
+        ];
+        for (before, after, expected) in cases {
+            let summary = compression_summary(before, after);
+            assert_eq!(render_compression_verdict(&summary), expected);
         }
     }
 }
