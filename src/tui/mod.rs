@@ -3662,7 +3662,22 @@ fn open_goal(app: &mut App, ctx: &AppContext, condition: Option<&str>) {
 }
 
 /// Enter plan mode and open the overlay on the stored plan.
-fn open_plan(app: &mut App, ctx: &AppContext, name: Option<&str>, step: Option<&str>) {
+///
+/// `/plan` is a mode switch first, through the same `set_mode` path
+/// `/mode plan` uses: the composer border then reads PLAN and `[ui] mode`
+/// persists it, so the next turn is actually gated. The overlay alone
+/// never conferred that — it only described the stored plan while the
+/// app stayed in whatever mode it already had. Only a successful run
+/// switches: a `/plan` that found no session to attach to changes no
+/// mode. `enter_mode == false` (`/plan --disable`) is the overlay-only
+/// door for viewing a stored plan without moving the gate.
+fn open_plan(
+    app: &mut App,
+    ctx: &AppContext,
+    name: Option<&str>,
+    step: Option<&str>,
+    enter_mode: bool,
+) {
     match crate::tui::commands::plan::run(ctx, name, step) {
         Ok(outcome) => {
             let task = outcome.data["task"]
@@ -3682,6 +3697,22 @@ fn open_plan(app: &mut App, ctx: &AppContext, name: Option<&str>, step: Option<&
                 Box::new(crate::tui::agents::plan::PlanOverlay::new().with_task(task, steps)),
             );
             app.push(EntryRole::Info, outcome.text);
+            if enter_mode {
+                let saved = app.set_mode(crate::mode::Mode::Plan);
+                app.push(
+                    EntryRole::Info,
+                    format!(
+                        "{} mode · refuses {}{}",
+                        crate::mode::Mode::Plan.heading(),
+                        crate::mode::Mode::Plan.refusal(),
+                        if saved {
+                            " · saved"
+                        } else {
+                            " · this session only"
+                        }
+                    ),
+                );
+            }
         }
         Err(error) => app.push(EntryRole::Error, error.message),
     }
@@ -3939,7 +3970,15 @@ fn submit(
             None
         }
         Parsed::Run(Verb::Plan(args)) => {
-            open_plan(app, ctx, args.name.as_deref(), args.step.as_deref());
+            // `--disable` keeps the overlay-only behaviour: the stored
+            // plan opens and the mode gating the next turn does not move.
+            open_plan(
+                app,
+                ctx,
+                args.name.as_deref(),
+                args.step.as_deref(),
+                !args.disable,
+            );
             None
         }
         // Destructive verbs are answered on the TUI's own surface. The CLI's
@@ -7206,6 +7245,7 @@ mod tests {
                 layer_tokens: [0; 4],
                 pieces: 0,
                 dropped: Vec::new(),
+                compaction_losses: Vec::new(),
                 truncated: false,
             }
         }
@@ -7297,6 +7337,7 @@ mod tests {
                     layer_tokens: [0; 4],
                     pieces: 0,
                     dropped: Vec::new(),
+                    compaction_losses: Vec::new(),
                     truncated: false,
                 },
                 Vec::new(),
@@ -8123,6 +8164,100 @@ mod tests {
             saved.ui.and_then(|ui| ui.autonomy),
             Some("accept-edits".into()),
             "the next launch keeps the autonomy the person chose"
+        );
+    }
+
+    /// `/plan` is a mode switch, not only a viewer: submitting it lands
+    /// the app in Plan through the same `set_mode` path `/mode plan`
+    /// uses, persists `[ui] mode`, and says so in the transcript the
+    /// way `/mode` does. The composer border reads its word off
+    /// `app.mode.heading()`, so the PLAN banner and this assertion are
+    /// the same fact.
+    #[test]
+    fn plan_slash_command_enters_plan_mode_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let store = SessionStore::new(ctx.sessions_dir.clone());
+        let (mut session, _) = store.load_or_create("s").unwrap();
+        store.save(&session).unwrap();
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+        assert_eq!(app.mode, crate::mode::Mode::Build);
+
+        app.input = "/plan".into();
+        app.cursor = app.input.chars().count();
+        let _ = submit(&mut app, &ctx, &store, &mut session);
+
+        assert_eq!(app.mode, crate::mode::Mode::Plan);
+        assert_eq!(crate::mode::Mode::Plan.heading(), "PLAN");
+        let saved = Config::load(&app.config_path).expect("plan mode must be saved");
+        assert_eq!(
+            saved.ui.and_then(|ui| ui.mode),
+            Some("plan".to_string()),
+            "the next launch reads [ui] mode; it must hold what /plan set"
+        );
+        assert!(
+            app.entries.iter().any(|entry| {
+                entry.role == EntryRole::Info
+                    && entry
+                        .text
+                        .contains("PLAN mode · refuses writes only plans/*.md · saved")
+            }),
+            "/plan must announce the switch like /mode does: {:?}",
+            app.entries
+                .iter()
+                .map(|entry| &entry.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// `--disable` is the overlay-only door: the stored plan opens and
+    /// the mode that gates the next turn does not move.
+    #[test]
+    fn plan_slash_command_with_disable_views_without_switching_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+        assert!(app.set_mode(crate::mode::Mode::Build));
+
+        open_plan(&mut app, &ctx, Some("s"), None, false);
+
+        assert_eq!(app.mode, crate::mode::Mode::Build);
+        assert!(app.overlay_stack.has_overlay(), "the plan still opens");
+        assert!(
+            !app.entries
+                .iter()
+                .any(|entry| entry.text.contains("PLAN mode · refuses")),
+            "no mode switch was announced: {:?}",
+            app.entries
+                .iter()
+                .map(|entry| &entry.text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A `/plan` that cannot attach to a session changes no mode:
+    /// claiming PLAN for a plan that never opened would be the false
+    /// promise the switch exists to remove.
+    #[test]
+    fn plan_slash_command_without_a_session_leaves_the_mode_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let mut app = App::new("s", false);
+        app.config = ctx.config.clone();
+        app.config_path = ctx.config_path.clone();
+        assert!(app.set_mode(crate::mode::Mode::Build));
+
+        open_plan(&mut app, &ctx, None, None, true);
+
+        assert_eq!(app.mode, crate::mode::Mode::Build);
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| entry.role == EntryRole::Error)
         );
     }
 
