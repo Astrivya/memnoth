@@ -1065,6 +1065,30 @@ pub fn gate_label_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// [`gate_label_pairs`] rendered as `<index>=<label>` lines, in declaration
+/// order.
+///
+/// Pure: reads only the pairs returned by [`gate_label_pairs`], which derives
+/// every label from the real [`GATE_NAMES`] constant via [`gate_label_set`] and
+/// [`gate_label`] — no I/O, no clock, no invented labels. One line per distinct
+/// in-range pair, in declaration order; out-of-range indices are skipped and
+/// duplicates collapse exactly as in [`gate_label_pairs`]. When no pair survives
+/// (empty input or all indices out of range) the result is the single line
+/// `no gates`. Lines are separated by a single `\n` with no trailing newline,
+/// and each line uses `=` (not the `:` of [`render_gate_pairs`], nor the skipped
+/// duplicates of that helper).
+pub fn render_gate_label_pairs(indices: &[usize]) -> String {
+    let pairs = gate_label_pairs(indices);
+    if pairs.is_empty() {
+        return "no gates".to_string();
+    }
+    pairs
+        .iter()
+        .map(|(index, label)| format!("{index}={label}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2626,5 +2650,114 @@ mod tests {
         mutated[0] = (usize::MAX, "overwritten");
         assert_eq!(second[0], (1, GATE_NAMES[1]));
         assert_eq!(gate_label_pairs(&[3, 1, 3, 4, 1])[0], (1, GATE_NAMES[1]));
+    }
+
+    #[test]
+    fn render_gate_label_pairs_matches_exact_table() {
+        // Table-driven exact expectations: each input renders its surviving
+        // gate_label_pairs as "<index>=<label>" lines in declaration order.
+        // Out-of-range indices are skipped; duplicates collapse to one line.
+        // When no pair survives, the single line "no gates" is rendered.
+        let cases: Vec<(Vec<usize>, &'static str)> = vec![
+            // empty: no gates
+            (vec![], "no gates"),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                "0=handshake\n1=tools_list_stability\n2=call_latency\n3=read_only_denial\n4=config_parity",
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors in
+            // declaration order
+            (
+                vec![0, 5, 2, 99, 4],
+                "0=handshake\n2=call_latency\n4=config_parity",
+            ),
+            // duplicates: each distinct index appears once, in declaration order
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                "0=handshake\n2=call_latency\n4=config_parity",
+            ),
+            // all invalid: nothing survives, so "no gates"
+            (vec![5, 6, 7, usize::MAX], "no gates"),
+        ];
+
+        for (indices, expected) in cases {
+            let rendered = render_gate_label_pairs(&indices);
+            assert_eq!(rendered, expected, "indices: {indices:?}");
+            assert!(!rendered.contains('\r'), "carriage return: {indices:?}");
+
+            // Composition invariant: the rendered lines are exactly
+            // gate_label_pairs, one per line, and every label maps back to its
+            // real gate index. No invented label can appear.
+            let pairs = gate_label_pairs(&indices);
+            if pairs.is_empty() {
+                assert_eq!(rendered, "no gates", "indices: {indices:?}");
+            } else {
+                let lines: Vec<String> = pairs
+                    .iter()
+                    .map(|(index, label)| format!("{index}={label}"))
+                    .collect();
+                assert_eq!(rendered, lines.join("\n"), "indices: {indices:?}");
+                for line in rendered.lines() {
+                    let (index, label) = line.split_once('=').expect("formatted line");
+                    let index: usize = index.parse().expect("decimal index");
+                    assert_eq!(gate_label(index), Some(label), "invented label: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_gate_label_pairs_agrees_with_gate_label_pairs() {
+        // Composition invariants over representative inputs: the rendering is
+        // exactly one "<index>=<label>" line per gate_label_pairs pair, with no
+        // trailing newline, every rendered label is a real gate name, and the
+        // lines stay in declaration order.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+            vec![4, 2, 0, 4, 2, 0, 3, 1],
+        ] {
+            let rendered = render_gate_label_pairs(&indices);
+            let pairs = gate_label_pairs(&indices);
+            assert!(!rendered.is_empty(), "indices: {indices:?}");
+            assert!(!rendered.contains('\r'), "indices: {indices:?}");
+            assert!(!rendered.ends_with('\n'), "indices: {indices:?}");
+
+            let lines: Vec<&str> = rendered.lines().collect();
+            if pairs.is_empty() {
+                assert_eq!(rendered, "no gates", "indices: {indices:?}");
+                assert_eq!(lines.len(), 1, "indices: {indices:?}");
+            } else {
+                assert_eq!(lines.len(), pairs.len(), "indices: {indices:?}");
+                for (line, (index, label)) in lines.iter().zip(pairs.iter()) {
+                    let (index_text, line_label) = line.split_once('=').expect("formatted line");
+                    let parsed: usize = index_text.parse().expect("decimal index");
+                    assert_eq!(parsed, *index, "index: {line}");
+                    assert_eq!(line_label, *label, "label: {line}");
+                    assert_eq!(gate_label(parsed), Some(*label), "invented label: {line}");
+                    assert!(GATE_NAMES.contains(label), "invented label: {line}");
+                }
+                // Declaration order: indices strictly increasing.
+                let positions: Vec<usize> = lines
+                    .iter()
+                    .map(|line| {
+                        line.split_once('=')
+                            .expect("formatted line")
+                            .0
+                            .parse()
+                            .expect("decimal index")
+                    })
+                    .collect();
+                assert!(
+                    positions.windows(2).all(|pair| pair[0] < pair[1]),
+                    "not declaration order: {rendered:?}"
+                );
+            }
+        }
     }
 }

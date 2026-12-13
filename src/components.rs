@@ -135,6 +135,18 @@ pub fn normalized_component_count(names: &[String]) -> usize {
     component_inventory(&labels).len()
 }
 
+/// Number of distinct normalized component labels in `names`.
+///
+/// Pure composition: this forwards `names` unchanged to
+/// [`normalized_component_count`], so trimming through [`component_label`],
+/// dropping the `"none"` sentinel, deduplication and counting keep a single
+/// owner with no second label-count rule to drift. No I/O and no clock. An
+/// empty input, or one made only of blank / `"none"` names, yields zero; padded
+/// names collapse to their trimmed label and duplicates count once.
+pub fn component_label_count(names: &[String]) -> usize {
+    normalized_component_count(names)
+}
+
 /// Distinct, non-blank component labels in ascending order, as owned strings.
 ///
 /// Pure: it only reads `names`. Each name is normalized through [`component_label`]
@@ -382,6 +394,57 @@ mod tests {
             assert_eq!(
                 normalized_component_count(names),
                 component_inventory(&normalized).len(),
+                "case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_label_count_is_normalized_component_count_table_driven() {
+        let cases: &[(&str, Vec<String>, usize)] = &[
+            ("empty", vec![], 0),
+            ("mixed", vec!["cli".into(), "mcp".into(), "kg".into()], 3),
+            (
+                "duplicates",
+                vec![
+                    "cli".into(),
+                    "  cli  ".into(),
+                    "\tcli\t".into(),
+                    "mcp".into(),
+                    "mcp ".into(),
+                ],
+                2,
+            ),
+            (
+                "blanks",
+                vec![
+                    "".into(),
+                    "   ".into(),
+                    "\u{3000}".into(),
+                    "none".into(),
+                    "cli".into(),
+                    " \t\n ".into(),
+                ],
+                1,
+            ),
+            (
+                "unicode",
+                vec![
+                    "cli".into(),
+                    "cl\u{ef}".into(),
+                    "cli".into(),
+                    "МСП".into(),
+                    "mcp".into(),
+                    "mcp".into(),
+                ],
+                4,
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(component_label_count(names), *expected, "case: {label}");
+            assert_eq!(
+                component_label_count(names),
+                normalized_component_count(names),
                 "case: {label}"
             );
         }
