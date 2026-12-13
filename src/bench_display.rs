@@ -509,6 +509,32 @@ pub fn unsolved_total(observations: &[Observation]) -> usize {
     total_attempted(observations).saturating_sub(total_solved(observations))
 }
 
+/// The unsolved-trial rate as an integer percentage across every observation.
+///
+/// Pure and deterministic: the numerator is exactly [`unsolved_total`] and the
+/// denominator is exactly [`total_attempted`] — no second summation, no I/O,
+/// clock, global state or floating-point arithmetic. Both counts are widened to
+/// `u128` before multiplying by 100, so even a saturated [`usize::MAX`] numerator
+/// cannot overflow; the truncating integer division then yields a whole-number
+/// percent in `0..=100`. An empty slice (or any slice whose attempted count is
+/// zero) yields zero instead of dividing by zero. A malformed slice whose summed
+/// solved count exceeds its summed attempted count has an [`unsolved_total`] of
+/// zero and therefore reads as 0%, never a wrapped or impossible rate.
+///
+/// This is the rate computed directly from the real unsolved count, not the
+/// complement of [`solved_rate`]: where [`solved_rate`] truncates (`1/3` reads as
+/// 33), this reads as 66 from the 2 unsolved trials rather than 67. An empty
+/// slice has no denominator, so it reads as 0 here, while [`failure_rate`] — the
+/// complement of the *reported* solved rate — reads as 100.
+pub fn unsolved_rate(observations: &[Observation]) -> u32 {
+    let unsolved = unsolved_total(observations) as u128;
+    let attempted = total_attempted(observations) as u128;
+    if attempted == 0 {
+        return 0;
+    }
+    (unsolved * 100 / attempted).min(100) as u32
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -1698,5 +1724,124 @@ mod unsolved_total_tests {
         obs.provenance.clear();
         obs.metric.clear();
         assert_eq!(unsolved_total(&[obs]), 453);
+    }
+}
+
+#[cfg(test)]
+mod unsolved_rate_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_rates_for_empty_all_solved_none_mixed_and_overflow() {
+        // (solved, total) rows -> exact integer percent of unsolved, taken from
+        // the real unsolved count and truncated, then clamped to 100.
+        let cases: [(&[(usize, usize)], u32); 12] = [
+            (&[], 0),                         // empty slice: no denominator -> 0
+            (&[(10, 10)], 0),                 // all solved -> 0
+            (&[(500, 500), (7, 7)], 0),       // all solved across rows -> 0
+            (&[(0, 500)], 100),               // none solved -> 100
+            (&[(0, 500), (0, 10)], 100),      // none solved across rows -> 100
+            (&[(47, 500)], 90),               // 453/500 = 90.6 -> 90 (direct truncation)
+            (&[(1, 3)], 66),                  // 2/3 = 66.6 -> 66, not the 67 complement
+            (&[(47, 500), (53, 500)], 90),    // aggregate: 900/1000 = 90
+            (&[(499, 500)], 0),               // 1/500 = 0.2 -> 0 (failure_rate reads 1)
+            (&[(usize::MAX, usize::MAX)], 0), // overflow: MAX*100 needs u128, unsolved 0 -> 0
+            (&[(0, usize::MAX)], 100),        // MAX/MAX = 100; u128 intermediate
+            (&[(usize::MAX, 1)], 0),          // malformed solved > total -> unsolved_total 0
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(unsolved_rate(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same rate.
+            assert_eq!(unsolved_rate(&observations), unsolved_rate(&observations));
+        }
+    }
+
+    #[test]
+    fn is_composed_only_from_unsolved_total_and_total_attempted() {
+        // No new summation: the rate is exactly `unsolved_total * 100 /
+        // total_attempted`, widened to u128, zero on a zero denominator and
+        // clamped to 100 — never a second, independently-derived figure.
+        let cases: [&[(usize, usize)]; 7] = [
+            &[],
+            &[(10, 10)],
+            &[(0, 500)],
+            &[(47, 500)],
+            &[(47, 500), (53, 500)],
+            &[(0, usize::MAX)],
+            &[(usize::MAX, 1)],
+        ];
+
+        for rows in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            let unsolved = unsolved_total(&observations) as u128;
+            let attempted = total_attempted(&observations) as u128;
+            let expected = if attempted == 0 {
+                0
+            } else {
+                (unsolved * 100 / attempted).min(100) as u32
+            };
+            assert_eq!(unsolved_rate(&observations), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn is_the_direct_count_not_the_failure_rate_complement() {
+        // unsolved_rate truncates the raw unsolved/attempted ratio; where that
+        // differs from `100 - solved_rate`, the two must not be confused.
+        for (solved, total, direct, complement) in [
+            (47usize, 500usize, 90u32, 91u32),
+            (1, 3, 66, 67),
+            (499, 500, 0, 1),
+        ] {
+            let observations = [observation(solved, total)];
+            assert_eq!(
+                unsolved_rate(&observations),
+                direct,
+                "solved={solved}, total={total}"
+            );
+            assert_eq!(
+                failure_rate(&observations),
+                complement,
+                "solved={solved}, total={total}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_every_field_except_the_solved_and_total_counts() {
+        // Malformed or missing metadata cannot change the rate: it reads only
+        // the solved/total counts that unsolved_total and total_attempted use.
+        let mut obs = observation(47, 500);
+        obs.seed = None;
+        obs.dataset.clear();
+        obs.ci_method = "";
+        obs.ci = None;
+        obs.scorer.clear();
+        obs.provenance.clear();
+        obs.metric.clear();
+        assert_eq!(unsolved_rate(&[obs]), 90);
     }
 }

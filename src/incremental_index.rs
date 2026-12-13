@@ -700,9 +700,25 @@ pub fn index_delta_total(added: usize, changed: usize, removed: usize) -> usize 
     added.saturating_add(changed).saturating_add(removed)
 }
 
+/// Signed net change in the tracked-path count: `added - removed`.
+///
+/// Pure arithmetic: no state, no I/O, no clock. Each operand is converted with
+/// a saturating `min(usize::MAX as i64)` cap before the subtraction so an
+/// oversized count cannot wrap negative and read as a shrink. On 64-bit targets
+/// the literal `usize::MAX as i64` would wrap to `-1`, so the implemented cap is
+/// `usize::MAX.min(i64::MAX as usize)` — the largest `usize` that still fits in
+/// `i64`. The difference of two capped operands lies in `[-i64::MAX, i64::MAX]`,
+/// so the subtraction itself cannot overflow.
+pub fn index_delta_signed(added: usize, removed: usize) -> i64 {
+    let cap = usize::MAX.min(i64::MAX as usize);
+    let added = added.min(cap) as i64;
+    let removed = removed.min(cap) as i64;
+    added - removed
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{index_delta_total, render_index_delta};
+    use super::{index_delta_signed, index_delta_total, render_index_delta};
 
     #[test]
     fn render_index_delta_all_zero() {
@@ -760,6 +776,27 @@ mod tests {
                 index_delta_total(added, changed, removed),
                 expected,
                 "index_delta_total({added}, {changed}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn index_delta_signed_table_driven() {
+        let cases: &[(usize, usize, i64)] = &[
+            (0, 0, 0),                     // zero
+            (5, 0, 5),                     // growth
+            (3, 8, -5),                    // shrink
+            (4, 4, 0),                     // equal
+            (usize::MAX, 0, i64::MAX),     // growth saturates, never wraps
+            (0, usize::MAX, -i64::MAX),    // shrink saturates, never wraps
+            (usize::MAX, usize::MAX, 0),   // equal holds at the cap
+            (usize::MAX, 1, i64::MAX - 1), // cap minus one
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                index_delta_signed(added, removed),
+                expected,
+                "index_delta_signed({added}, {removed})"
             );
         }
     }
