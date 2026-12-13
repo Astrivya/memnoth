@@ -21,6 +21,11 @@
 //! [`Delivery`] for each [`subscription_matches`] hit. A repeated
 //! (subscription, fact) pair is emitted once, at its first match.
 //!
+//! [`SubscriptionRegistry`] holds subscriptions in memory. Registering
+//! validates through [`Subscription::validate`] and replaces any prior
+//! subscription with the same id in place; its dispatch delegates to
+//! [`dispatch`] over the registered subscriptions in list order.
+//!
 //! Everything here is pure: no I/O, no clocks, no storage. Callers supply
 //! ids, actors, and reasons, and this module only decides transitions, topic
 //! matches, and dispatch deliveries.
@@ -714,6 +719,69 @@ pub fn dispatch(events: &[ScopeEvent], subscriptions: &[Subscription]) -> Vec<De
     deliveries
 }
 
+/// Subscriptions held in memory, in registration order.
+///
+/// Registering a subscription whose id is already present replaces the
+/// prior entry in place, keeping its position, so the list never holds
+/// two subscriptions under one id. No persistence: the registry lives
+/// only as long as the value does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionRegistry {
+    subscriptions: Vec<Subscription>,
+}
+
+impl SubscriptionRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self {
+            subscriptions: Vec::new(),
+        }
+    }
+
+    /// Validate and store `subscription`, returning its id.
+    ///
+    /// Validation is [`Subscription::validate`], so a blank id, a blank
+    /// owner, an empty prefix list, or a blank prefix entry is refused
+    /// with [`SubscriptionError`] and the registry is left unchanged. A
+    /// subscription whose id is already registered replaces the prior
+    /// entry in place.
+    pub fn register(&mut self, subscription: Subscription) -> Result<String, SubscriptionError> {
+        subscription.validate()?;
+        let id = subscription.id.clone();
+        match self
+            .subscriptions
+            .iter_mut()
+            .find(|existing| existing.id == subscription.id)
+        {
+            Some(existing) => *existing = subscription,
+            None => self.subscriptions.push(subscription),
+        }
+        Ok(id)
+    }
+
+    /// Drop the subscription with `id`. Returns false when none is stored.
+    pub fn remove(&mut self, id: &str) -> bool {
+        match self.subscriptions.iter().position(|s| s.id == id) {
+            Some(index) => {
+                self.subscriptions.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The registered subscriptions, in registration order.
+    pub fn list(&self) -> &[Subscription] {
+        &self.subscriptions
+    }
+
+    /// Fan `events` out to the registered subscriptions by topic, by
+    /// delegating to [`dispatch`].
+    pub fn dispatch_events(&self, events: &[ScopeEvent]) -> Vec<Delivery> {
+        dispatch(events, &self.subscriptions)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,5 +1155,146 @@ mod tests {
         )];
         assert_eq!(dispatch(&events, &[]), Vec::<Delivery>::new());
         assert_eq!(dispatch(&[], &[sub()]), Vec::<Delivery>::new());
+    }
+
+    #[test]
+    fn registry_register_replaces_prior_with_same_id() {
+        let mut registry = SubscriptionRegistry::new();
+        assert_eq!(registry.register(sub()), Ok("sub-1".to_string()));
+        assert_eq!(registry.list(), &[sub()]);
+
+        let replacement = Subscription {
+            id: "sub-1".to_string(),
+            owner: "bo@example.test".to_string(),
+            topic_prefixes: vec!["other.".to_string()],
+        };
+        assert_eq!(
+            registry.register(replacement.clone()),
+            Ok("sub-1".to_string())
+        );
+        assert_eq!(registry.list(), &[replacement]);
+
+        let second = Subscription {
+            id: "sub-2".to_string(),
+            owner: "ana@example.test".to_string(),
+            topic_prefixes: vec!["vault.".to_string()],
+        };
+        assert_eq!(registry.register(second.clone()), Ok("sub-2".to_string()));
+        assert_eq!(
+            registry.list(),
+            &[
+                Subscription {
+                    id: "sub-1".to_string(),
+                    owner: "bo@example.test".to_string(),
+                    topic_prefixes: vec!["other.".to_string()],
+                },
+                second,
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_remove_stops_delivery() {
+        let mut registry = SubscriptionRegistry::new();
+        registry.register(sub()).unwrap();
+        let events = vec![ScopeEvent::new(
+            "fact-1",
+            FactScope::project("payments"),
+            "vault.fact.superseded",
+        )];
+        assert_eq!(
+            registry.dispatch_events(&events),
+            vec![Delivery {
+                subscription_id: "sub-1".to_string(),
+                fact_id: "fact-1".to_string(),
+            }]
+        );
+
+        assert!(registry.remove("sub-1"));
+        assert!(registry.list().is_empty());
+        assert_eq!(registry.dispatch_events(&events), Vec::<Delivery>::new());
+        assert!(!registry.remove("sub-1"));
+        assert!(!registry.remove("sub-unknown"));
+    }
+
+    #[test]
+    fn registry_register_refuses_blank_id_or_prefix() {
+        let mut registry = SubscriptionRegistry::new();
+        assert_eq!(
+            registry.register(Subscription {
+                id: "  ".to_string(),
+                owner: "ana@example.test".to_string(),
+                topic_prefixes: vec!["graph.".to_string()],
+            }),
+            Err(SubscriptionError::EmptyId)
+        );
+        assert_eq!(
+            registry.register(Subscription {
+                id: "sub-1".to_string(),
+                owner: "ana@example.test".to_string(),
+                topic_prefixes: vec!["".to_string()],
+            }),
+            Err(SubscriptionError::EmptyTopicPrefix)
+        );
+        assert_eq!(
+            registry.register(Subscription {
+                id: "sub-1".to_string(),
+                owner: "ana@example.test".to_string(),
+                topic_prefixes: vec!["graph.".to_string(), " ".to_string()],
+            }),
+            Err(SubscriptionError::EmptyTopicPrefix)
+        );
+        assert!(registry.list().is_empty());
+
+        registry.register(sub()).unwrap();
+        assert_eq!(
+            registry.register(Subscription {
+                id: "sub-1".to_string(),
+                owner: "ana@example.test".to_string(),
+                topic_prefixes: vec!["".to_string()],
+            }),
+            Err(SubscriptionError::EmptyTopicPrefix)
+        );
+        assert_eq!(registry.list(), &[sub()]);
+    }
+
+    #[test]
+    fn registry_dispatch_matches_free_dispatch() {
+        let wide = Subscription {
+            id: "sub-2".to_string(),
+            owner: "bo@example.test".to_string(),
+            topic_prefixes: vec!["vault.".to_string()],
+        };
+        let subscriptions = vec![sub(), wide];
+        let mut registry = SubscriptionRegistry::new();
+        for subscription in &subscriptions {
+            registry.register(subscription.clone()).unwrap();
+        }
+
+        let events = vec![
+            ScopeEvent::new(
+                "fact-1",
+                FactScope::project("payments"),
+                "vault.fact.superseded",
+            ),
+            ScopeEvent::new(
+                "fact-2",
+                FactScope::team("platform"),
+                "vault.manifest.published",
+            ),
+            ScopeEvent::new("fact-3", FactScope::org("acme"), "other.published"),
+        ];
+        assert_eq!(
+            registry.dispatch_events(&events),
+            dispatch(&events, &subscriptions)
+        );
+        assert_eq!(
+            registry.dispatch_events(&events),
+            dispatch(&events, registry.list())
+        );
+        assert_eq!(
+            SubscriptionRegistry::new().dispatch_events(&events),
+            Vec::<Delivery>::new()
+        );
     }
 }
