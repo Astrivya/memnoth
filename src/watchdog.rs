@@ -20,6 +20,13 @@
 //!   below the policy floor once enough decisions exist, yields a
 //!   *suggestion* to suspend. The suggestion is a value; suspending anything
 //!   is a decision for the caller and the human who owns the contract.
+//! * **Tick sweep.** [`tick`] folds one batch of [`Signal`] observations
+//!   into the caller's proposal list: a fresher repeat sighting updates the
+//!   open packet in place, a stale replay changes nothing, and a genuinely
+//!   new signal appends one new proposed packet (confidence permitting).
+//!   The sweep also snapshots the per-kind futility suggestion. It decides
+//!   no proposal and suspends nothing; both outcomes stay with the caller
+//!   and the human who owns the contract.
 //!
 //! This slice is `std`-only and is not wired into the crate yet, so it can be
 //! exercised standalone (`rustc --test watchdog.rs`). The dedupe and evidence
@@ -546,6 +553,281 @@ pub fn futility_suggestion(
     None
 }
 
+/// One typed observation presented to a [`tick`] sweep: a proposal-to-be,
+/// minus identity, confidence and any decision. Those are derived by the
+/// sweep from the signal and the [`TickPolicy`], never carried by the
+/// signal itself.
+///
+/// `observed_at_ms` is the sweep time of this observation and is
+/// authoritative for freshness: the sweep stamps it onto the candidate
+/// packet's evidence copies (evidence identity excludes observation time,
+/// per [`WatchProposal::evidence_hash`], so identity is unaffected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signal {
+    pub kind: ProposalKind,
+    pub subject: String,
+    pub evidence_refs: Vec<EvidenceRef>,
+    pub observed_at_ms: i64,
+}
+
+impl Signal {
+    pub fn new(
+        kind: ProposalKind,
+        subject: impl Into<String>,
+        evidence_refs: Vec<EvidenceRef>,
+        observed_at_ms: i64,
+    ) -> Self {
+        Self {
+            kind,
+            subject: subject.into(),
+            evidence_refs,
+            observed_at_ms,
+        }
+    }
+}
+
+/// Thresholds a [`tick`] sweep applies when folding signals into proposals.
+///
+/// The defaults are starting values to falsify in a pilot (a `Medium`
+/// confidence floor for admitting a *new* packet, two distinct evidence
+/// rows for `Medium` and three for `High`, and the slice-1 futility
+/// defaults), not measured claims. A zero evidence threshold turns that
+/// confidence leg off, matching the zero-leg rule in [`FutilityPolicy`].
+/// [`TickPolicy::default`] leaves `watchdog_id` empty, so a sweep under it
+/// can mint nothing until the caller names its watchdog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickPolicy {
+    /// Watchdog identity stamped on proposals this sweep creates; it is
+    /// part of the dedupe key, so it must match the identity already
+    /// carried by the packets in the sweep's list.
+    pub watchdog_id: String,
+    /// Minimum derived confidence for admitting a *new* proposal. The
+    /// floor gates creation only: a fresher repeat sighting of an
+    /// already-admitted packet still refreshes it.
+    pub confidence_floor: ConfidenceRank,
+    /// Distinct evidence rows at or above which confidence is `Medium`.
+    pub medium_min_evidence_refs: usize,
+    /// Distinct evidence rows at or above which confidence is `High`.
+    pub high_min_evidence_refs: usize,
+    /// Futility thresholds, applied per kind to decided history.
+    pub futility: FutilityPolicy,
+}
+
+impl TickPolicy {
+    pub fn new(watchdog_id: impl Into<String>) -> Self {
+        Self {
+            watchdog_id: watchdog_id.into(),
+            confidence_floor: ConfidenceRank::Medium,
+            medium_min_evidence_refs: 2,
+            high_min_evidence_refs: 3,
+            futility: FutilityPolicy::default(),
+        }
+    }
+
+    /// The confidence derived for a signal from its evidence alone:
+    /// distinct evidence rows (same source, reference and hash count
+    /// once) are weighed against the policy thresholds.
+    pub fn confidence_for(&self, evidence_refs: &[EvidenceRef]) -> ConfidenceRank {
+        let distinct = distinct_evidence_count(evidence_refs);
+        if self.high_min_evidence_refs > 0 && distinct >= self.high_min_evidence_refs {
+            ConfidenceRank::High
+        } else if self.medium_min_evidence_refs > 0 && distinct >= self.medium_min_evidence_refs {
+            ConfidenceRank::Medium
+        } else {
+            ConfidenceRank::Low
+        }
+    }
+}
+
+impl Default for TickPolicy {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
+}
+
+fn distinct_evidence_count(evidence_refs: &[EvidenceRef]) -> usize {
+    let mut parts: Vec<(&str, &str, &str)> = evidence_refs
+        .iter()
+        .map(|item| {
+            (
+                item.source.as_str(),
+                item.reference.as_str(),
+                item.hash.as_str(),
+            )
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.len()
+}
+
+/// A per-kind futility suggestion carried in a [`TickReport`]. A value for
+/// the caller only: returning it changes no proposal and suspends nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindFutilitySuggestion {
+    pub kind: ProposalKind,
+    pub suggestion: FutilitySuggestion,
+}
+
+/// What one [`tick`] sweep did with its signals.
+///
+/// Every signal lands in exactly one bucket, so `created.len() +
+/// updated.len() + stale_ignored + below_confidence_floor +
+/// invalid_signals + decided_ignored` equals the number of signals fed
+/// in. `created` and `updated` carry proposal ids in processing order
+/// (an id repeats in `updated` if the same packet was refreshed twice).
+/// Counted outcomes are frozen at sweep time from the same identity
+/// rules the packets themselves use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TickReport {
+    /// Ids of new proposed packets appended by this sweep.
+    pub created: Vec<String>,
+    /// Ids of existing open packets refreshed by a fresher sighting.
+    pub updated: Vec<String>,
+    /// Signals whose dedupe key matched an open packet but whose
+    /// evidence was not fresher (an equal-time replay counts here too):
+    /// nothing was refreshed.
+    pub stale_ignored: usize,
+    /// New signals whose derived confidence fell below the policy floor.
+    pub below_confidence_floor: usize,
+    /// Signals dropped before identity was considered: blank subject, no
+    /// evidence refs, or a packet that could not be built under the
+    /// policy's watchdog identity.
+    pub invalid_signals: usize,
+    /// Signals whose dedupe key matched an already-decided packet. A
+    /// decided packet accrues no sightings, so the signal is dropped.
+    pub decided_ignored: usize,
+    /// Per-kind futility suggestions, in taxonomy order, snapshotted
+    /// from decided history before the sweep mutated anything.
+    pub futility_suggestions: Vec<KindFutilitySuggestion>,
+}
+
+/// Fold one batch of signals into the caller's proposal list, in order.
+///
+/// The list is the caller's pool for this watchdog. It may hold decided
+/// packets alongside open ones: decided entries are read only for the
+/// per-kind futility snapshot (taken before the sweep, in list order,
+/// which the caller keeps chronological) and are never modified. Open
+/// entries are the only ones a sighting can refresh.
+///
+/// Per signal, exactly one outcome is recorded in the [`TickReport`]:
+///
+/// * blank subject or no evidence: dropped as invalid;
+/// * dedupe key (see [`compute_dedupe_key`]) matches an open packet: the
+///   packet is refreshed in place when the sighting is fresher (see
+///   [`WatchProposal::record_sighting`]), otherwise the replay is stale;
+/// * dedupe key matches a decided packet: dropped, since a decided
+///   packet accrues no sightings;
+/// * no match and derived confidence ([`TickPolicy::confidence_for`])
+///   below the floor: dropped;
+/// * no match and confidence at or above the floor: one new proposed
+///   packet is appended, stamped with the signal's observation time and
+///   a deterministic id derived from its dedupe key. It carries no
+///   suggested action: drafting preview text stays with the caller.
+///
+/// The sweep decides no proposal and suspends nothing. Futility
+/// suggestions come back as data in the report; acting on one is a
+/// decision for the caller and the human who owns the contract.
+pub fn tick(signals: &[Signal], open: &mut Vec<WatchProposal>, policy: &TickPolicy) -> TickReport {
+    let mut report = TickReport {
+        futility_suggestions: futility_snapshot(open, &policy.futility),
+        ..TickReport::default()
+    };
+    for signal in signals {
+        if signal.subject.trim().is_empty() || signal.evidence_refs.is_empty() {
+            report.invalid_signals += 1;
+            continue;
+        }
+        let evidence: Vec<EvidenceRef> = signal
+            .evidence_refs
+            .iter()
+            .cloned()
+            .map(|mut item| {
+                item.observed_at_ms = signal.observed_at_ms;
+                item
+            })
+            .collect();
+        let confidence = policy.confidence_for(&evidence);
+        let mut candidate = match WatchProposal::new(
+            "tick:candidate",
+            &policy.watchdog_id,
+            signal.kind,
+            vec![signal.subject.clone()],
+            evidence,
+            confidence,
+            None,
+            signal.observed_at_ms,
+        ) {
+            Ok(packet) => packet,
+            Err(_) => {
+                report.invalid_signals += 1;
+                continue;
+            }
+        };
+        let matched = open.iter().position(|existing| {
+            compute_dedupe_key(
+                &existing.watchdog_id,
+                existing.kind,
+                &existing.subject_refs,
+                &existing.evidence_hash(),
+            ) == candidate.dedupe_key
+        });
+        if let Some(index) = matched {
+            if !open[index].is_open() {
+                report.decided_ignored += 1;
+                continue;
+            }
+            if open[index].record_sighting(&candidate) {
+                let id = open[index].id.clone();
+                report.updated.push(id);
+            } else {
+                report.stale_ignored += 1;
+            }
+            continue;
+        }
+        if !candidate.confidence.meets_floor(policy.confidence_floor) {
+            report.below_confidence_floor += 1;
+            continue;
+        }
+        let base_id = format!("{}:{}", policy.watchdog_id, candidate.dedupe_key);
+        candidate.id = unique_proposal_id(open, &base_id);
+        report.created.push(candidate.id.clone());
+        open.push(candidate);
+    }
+    report
+}
+
+/// The per-kind futility suggestion for each kind whose decided history
+/// supports one, in taxonomy order. Only decided entries enter a kind's
+/// history, in list order; open entries neither count nor break a run.
+fn futility_snapshot(
+    open: &[WatchProposal],
+    policy: &FutilityPolicy,
+) -> Vec<KindFutilitySuggestion> {
+    let mut suggestions = Vec::new();
+    for kind in ProposalKind::ALL {
+        let history: Vec<ProposalState> = open
+            .iter()
+            .filter(|packet| packet.kind == kind && !packet.is_open())
+            .map(|packet| packet.state)
+            .collect();
+        if let Some(suggestion) = futility_suggestion(&history, policy) {
+            suggestions.push(KindFutilitySuggestion { kind, suggestion });
+        }
+    }
+    suggestions
+}
+
+fn unique_proposal_id(open: &[WatchProposal], base_id: &str) -> String {
+    let mut id = base_id.to_string();
+    let mut suffix = 2_u64;
+    while open.iter().any(|packet| packet.id == id) {
+        id = format!("{base_id}:{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +1059,186 @@ mod tests {
         };
         let history = [Dismissed; 12];
         assert_eq!(futility_suggestion(&history, &policy), None);
+    }
+
+    fn signal(
+        kind: ProposalKind,
+        subject: &str,
+        evidence_hashes: &[&str],
+        observed_at_ms: i64,
+    ) -> Signal {
+        Signal::new(
+            kind,
+            subject,
+            evidence_hashes
+                .iter()
+                .map(|hash| EvidenceRef::new("vault", "decision:412", *hash, observed_at_ms))
+                .collect(),
+            observed_at_ms,
+        )
+    }
+
+    fn tick_outcomes(report: &TickReport) -> usize {
+        report.created.len()
+            + report.updated.len()
+            + report.stale_ignored
+            + report.below_confidence_floor
+            + report.invalid_signals
+            + report.decided_ignored
+    }
+
+    #[test]
+    fn tick_creates_proposal_for_new_signal() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open: Vec<WatchProposal> = Vec::new();
+        // Two distinct evidence rows derive Medium, meeting the floor.
+        let incoming = signal(ProposalKind::GraphDrift, "n:1", &["aaa", "bbb"], 100);
+        let report = tick(&[incoming], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 1);
+        assert_eq!(report.updated.len(), 0);
+        assert_eq!(report.created.len(), 1);
+        assert_eq!(open.len(), 1);
+        let created = &open[0];
+        assert_eq!(created.id, report.created[0]);
+        assert_eq!(created.watchdog_id, "wd-test");
+        assert_eq!(created.kind, ProposalKind::GraphDrift);
+        assert_eq!(created.subject_refs, vec!["n:1".to_string()]);
+        assert_eq!(created.confidence, ConfidenceRank::Medium);
+        assert_eq!(created.state, ProposalState::Proposed);
+        assert!(created.is_open());
+        assert_eq!(created.suggested_action, None);
+        assert_eq!(created.first_seen_at_ms, 100);
+        assert_eq!(created.last_seen_at_ms, 100);
+        assert_eq!(created.latest_evidence_at_ms(), Some(100));
+        assert_eq!(created.sightings, 1);
+        assert!(report.futility_suggestions.is_empty());
+    }
+
+    #[test]
+    fn tick_duplicate_fresh_sighting_updates_in_place() {
+        let policy = TickPolicy::new("wd-test");
+        // Existing packet from the shared fixture: one evidence row at 100.
+        let mut open = vec![proposal(
+            "p1",
+            ProposalKind::SessionStuck,
+            &["lease:9"],
+            "aaa",
+            100,
+        )];
+        let incoming = signal(ProposalKind::SessionStuck, "lease:9", &["aaa"], 200);
+        let report = tick(&[incoming], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 1);
+        assert_eq!(report.created.len(), 0);
+        assert_eq!(report.updated, vec!["p1".to_string()]);
+        assert_eq!(open.len(), 1, "a fresh sighting mints no duplicate");
+        assert_eq!(open[0].id, "p1");
+        assert_eq!(open[0].sightings, 2);
+        assert_eq!(open[0].first_seen_at_ms, 100);
+        assert_eq!(open[0].last_seen_at_ms, 200);
+        assert_eq!(open[0].latest_evidence_at_ms(), Some(200));
+        assert_eq!(open[0].state, ProposalState::Proposed);
+    }
+
+    #[test]
+    fn tick_stale_replay_is_ignored() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open = vec![proposal(
+            "p1",
+            ProposalKind::SessionStuck,
+            &["lease:9"],
+            "aaa",
+            200,
+        )];
+        let older = signal(ProposalKind::SessionStuck, "lease:9", &["aaa"], 100);
+        let equal = signal(ProposalKind::SessionStuck, "lease:9", &["aaa"], 200);
+        let report = tick(&[older, equal], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 2);
+        assert_eq!(report.stale_ignored, 2);
+        assert_eq!(report.created.len(), 0);
+        assert_eq!(report.updated.len(), 0);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].sightings, 1);
+        assert_eq!(open[0].last_seen_at_ms, 200);
+        assert_eq!(open[0].latest_evidence_at_ms(), Some(200));
+    }
+
+    #[test]
+    fn tick_reports_futility_suggestion_per_kind_without_suspending() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open = vec![
+            proposal("c1", ProposalKind::CostAnomaly, &["acct:a"], "aaa", 100),
+            proposal("c2", ProposalKind::CostAnomaly, &["acct:b"], "aaa", 200),
+            proposal("c3", ProposalKind::CostAnomaly, &["acct:c"], "aaa", 300),
+            proposal("g1", ProposalKind::GraphDrift, &["n:1"], "aaa", 400),
+        ];
+        for packet in open.iter_mut().take(3) {
+            assert!(packet.dismiss());
+        }
+        assert!(open[3].accept());
+        let report = tick(&[], &mut open, &policy);
+        assert_eq!(
+            report.futility_suggestions,
+            vec![KindFutilitySuggestion {
+                kind: ProposalKind::CostAnomaly,
+                suggestion: FutilitySuggestion::ConsecutiveDismissals {
+                    count: 3,
+                    threshold: 3,
+                },
+            }]
+        );
+        // The suggestion is data only: every packet keeps its state.
+        assert_eq!(open.len(), 4);
+        assert!(
+            open.iter()
+                .take(3)
+                .all(|p| p.state == ProposalState::Dismissed)
+        );
+        assert_eq!(open[3].state, ProposalState::Accepted);
+    }
+
+    #[test]
+    fn tick_skips_new_signal_below_the_confidence_floor() {
+        let policy = TickPolicy::new("wd-test");
+        assert_eq!(policy.futility, FutilityPolicy::default());
+        // One distinct evidence row derives Low, under the Medium floor.
+        let thin = signal(ProposalKind::ToolFailure, "tool:x", &["aaa"], 100);
+        assert_eq!(
+            policy.confidence_for(&thin.evidence_refs),
+            ConfidenceRank::Low
+        );
+        let mut open: Vec<WatchProposal> = Vec::new();
+        let report = tick(&[thin], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 1);
+        assert_eq!(report.below_confidence_floor, 1);
+        assert_eq!(report.created.len(), 0);
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn tick_drops_invalid_signals_without_creating() {
+        let policy = TickPolicy::new("wd-test");
+        let blank_subject = signal(ProposalKind::GraphDrift, "  ", &["aaa", "bbb"], 100);
+        let no_evidence = Signal::new(ProposalKind::GraphDrift, "n:1", vec![], 100);
+        let mut open: Vec<WatchProposal> = Vec::new();
+        let report = tick(&[blank_subject, no_evidence], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 2);
+        assert_eq!(report.invalid_signals, 2);
+        assert_eq!(report.created.len(), 0);
+        assert!(open.is_empty());
+    }
+
+    #[test]
+    fn tick_second_new_signal_in_same_sweep_is_a_sighting() {
+        let policy = TickPolicy::new("wd-test");
+        let mut open: Vec<WatchProposal> = Vec::new();
+        let first = signal(ProposalKind::GraphDrift, "n:1", &["aaa", "bbb"], 100);
+        let second = signal(ProposalKind::GraphDrift, "n:1", &["aaa", "bbb"], 200);
+        let report = tick(&[first, second], &mut open, &policy);
+        assert_eq!(tick_outcomes(&report), 2);
+        assert_eq!(report.created.len(), 1);
+        assert_eq!(report.updated, vec![report.created[0].clone()]);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].sightings, 2);
+        assert_eq!(open[0].last_seen_at_ms, 200);
     }
 }
