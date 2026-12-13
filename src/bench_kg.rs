@@ -431,6 +431,23 @@ fn index_budget(root: &Path, budget_ms: u64) -> Result<Value> {
     }))
 }
 
+/// Render the one-line summary of a KG bench result without I/O or a clock.
+///
+/// `precision` is a label the engine itself prints via [`Precision::label`];
+/// an unknown label falls back to the default tier, the same rule `observe`
+/// applies to an answer. `queries` is the `mn-kg-result/1` report's `cases`
+/// count and `misses` its `failed` count. A miss count above the query count
+/// is clamped and the passed count saturates, so a corrupt report can shrink
+/// the summary but can never overflow it.
+pub fn render_kg_bench_summary(precision: &str, queries: usize, misses: usize) -> String {
+    let label = Precision::parse(precision)
+        .unwrap_or(Precision::Lexical)
+        .label();
+    let misses = misses.min(queries);
+    let passed = queries.saturating_sub(misses);
+    format!("kg-verify {label}: {queries} queries, {passed} passed, {misses} misses")
+}
+
 /// `mn bench kg-verify` — non-zero when any deterministic case fails.
 pub fn run(verify_args: &KgVerifyArgs) -> Result<Outcome> {
     let default = Path::new("ci").join("kg-verify-cases.json");
@@ -526,5 +543,91 @@ mod tests {
         // There is no wall-clock timestamp source in this lane: do not invent
         // an observation date out of the fixture's seeded data.
         assert!(report.get("observed_at").is_none());
+    }
+
+    #[test]
+    fn render_kg_bench_summary_is_table_exact_for_real_labels_and_counts() {
+        // The vocabulary is borrowed, never invented: these are the labels the
+        // graph engine prints in `answer.precision.label()`.
+        assert_eq!(Precision::Lexical.label(), "lexical");
+        assert_eq!(Precision::TreeSitter.label(), "tree-sitter");
+        assert_eq!(Precision::Lsp.label(), "lsp");
+
+        // The two saturated cases are built from the same constant rather than
+        // from a platform-specific decimal literal.
+        let max = usize::MAX.to_string();
+        let all_misses = format!("kg-verify lsp: {max} queries, 0 passed, {max} misses");
+        let no_misses = format!("kg-verify lexical: {max} queries, {max} passed, 0 misses");
+
+        for (precision, queries, misses, expected) in [
+            // Every precision label present, each with a distinct count.
+            (
+                "lexical",
+                10,
+                0,
+                "kg-verify lexical: 10 queries, 10 passed, 0 misses",
+            ),
+            (
+                "tree-sitter",
+                10,
+                3,
+                "kg-verify tree-sitter: 10 queries, 7 passed, 3 misses",
+            ),
+            (
+                "lsp",
+                13,
+                4,
+                "kg-verify lsp: 13 queries, 9 passed, 4 misses",
+            ),
+            // Alternate spellings parse to the same canonical label.
+            (
+                "tree_sitter",
+                10,
+                1,
+                "kg-verify tree-sitter: 10 queries, 9 passed, 1 misses",
+            ),
+            (
+                "TREESITTER",
+                10,
+                1,
+                "kg-verify tree-sitter: 10 queries, 9 passed, 1 misses",
+            ),
+            // Unknown labels fall back to the default tier, not a new label.
+            (
+                "quantum",
+                10,
+                1,
+                "kg-verify lexical: 10 queries, 9 passed, 1 misses",
+            ),
+            // Zero cases, no misses.
+            (
+                "lexical",
+                0,
+                0,
+                "kg-verify lexical: 0 queries, 0 passed, 0 misses",
+            ),
+            // Zero queries with a corrupt miss count must not underflow.
+            (
+                "lsp",
+                0,
+                usize::MAX,
+                "kg-verify lsp: 0 queries, 0 passed, 0 misses",
+            ),
+            // Overflow: misses are clamped to queries; nothing is added.
+            (
+                "tree-sitter",
+                5,
+                usize::MAX,
+                "kg-verify tree-sitter: 5 queries, 0 passed, 5 misses",
+            ),
+            ("lsp", usize::MAX, usize::MAX, all_misses.as_str()),
+            ("lexical", usize::MAX, 0, no_misses.as_str()),
+        ] {
+            assert_eq!(
+                render_kg_bench_summary(precision, queries, misses),
+                expected,
+                "precision={precision:?} queries={queries} misses={misses}"
+            );
+        }
     }
 }

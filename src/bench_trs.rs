@@ -67,7 +67,7 @@ struct Op {
 /// One case's observed result, including the facts it actually returned so a
 /// failure is diagnosable without re-running a model.
 #[derive(Debug, Clone, serde::Serialize)]
-struct CaseResult {
+pub struct CaseResult {
     id: String,
     entity: String,
     kind: String,
@@ -301,6 +301,35 @@ pub fn run(verify_args: &crate::bench::TrsVerifyArgs) -> Result<Outcome> {
     Ok(outcome)
 }
 
+/// Render the suite's real state as one deterministic line. `cases` is the
+/// fixture total, `scored` the cases that reached a verdict, and `errors` the
+/// verdicts that failed the fixture's ground truth (a subset of `scored`).
+/// The passed count is derived from what was actually observed (`scored` minus
+/// `errors`) rather than trusted from a caller, and saturates at zero so an
+/// inconsistent input can never wrap into a huge number. `clean` reports no
+/// failing verdicts and `complete` reports that every case was scored; both
+/// use Rust's lowercase `Display`, matching the `gate` wording in `run`.
+pub fn render_bench_trs_summary(cases: usize, scored: usize, errors: usize) -> String {
+    let passed = scored.saturating_sub(errors);
+    let clean = errors == 0;
+    let complete = scored == cases;
+    let gate = if clean && complete { "pass" } else { "fail" };
+    format!(
+        "trs-verify — cases {cases}, scored {scored}, passed {passed}, errors {errors}, \
+         clean {clean}, complete {complete}, gate {gate}"
+    )
+}
+
+/// Derive the same summary from the module's primary result type. Every row in
+/// `results` produced a verdict, so `scored` equals `cases`; an error is a row
+/// whose observed facts did not match the fixture's ground truth (`passed`
+/// false). This is the typed counterpart of [`render_bench_trs_summary`].
+pub fn render_bench_trs_results(results: &[CaseResult]) -> String {
+    let cases = results.len();
+    let errors = results.iter().filter(|row| !row.passed).count();
+    render_bench_trs_summary(cases, cases, errors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +389,108 @@ mod tests {
         // There is no wall-clock timestamp source in this lane: do not invent
         // an observation date out of the fixture's logical `at` values.
         assert!(report.get("observed_at").is_none());
+    }
+
+    #[test]
+    fn the_summary_is_exact_for_zero_mixed_and_overflow_counts() {
+        let max = usize::MAX;
+        let rows: &[(&str, usize, usize, usize, String)] = &[
+            (
+                "zero",
+                0,
+                0,
+                0,
+                "trs-verify — cases 0, scored 0, passed 0, errors 0, clean true, complete true, gate pass"
+                    .into(),
+            ),
+            (
+                "clean full pass",
+                7,
+                7,
+                0,
+                "trs-verify — cases 7, scored 7, passed 7, errors 0, clean true, complete true, gate pass"
+                    .into(),
+            ),
+            (
+                "mixed with one failure",
+                10,
+                8,
+                2,
+                "trs-verify — cases 10, scored 8, passed 6, errors 2, clean false, complete false, gate fail"
+                    .into(),
+            ),
+            (
+                "mixed with unscored cases",
+                10,
+                7,
+                2,
+                "trs-verify — cases 10, scored 7, passed 5, errors 2, clean false, complete false, gate fail"
+                    .into(),
+            ),
+            (
+                "errors exceed scored so passed saturates",
+                5,
+                2,
+                9,
+                "trs-verify — cases 5, scored 2, passed 0, errors 9, clean false, complete false, gate fail"
+                    .into(),
+            ),
+            (
+                "every count at usize::MAX",
+                max,
+                max,
+                max,
+                format!(
+                    "trs-verify — cases {max}, scored {max}, passed 0, errors {max}, clean false, complete true, gate fail"
+                ),
+            ),
+            (
+                "scored at usize::MAX with one error",
+                max,
+                max,
+                1,
+                format!(
+                    "trs-verify — cases {max}, scored {max}, passed {}, errors 1, clean false, complete true, gate fail",
+                    max - 1
+                ),
+            ),
+        ];
+        for (label, cases, scored, errors, expected) in rows {
+            let actual = render_bench_trs_summary(*cases, *scored, *errors);
+            assert_eq!(&actual, expected, "{label}");
+            assert!(!actual.contains('\n'), "{label} must be one line");
+        }
+    }
+
+    #[test]
+    fn the_summary_derives_counts_from_the_primary_result_type() {
+        let case = |id: &str, passed: bool| CaseResult {
+            id: id.to_string(),
+            entity: "e".to_string(),
+            kind: "current".to_string(),
+            passed,
+            expected: Vec::new(),
+            observed: Vec::new(),
+            expected_authors: None,
+            observed_authors: None,
+            expected_added: None,
+            observed_added: None,
+            expected_removed: None,
+            observed_removed: None,
+            reason: if passed {
+                String::new()
+            } else {
+                "mismatch in: facts".to_string()
+            },
+        };
+        assert_eq!(
+            render_bench_trs_results(&[]),
+            "trs-verify — cases 0, scored 0, passed 0, errors 0, clean true, complete true, gate pass"
+        );
+        let rows = [case("a", true), case("b", false), case("c", true)];
+        assert_eq!(
+            render_bench_trs_results(&rows),
+            "trs-verify — cases 3, scored 3, passed 2, errors 1, clean false, complete true, gate fail"
+        );
     }
 }

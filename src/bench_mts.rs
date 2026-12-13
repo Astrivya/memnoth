@@ -35,6 +35,9 @@ use crate::output::{ExitCode, Outcome};
 /// Only this fixture schema is understood; a format change must be deliberate.
 const SCHEMA: &str = "mn-mts/1";
 const RESULT_SCHEMA: &str = "mn-mts-result/1";
+/// The one fixed label for the human-readable summary. It never varies with
+/// counts, so no caller can present these results under a different name.
+const SUMMARY_LABEL: &str = "mts-verify (derived diagnostic, NOT an official Terminal-Bench score)";
 const CATEGORIES: [&str; 6] = [
     "exact-file",
     "line-count",
@@ -712,18 +715,38 @@ pub fn verify(fixture_path: &Path) -> Result<Value> {
     }))
 }
 
+/// Pure one-line summary of a derived-diagnostic run.
+///
+/// Reads only its four arguments: no I/O, no clock, no global state, so the
+/// same inputs always render the same line. `cases` is the fixture's case
+/// count, `passed`/`failed` are the graded counts and `gate` is the report's
+/// gate label, passed through verbatim. Counts saturate instead of wrapping,
+/// so an absurd count can never turn into a small, believable one; `total` is
+/// the larger of the reported case count and the saturated sum, which keeps
+/// the line honest even when the caller passes inconsistent numbers.
+fn summary_line(cases: usize, passed: usize, failed: usize, gate: &str) -> String {
+    let total = cases.max(passed.saturating_add(failed));
+    format!("{SUMMARY_LABEL} — {passed} passed, {failed} failed, {total} cases, gate {gate}")
+}
+
 /// `mn bench mts-verify` — non-zero when any deterministic case fails.
 pub fn run(args: &MtsVerifyArgs) -> Result<Outcome> {
     let default = Path::new("ci").join("mts-cases.json");
     let path = args.cases.as_deref().unwrap_or(&default);
     let data = verify(path)?;
-    let passed = data["passed"].as_u64().unwrap_or(0);
-    let failed = data["failed"].as_u64().unwrap_or(0);
-    let text = format!(
-        "mts-verify (derived diagnostic, NOT an official Terminal-Bench score) \
-         — {passed} passed, {failed} failed, gate {}",
-        data["gate"].as_str().unwrap_or("unknown")
-    );
+    // Saturating conversion: a count too large for `usize` is clamped, never
+    // truncated into a smaller, plausible value.
+    let count = |key: &str| -> usize {
+        match data[key].as_u64() {
+            Some(value) => usize::try_from(value).unwrap_or(usize::MAX),
+            None => 0,
+        }
+    };
+    let cases = count("cases");
+    let passed = count("passed");
+    let failed = count("failed");
+    let gate = data["gate"].as_str().unwrap_or("unknown");
+    let text = summary_line(cases, passed, failed, gate);
     let mut outcome = Outcome::new("bench.mts-verify", text, data);
     if failed > 0 {
         outcome.exit_code = ExitCode::Unexpected as u8;
@@ -772,5 +795,56 @@ mod tests {
                 .contains("deterministic_check")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summary_line_is_deterministic_saturating_and_labels_every_gate() {
+        let max = usize::MAX.to_string();
+        let rows: [(usize, usize, usize, &str, String); 4] = [
+            // zero: nothing graded, pass label
+            (
+                0,
+                0,
+                0,
+                "pass",
+                "mts-verify (derived diagnostic, NOT an official Terminal-Bench score) — 0 passed, 0 failed, 0 cases, gate pass"
+                    .into(),
+            ),
+            // mixed: a real failing run
+            (
+                60,
+                58,
+                2,
+                "fail",
+                "mts-verify (derived diagnostic, NOT an official Terminal-Bench score) — 58 passed, 2 failed, 60 cases, gate fail"
+                    .into(),
+            ),
+            // the third, fallback label the runner can produce
+            (
+                60,
+                60,
+                0,
+                "unknown",
+                "mts-verify (derived diagnostic, NOT an official Terminal-Bench score) — 60 passed, 0 failed, 60 cases, gate unknown"
+                    .into(),
+            ),
+            // overflow: passed + failed wraps if added naively; total must clamp
+            (
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                "fail",
+                format!("mts-verify (derived diagnostic, NOT an official Terminal-Bench score) — {max} passed, {max} failed, {max} cases, gate fail"),
+            ),
+        ];
+        for (cases, passed, failed, gate, expected) in rows {
+            let actual = summary_line(cases, passed, failed, gate);
+            assert_eq!(
+                actual, expected,
+                "cases={cases} passed={passed} failed={failed} gate={gate}"
+            );
+            // Pure: a second call with the same inputs cannot differ.
+            assert_eq!(summary_line(cases, passed, failed, gate), actual);
+        }
     }
 }
