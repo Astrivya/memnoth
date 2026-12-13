@@ -40,7 +40,10 @@
 //! [`FindBar::move_cursor_left`] and [`FindBar::move_cursor_right`]
 //! step the cursor within the query by one char, clamped to the
 //! query's char range, without recomputing matches or changing the
-//! selection.
+//! selection. [`FindBar::reopen_last`] opens the bar and applies the
+//! newest [`FindHistory`] entry when there is one; with an empty
+//! history it only opens the bar, leaving the current query and
+//! search state unchanged.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -317,6 +320,32 @@ impl FindBar {
         self.set_query(recalled, lines);
         self.cursor_in_query = self.query.chars().count();
         self.selected_line()
+    }
+
+    /// Open the bar and apply the newest recorded query, if any.
+    ///
+    /// `open` is set to `true` first, so a closed bar is reopened and
+    /// an already-open bar stays open. When `history` has an entry,
+    /// the newest one is installed through [`FindBar::apply_recalled`]
+    /// with `Some(newest)`: the query is replaced, matches are
+    /// recomputed against `lines`, the selection resets to the first
+    /// match and the cursor moves to just past the recalled query's
+    /// last char. With an empty history `apply_recalled` receives
+    /// `None` and is a strict no-op, so the bar opens with its current
+    /// query, cursor, matches and selection untouched — `lines` is
+    /// ignored and nothing is recomputed.
+    ///
+    /// Returns the selected line after the reopen: the first match of
+    /// the recalled query when history is non-empty, or the bar's
+    /// existing selection when it is empty (and `None` when no match
+    /// is selected).
+    pub fn reopen_last(
+        &mut self,
+        history: &FindHistory,
+        lines: &[impl AsRef<str>],
+    ) -> Option<usize> {
+        self.open = true;
+        self.apply_recalled(history.entries.last().map(String::as_str), lines)
     }
 }
 
@@ -1046,5 +1075,80 @@ mod tests {
         assert_eq!(bar.query, "foo");
         assert_eq!(bar.matches, vec![0, 2]);
         assert_eq!(bar.selected, Some(0));
+    }
+
+    #[test]
+    fn reopen_last_with_history_applies_newest_query_and_opens() {
+        let lines = ["alpha one", "beta one", "Alpha two", "beta two", "gamma"];
+        let mut history = FindHistory::default();
+        history.push("alpha");
+        history.push("beta");
+
+        let mut bar = FindBar::open_with("gamma");
+        bar.set_query("gamma", &lines);
+        assert_eq!(bar.selected_line(), Some(4));
+        // Close first so the reopen of the bar is observable.
+        bar.close();
+        assert!(!bar.open);
+
+        // `beta` is the newest entry, not the oldest (`alpha`).
+        let returned = bar.reopen_last(&history, &lines);
+        assert_eq!(returned, Some(1));
+        assert!(bar.open);
+        assert_eq!(bar.query, "beta");
+        // Matches were recomputed case-insensitively against `lines`.
+        assert_eq!(bar.matches, vec![1, 3]);
+        assert_eq!(bar.selected, Some(0));
+        assert_eq!(bar.selected_line(), Some(1));
+        assert_eq!(bar.cursor_in_query, "beta".chars().count());
+        assert_eq!(bar.status_text(), "1 of 2");
+    }
+
+    #[test]
+    fn reopen_last_with_empty_history_only_opens_leaving_state_unchanged() {
+        let lines = ["foo a", "bar", "foo b"];
+        let history = FindHistory::default();
+
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.next_match(), Some(2));
+        // Mid-edit cursor and an off-first selection, so retaining
+        // them is observable.
+        bar.cursor_in_query = 1;
+        let query_before = bar.query.clone();
+        let matches_before = bar.matches.clone();
+        let selected_before = bar.selected;
+
+        // A different slice is handed in on purpose: the no-op must
+        // not recompute anything against it.
+        let returned = bar.reopen_last(&history, &["foo only line"]);
+        assert_eq!(returned, Some(2));
+        assert!(bar.open);
+        assert_eq!(bar.query, query_before);
+        assert_eq!(bar.cursor_in_query, 1);
+        assert_eq!(bar.matches, matches_before);
+        assert_eq!(bar.selected, selected_before);
+        assert_eq!(bar.selected_line(), Some(2));
+        assert_eq!(bar.status_text(), "2 of 2");
+    }
+
+    #[test]
+    fn reopen_last_on_closed_bar_with_empty_history_opens_and_keeps_state() {
+        let lines = ["foo a", "bar", "foo b"];
+        let history = FindHistory::default();
+
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.next_match(), Some(2));
+        assert_eq!(bar.close(), Some(2));
+        assert!(!bar.open);
+
+        let returned = bar.reopen_last(&history, &lines);
+        assert!(bar.open);
+        assert_eq!(bar.query, "foo");
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected_line(), Some(2));
+        assert_eq!(returned, Some(2));
+        assert_eq!(bar.status_text(), "2 of 2");
     }
 }

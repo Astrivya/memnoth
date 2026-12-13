@@ -839,6 +839,30 @@ pub fn derive_terms(observations: &[TermObservation]) -> MergeOutcome {
     merge_derived(candidates)
 }
 
+/// Renders terms as one line each, in input order (no sorting or merging):
+/// `<term> [<scope key>] tier=<tier> state=<state>`. The scope key is the
+/// canonical identity from [`GlossaryScope::key`], the tier and state use their
+/// short labels ([`EvidenceTier::as_str`], [`TermState::as_str`]). An empty
+/// slice renders as the fixed string `no terms`. Pure: no I/O, no clock.
+pub fn render_terms_text(terms: &[GlossaryTerm]) -> String {
+    if terms.is_empty() {
+        return "no terms".to_string();
+    }
+    terms
+        .iter()
+        .map(|term| {
+            format!(
+                "{} [{}] tier={} state={}",
+                term.term(),
+                term.scope().key(),
+                term.tier().as_str(),
+                term.state().as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,5 +1490,37 @@ mod tests {
         assert!(!EvidenceTier::C.verification_queue_eligible());
         assert_eq!(EvidenceTier::B.as_str(), "B");
         assert!(!EvidenceTier::B.trust_ceiling().is_empty());
+    }
+
+    #[test]
+    fn render_terms_text_lists_terms_in_input_order_with_exact_labels() {
+        let retired = candidate(
+            "Zebra",
+            "The old reporting job.",
+            GlossaryScope::team("data"),
+            EvidenceTier::B,
+            "data-core",
+        )
+        .transition(Transition::Deprecate)
+        .expect("deprecate");
+        let atlas = candidate(
+            "Atlas",
+            "The settlement ledger.",
+            GlossaryScope::team("Payments"),
+            EvidenceTier::A,
+            "payments-core",
+        );
+        assert_eq!(
+            render_terms_text(&[retired, atlas]),
+            "Zebra [team:data:internal] tier=B state=deprecated\n\
+             Atlas [team:payments:internal] tier=A state=draft",
+            "input order kept, scope id normalized, every label exact"
+        );
+    }
+
+    #[test]
+    fn render_terms_text_empty_slice_is_no_terms() {
+        assert_eq!(render_terms_text(&[]), "no terms");
+        assert_eq!(render_terms_text(&derive_terms(&[]).terms), "no terms");
     }
 }
