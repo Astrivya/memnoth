@@ -91,6 +91,21 @@ pub fn alias_set() -> Vec<&'static str> {
     keys
 }
 
+/// The first segments of the alias keys — the text before the first `_`, or the
+/// whole key when it contains no `_` — as a sorted, deduplicated owned vector,
+/// composed from `alias_set()` so every prefix comes from a live alias key and
+/// there is no second table to drift. Built fresh on every call: no I/O, no
+/// clock, and no prefix that is not the leading segment of a real alias key.
+pub fn alias_prefixes() -> Vec<&'static str> {
+    let mut prefixes: Vec<&'static str> = alias_set()
+        .into_iter()
+        .map(|key| key.split_once('_').map_or(key, |(prefix, _)| prefix))
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    prefixes
+}
+
 /// The native target labels as an owned vector, in declaration order. Every call
 /// builds a fresh vector from the real `NATIVE_TARGETS` table — no I/O, no clock,
 /// and no targets that are not already declared above. For callers that need to
@@ -405,6 +420,90 @@ mod tests {
         // Every real alias key appears in the set.
         for (rival, _) in alias_pairs() {
             assert!(set.contains(&rival), "alias {rival} missing from set");
+        }
+    }
+
+    #[test]
+    fn alias_prefixes_pins_the_sorted_distinct_list() {
+        // (sorted position, exact leading segment) — one row per distinct prefix.
+        let cases: [(usize, &str); 5] = [
+            (0, "add"),
+            (1, "create"),
+            (2, "recall"),
+            (3, "retain"),
+            (4, "search"),
+        ];
+        let prefixes = alias_prefixes();
+        assert_eq!(
+            prefixes.len(),
+            cases.len(),
+            "prefix list size changed silently"
+        );
+        for (position, prefix) in cases {
+            assert_eq!(
+                prefixes[position], prefix,
+                "alias_prefixes[{position}] is wrong"
+            );
+        }
+        // The whole list is pinned too, not just its individual rows.
+        let expected: Vec<&str> = cases.iter().map(|(_, prefix)| *prefix).collect();
+        assert_eq!(prefixes, expected);
+    }
+
+    #[test]
+    fn alias_prefixes_is_a_fresh_vector_each_call() {
+        let expected = alias_prefixes();
+        let mut first = alias_prefixes();
+        let second = alias_prefixes();
+        assert_eq!(first, second);
+        assert_eq!(first, expected);
+        // Two live non-empty vectors cannot share backing storage.
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        // Mutating one leaves the other and a fresh call untouched.
+        first[0] = "mutated";
+        assert_ne!(first, second);
+        assert_eq!(second, expected);
+        assert_eq!(second, alias_prefixes());
+        first.clear();
+        assert!(first.is_empty());
+        assert_eq!(second.len(), expected.len());
+    }
+
+    #[test]
+    fn alias_prefixes_agrees_with_alias_set() {
+        let prefixes = alias_prefixes();
+        // Derive the expected prefixes independently from the live alias keys.
+        let mut expected: Vec<&str> = alias_set()
+            .into_iter()
+            .map(|key| key.split_once('_').map_or(key, |(prefix, _)| prefix))
+            .collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(prefixes, expected);
+
+        // The prefixes are sorted ascending with no duplicates.
+        let mut sorted = prefixes.clone();
+        sorted.sort_unstable();
+        assert_eq!(prefixes, sorted, "prefixes must be sorted ascending");
+        sorted.dedup();
+        assert_eq!(prefixes.len(), sorted.len(), "prefixes must be distinct");
+
+        // No invented prefix: every row is the leading segment of a real key,
+        // and every alias key contributes its leading segment to the list.
+        for key in alias_set() {
+            let prefix = key.split_once('_').map_or(key, |(head, _)| head);
+            assert!(
+                prefixes.contains(&prefix),
+                "prefix {prefix} of alias {key} is missing"
+            );
+        }
+        for prefix in &prefixes {
+            assert!(
+                alias_set()
+                    .into_iter()
+                    .any(|key| key.split_once('_').map_or(key, |(head, _)| head) == *prefix),
+                "prefix {prefix} is not the leading segment of any alias key"
+            );
         }
     }
 

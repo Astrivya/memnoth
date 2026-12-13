@@ -318,6 +318,37 @@ pub fn ratio_bucket(summary: &CompressionSummary) -> &'static str {
     }
 }
 
+/// Counts of [`CompressionSummary`] values grouped by [`ratio_bucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BucketCounts {
+    /// Summaries whose bucket is `none` (`ratio_percent == 0`).
+    pub none: usize,
+    /// Summaries whose bucket is `partial` (`0 < ratio_percent < 100`).
+    pub partial: usize,
+    /// Summaries whose bucket is `full` (`ratio_percent >= 100`).
+    pub full: usize,
+}
+
+/// Count [`CompressionSummary`] values by their [`ratio_bucket`] classification.
+///
+/// Pure: it reads every summary only through [`ratio_bucket`], performs no I/O
+/// and no clock read, and uses saturating addition so no counter can overflow.
+/// An empty slice yields an all-zero result. Every summary lands in exactly one
+/// bucket, so `none + partial + full == summaries.len()`; saturation keeps the
+/// helper total even if that identity were ever pushed past `usize::MAX`.
+pub fn bucket_counts(summaries: &[CompressionSummary]) -> BucketCounts {
+    let mut counts = BucketCounts::default();
+    for summary in summaries {
+        match ratio_bucket(summary) {
+            "none" => counts.none = counts.none.saturating_add(1),
+            "partial" => counts.partial = counts.partial.saturating_add(1),
+            "full" => counts.full = counts.full.saturating_add(1),
+            _ => unreachable!("ratio_bucket returns only none, partial, or full"),
+        }
+    }
+    counts
+}
+
 /// Runtime feature flag and strictness knobs for the compact experiment.
 ///
 /// `enabled` defaults to `false`: constructing a [`CompactConfig`] with
@@ -1461,6 +1492,68 @@ mod tests {
                 ratio_percent,
             };
             assert_eq!(ratio_bucket(&summary), expected);
+        }
+    }
+
+    #[test]
+    fn bucket_counts_counts_all_cases() {
+        let none = compression_summary(100, 100); // ratio 0 -> none
+        let partial = compression_summary(200, 50); // ratio 75 -> partial
+        let full = compression_summary(u64::MAX, 0); // ratio 100 -> full
+        let max_grew = compression_summary(0, u64::MAX); // saved saturates to 0 -> none
+
+        let empty: [CompressionSummary; 0] = [];
+        let all_none = [none, none];
+        let mixed = [none, partial, full];
+        let all_full = [full, full, full];
+        let with_max = [full, max_grew];
+
+        let cases: [(&[CompressionSummary], BucketCounts); 5] = [
+            (
+                &empty,
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 0,
+                },
+            ),
+            (
+                &all_none,
+                BucketCounts {
+                    none: 2,
+                    partial: 0,
+                    full: 0,
+                },
+            ),
+            (
+                &mixed,
+                BucketCounts {
+                    none: 1,
+                    partial: 1,
+                    full: 1,
+                },
+            ),
+            (
+                &all_full,
+                BucketCounts {
+                    none: 0,
+                    partial: 0,
+                    full: 3,
+                },
+            ),
+            (
+                &with_max,
+                BucketCounts {
+                    none: 1,
+                    partial: 0,
+                    full: 1,
+                },
+            ),
+        ];
+        for (summaries, expected) in cases {
+            let counts = bucket_counts(summaries);
+            assert_eq!(counts, expected);
+            assert_eq!(counts.none + counts.partial + counts.full, summaries.len());
         }
     }
 }
