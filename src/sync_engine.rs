@@ -480,6 +480,7 @@ fn next_manifest_version(generation: u64) -> u64 {
 ///
 /// Pure: no I/O, no clock, no state. The output is exactly
 /// `manifest version=<v> bytes=<b>` with no trailing newline.
+#[cfg(test)]
 fn render_manifest_line(version: u64, bytes: u64) -> String {
     format!("manifest version={version} bytes={bytes}")
 }

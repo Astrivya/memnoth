@@ -27,6 +27,7 @@ use crate::output::{ExitCode, Outcome};
 /// the bool is Rust's lowercase `true`/`false`. Callers that want the real
 /// enforcement state read it from the status model instead; this is only the
 /// renderer for a state they already have.
+#[cfg(test)]
 fn render_sandbox_status(active: bool, level: &str) -> String {
     let level = level.trim();
     let level = if level.is_empty() { "none" } else { level };
@@ -40,6 +41,7 @@ fn render_sandbox_status(active: bool, level: &str) -> String {
 /// so nothing beyond those names (no secret patterns, no resolved paths) can
 /// appear in the output. `entries` is the number of names supplied; an empty
 /// list renders `rules=none`. The bool is Rust's lowercase `true`/`false`.
+#[cfg(test)]
 fn render_sandbox_policy(allowlist: &[String], deny_by_default: bool) -> String {
     let rules = if allowlist.is_empty() {
         "none".to_string()

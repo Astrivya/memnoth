@@ -998,7 +998,8 @@ mod tests {
 
     #[test]
     fn stats_totals_sums_each_column_with_saturating_addition() {
-        let cases: &[(&[(u64, u64)], (u64, u64))] = &[
+        type TotalsCase = (&'static [(u64, u64)], (u64, u64));
+        let cases: &[TotalsCase] = &[
             (&[], (0, 0)),
             (&[(3, 5)], (3, 5)),
             (&[(1, 2), (10, 20), (100, 200)], (111, 222)),
