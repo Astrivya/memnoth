@@ -23,6 +23,10 @@
 //! passes. [`exit_code_for`] maps the outcome to a process exit code:
 //! pass 0, fail 2, unknown 5. A gate that could not verdict is a
 //! different signal from a known break, and the codes keep them apart.
+//! [`render_report_text`] then renders a report and a supplied outcome as
+//! deterministic plain text: verdict counts, every broken, warning and
+//! unknown row in report order, and a final gate line carrying the exit
+//! code.
 //!
 //! Two honesty rules are structural, not presentational:
 //!
@@ -703,6 +707,15 @@ pub enum GateOutcome {
 }
 
 impl GateOutcome {
+    /// Stable lowercase label for reports.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GateOutcome::Clear => "clear",
+            GateOutcome::Broken => "broken",
+            GateOutcome::Unknown => "unknown",
+        }
+    }
+
     /// Whether this outcome is the pass.
     pub fn is_pass(&self) -> bool {
         matches!(self, GateOutcome::Clear)
@@ -1012,6 +1025,132 @@ pub fn exit_code_for(outcome: GateOutcome) -> i32 {
         GateOutcome::Broken => 2,
         GateOutcome::Unknown => 5,
     }
+}
+
+/// Render a report and a gate outcome as deterministic plain text.
+///
+/// Layout (no ANSI styling, no trailing newline):
+///
+/// ```text
+/// oracle report: v1 -> v2 (generations 1 -> 2)
+/// predicted bump: major
+/// verdicts: broken=1 warning=0 unknown=0
+/// surface: added=1 removed=1 changed=1 unchanged=1 offered=4 skipped=0 total=4
+/// broken:
+/// - lib::old (removed) consumer=app::main witness=src/main.rs:88
+/// warning:
+/// - (none)
+/// unknown:
+/// - (none)
+/// gate: broken (exit 2)
+/// ```
+///
+/// Ordering is input order preserved: rows are listed in the order they
+/// appear in `report.verdicts`, never re-sorted by this renderer. Reports
+/// built by [`oracle_report`] already carry verdicts in canonical sorted
+/// order, so their rendering is fully deterministic; a hand-built report
+/// renders in exactly the order its rows were supplied.
+///
+/// `outcome` is rendered as supplied — typically the result of
+/// [`gate_decision`] — rather than recomputed from the report, and the
+/// final line carries [`exit_code_for`] for that outcome. Empty sections
+/// render as a single `- (none)` row. Pure: no I/O, no clock.
+pub fn render_report_text(report: &OracleReport, outcome: GateOutcome) -> String {
+    let counts = &report.counts;
+    let mut lines: Vec<String> = vec![
+        format!(
+            "oracle report: {} -> {} (generations {} -> {})",
+            report.from_revision, report.to_revision, report.from_generation, report.to_generation
+        ),
+        format!("predicted bump: {}", report.predicted_bump.as_str()),
+        format!(
+            "verdicts: broken={} warning={} unknown={}",
+            counts.broken, counts.warning, counts.unknown
+        ),
+        format!(
+            "surface: added={} removed={} changed={} unchanged={} offered={} skipped={} total={}",
+            counts.added,
+            counts.removed,
+            counts.changed,
+            counts.unchanged,
+            counts.offered,
+            counts.skipped,
+            counts.total
+        ),
+    ];
+
+    lines.push("broken:".to_string());
+    let mut listed = false;
+    for row in &report.verdicts {
+        if matches!(row.verdict, ConsumerVerdict::Broken { .. }) {
+            listed = true;
+            let witnesses = row.verdict.witness_path();
+            let witness = if witnesses.is_empty() {
+                "-".to_string()
+            } else {
+                witnesses.join(", ")
+            };
+            lines.push(format!(
+                "- {} ({}) consumer={} witness={}",
+                row.target_symbol,
+                row.delta.as_str(),
+                row.consumer,
+                witness
+            ));
+        }
+    }
+    if !listed {
+        lines.push("- (none)".to_string());
+    }
+
+    lines.push("warning:".to_string());
+    let mut listed = false;
+    for row in &report.verdicts {
+        if matches!(row.verdict, ConsumerVerdict::Warning { .. }) {
+            listed = true;
+            let witnesses = row.verdict.witness_path();
+            let witness = if witnesses.is_empty() {
+                "-".to_string()
+            } else {
+                witnesses.join(", ")
+            };
+            lines.push(format!(
+                "- {} ({}) consumer={} witness={}",
+                row.target_symbol,
+                row.delta.as_str(),
+                row.consumer,
+                witness
+            ));
+        }
+    }
+    if !listed {
+        lines.push("- (none)".to_string());
+    }
+
+    lines.push("unknown:".to_string());
+    let mut listed = false;
+    for row in &report.verdicts {
+        if let ConsumerVerdict::Unknown { reason, .. } = &row.verdict {
+            listed = true;
+            lines.push(format!(
+                "- {} ({}) consumer={} reason={}",
+                row.target_symbol,
+                row.delta.as_str(),
+                row.consumer,
+                reason.as_str()
+            ));
+        }
+    }
+    if !listed {
+        lines.push("- (none)".to_string());
+    }
+
+    lines.push(format!(
+        "gate: {} (exit {})",
+        outcome.as_str(),
+        exit_code_for(outcome)
+    ));
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1626,5 +1765,117 @@ mod tests {
         assert_eq!(exit_code_for(GateOutcome::Clear), 0);
         assert_eq!(exit_code_for(GateOutcome::Broken), 2);
         assert_eq!(exit_code_for(GateOutcome::Unknown), 5);
+        assert_eq!(GateOutcome::Clear.as_str(), "clear");
+        assert_eq!(GateOutcome::Broken.as_str(), "broken");
+        assert_eq!(GateOutcome::Unknown.as_str(), "unknown");
+    }
+
+    #[test]
+    fn render_report_text_clean_report_is_exact_and_plain() {
+        let report = oracle_report(&base(), &base(), &[]);
+        let outcome = gate_decision(&report, &GatePolicy::default());
+
+        let text = render_report_text(&report, outcome);
+
+        assert_eq!(
+            text,
+            "oracle report: v1 -> v1 (generations 1 -> 1)\n\
+             predicted bump: none\n\
+             verdicts: broken=0 warning=0 unknown=0\n\
+             surface: added=0 removed=0 changed=0 unchanged=3 offered=3 skipped=0 total=3\n\
+             broken:\n\
+             - (none)\n\
+             warning:\n\
+             - (none)\n\
+             unknown:\n\
+             - (none)\n\
+             gate: clear (exit 0)"
+        );
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn render_report_text_broken_row_lists_symbol_kind_and_exit_2() {
+        let report = broken_report();
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Broken);
+
+        let text = render_report_text(&report, outcome);
+
+        assert!(
+            text.contains("verdicts: broken=1 warning=0 unknown=0"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("- lib::old (removed) consumer=app::main witness=src/main.rs:88"),
+            "{}",
+            text
+        );
+        assert_eq!(text.lines().last(), Some("gate: broken (exit 2)"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn render_report_text_unknown_rows_end_with_exit_5() {
+        let report = unknown_report();
+        let outcome = gate_decision(&report, &GatePolicy::default());
+        assert_eq!(outcome, GateOutcome::Unknown);
+
+        let text = render_report_text(&report, outcome);
+
+        assert!(
+            text.contains("verdicts: broken=0 warning=0 unknown=2"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("- lib::old (removed) consumer=cohort-c reason=no-index"),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("- lib::render (signature-changed) consumer=cohort-c reason=no-index"),
+            "{}",
+            text
+        );
+        assert_eq!(text.lines().last(), Some("gate: unknown (exit 5)"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn render_report_text_preserves_input_order_of_rows() {
+        // Two broken rows; reversing the verdicts vector must reverse
+        // their rendered order — the renderer never re-sorts.
+        let consumers = vec![ConsumerSnapshot::indexed(
+            "app",
+            vec![
+                usage(
+                    "app::main",
+                    "lib::old",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/main.rs:88",
+                ),
+                usage(
+                    "app::screen",
+                    "lib::render",
+                    EdgeKind::Calls,
+                    Confidence::Exact,
+                    "src/screen.rs:19",
+                ),
+            ],
+        )];
+        let mut report = oracle_report(&base(), &head(), &consumers);
+        assert_eq!(report.counts.broken, 2);
+        report.verdicts.reverse();
+
+        let text = render_report_text(&report, GateOutcome::Broken);
+
+        let old_at = text.find("- lib::old (removed)").expect("broken old row");
+        let render_at = text
+            .find("- lib::render (signature-changed)")
+            .expect("broken render row");
+        assert!(render_at < old_at, "{}", text);
     }
 }
