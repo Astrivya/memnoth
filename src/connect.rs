@@ -1283,6 +1283,24 @@ pub fn unmatched_count(targets: &[String], expected: &str) -> usize {
     unmatched_targets(targets, expected).len()
 }
 
+/// Sorted, distinct set of blank-safe connect-target labels.
+///
+/// Every entry passes through [`connect_target_label`] first, so padding is
+/// trimmed and every blank (empty or whitespace-only) target becomes the `none`
+/// sentinel. The labels are then deduplicated and sorted ascending in byte
+/// order — no case folding and no Unicode normalisation — and returned in a
+/// freshly allocated vec, not a view borrowed into the input slice's order.
+/// Pure: no I/O, no clock, no context — the only input is the borrowed slice.
+pub fn target_label_set<'a>(targets: &'a [String]) -> Vec<&'a str> {
+    let mut labels: Vec<&'a str> = targets
+        .iter()
+        .map(|target| connect_target_label(target.as_str()))
+        .collect();
+    labels.sort_unstable();
+    labels.dedup();
+    labels
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2456,6 +2474,79 @@ mod tests {
                 owned.len(),
                 "matching + unmatched counts must partition the slice"
             );
+        }
+    }
+
+    #[test]
+    fn target_label_set_exact_cases() {
+        // (targets, want) — `want` is a literal `Vec<&str>` of the sorted,
+        // distinct blank-safe labels, never derived from the helper. The output
+        // is a fresh vec: sorted ascending in byte order and deduplicated, with
+        // every entry passed through `connect_target_label`.
+        let cases: &[(&[&str], Vec<&str>)] = &[
+            // empty: an empty slice yields an empty vec
+            (&[], vec![]),
+            // mixed: sorted ascending, independent of input order
+            (
+                &["provider-c", "provider-a", "provider-b"],
+                vec!["provider-a", "provider-b", "provider-c"],
+            ),
+            // duplicates: collapsed to one entry per distinct label
+            (
+                &["provider-a", "provider-b", "provider-a"],
+                vec!["provider-a", "provider-b"],
+            ),
+            // blanks: empty, spaces and literal `none` all normalise to `none`
+            (&["", "   ", "\t\n", "none"], vec!["none"]),
+            // blanks mixed with real: sorted, `none` sorts before `provider-a`
+            (&["", "provider-a", "none", " "], vec!["none", "provider-a"]),
+            // padded: trimmed through the label helper, then deduplicated
+            (
+                &["  provider-a  ", "provider-a", "\tprovider-a\t"],
+                vec!["provider-a"],
+            ),
+            // padded distinct labels sort after trimming
+            (
+                &["  provider-b  ", "provider-a"],
+                vec!["provider-a", "provider-b"],
+            ),
+            // unicode: content byte-exact, sorted, deduplicated
+            (&["网关", "café", "café", "  café  "], vec!["café", "网关"]),
+            // unicode whitespace padding: `\u{3000}` blanks to `none`
+            (
+                &["\u{3000}provider\u{3000}", "provider", "\u{3000}"],
+                vec!["none", "provider"],
+            ),
+            // case: byte-exact, no folding — distinct labels stay distinct
+            (
+                &["Provider-A", "provider-a", "PROVIDER-A"],
+                vec!["PROVIDER-A", "Provider-A", "provider-a"],
+            ),
+        ];
+        for &(targets, ref want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            let got = target_label_set(&owned);
+            assert_eq!(got, want.as_slice(), "target_label_set({targets:?})");
+            // Exact composition: sorted distinct `connect_target_label` values,
+            // with no second spelling of "label" or of "distinct".
+            let mut labels: Vec<&str> = targets
+                .iter()
+                .map(|target| connect_target_label(target))
+                .collect();
+            labels.sort_unstable();
+            labels.dedup();
+            assert_eq!(
+                got, labels,
+                "target_label_set({targets:?}) must be sorted distinct labels"
+            );
+            // The returned vec is sorted ascending and distinct.
+            assert!(
+                got.windows(2).all(|pair| pair[0] <= pair[1]),
+                "not sorted: {got:?}"
+            );
+            let mut deduped = got.clone();
+            deduped.dedup();
+            assert_eq!(deduped.len(), got.len(), "not distinct: {got:?}");
         }
     }
 

@@ -656,6 +656,19 @@ pub fn unsolved_rate(observations: &[Observation]) -> u32 {
     (unsolved * 100 / attempted).min(100) as u32
 }
 
+/// The number of observation modes (rows) in the slice, echoed as its length.
+///
+/// Pure and deterministic: this is exactly `observations.len()` — a composition
+/// of the slice's own length, not a second count, summation or scan. No I/O,
+/// clock, global state or floating-point arithmetic is touched, and nothing is
+/// invented: the figure is the number of rows supplied, verbatim. An empty
+/// slice yields zero. This counts *rows*, not trials — it is independent of
+/// every `Observation` field, so a row with malformed or missing counts still
+/// counts as one mode, and it can never drift from the slice's real length.
+pub fn mode_count(observations: &[Observation]) -> usize {
+    observations.len()
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -2622,5 +2635,74 @@ mod render_spread_mode_tests {
             assert_eq!(label, expected, "rows={rows:?}");
             assert!(label.is_ascii(), "label must stay ASCII: {label:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mode_count_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_counts_for_empty_single_and_mixed() {
+        // (rows of (solved, total), expected number of modes) — exactly the
+        // slice length, regardless of the counts or metadata in any row.
+        let cases: [(&[(usize, usize)], usize); 5] = [
+            (&[], 0),                         // empty slice: zero modes
+            (&[(47, 500)], 1),                // single observation
+            (&[(47, 500), (3, 10)], 2),       // mixed: two rows
+            (&[(0, 0), (10, 10), (7, 7)], 3), // mixed: three rows, incl. zero trials
+            (&[(usize::MAX, 1), (0, 0)], 2),  // mixed: malformed rows still count
+        ];
+
+        for (rows, expected) in cases {
+            let observations: Vec<Observation> = rows
+                .iter()
+                .map(|&(solved, total)| observation(solved, total))
+                .collect();
+            assert_eq!(mode_count(&observations), expected, "rows={rows:?}");
+            // Deterministic: the same slice gives the same count.
+            assert_eq!(mode_count(&observations), mode_count(&observations));
+        }
+    }
+
+    #[test]
+    fn is_exactly_the_slice_length_and_ignores_every_field() {
+        // Pure composition: the count is the very `len()` of the slice, never a
+        // second count derived from the rows' contents.
+        let observations = vec![
+            observation(47, 500),
+            observation(0, 0),
+            observation(usize::MAX, 1),
+        ];
+        assert_eq!(mode_count(&observations), observations.len());
+
+        // Malformed or missing metadata cannot change how many modes there are:
+        // a row counts as one mode whatever its fields say.
+        let mut row = observation(47, 500);
+        row.seed = None;
+        row.dataset.clear();
+        row.ci_method = "";
+        row.ci = None;
+        row.scorer.clear();
+        row.provenance.clear();
+        row.metric.clear();
+        row.solved = usize::MAX;
+        row.total = 0;
+        assert_eq!(mode_count(&[row]), 1);
     }
 }
