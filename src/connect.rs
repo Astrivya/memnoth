@@ -1301,6 +1301,16 @@ pub fn target_label_set<'a>(targets: &'a [String]) -> Vec<&'a str> {
     labels
 }
 
+/// How many distinct blank-safe connect-target labels a slice contains.
+///
+/// This is the exact composition of [`target_label_set`]: the count is the
+/// length of that helper's sorted, distinct label vec for the same slice, so
+/// the two cannot disagree about how many distinct labels a slice holds. Pure:
+/// no I/O, no clock, no context — the only input is the borrowed slice.
+pub fn target_label_count(targets: &[String]) -> usize {
+    target_label_set(targets).len()
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -2547,6 +2557,52 @@ mod tests {
             let mut deduped = got.clone();
             deduped.dedup();
             assert_eq!(deduped.len(), got.len(), "not distinct: {got:?}");
+        }
+    }
+
+    #[test]
+    fn target_label_count_exact_cases() {
+        // (targets, want) — `want` is a literal count, never derived from the
+        // helper, so a drift in `target_label_set` or in `.len()` cannot hide
+        // here. Empty, mixed, duplicates, blanks, padded and unicode slices are
+        // all covered.
+        let cases: &[(&[&str], usize)] = &[
+            // empty: an empty slice has zero distinct labels
+            (&[], 0),
+            // mixed: three distinct real labels, independent of input order
+            (&["provider-c", "provider-a", "provider-b"], 3),
+            // duplicates: collapsed to one label each
+            (&["provider-a", "provider-b", "provider-a"], 2),
+            // blanks: empty, spaces, mixed whitespace and literal `none` all
+            // normalise to the single `none` label
+            (&["", "   ", "\t\n", "none"], 1),
+            // blanks mixed with a real label: `none` and `provider-a`
+            (&["", "provider-a", "none", " "], 2),
+            // padded: trimmed through the label helper, then deduplicated
+            (&["  provider-a  ", "provider-a", "\tprovider-a\t"], 1),
+            // padded distinct labels count separately after trimming
+            (&["  provider-b  ", "provider-a"], 2),
+            // unicode: content byte-exact, `café` and `网关` are distinct
+            (&["网关", "café", "café", "  café  "], 2),
+            // unicode whitespace padding: `\u{3000}` blanks to `none`
+            (&["\u{3000}provider\u{3000}", "provider", "\u{3000}"], 2),
+            // case: byte-exact, no folding — three distinct labels
+            (&["Provider-A", "provider-a", "PROVIDER-A"], 3),
+        ];
+        for &(targets, want) in cases {
+            let owned: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
+            assert_eq!(
+                target_label_count(&owned),
+                want,
+                "target_label_count({targets:?})"
+            );
+            // Exact composition: the count is precisely the length of the label
+            // set, with no second spelling of "how many distinct labels".
+            assert_eq!(
+                target_label_count(&owned),
+                target_label_set(&owned).len(),
+                "target_label_count({targets:?}) must compose target_label_set"
+            );
         }
     }
 

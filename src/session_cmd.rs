@@ -16,6 +16,16 @@ use crate::session::{SESSION_MODEL, SessionStore, validate_name};
 #[path = "handoff_reconcile.rs"]
 pub mod handoff_reconcile;
 
+/// Render the one-line text for a session command: `session <verb> <id-or-none>`.
+///
+/// Pure and side-effect free: a blank verb renders as `none`, and an absent id
+/// renders as `none`, so every call yields a single deterministic line.
+pub fn render_session_cmd_text(verb: &str, id: Option<&str>) -> String {
+    let verb = if verb.trim().is_empty() { "none" } else { verb };
+    let id = id.unwrap_or("none");
+    format!("session {verb} {id}")
+}
+
 /// `memnoth session start [--resume NAME] [--model ID]` — start a new session.
 pub fn start(
     ctx: &AppContext,
@@ -1293,5 +1303,31 @@ mod tests {
         assert_eq!(shown.data["dropped_tail_lines"], 0);
         assert!(!shown.text.contains("Note:"), "{}", shown.text);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_session_cmd_text_exact_cases() {
+        assert_eq!(
+            render_session_cmd_text("start", Some("demo")),
+            "session start demo"
+        );
+        assert_eq!(
+            render_session_cmd_text("resume", None),
+            "session resume none"
+        );
+        assert_eq!(
+            render_session_cmd_text("stop", Some("a b")),
+            "session stop a b"
+        );
+        assert_eq!(
+            render_session_cmd_text("", Some("demo")),
+            "session none demo"
+        );
+        assert_eq!(render_session_cmd_text("", None), "session none none");
+        assert_eq!(
+            render_session_cmd_text("   ", Some("demo")),
+            "session none demo"
+        );
+        assert_eq!(render_session_cmd_text("   ", None), "session none none");
     }
 }
