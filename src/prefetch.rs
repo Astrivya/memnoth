@@ -571,6 +571,49 @@ impl PrefetchPlan {
     }
 }
 
+/// A compact, pure summary of a [`PrefetchPlan`] for receipts and inspection.
+///
+/// The audit reads only the plan's pieces and flags: no clock, no I/O, no
+/// mutation. An empty plan yields zero counts and zero probabilities while
+/// still reporting the plan's own shadow flag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefetchAudit {
+    /// How many pieces the plan selected.
+    pub piece_count: u64,
+    /// Smallest `p_use` among the selected pieces; zero when there are none.
+    pub min_p_use: f64,
+    /// Largest `p_use` among the selected pieces; zero when there are none.
+    pub max_p_use: f64,
+    /// Whether the plan was computed in shadow mode.
+    pub shadow: bool,
+}
+
+/// Audit a [`PrefetchPlan`] into a compact, pure summary.
+///
+/// Derived entirely from `plan.pieces` and `plan.shadow`: `piece_count` is the
+/// number of selected pieces, and `min_p_use` / `max_p_use` bound their
+/// predicted-use probabilities. An empty plan has no probabilities to bound,
+/// so both extremes are `0.0`; `shadow` is echoed from the plan unchanged.
+pub fn audit_prefetch_plan(plan: &PrefetchPlan) -> PrefetchAudit {
+    let mut min_p_use = 0.0f64;
+    let mut max_p_use = 0.0f64;
+    for (idx, piece) in plan.pieces.iter().enumerate() {
+        if idx == 0 {
+            min_p_use = piece.p_use;
+            max_p_use = piece.p_use;
+        } else {
+            min_p_use = min_p_use.min(piece.p_use);
+            max_p_use = max_p_use.max(piece.p_use);
+        }
+    }
+    PrefetchAudit {
+        piece_count: plan.pieces.len() as u64,
+        min_p_use,
+        max_p_use,
+        shadow: plan.shadow,
+    }
+}
+
 /// Every [`PieceKind`], in declaration order. Rate tallies and receipts
 /// follow this order so output does not depend on history ordering.
 const KIND_ORDER: [PieceKind; 7] = [
@@ -1336,5 +1379,62 @@ mod tests {
 
         // Pure and deterministic: the same inputs reproduce the plan.
         assert_eq!(plan, plan_prefetch_by_ref(&history, &policy, 3));
+    }
+
+    fn weighted_piece(piece_ref: &str, p_use: f64) -> PredictedPiece {
+        PredictedPiece::new(
+            piece_ref.to_string(),
+            PieceKind::SymbolSlice,
+            p_use,
+            1,
+            Grade::Learned,
+            VerificationState::NeedsReview,
+        )
+        .expect("test piece is valid")
+    }
+
+    fn hand_plan(pieces: Vec<PredictedPiece>, shadow: bool) -> PrefetchPlan {
+        PrefetchPlan {
+            pieces,
+            kind_rates: vec![],
+            stamp: stamp(),
+            threshold: 0.5,
+            shadow,
+            serveable: !shadow,
+        }
+    }
+
+    #[test]
+    fn audit_populated_plan_reports_exact_count_and_probability_bounds() {
+        let plan = hand_plan(
+            vec![
+                weighted_piece("mid", 0.5),
+                weighted_piece("low", 0.2),
+                weighted_piece("high", 0.9),
+            ],
+            false,
+        );
+        let audit = audit_prefetch_plan(&plan);
+        assert_eq!(audit.piece_count, 3);
+        assert_eq!(audit.min_p_use, 0.2);
+        assert_eq!(audit.max_p_use, 0.9);
+        assert!(!audit.shadow);
+
+        // The shadow flag is echoed from the plan, not inferred from pieces.
+        let shadow_audit = audit_prefetch_plan(&hand_plan(vec![weighted_piece("only", 0.7)], true));
+        assert_eq!(shadow_audit.piece_count, 1);
+        assert_eq!(shadow_audit.min_p_use, 0.7);
+        assert_eq!(shadow_audit.max_p_use, 0.7);
+        assert!(shadow_audit.shadow);
+    }
+
+    #[test]
+    fn audit_empty_plan_is_zeroed_and_not_shadow() {
+        let plan = plan_prefetch(&[], &plan_policy(0.5, false));
+        let audit = audit_prefetch_plan(&plan);
+        assert_eq!(audit.piece_count, 0);
+        assert_eq!(audit.min_p_use, 0.0);
+        assert_eq!(audit.max_p_use, 0.0);
+        assert!(!audit.shadow);
     }
 }

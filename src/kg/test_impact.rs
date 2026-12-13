@@ -600,6 +600,23 @@ pub fn rolling_miss_rate(records: &[AuditRecord]) -> Option<f64> {
     aggregate_miss_rate(records)
 }
 
+/// Render a prediction's fallback verdict and target count as a stable,
+/// two-line text form suitable for receipts and diagnostics.
+///
+/// The first line names the fallback: a `Lexical` or `Unmappable` fallback,
+/// and a prediction with no reason at all, render as `none` — those states
+/// keep their narrow set for the record and name no blocking wide-run
+/// reason. The remaining reasons use their stable [`FallbackReason::label`].
+/// The second line always states how many narrow targets were predicted,
+/// including zero. Pure: no clocks, no I/O, no dependence on target order.
+pub fn render_fallback_text(prediction: &ImpactPrediction) -> String {
+    let label = match prediction.fallback_reason {
+        None | Some(FallbackReason::Lexical | FallbackReason::Unmappable) => "none",
+        Some(reason) => reason.label(),
+    };
+    format!("fallback: {label}\ntargets: {}", prediction.targets.len())
+}
+
 /// The evidence tier a `precision` label names: `lexical` (and its
 /// name-mention spellings) is the weak tier, `lsp` the strongest, and
 /// `tree-sitter` spellings — like any other non-lexical label — the
@@ -785,6 +802,60 @@ mod tests {
         assert!(!prediction.fallback_full_suite);
         assert_eq!(prediction.fallback_reason, None);
         assert!(prediction.validate().is_ok());
+    }
+
+    #[test]
+    fn render_fallback_text_is_exact_per_fallback_reason() {
+        // Case: (fallback reason, expected rendered label). Lexical,
+        // Unmappable and no reason at all render as `none`; the other
+        // reasons use their stable label.
+        let cases = [
+            (None, "none"),
+            (Some(FallbackReason::Ambiguous), "ambiguous"),
+            (Some(FallbackReason::Stale), "stale"),
+            (Some(FallbackReason::Lexical), "none"),
+            (Some(FallbackReason::Wide), "wide"),
+            (Some(FallbackReason::Unmappable), "none"),
+        ];
+        for (reason, label) in cases {
+            let prediction = match reason {
+                Some(reason) => ImpactPrediction::with_fallback(
+                    vec![target("tests/a.rs", PredictionTier::TreeSitter)],
+                    reason,
+                ),
+                None => {
+                    ImpactPrediction::new(vec![target("tests/a.rs", PredictionTier::TreeSitter)])
+                }
+            };
+            assert!(prediction.validate().is_ok(), "reason {label} is invalid");
+            assert_eq!(
+                render_fallback_text(&prediction),
+                format!("fallback: {label}\ntargets: 1"),
+                "reason {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_fallback_text_counts_targets_including_zero() {
+        // Empty, non-fallback prediction: nothing found, zero targets.
+        assert_eq!(
+            render_fallback_text(&ImpactPrediction::empty()),
+            "fallback: none\ntargets: 0"
+        );
+
+        // A soft fallback that kept its narrow set still reports the count.
+        let prediction = ImpactPrediction::with_fallback(
+            vec![
+                target("tests/a.rs", PredictionTier::TreeSitter),
+                target("tests/b.rs", PredictionTier::TreeSitter),
+            ],
+            FallbackReason::Unmappable,
+        );
+        assert_eq!(
+            render_fallback_text(&prediction),
+            "fallback: none\ntargets: 2"
+        );
     }
 
     #[test]

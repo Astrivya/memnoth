@@ -76,9 +76,10 @@
 //! a grant allows the call and the budget covers the cost, and a denial
 //! on either side spends nothing. [`render_grants_text`] renders every
 //! stored grant as one plain-text line in insertion order, with its
-//! derived state at a given time. [`render_budget_text`] renders a
-//! [`PromptBudget`] as one plain-text line with its used, remaining and
-//! limit counts.
+//! derived state at a given time. [`render_grant_events`] numbers those
+//! same lines for an ordered feed, or renders `no grants` when the store
+//! is empty. [`render_budget_text`] renders a [`PromptBudget`] as one
+//! plain-text line with its used, remaining and limit counts.
 
 /// The consent level of one concrete call, as a grant sees it.
 ///
@@ -859,6 +860,29 @@ pub fn render_grants_text(store: &GrantStore, now_ms: i64) -> String {
                 state
             )
         })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render every stored grant as a numbered plain-text line, one per grant
+/// in insertion order, for an ordered event feed.
+///
+/// Pure formatting built directly on [`render_grants_text`]: it changes
+/// nothing, reads no clock beyond the given `now_ms`, and keeps each
+/// grant's exact rendered line. The `i`-th line (one-based) is prefixed
+/// with `i. ` and a space, so a store of `N` grants yields lines `1. `
+/// through `N. ` in insertion order. Lines are joined by `\n` with no
+/// trailing newline. An empty store renders as the single line
+/// `no grants` rather than an empty string, since an ordered feed has a
+/// line to show even when nothing is stored.
+pub fn render_grant_events(store: &GrantStore, now_ms: i64) -> String {
+    let text = render_grants_text(store, now_ms);
+    if text.is_empty() {
+        return "no grants".to_string();
+    }
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| format!("{}. {}", index + 1, line))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2146,6 +2170,38 @@ mod tests {
             "g-expired tool=run_command class=pattern state=revoked\n\
              g-future tool=web_fetch class=pattern state=revoked",
             "revoked wins over both expired and future"
+        );
+    }
+
+    #[test]
+    fn render_grant_events_empty_store_says_no_grants() {
+        assert_eq!(render_grant_events(&GrantStore::new(), 2_000), "no grants");
+    }
+
+    #[test]
+    fn render_grant_events_numbers_each_grant_line_from_one_in_insertion_order() {
+        let mut future = store_grant("g-future", "open_url", GrantScope::Pattern, Some(9_999));
+        future.created_at_ms = 9_000;
+        let mut store = GrantStore::new();
+        for grant in [
+            store_grant("g-active", "run_command", GrantScope::Pattern, Some(9_000)),
+            store_grant("g-session", "web_fetch", GrantScope::Session, None),
+            store_grant("g-expired", "web_search", GrantScope::Pattern, Some(1_500)),
+            store_grant("g-revoked", "read_file", GrantScope::Session, None),
+            future,
+        ] {
+            store.add_grant(grant).expect("valid grant");
+        }
+        assert!(store.revoke("g-revoked", 1_200));
+
+        assert_eq!(
+            render_grant_events(&store, 2_000),
+            "1. g-active tool=run_command class=pattern state=active\n\
+             2. g-session tool=web_fetch class=session state=active\n\
+             3. g-expired tool=web_search class=pattern state=expired\n\
+             4. g-revoked tool=read_file class=session state=revoked\n\
+             5. g-future tool=open_url class=pattern state=future",
+            "one numbered line per grant, in insertion order, with no trailing newline"
         );
     }
 
