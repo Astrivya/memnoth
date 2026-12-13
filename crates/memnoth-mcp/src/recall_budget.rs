@@ -82,6 +82,20 @@ pub fn clamp_limit(requested: usize) -> usize {
     requested.min(RECALL_BUDGET_HIGH)
 }
 
+/// Render a single-line recall budget status: `recall used=<used> limit=<limit>`.
+///
+/// Pure and deterministic — no clock, no state, no allocation beyond the
+/// returned line. Both numbers are saturated before display so the line can
+/// never lie: the limit is capped at the absolute ceiling by [`clamp_limit`],
+/// and `used` is saturated to that limit (an arm cannot have spent more than
+/// it was allowed). Formatting is `usize` throughout, so there is no arithmetic
+/// here to overflow in the first place.
+pub fn render_recall_budget(used: usize, limit: usize) -> String {
+    let limit = clamp_limit(limit);
+    let used = used.min(limit);
+    format!("recall used={used} limit={limit}")
+}
+
 /// Ceiling for a tier-budgeted arm: the arm serves at most the tier budget.
 #[cfg(test)]
 pub fn clamp_to_tier(requested: usize, tier: RecallTier) -> usize {
@@ -297,6 +311,44 @@ mod tests {
         assert_eq!(clamp_rerank_pool(400), 300);
         assert_eq!(clamp_rerank_pool(usize::MAX), 300);
         assert_eq!(RERANK_CAP, 300);
+    }
+
+    #[test]
+    fn recall_budget_line_is_exact() {
+        assert_eq!(render_recall_budget(23, 100), "recall used=23 limit=100");
+        assert_eq!(render_recall_budget(0, 0), "recall used=0 limit=0");
+        assert_eq!(render_recall_budget(100, 100), "recall used=100 limit=100");
+        assert_eq!(render_recall_budget(0, 1000), "recall used=0 limit=1000");
+        assert_eq!(
+            render_recall_budget(1000, 1000),
+            "recall used=1000 limit=1000"
+        );
+    }
+
+    #[test]
+    fn recall_budget_line_saturates_both_numbers() {
+        // `used` saturates to the limit: never claim more spent than allowed.
+        assert_eq!(render_recall_budget(150, 100), "recall used=100 limit=100");
+        assert_eq!(
+            render_recall_budget(usize::MAX, 100),
+            "recall used=100 limit=100"
+        );
+        // `limit` saturates to the absolute ceiling via `clamp_limit`.
+        assert_eq!(
+            render_recall_budget(50, 10_000),
+            "recall used=50 limit=1000"
+        );
+        assert_eq!(
+            render_recall_budget(50, usize::MAX),
+            "recall used=50 limit=1000"
+        );
+        // Both at once, and the whole line stays a single line with no trailing
+        // whitespace — it is safe to drop verbatim into a status/log line.
+        let line = render_recall_budget(usize::MAX, usize::MAX);
+        assert_eq!(line, "recall used=1000 limit=1000");
+        assert!(!line.contains('\n'));
+        assert!(!line.contains('\r'));
+        assert_eq!(line.trim_end(), line);
     }
 
     #[test]

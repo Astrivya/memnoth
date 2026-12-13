@@ -177,6 +177,21 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     name_chars.next().is_none()
 }
 
+/// Render a decision as one line: `<allow|deny> reason=<reason|none>`.
+///
+/// A blank reason (empty or whitespace only) becomes `none`, so the line
+/// always carries a value after `reason=`. The reason is otherwise kept
+/// verbatim.
+pub fn render_policy_state(allowed: bool, reason: &str) -> String {
+    let verdict = if allowed { "allow" } else { "deny" };
+    let reason = if reason.trim().is_empty() {
+        "none"
+    } else {
+        reason
+    };
+    format!("{verdict} reason={reason}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +274,25 @@ mod tests {
         assert!(!glob_match("a*b", "abx"));
         assert!(glob_match("exact", "exact"));
         assert!(!glob_match("exact", "exactly"));
+    }
+
+    #[test]
+    fn render_policy_state_formats_allow_and_deny() {
+        assert_eq!(render_policy_state(true, ""), "allow reason=none");
+        assert_eq!(render_policy_state(false, ""), "deny reason=none");
+        assert_eq!(
+            render_policy_state(true, "no rule matched"),
+            "allow reason=no rule matched"
+        );
+        assert_eq!(
+            render_policy_state(false, "the deny entry `mem_ingest`"),
+            "deny reason=the deny entry `mem_ingest`"
+        );
+    }
+
+    #[test]
+    fn render_policy_state_treats_blank_reason_as_none() {
+        assert_eq!(render_policy_state(true, "   "), "allow reason=none");
+        assert_eq!(render_policy_state(false, "\t\n"), "deny reason=none");
     }
 }

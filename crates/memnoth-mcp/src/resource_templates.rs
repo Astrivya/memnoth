@@ -26,3 +26,41 @@ pub(crate) fn all() -> Vec<Value> {
         symbol_resource::template(),
     ]
 }
+
+/// Render resource template names as a stable, line-oriented summary.
+///
+/// The first line is `templates=<n>`; every name then follows on its own line
+/// in input order. An empty slice renders exactly `templates=0`. Pure and
+/// deterministic: no IO, no sorting, no dedup.
+pub(crate) fn render_resource_templates(names: &[String]) -> String {
+    let mut out = format!("templates={}", names.len());
+    for name in names {
+        out.push('\n');
+        out.push_str(name);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_resource_templates_is_exact_and_ordered() {
+        let names = vec![
+            "mem://entity/{id}".to_string(),
+            "Related graph walk".to_string(),
+            "kg://symbol/{path}".to_string(),
+        ];
+        assert_eq!(
+            render_resource_templates(&names),
+            "templates=3\nmem://entity/{id}\nRelated graph walk\nkg://symbol/{path}"
+        );
+    }
+
+    #[test]
+    fn render_resource_templates_empty_is_zero() {
+        assert_eq!(render_resource_templates(&[]), "templates=0");
+        assert_eq!(render_resource_templates(&Vec::new()), "templates=0");
+    }
+}
