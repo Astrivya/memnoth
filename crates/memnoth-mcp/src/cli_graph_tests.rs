@@ -213,6 +213,47 @@ fn dead_lists_an_export_no_other_file_mentions() {
 }
 
 #[test]
+fn kg_dead_reports_rust_fn_no_other_file_mentions() {
+    // The extractor stores Rust functions with kind `fn`, not `function`; a
+    // fixture seeded with the script spelling passed while every real Rust
+    // function was invisible to this report.
+    let root = scratch("dead-rust-fn");
+    let conn = create_current(&root);
+    conn.execute_batch(
+        "INSERT INTO symbols (path, name, kind, line, end_line, container, exported)
+              VALUES ('src/lib.rs', 'never_called', 'fn', 1, 3, NULL, 1),
+                     ('src/lib.rs', 'add_numbers', 'fn', 5, 5, NULL, 1),
+                     ('src/lib.rs', 'private_helper', 'fn', 7, 8, NULL, 0),
+                     ('src/lib.rs', 'new', 'fn', 10, 12, 'Cache', 1);
+         -- `add_numbers` is mentioned from another file; `never_called` only
+         -- from its own, which does not rescue an export.
+         INSERT INTO refs (name, path, line, container)
+              VALUES ('add_numbers', 'src/use.rs', 2, NULL),
+                     ('never_called', 'src/lib.rs', 20, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let graph = CliGraph::open(&root).unwrap();
+    let answer = graph.dead(100).unwrap();
+    let names: Vec<&str> = answer["dead_exports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["never_called"],
+        "an unmentioned `pub fn` is dead; a used one, a private one, and a \
+         method reached through its type are not: {answer}"
+    );
+    assert_eq!(answer["total"], 1);
+    assert_eq!(answer["dead_exports"][0]["kind"], "fn", "{answer}");
+    assert_eq!(answer["dead_exports"][0]["file"], "src/lib.rs", "{answer}");
+}
+
+#[test]
 fn staleness_names_changed_and_deleted_files_and_nothing_else() {
     let root = scratch("stale");
     let conn = create_current(&root);

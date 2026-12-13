@@ -626,7 +626,11 @@ impl CliGraph {
     /// nothing outside can reach it.
     pub(crate) fn dead(&self, limit: usize) -> Result<Value> {
         /// Declarations that can be dead in the sense the report means.
-        const KINDS: [&str; 10] = [
+        ///
+        /// `fn` is the kind the extractor stores for Rust functions; without
+        /// it no Rust function could ever be reported dead here.
+        const KINDS: [&str; 11] = [
+            "fn",
             "function",
             "class",
             "interface",
@@ -662,9 +666,10 @@ impl CliGraph {
             .flatten()
             .collect();
 
-        let mut statement = self.conn.prepare(
-            "SELECT name, kind, path, line FROM symbols WHERE exported = 1 ORDER BY path, line",
-        )?;
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT name, kind, path, line, {} FROM symbols WHERE exported = 1 ORDER BY path, line",
+            self.container()
+        ))?;
         let mut dead: Vec<Value> = Vec::new();
         let mut total = 0usize;
         for row in statement.query_map([], |row| {
@@ -673,10 +678,15 @@ impl CliGraph {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })? {
-            let (name, kind, path, line) = row?;
+            let (name, kind, path, line, container) = row?;
+            // A declaration inside a container (a method in an `impl`, a
+            // member of a module) is reached through that container, not by
+            // its bare name, so it is not a dead module export.
             if KINDS.contains(&kind.as_str())
+                && container.is_empty()
                 && name.len() >= MIN_NAME
                 && !name.starts_with('_')
                 && !used.contains(&name)
