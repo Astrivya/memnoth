@@ -421,6 +421,13 @@ fn checks_summary(rows: &[Check]) -> String {
     format!("summary   {fails} fail · {warns} warn\n")
 }
 
+/// Suffix for a remedy that names a verb `mn --help` hides.
+///
+/// The verb still parses and still works; the note only says it will not be
+/// found by reading the short help, so nobody has to guess whether they
+/// mistyped it.
+const HIDDEN_VERB_NOTE: &str = " (hidden verb — `mn help --all` lists it)";
+
 /// Whether this folder is trusted, named as a state rather than a problem.
 ///
 /// The first launch in an untrusted folder asks before it reads anything, so
@@ -432,8 +439,9 @@ fn trust_check(ctx: &AppContext) -> Check {
     } else {
         warn(
             "trust",
-            "not trusted — the next launch in this folder asks; `mn trust list` shows the store, `--trust-folder` allows one run"
-                .to_string(),
+            format!(
+                "not trusted — the next launch in this folder asks; `mn trust list`{HIDDEN_VERB_NOTE} shows the store, `--trust-folder` allows one run"
+            ),
             false,
         )
     }
@@ -459,8 +467,9 @@ fn telemetry_check(ctx: &AppContext) -> Check {
 /// Whether MCP client configs hold a `memnoth` entry, and whether one can be
 /// written.
 ///
-/// A client whose config file does not exist is not fixable here: `mcp add`
-/// creates it. A client whose config exists but has no entry is fixable.
+/// A client whose config file does not exist is not fixable here:
+/// `mn mcp add --local --clients <names>` creates it. A client whose config
+/// exists but has no entry is fixable.
 fn mcp_config_check(ctx: &AppContext) -> Result<Check> {
     let home = match clients::home_dir() {
         Some(home) => home,
@@ -852,9 +861,10 @@ fn apply(ctx: &AppContext, fix: &Fix, yes: bool) -> Result<Applied> {
 /// Write MCP client configs for every detected client that lacks a `memnoth`
 /// entry.
 ///
-/// Only clients whose config file already exists are written: `mcp add`
-/// creates missing ones. The local `memnoth-mcp` binary is preferred over the
-/// hosted endpoint when it is available.
+/// Only clients whose config file already exists are written:
+/// `mn mcp add --local --clients <names>` creates missing ones. The local
+/// `memnoth-mcp` binary is preferred over the hosted endpoint when it is
+/// available.
 fn mcp_config_fix(ctx: &AppContext) -> Result<Applied> {
     let home = match clients::home_dir() {
         Some(home) => home,
@@ -1083,23 +1093,98 @@ fn backup_if_exists(path: &std::path::Path) -> Result<Option<std::path::PathBuf>
 /// merely observed must not invent a next step, and a failure with no local
 /// remedy must not suggest a command that cannot help. Every command is a real
 /// verb (or a real global flag of one), needs no account, and never claims a
-/// cloud session — first-run work is local work.
-fn next_step_for(check: &Check) -> Option<&'static str> {
+/// cloud session — first-run work is local work. A remedy that names a verb
+/// `mn --help` hides says so (see `HIDDEN_VERB_NOTE`), and the `mcp_config`
+/// remedy is guidance rather than a bare command when no command can help
+/// until a hand repair lands first.
+fn next_step_for(check: &Check) -> Option<String> {
     if check.state == CheckState::Ok {
         return None;
     }
-    Some(match check.name {
-        "state" | "config" | "path" | "keyring" | "lock_files" => "mn doctor --fix",
-        "vault" => "mn vault init",
-        "graph" => "mn kg index",
-        "completions" => "mn completion install",
-        "mcp_config" => "mn mcp add --local",
-        "auth" => "mn auth login",
-        "telemetry" => "mn telemetry off",
+    match check.name {
+        "state" | "config" | "path" | "keyring" | "lock_files" => {
+            Some("mn doctor --fix".to_string())
+        }
+        "vault" => Some("mn vault init".to_string()),
+        "graph" => Some("mn kg index".to_string()),
+        "completions" => Some("mn completion install".to_string()),
+        "mcp_config" => mcp_config_remedy(&check.detail),
+        "auth" => Some("mn auth login".to_string()),
+        "telemetry" => Some(format!("mn telemetry off{HIDDEN_VERB_NOTE}")),
         // The trust gate is a flag on the same verb, not a new account step.
-        "trust" => "mn doctor --trust-folder",
-        _ => return None,
-    })
+        "trust" => Some("mn doctor --trust-folder".to_string()),
+        _ => None,
+    }
+}
+
+/// The `mcp_config` remedy, matched to what `--fix` does with each bucket.
+///
+/// `--fix` writes only configs that already exist (`mcp_config_fix` skips
+/// missing ones), and the writer refuses an unparseable config outright. So
+/// an existing-but-unregistered client is a `--fix`, a missing config needs
+/// the explicit `--clients` form (`mn mcp add` creates it), and an
+/// unparseable one needs a hand repair first. The bare auto-detect form is
+/// deliberately not offered: with nothing detected it writes only snippets,
+/// which is a remedy that looks done and changes nothing.
+fn mcp_config_remedy(detail: &str) -> Option<String> {
+    if detail.starts_with("no home directory") {
+        return Some("set HOME or USERPROFILE, then re-run `mn doctor`".to_string());
+    }
+    let mut unregistered: Vec<&str> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    let mut unparseable: Vec<&str> = Vec::new();
+    for segment in detail.split("; ") {
+        let Some((label, names)) = segment.split_once(": ") else {
+            continue;
+        };
+        let names: Vec<&str> = names
+            .split(", ")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        match label {
+            "not registered" => unregistered = names,
+            "no config" => missing = names,
+            "unparseable" => unparseable = names,
+            _ => {}
+        }
+    }
+    if unregistered.is_empty() && missing.is_empty() && unparseable.is_empty() {
+        return None;
+    }
+    if !unparseable.is_empty() {
+        let mut rest: Vec<&str> = Vec::new();
+        for name in unregistered.iter().chain(&missing) {
+            if !unparseable.contains(name) && !rest.contains(name) {
+                rest.push(name);
+            }
+        }
+        let hand = format!(
+            "repair the unparseable config(s) ({}) by hand first — neither `mn doctor --fix` nor `mn mcp add` will rewrite them",
+            unparseable.join(", ")
+        );
+        return Some(if rest.is_empty() {
+            hand
+        } else {
+            format!(
+                "{hand}; then `mn mcp add --local --clients {}`",
+                rest.join(",")
+            )
+        });
+    }
+    if !missing.is_empty() {
+        let mut writable: Vec<&str> = Vec::new();
+        for name in unregistered.iter().chain(&missing) {
+            if !writable.contains(name) {
+                writable.push(name);
+            }
+        }
+        return Some(format!(
+            "mn mcp add --local --clients {} (doctor --fix writes existing configs only; it does not create missing ones)",
+            writable.join(",")
+        ));
+    }
+    Some("mn doctor --fix".to_string())
 }
 
 fn checks_json(rows: &[Check]) -> Value {
@@ -1286,7 +1371,7 @@ fn provider_section(ctx: &AppContext) -> Section {
             "set".to_string()
         } else {
             format!(
-                "missing — `mn connect add`; or export {}",
+                "missing — `mn connect add`{HIDDEN_VERB_NOTE}; or export {}",
                 settings.key_hint()
             )
         }
@@ -1532,7 +1617,8 @@ fn next_step(vault: &Section, graph: &Section, provider: &Section, mcp: &Section
     if provider.data["ready"] == false {
         // A model key is local provider configuration. `connect add` stores it
         // without an account; an env var is the escape hatch, not the headline.
-        lines.push("mn connect add".to_string());
+        // The verb is hidden from `mn --help`, so the note travels with it.
+        lines.push(format!("mn connect add{HIDDEN_VERB_NOTE}"));
     }
     if mcp.data["server"].is_null() {
         lines.push("mn mcp doctor".to_string());
@@ -1708,11 +1794,114 @@ mod checks_tests {
     #[test]
     fn auth_and_telemetry_warns_name_their_remedies() {
         let auth = warn("auth", "not signed in", false);
-        assert_eq!(next_step_for(&auth), Some("mn auth login"));
+        assert_eq!(next_step_for(&auth), Some("mn auth login".to_string()));
         let telemetry = warn("telemetry", "on", false);
-        assert_eq!(next_step_for(&telemetry), Some("mn telemetry off"));
+        assert_eq!(
+            next_step_for(&telemetry),
+            Some(format!("mn telemetry off{HIDDEN_VERB_NOTE}"))
+        );
         let telemetry_off = observed("telemetry", "off");
         assert_eq!(next_step_for(&telemetry_off), None);
+    }
+
+    #[test]
+    fn mcp_config_remedy_matches_what_fix_actually_does() {
+        // Existing config, no entry: `--fix` writes it, so it is the remedy.
+        let unregistered = warn("mcp_config", "not registered: cursor", true);
+        assert_eq!(
+            next_step_for(&unregistered),
+            Some("mn doctor --fix".to_string())
+        );
+
+        // No config file: `--fix` creates nothing. The explicit-clients form
+        // creates it; the bare auto-detect form may write only snippets.
+        let missing = warn("mcp_config", "no config: cursor, zed", false);
+        let step = next_step_for(&missing).expect("a missing config gets a remedy");
+        assert_eq!(
+            step,
+            "mn mcp add --local --clients cursor,zed \
+             (doctor --fix writes existing configs only; it does not create missing ones)"
+        );
+        assert_ne!(step, "mn mcp add --local");
+
+        // Mixed buckets: the explicit form covers both, and says why `--fix`
+        // alone would leave the missing config behind.
+        let mixed = warn("mcp_config", "not registered: cursor; no config: zed", true);
+        assert_eq!(
+            next_step_for(&mixed),
+            Some(
+                "mn mcp add --local --clients cursor,zed \
+                 (doctor --fix writes existing configs only; it does not create missing ones)"
+                    .to_string()
+            )
+        );
+
+        // Unparseable: neither writer rewrites it, so the hand repair comes
+        // first and the remaining client is named explicitly.
+        let unparseable = warn(
+            "mcp_config",
+            "not registered: cursor, zed; unparseable: zed",
+            true,
+        );
+        assert_eq!(
+            next_step_for(&unparseable),
+            Some(
+                "repair the unparseable config(s) (zed) by hand first — \
+                 neither `mn doctor --fix` nor `mn mcp add` will rewrite them; \
+                 then `mn mcp add --local --clients cursor`"
+                    .to_string()
+            )
+        );
+
+        let registered = observed("mcp_config", "MCP clients registered");
+        assert_eq!(next_step_for(&registered), None);
+    }
+
+    #[test]
+    fn hidden_verb_remedies_say_they_are_hidden() {
+        // The top-level `next` line is printed on its own, so the visibility
+        // note has to travel with the command that needs it.
+        let section = |data: Value| Section {
+            text: String::new(),
+            data,
+        };
+        let lines = next_step(
+            &section(json!({ "initialised": true })),
+            &section(json!({ "indexed": true })),
+            &section(json!({ "ready": false })),
+            &section(json!({ "server": "/bin/memnoth-mcp" })),
+        );
+        assert_eq!(
+            lines,
+            vec![format!("mn connect add{HIDDEN_VERB_NOTE}")],
+            "the provider remedy must not send the reader to a verb `mn --help` hides"
+        );
+
+        // The trust row names its hidden verb inline, beside the public flag.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let trust = trust_check(&ctx);
+        assert_eq!(trust.state, CheckState::Warn);
+        assert!(
+            trust
+                .detail
+                .contains(&format!("`mn trust list`{HIDDEN_VERB_NOTE}")),
+            "trust remedy must say the verb is hidden: {}",
+            trust.detail
+        );
+
+        // The provider section headlines the same hidden verb when the key is
+        // missing; a machine with a key already set takes the other branch.
+        let provider = provider_section(&ctx);
+        if provider.data["ready"] == false {
+            assert!(
+                provider
+                    .text
+                    .contains(&format!("`mn connect add`{HIDDEN_VERB_NOTE}")),
+                "provider remedy must say the verb is hidden:\n{}",
+                provider.text
+            );
+        }
     }
 
     #[test]
