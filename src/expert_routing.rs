@@ -18,6 +18,8 @@
 //!   only when its weight is positive.
 //! * [`merge_snapshots`] (slice 4) combines two snapshots pair by pair,
 //!   adding the weight buckets of any pair present in both.
+//! * [`render_snapshot_text`] (slice 5) renders the snapshot's pairs as
+//!   text lines, in stored order.
 //!
 //! Everything is pure and integer-based: no clocks, no files, no network.
 //! The weight constants below are the published parameters of this slice;
@@ -720,6 +722,32 @@ pub fn choose_candidate(snapshot: &RoutingWeightsSnapshot, subject: &str) -> Opt
     }
 }
 
+/// Render a snapshot as text: one line per pair, in the snapshot's stored
+/// order.
+///
+/// Each line is `<candidate> <subject> weight=<effective weight>`, where
+/// the weight is the pair's [`RoutingWeightInputs::effective_weight`] —
+/// the signed sum of its buckets, so a zero or negative pair renders as
+/// `weight=0` or with a leading `-` rather than being dropped. Lines are
+/// joined by `\n` with no trailing newline, and the stored order is kept
+/// as-is (rendering never re-sorts), so an empty snapshot renders as the
+/// empty string.
+pub fn render_snapshot_text(snapshot: &RoutingWeightsSnapshot) -> String {
+    snapshot
+        .pairs()
+        .iter()
+        .map(|pair| {
+            format!(
+                "{} {} weight={}",
+                pair.candidate,
+                pair.subject,
+                pair.effective_weight()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,6 +1393,52 @@ mod tests {
         assert_eq!(merge_snapshots(&snapshot, &empty), snapshot);
         assert_eq!(merge_snapshots(&empty, &snapshot), snapshot);
         assert_eq!(merge_snapshots(&empty, &empty), empty);
+    }
+
+    #[test]
+    fn render_snapshot_text_lists_pairs_in_stored_order_with_effective_weights() {
+        // Stored out of order on purpose: rendering keeps the snapshot's
+        // stored order rather than re-sorting, and each line carries the
+        // pair's effective weight (the sum of its buckets), including a
+        // negative one.
+        let snapshot = snapshot_with(vec![
+            pair_with_weights("m.rivera", "retry-backoff", ACCEPTED_WEIGHT, 0, 0),
+            pair_with_weights("a.okafor", "webhooks", 0, REDIRECT_CREDIT_WEIGHT, 0),
+            pair_with_weights(
+                "a.okafor",
+                "retry-backoff",
+                ACCEPTED_WEIGHT,
+                0,
+                DECLINE_NEVER_KNEW_WEIGHT,
+            ),
+        ]);
+        assert_eq!(
+            render_snapshot_text(&snapshot),
+            "m.rivera retry-backoff weight=40\n\
+             a.okafor webhooks weight=30\n\
+             a.okafor retry-backoff weight=-20"
+        );
+    }
+
+    #[test]
+    fn render_snapshot_text_renders_a_zero_weight_pair() {
+        let snapshot = snapshot_with(vec![pair_with_weights(
+            "a.okafor",
+            "retry-backoff",
+            0,
+            0,
+            0,
+        )]);
+        assert_eq!(
+            render_snapshot_text(&snapshot),
+            "a.okafor retry-backoff weight=0"
+        );
+    }
+
+    #[test]
+    fn render_snapshot_text_of_an_empty_snapshot_is_empty() {
+        assert_eq!(render_snapshot_text(&RoutingWeightsSnapshot::default()), "");
+        assert_eq!(render_snapshot_text(&snapshot_with(vec![])), "");
     }
 
     #[test]
