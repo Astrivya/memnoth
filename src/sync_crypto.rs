@@ -281,6 +281,18 @@ pub fn render_sync_crypto_state(encrypted: bool, key_id: Option<&str>) -> String
     )
 }
 
+/// Render the same single-line crypto state summary as
+/// [`render_sync_crypto_state`].
+///
+/// Pure and display-only: this is a thin composition of the existing renderer,
+/// so it takes only a boolean and a key *identifier* — never key bytes or a
+/// recovery phrase — and performs no I/O and reads no clock. The output is
+/// byte-for-byte identical to [`render_sync_crypto_state`] for the same
+/// arguments.
+pub fn crypto_summary(encrypted: bool, key_id: Option<&str>) -> String {
+    render_sync_crypto_state(encrypted, key_id)
+}
+
 /// Render the encryption state as a loggable label.
 ///
 /// Pure and display-only: the label comes from the real boolean and nothing
@@ -860,6 +872,42 @@ mod tests {
                 render_sync_crypto_state(*encrypted, Some("key-7")),
                 format!("crypto encrypted={rendered_bool} key=key-7")
             );
+        }
+    }
+
+    /// Exact, table-driven semantics for `crypto_summary`: every flag/id
+    /// combination renders byte-for-byte like [`render_sync_crypto_state`].
+    /// The id table covers None, empty, whitespace, Unicode whitespace, padded,
+    /// plain and Unicode identifiers; each is crossed with both flag values.
+    #[test]
+    fn crypto_summary_exact_cases() {
+        // (key_id, label rendered after `key=`).
+        let ids: &[(Option<&str>, &str)] = &[
+            (None, "none"),
+            (Some(""), "none"),
+            (Some("   "), "none"),
+            (Some("\t\n"), "none"),
+            (Some("\u{3000}"), "none"), // ideographic space is Unicode whitespace
+            (Some("key-7"), "key-7"),
+            (Some("  key-7  "), "key-7"),
+            (Some("clé-🔑"), "clé-🔑"),
+            (Some("  鍵-七  "), "鍵-七"),
+        ];
+        for (encrypted, flag) in [(true, "true"), (false, "false")] {
+            for (key_id, label) in ids {
+                let expected = format!("crypto encrypted={flag} key={label}");
+                assert_eq!(
+                    crypto_summary(encrypted, *key_id),
+                    expected,
+                    "encrypted={encrypted}, key_id={key_id:?}"
+                );
+                // Composition only: identical to the existing renderer.
+                assert_eq!(
+                    crypto_summary(encrypted, *key_id),
+                    render_sync_crypto_state(encrypted, *key_id),
+                    "encrypted={encrypted}, key_id={key_id:?}"
+                );
+            }
         }
     }
 }

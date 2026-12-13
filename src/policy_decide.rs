@@ -1025,6 +1025,29 @@ pub fn render_outcome_summary(tiers: &[&str]) -> String {
     )
 }
 
+/// The exact outcome label for an explicit tier, or the default outcome when
+/// the caller has no tier — a pure composition of [`outcome_label`] over
+/// `tier.unwrap_or(default_tier())`, with no rule of its own.
+///
+/// `explicit_outcome(None)` *is* `outcome_label(default_tier())`: the default
+/// tier is [`Tier::T0`], the strictest tier that never runs, so an absent tier
+/// denies. `explicit_outcome(Some(label))` *is* `outcome_label(label)` for
+/// every label: `T0` denies, `T1` and `T2` ask, and `T3` allows. A label that
+/// is unknown, blank, padded or of the wrong case takes the same fail-closed
+/// path through [`outcome_label`] and denies, so an explicit guess never
+/// becomes an allowing outcome and `None` is the same as having no tier yet.
+///
+/// Every emitted word comes from [`DecisionOutcome::as_str`] through
+/// [`outcome_label`], so no outcome word is re-spelled here and no new label is
+/// invented. The fallback is reached through [`default_tier`], itself a
+/// composition of [`fail_closed_tier`] over the empty label, so no tier word is
+/// re-spelled here either.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn explicit_outcome(tier: Option<&str>) -> &'static str {
+    outcome_label(tier.unwrap_or(default_tier()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2753,5 +2776,104 @@ mod tests {
         ] {
             assert!(rendered.contains(label), "label={label:?}");
         }
+    }
+
+    #[test]
+    fn explicit_outcome_maps_none_and_each_real_tier_to_its_exact_outcome() {
+        // Exact table: None falls back to the default tier (T0, which denies),
+        // T0 denies, T1 and T2 ask, T3 allows. Every expected word comes from
+        // DecisionOutcome::as_str, and each answer is exactly the composition
+        // outcome_label(tier.unwrap_or(default_tier())) — no rule of its own.
+        let cases: [(Option<&str>, &str); 5] = [
+            (None, DecisionOutcome::Deny.as_str()),
+            (Some("T0"), DecisionOutcome::Deny.as_str()),
+            (Some("T1"), DecisionOutcome::Ask.as_str()),
+            (Some("T2"), DecisionOutcome::Ask.as_str()),
+            (Some("T3"), DecisionOutcome::Allow.as_str()),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(explicit_outcome(tier), expected, "tier={tier:?}");
+            assert_eq!(
+                explicit_outcome(tier),
+                outcome_label(tier.unwrap_or(default_tier())),
+                "composition: tier={tier:?}"
+            );
+            assert!(
+                DecisionOutcome::from_label(explicit_outcome(tier)).is_ok(),
+                "typed label: tier={tier:?}"
+            );
+        }
+        // Cover every real tier through the typed vocabulary as well: the
+        // table above spells each label once, and this pins the loop to ALL.
+        for tier in Tier::ALL {
+            let expected = match tier {
+                Tier::T0 => DecisionOutcome::Deny.as_str(),
+                Tier::T1 | Tier::T2 => DecisionOutcome::Ask.as_str(),
+                Tier::T3 => DecisionOutcome::Allow.as_str(),
+            };
+            assert_eq!(
+                explicit_outcome(Some(tier.as_str())),
+                expected,
+                "tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_outcome_fails_closed_to_deny_for_unknown_blank_and_case_variants() {
+        // Every explicit label outside the four exact words denies through
+        // outcome_label: an invented tier, a wire/outcome word, a blank,
+        // padding, whitespace, or a wrong case. The composition still holds —
+        // the explicit label is consumed as given, never normalised or guessed.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated", "bogus",
+        ];
+        for input in inputs {
+            assert_eq!(
+                explicit_outcome(Some(input)),
+                DecisionOutcome::Deny.as_str(),
+                "input={input:?}"
+            );
+            assert_eq!(
+                explicit_outcome(Some(input)),
+                outcome_label(input),
+                "composition: input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_outcome_agrees_with_default_and_is_pure() {
+        // None resolves to the default tier, whose outcome denies; an explicit
+        // default-tier label and an explicit empty label agree with it, as do
+        // the other default-derived outcome helpers. Same input, same bytes:
+        // no I/O, clock, or state leaks into the answer.
+        let cases: [Option<&str>; 8] = [
+            None,
+            Some("T0"),
+            Some("T3"),
+            Some("T4"),
+            Some(""),
+            Some("t0"),
+            Some("T0 "),
+            Some("deny"),
+        ];
+        for tier in cases {
+            assert_eq!(
+                explicit_outcome(tier),
+                explicit_outcome(tier),
+                "pure: tier={tier:?}"
+            );
+        }
+        assert_eq!(
+            explicit_outcome(None),
+            explicit_outcome(Some(default_tier()))
+        );
+        assert_eq!(explicit_outcome(None), explicit_outcome(Some("")));
+        assert_eq!(explicit_outcome(None), default_outcome());
+        assert_eq!(explicit_outcome(None), allowed_outcome_label());
+        assert_eq!(explicit_outcome(None), outcome_for_tier(""));
+        assert_eq!(explicit_outcome(None), outcome_label(default_tier()));
     }
 }
