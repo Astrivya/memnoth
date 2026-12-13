@@ -896,8 +896,9 @@ mod tests {
 
     #[test]
     fn automation_label_map_exact_cases() {
+        type LabelCase = (&'static [(usize, usize)], &'static [&'static str]);
         // (input rows, expected labels in the very same order)
-        let cases: &[(&[(usize, usize)], &[&str])] = &[
+        let cases: &[LabelCase] = &[
             // empty: no rows produces no labels
             (&[], &[]),
             // mixed: idle, busy and full in one pass, input order preserved

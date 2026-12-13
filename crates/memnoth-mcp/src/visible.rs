@@ -1085,7 +1085,8 @@ mod tests {
         // with both bounds clamped to len; an empty or reversed window yields no
         // names. No trimming, case folding, dedup or normalization: each returned
         // &str borrows a real element byte-for-byte, once per occurrence.
-        let cases: &[(&str, Vec<String>, usize, usize, Vec<&str>)] = &[
+        type SliceCase<'a> = (&'a str, Vec<String>, usize, usize, Vec<&'a str>);
+        let cases: &[SliceCase<'_>] = &[
             ("empty literal", vec![], 0, 0, vec![]),
             ("empty owned", Vec::new(), 0, 3, vec![]),
             ("single full", vec!["only".into()], 0, 1, vec!["only"]),
@@ -1468,7 +1469,8 @@ mod tests {
         // borrows that element byte-for-byte. Nothing is filtered, trimmed,
         // case folded, Unicode-normalized, de-duplicated or reordered — blanks,
         // whitespace and repeats are real names at their positions.
-        let cases: &[(&str, Vec<String>, Vec<(usize, &str)>)] = &[
+        type PairCase<'a> = (&'a str, Vec<String>, Vec<(usize, &'a str)>);
+        let cases: &[PairCase<'_>] = &[
             ("empty literal", vec![], vec![]),
             ("empty owned", Vec::new(), vec![]),
             ("single", vec!["only".into()], vec![(0, "only")]),
@@ -2188,7 +2190,8 @@ mod tests {
         // byte-for-byte. Nothing is filtered, trimmed, case folded,
         // Unicode-normalized, de-duplicated or reordered — blanks, whitespace
         // and repeats are treated exactly like any other first element.
-        let cases: &[(&str, Vec<String>, Option<(usize, &str)>)] = &[
+        type EndCase<'a> = (&'a str, Vec<String>, Option<(usize, &'a str)>);
+        let cases: &[EndCase<'_>] = &[
             ("empty literal", vec![], None),
             ("empty owned", Vec::new(), None),
             ("single", vec!["only".into()], Some((0, "only"))),
@@ -2259,7 +2262,8 @@ mod tests {
         // borrowed byte-for-byte. Nothing is filtered, trimmed, case folded,
         // Unicode-normalized, de-duplicated or reordered — blanks, whitespace
         // and repeats are treated exactly like any other last element.
-        let cases: &[(&str, Vec<String>, Option<(usize, &str)>)] = &[
+        type EndCase<'a> = (&'a str, Vec<String>, Option<(usize, &'a str)>);
+        let cases: &[EndCase<'_>] = &[
             ("empty literal", vec![], None),
             ("empty owned", Vec::new(), None),
             ("single", vec!["only".into()], Some((0, "only"))),

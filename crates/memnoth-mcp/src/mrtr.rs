@@ -693,7 +693,8 @@ mod tests {
         // Table-driven: each case names its exact whole string, so a change to
         // either renderer breaks an assertion here rather than passing on a
         // substring. Rows are rendered in order and joined with a single `\n`.
-        let cases: &[(&str, &[(bool, &str)], &str)] = &[
+        type BatchCase<'a> = (&'a str, &'a [(bool, &'a str)], &'a str);
+        let cases: &[BatchCase<'_>] = &[
             ("empty", &[], "no decisions"),
             ("single allow", &[(false, "ok")], "mrtr allow reason=ok"),
             (
