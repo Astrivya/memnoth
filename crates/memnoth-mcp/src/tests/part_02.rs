@@ -931,16 +931,59 @@ fn mem_merge_moves_facts_rewires_edges_journals_and_asks_first() {
         "an unapproved merge must not have touched the vault"
     );
 
-    // Without an eliciting client (most hosts today), the write answers
-    // synchronously — the declared-caps path is covered by the MRTR suite.
-    let resp = call_tool(
+    // Without an eliciting client, a confirmed write is now denied outright:
+    // hosts that cannot be asked never write unasked.
+    let denied = handle_message(
         &e,
         &c,
-        2,
-        "mem_merge",
-        json!({
-            "keeper_id": keeper, "merge_id": dup, "reason": "same service, two spellings"}),
+        rpc(
+            2,
+            "tools/call",
+            json!({
+                "name": "mem_merge",
+                "arguments": {
+                    "keeper_id": keeper, "merge_id": dup, "reason": "same service, two spellings"}}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
+    let denial = denied["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        denial.contains("nothing was written") && denial.contains("elicitation"),
+        "non-eliciting merge must be denied with a reason: {denied}"
     );
+    assert_eq!(
+        e.observations_for(dup, now).unwrap().len(),
+        2,
+        "a denied merge must not have touched the vault"
+    );
+
+    // Approving the earlier ask (same arguments, echoed signed state) runs it.
+    let state = asked["result"]["requestState"].as_str().unwrap();
+    let approved = handle_message_for_profile(
+        &e,
+        &c,
+        Profile::Full,
+        rpc(
+            3,
+            "tools/call",
+            json!({
+                "name": "mem_merge",
+                "arguments": {
+                    "keeper_id": keeper, "merge_id": dup, "reason": "same service, two spellings"},
+                "_meta": {crate::META_CLIENT_CAPABILITIES: {"elicitation": {}}},
+                "requestState": state,
+                "inputResponses": {
+                    "confirm_bulk_write": {"action": "accept", "content": {"confirm": true}}}
+            }),
+        ),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(approved["result"]["resultType"], "complete", "{approved}");
+    let text = approved["result"]["content"][0]["text"].as_str().unwrap();
+    let resp: Value = serde_json::from_str(text).unwrap();
     assert_eq!(resp["facts_moved"], json!(1), "{resp}");
     assert_eq!(resp["facts_skipped_duplicate"], json!(1), "{resp}");
     assert_eq!(resp["relations_rewired"], json!(3), "{resp}");

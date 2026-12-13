@@ -27,7 +27,9 @@
 //! Gating *reads*, or every single `mem_add_fact`, would be security theatre
 //! with an excellent chance of training hosts to auto-accept. The rule here is:
 //! confirm when the write is bulk and hard to reverse, not when it is small and
-//! cheap.
+//! cheap. A host that cannot be asked does not get a silent pass for those
+//! writes either: the call is refused and nothing is written. Reads and small
+//! writes keep their synchronous behaviour.
 //!
 //! Two boundaries worth stating plainly:
 //!
@@ -58,11 +60,11 @@ pub const FORM_MODE: &str = "form";
 pub const CONFIRM_KEY: &str = "confirm_bulk_write";
 
 /// Environment switch: `MEMNOTH_MCP_WRITE_APPROVAL=off` answers such writes
-/// without asking. Anything else (including unset) enables the prompt for hosts
-/// that can answer it.
+/// without asking. Anything else (including unset) enables confirmation:
+/// eliciting hosts are asked, and hosts that cannot be asked are refused.
 pub const APPROVAL_ENV: &str = "MEMNOTH_MCP_WRITE_APPROVAL";
 
-/// Writes that require an explicit confirmation when the host can give one.
+/// Writes that require an explicit confirmation before they run.
 ///
 /// One entry, and it is a fact rather than a policy knob: expanding this list
 /// expands how many of a user's actions can be interrupted, so it should grow
@@ -105,8 +107,10 @@ pub fn is_confirmed_write(tool: &str) -> bool {
 ///
 /// The spec is a MUST: "Servers MUST NOT send an `inputRequests` that the client
 /// has not declared support for in its capabilities." A client that says nothing
-/// (every legacy client, and any modern one that did not opt in) simply gets the
-/// old synchronous behaviour — it is never asked a question it cannot answer.
+/// (every legacy client, and any modern one that did not opt in) is therefore
+/// never asked a question it cannot answer. For a confirmed write that means
+/// refusal rather than silent execution (see [`decision`]); tools outside the
+/// confirmed list are unaffected.
 pub fn client_declares_elicitation(params: &Value) -> bool {
     params
         .get("_meta")
@@ -126,9 +130,20 @@ pub fn decision(tool: &str, args: &Value, params: &Value, principal: Option<&str
     }
 
     let Some(request_state) = params.get("requestState").and_then(Value::as_str) else {
-        // First attempt. Ask only if the host can be asked.
+        // First attempt. Ask only if the host can be asked. A host that cannot
+        // be asked cannot confirm a bulk or destructive write either, so fail
+        // closed instead of running it unasked. Tools outside the confirmed
+        // list already returned `Proceed` above, so reads (and small writes)
+        // keep their synchronous behaviour on such hosts.
         if !client_declares_elicitation(params) {
-            return Decision::Proceed;
+            return Decision::Deny(format!(
+                "{tool} was not confirmed, so nothing was written: this host did not \
+                 declare elicitation support, and confirmed writes are refused rather \
+                 than run unasked. Use a host that declares elicitation, or set \
+                 {}=off only if the operator accepts running this write without \
+                 confirmation",
+                APPROVAL_ENV
+            ));
         }
         return ask(tool, args, principal);
     };
@@ -363,17 +378,47 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_cannot_be_asked_is_never_asked() {
-        // Legacy (no _meta) and modern-without-the-capability both proceed.
-        assert!(matches!(
-            decision("mem_ingest", &args(), &json!({"name": "mem_ingest"}), None),
-            Decision::Proceed
-        ));
-        let modern_no_caps = json!({"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}});
-        assert!(matches!(
-            decision("mem_ingest", &args(), &modern_no_caps, None),
-            Decision::Proceed
-        ));
+    fn a_client_that_cannot_be_asked_is_denied_for_confirmed_writes() {
+        // Legacy (no _meta) and modern-without-the-capability both fail closed:
+        // a confirmed write must not run unasked just because the host cannot
+        // be asked. Every tool on the confirmed list is refused, with a reason
+        // that says nothing was written and names the missing capability.
+        let non_eliciting = [
+            json!({"name": "mem_ingest"}),
+            json!({"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}),
+        ];
+        for params in &non_eliciting {
+            for tool in CONFIRMED_WRITE_TOOLS {
+                match decision(tool, &args(), params, None) {
+                    Decision::Deny(message) => {
+                        assert!(message.contains(tool), "{tool}: {message}");
+                        assert!(message.contains("nothing was written"), "{message}");
+                        assert!(message.contains("elicitation"), "{message}");
+                    }
+                    other => {
+                        panic!("a non-eliciting host must not run {tool} unasked, got {other:?}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_tools_are_unaffected_on_a_non_eliciting_host() {
+        // Fail-closed applies to confirmed (mutating/destructive) writes only.
+        // Reads on a host that cannot be asked keep the old synchronous path.
+        let non_eliciting = [
+            json!({"name": "mem_search"}),
+            json!({"_meta": {"io.modelcontextprotocol/clientCapabilities": {}}}),
+        ];
+        for params in &non_eliciting {
+            for tool in ["mem_search", "kg_explore"] {
+                assert!(
+                    matches!(decision(tool, &args(), params, None), Decision::Proceed),
+                    "{tool} is read-only and must not be interrupted"
+                );
+            }
+        }
     }
 
     #[test]
