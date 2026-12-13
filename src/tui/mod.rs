@@ -37,6 +37,7 @@ pub mod login;
 pub mod markdown;
 pub mod overlays;
 pub mod panes;
+pub mod perf;
 pub mod rail;
 pub mod slash;
 pub mod surface;
@@ -930,6 +931,326 @@ fn finish_launch(ctx: &AppContext, app: &mut App, session: &Session, inputs: Lau
         let _ = tx.send(compute);
     });
 }
+
+/// Draw one session frame through the terminal and count it once the draw
+/// succeeds.
+///
+/// This is the loop's single frame-draw entry point: everything the frame
+/// shows (the session screen, the rail, the colour strip) is composed here,
+/// and the perf counter moves exactly when a frame was actually drawn.
+fn draw_session_frame<B>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()>
+where
+    B: ratatui::backend::Backend,
+{
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            ui::draw(frame, app);
+            crate::tui::rail::Rail::default().render(frame, area);
+            if crate::tui::theme::strip_armed(app.theme, crate::tui::theme::palette()) {
+                crate::tui::theme::strip_colors(frame.buffer_mut());
+            }
+        })
+        .context("cannot draw the session")?;
+    perf::record_draw();
+    Ok(())
+}
+
+/// Hash one drawn string for a frame signature. Same construction the
+/// settings and visual caches already use: the value only has to compare
+/// equal against itself later in this process.
+fn hash_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn opt_hash_text(text: &Option<String>) -> u64 {
+    text.as_deref().map_or(0, hash_text)
+}
+
+/// Whether the frame on screen right now is drawn from the clock as well as
+/// from state. Such a frame can change between two polls with no state
+/// change at all — a spinner glyph, an elapsed count, a toast expiring — so
+/// it is never skipped, however unchanged its signature looks.
+fn frame_clock_dependent(app: &App) -> bool {
+    // `animating` covers the busy turn, the live graph index and the running
+    // verb; the rest each rotate or count on their own clock.
+    app.animating()
+        || app.notification.is_some()
+        || app.login_busy
+        || app.overlay_stack.has_overlay()
+        || app.verb_row.is_some()
+        || app.stream_answer.is_some()
+        || app.stream_think.is_some()
+        || app.entries.iter().any(|entry| entry.live)
+        || app.jobs.iter().any(|job| job.status.is_live())
+}
+
+/// Everything the drawn frame reads, cheaply. Two consecutive polls with the
+/// same signature draw the same pixels, so the second draw is the work the
+/// idle poll used to repeat forever.
+///
+/// This is a belt, not the only guard: the run loop also forces a draw after
+/// any handled event and after any drain that landed something, because
+/// those paths mutate state this signature deliberately does not enumerate
+/// (overlay internals, pane state, drawer-filled hit rows). The signature
+/// is the net for the quiet polls in between — a paste settling, a job
+/// finishing under `sync_jobs`, a scroll landing — where the trigger lists
+/// above cannot see a change. Fields the drawer itself fills in while
+/// drawing (hit rows, the wrapped-lines cache) are outputs of a draw, not
+/// inputs, and stay out: including them would force one extra draw after
+/// every frame that changed them and buy nothing.
+///
+/// Strings enter by hash: hashing the composer and the last transcript
+/// entry per poll is still far cheaper than the draw it can skip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameSignature {
+    size: (u16, u16),
+    name: u64,
+    mode: crate::mode::Mode,
+    autonomy: crate::mode::Autonomy,
+    theme: crate::tui::app::Theme,
+    screen_reader: crate::tui::app::ScreenReaderMode,
+    thinking_view: crate::tui::app::ThinkingView,
+    input: u64,
+    cursor: usize,
+    attachments: usize,
+    history_pos: Option<usize>,
+    entries: usize,
+    /// Role, text hash, stamp, live/expanded flags, settled duration, stats
+    /// hash, detail length, and follow-up bulk of the newest entry: the
+    /// entry a stream or a settle rewrites in place, same length and all.
+    last_entry: Option<(
+        u8,
+        u64,
+        i64,
+        bool,
+        bool,
+        bool,
+        Option<i64>,
+        u64,
+        usize,
+        usize,
+    )>,
+    any_live_entry: bool,
+    scroll: usize,
+    follow: bool,
+    mouse_row: Option<u16>,
+    selection_anchor: Option<usize>,
+    selection: Option<(usize, usize)>,
+    home_selection_anchor: Option<usize>,
+    home_selection: Option<(usize, usize)>,
+    rail_selection_anchor: Option<usize>,
+    rail_selection: Option<(usize, usize)>,
+    follow_up_focus: Option<usize>,
+    follow_ups: usize,
+    home_visible: bool,
+    home_cursor: usize,
+    home: u64,
+    context: u64,
+    model: u64,
+    context_used: Option<u64>,
+    context_size: Option<u64>,
+    context_source: u64,
+    account: u64,
+    project: u64,
+    root: u64,
+    vault: u64,
+    approval: u64,
+    pending_cd: Option<u64>,
+    pending_shell: Option<(u64, bool)>,
+    pending_consent: Option<(u64, u64)>,
+    login_prompt: u64,
+    login_busy: bool,
+    running_verb: u64,
+    stream_answer: Option<usize>,
+    stream_think: Option<usize>,
+    turn_started_ms: i64,
+    jobs: usize,
+    live_jobs: usize,
+    tasks: usize,
+    tasks_selected: usize,
+    active_pane: u8,
+    pane_layout: u8,
+    subagents: usize,
+    focus_agent: u64,
+    progress: (usize, usize),
+    progress_hidden: bool,
+    slash_open: bool,
+    slash_selected: usize,
+    mentions_open: bool,
+    mentions_selected: usize,
+    mentions_rows: usize,
+    overlay: bool,
+    graph_attention: u64,
+    ctrl_c_armed: bool,
+}
+
+impl FrameSignature {
+    fn new(app: &App, size: (u16, u16)) -> Self {
+        use std::hash::{Hash, Hasher};
+        let home = app.home.as_ref().map_or(0, |home| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            home.identity.hash(&mut hasher);
+            home.hidden_turns.hash(&mut hasher);
+            opt_hash_text(&home.invitation).hash(&mut hasher);
+            opt_hash_text(&home.update_available).hash(&mut hasher);
+            home.facts.len().hash(&mut hasher);
+            for fact in &home.facts {
+                fact.label.hash(&mut hasher);
+                fact.value.hash(&mut hasher);
+                (fact.state as u8).hash(&mut hasher);
+            }
+            home.steps.len().hash(&mut hasher);
+            for step in &home.steps {
+                step.command.hash(&mut hasher);
+                step.description.hash(&mut hasher);
+                step.runnable.hash(&mut hasher);
+            }
+            home.team.len().hash(&mut hasher);
+            for row in &home.team {
+                row.text.hash(&mut hasher);
+                row.actor.hash(&mut hasher);
+                row.unread.hash(&mut hasher);
+            }
+            hasher.finish()
+        });
+        Self {
+            size,
+            name: hash_text(&app.name),
+            mode: app.mode,
+            autonomy: app.autonomy,
+            theme: app.theme,
+            screen_reader: app.screen_reader,
+            thinking_view: app.thinking_view,
+            input: hash_text(&app.input),
+            cursor: app.cursor,
+            attachments: app.attachments.len(),
+            history_pos: app.history_pos,
+            entries: app.entries.len(),
+            last_entry: app.entries.last().map(|entry| {
+                (
+                    entry.role as u8,
+                    hash_text(&entry.text),
+                    entry.at_ms,
+                    entry.live,
+                    entry.expanded,
+                    entry.group_expanded,
+                    entry.duration_ms,
+                    opt_hash_text(&entry.stats),
+                    entry.tool_detail.as_ref().map_or(0, String::len),
+                    entry.follow_ups.iter().fold(0usize, |sum, item| {
+                        sum.wrapping_add(item.label.len())
+                            .wrapping_add(item.prompt.len())
+                    }),
+                )
+            }),
+            any_live_entry: app.entries.iter().any(|entry| entry.live),
+            scroll: app.scroll,
+            follow: app.follow,
+            mouse_row: app.mouse_row,
+            selection_anchor: app.selection_anchor,
+            selection: app.selection,
+            home_selection_anchor: app.home_selection_anchor,
+            home_selection: app.home_selection,
+            rail_selection_anchor: app.rail_selection_anchor,
+            rail_selection: app.rail_selection,
+            follow_up_focus: app.follow_up_focus,
+            follow_ups: app.follow_ups.len(),
+            home_visible: app.home_visible,
+            home_cursor: app.home_cursor,
+            home,
+            context: hash_text(&app.context),
+            model: hash_text(&app.model),
+            context_used: app.context_window_used,
+            context_size: app.context_window_size,
+            context_source: opt_hash_text(&app.context_window_source),
+            account: opt_hash_text(&app.account),
+            project: opt_hash_text(&app.project),
+            root: hash_text(&app.root),
+            vault: hash_text(&app.vault),
+            approval: opt_hash_text(&app.approval),
+            pending_cd: app
+                .pending_cd
+                .as_ref()
+                .map(|pending| hash_text(&pending.raw)),
+            pending_shell: app
+                .pending_shell
+                .as_ref()
+                .map(|pending| (hash_text(&pending.command), pending.background)),
+            pending_consent: app
+                .pending_consent
+                .as_ref()
+                .map(|pending| (hash_text(&pending.line), hash_text(&pending.body))),
+            login_prompt: app.login_prompt.as_ref().map_or(0, |prompt| {
+                hash_text(&prompt.user_code).wrapping_add(hash_text(&prompt.url))
+            }),
+            login_busy: app.login_busy,
+            running_verb: opt_hash_text(&app.running_verb),
+            stream_answer: app.stream_answer,
+            stream_think: app.stream_think,
+            turn_started_ms: app.turn_started_ms,
+            jobs: app.jobs.iter().count(),
+            live_jobs: app.jobs.iter().filter(|job| job.status.is_live()).count(),
+            tasks: app.tasks_pane.tasks.len(),
+            tasks_selected: app.tasks_pane.selected,
+            active_pane: app.active_pane,
+            pane_layout: app.pane_layout,
+            subagents: app.subagents.len(),
+            focus_agent: opt_hash_text(&app.focus_agent),
+            progress: (
+                app.progress_lines.len(),
+                app.progress_lines.iter().map(String::len).sum(),
+            ),
+            progress_hidden: app.progress_hidden,
+            slash_open: app.slash.is_open(),
+            slash_selected: app.slash.selected_index(),
+            mentions_open: app.mentions.is_open(),
+            mentions_selected: app.mentions.selected,
+            mentions_rows: app.mentions.rows.len(),
+            overlay: app.overlay_stack.has_overlay(),
+            graph_attention: app.graph_attention.as_ref().map_or(0, |attention| {
+                hash_text(&attention.label).wrapping_add(hash_text(&attention.fix))
+            }),
+            ctrl_c_armed: app.ctrl_c_armed,
+        }
+    }
+}
+
+/// Draw the session frame unless the last drawn frame already shows this
+/// exact state and nothing since has asked for a redraw.
+///
+/// `force` is the loop's half of the contract: the first frame, every
+/// handled terminal event (a resize included — the size is in the signature
+/// too), every drain that landed something, and the loop's own post-event
+/// handling all set it. A quiet poll timeout sets nothing, so an unchanged
+/// signature on an idle tick is the one case that returns `false` here and
+/// records a coalesced skip instead of drawing.
+fn draw_session_frame_if_changed<B>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    last_drawn: &mut Option<FrameSignature>,
+    force: bool,
+) -> Result<bool>
+where
+    B: ratatui::backend::Backend,
+{
+    let size = terminal
+        .size()
+        .map(|size| (size.width, size.height))
+        .unwrap_or_default();
+    let signature = FrameSignature::new(app, size);
+    if !force && !frame_clock_dependent(app) && last_drawn.as_ref() == Some(&signature) {
+        perf::record_coalesced_skip();
+        return Ok(false);
+    }
+    draw_session_frame(terminal, app)?;
+    *last_drawn = Some(signature);
+    Ok(true)
+}
+
 fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     let store = SessionStore::new(ctx.sessions_dir.clone());
     let (mut session, resumed) = store.load_or_create(name)?;
@@ -1114,6 +1435,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
     // A due tour is part of the first screen, not a late arrival that eats the
     // first keys. Everything else still waits for the draw below.
     present_launch_onboarding(&mut app, first_run, tour);
+    // Frame skipping state (HA-09 slice 3). The first frame always draws;
+    // after it, a quiet poll whose signature still matches the last drawn
+    // frame skips the draw. Anything that lands or is handled sets
+    // `force_next_draw`, so the skip can only ever eat a poll in which
+    // nothing happened at all.
+    let mut last_drawn_signature: Option<FrameSignature> = None;
+    let mut force_next_draw = true;
     while !app.quit {
         // the answer is applied here, on the UI thread, so the session file has
         // exactly one writer.
@@ -1121,7 +1449,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             let mut running = true;
             let mut finished = false;
             loop {
-                match current.rx.try_recv() {
+                let received = current.rx.try_recv();
+                if received.is_ok() {
+                    // Any turn event rewrites transcript state: the next
+                    // frame is drawn whatever the signature says.
+                    force_next_draw = true;
+                }
+                match received {
                     // A tool call is a row, not a sentence: the glyph is the
                     // outcome, and it changes on the same line when the result
                     // lands. That is the whole difference between a live record
@@ -1248,6 +1582,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // code that arrives is on screen in the very next frame, and a failure
         // leaves the account as it was.
         while let Ok(event) = app.login_rx.try_recv() {
+            force_next_draw = true;
             match event {
                 login::LoginEvent::Code { user_code, url } => {
                     // Held for the frame as well as written to the transcript:
@@ -1305,6 +1640,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // a slow or unreachable plane from holding the first frame, and the
         // rebuild is what puts the rows beside the local board.
         while let Ok(rows) = app.team_remote_rx.try_recv() {
+            force_next_draw = true;
             app.remote_team = rows;
             refresh(ctx, &mut app, &session);
         }
@@ -1318,6 +1654,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // the connect screen honest in the very next frame; nothing used to
         // drain this channel, so every test stayed "Testing…" forever.
         while let Some(result) = app.try_recv_provider_test_result() {
+            force_next_draw = true;
             app.overlay_stack.deliver_provider_test(&result);
         }
 
@@ -1325,6 +1662,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // provider on a thread, and the answer lands here rather than inside a
         // draw that would freeze the screen until the request timed out.
         while let Some(result) = app.try_recv_models_loaded() {
+            force_next_draw = true;
             app.record_models(&result);
             apply_context_metadata(&mut app, &result);
             app.overlay_stack.deliver_models(&result);
@@ -1347,12 +1685,14 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // makes two cloud calls with a 30-second timeout each, and run inline
         // that froze the frame in a way no one can tell from a hang.
         while let Some(done) = app.try_recv_verb() {
+            force_next_draw = true;
             finish_verb(&mut app, &store, &mut session, done);
             refresh(ctx, &mut app, &session);
         }
         // Progress lines arrive off-thread; drain them into a bounded buffer so
         // the overlay can draw a stable stage list instead of raw stderr bytes.
         while let Ok(line) = app.progress_rx.try_recv() {
+            force_next_draw = true;
             if app.progress_lines.len() >= 64 {
                 app.progress_lines.pop_front();
             }
@@ -1362,8 +1702,12 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // The background graph index reports its stages here. The frame is
         // drawn every pass, so the row animates without a timer of its own.
         match app.graph_index.poll() {
-            Some(crate::tui::graph_index::Finished::Indexed) => refresh(ctx, &mut app, &session),
+            Some(crate::tui::graph_index::Finished::Indexed) => {
+                force_next_draw = true;
+                refresh(ctx, &mut app, &session)
+            }
             Some(crate::tui::graph_index::Finished::Failed(error)) => {
+                force_next_draw = true;
                 graph_index_failed(&mut app, &error)
             }
             None => {}
@@ -1374,6 +1718,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         if let Some(rx) = &app.graph_status_rx
             && let Ok(graph) = rx.try_recv()
         {
+            force_next_draw = true;
             app.graph_status_rx = None;
             refresh_with_graph(ctx, &mut app, &session, &graph);
             if should_index_for(&graph) {
@@ -1396,6 +1741,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             },
         };
         if let Some(compute) = landed {
+            force_next_draw = true;
             if let Some(error) = &compute.vault_error {
                 app.notify(
                     format!("Vault could not be prepared: {error}"),
@@ -1440,6 +1786,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // One entry, filed as information: it is not an error, and it must not
         // look like the answer to anything the person asked.
         if let Ok(Some(notice)) = update_rx.try_recv() {
+            force_next_draw = true;
             if let Some(home) = &mut app.home {
                 home.update_available = Some(notice.latest.clone());
             }
@@ -1457,16 +1804,13 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             set_terminal_title(&title);
             last_title = title;
         }
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                ui::draw(frame, &mut app);
-                crate::tui::rail::Rail::default().render(frame, area);
-                if crate::tui::theme::strip_armed(app.theme, crate::tui::theme::palette()) {
-                    crate::tui::theme::strip_colors(frame.buffer_mut());
-                }
-            })
-            .context("cannot draw the session")?;
+        draw_session_frame_if_changed(
+            &mut terminal,
+            &mut app,
+            &mut last_drawn_signature,
+            force_next_draw,
+        )?;
+        force_next_draw = false;
 
         // The screen is up. Only now may the machine be asked about its vault,
         // graph, keys, teams and releases. This is the one transition the
@@ -1491,6 +1835,11 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // frame, which reads as a stutter rather than as rotation.
         let poll_ms = if app.animating() { 80 } else { 150 };
         if event::poll(Duration::from_millis(poll_ms)).context("cannot poll the keyboard")? {
+            // Any handled event may have mutated state the signature does
+            // not enumerate — keys, mouse, paste, focus, and a resize (whose
+            // new size the signature also carries). The next frame draws
+            // whatever the signature says; only a poll timeout can skip.
+            force_next_draw = true;
             match event::read().context("cannot read the keyboard")? {
                 // Focus and resize carry no command; the panes pick up the new
                 // size on the next draw. Paste is text: the open overlay
@@ -1865,6 +2214,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // in-flight receiver lives. Dropping it discards the answer instead of
         // letting a turn the person abandoned land in the transcript later.
         if app.cancel_turn {
+            force_next_draw = true;
             app.cancel_turn = false;
             if discard_turn(
                 &mut app,
@@ -1877,6 +2227,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         }
 
         if app.pending_submit {
+            force_next_draw = true;
             handle_submit(
                 &mut app,
                 ctx,
@@ -1898,6 +2249,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
         // after the switch, which clears the screen.
         let mut fork_note = None;
         if let Some(picked) = app.pending_fork.take() {
+            force_next_draw = true;
             if busy.is_some() {
                 app.push(
                     EntryRole::Info,
@@ -1908,6 +2260,7 @@ fn run_inner(ctx: &mut AppContext, name: &str, tour: bool) -> Result<()> {
             }
         }
         if let Some(switch) = app.pending_session.take() {
+            force_next_draw = true;
             if busy.is_some() {
                 app.push(
                     EntryRole::Info,
@@ -5142,6 +5495,20 @@ fn settle(
                 prompt: answer.prompt.clone(),
                 turn_id: Some(turn_id),
             });
+            // What this turn's compaction threw away is recorded beside the
+            // receipt, stamped onto the session's existing loss chain so it
+            // continues across saves instead of restarting each process.
+            if let Err(error) = crate::compaction_loss::append_records_to_session(
+                session,
+                &answer.compaction_losses,
+            ) {
+                app.push(
+                    EntryRole::Error,
+                    format!(
+                        "the compaction loss record for this turn was not saved to the session: {error:#}"
+                    ),
+                );
+            }
             app.context_window_used = answer.context_window_used;
             // What it cost and how it was reached, under the answer: the line
             // that separates an answer from a claim. Both numbers are the
@@ -6494,6 +6861,133 @@ mod tests {
             symbols: 0,
             ..fresh
         }));
+    }
+
+    /// A frame drawn through the loop's draw entry point moves the process
+    /// draw counter by exactly one, and nothing else.
+    #[test]
+    fn a_drawn_frame_moves_the_draw_counter() {
+        use ratatui::backend::TestBackend;
+
+        perf::reset();
+        let mut app = App::new("s", false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        draw_session_frame(&mut terminal, &mut app).expect("draw must not fail");
+        draw_session_frame(&mut terminal, &mut app).expect("second draw must not fail");
+        assert_eq!(
+            perf::snapshot(),
+            perf::PerfSnapshot {
+                draws: 2,
+                ..perf::PerfSnapshot::default()
+            }
+        );
+
+        // The skipping gate shares this test on purpose: the counters are
+        // process-wide, so a second drawing test would race this one's
+        // reset. Deltas from here, never absolutes.
+        let mut last_drawn = None;
+        assert!(
+            draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, false)
+                .expect("first gated draw must not fail")
+        );
+        let drawn_buffer = terminal.backend().buffer().clone();
+        let before_skip = perf::snapshot();
+        assert!(
+            !draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, false)
+                .expect("unchanged frame must not fail")
+        );
+        let after_skip = perf::snapshot();
+        assert_eq!(after_skip.draws, before_skip.draws);
+        assert_eq!(
+            after_skip.coalesced_skips,
+            before_skip.coalesced_skips + 1,
+            "a skipped unchanged frame records one coalesced skip"
+        );
+        assert_eq!(
+            terminal.backend().buffer(),
+            &drawn_buffer,
+            "a skipped frame leaves the screen exactly as drawn"
+        );
+
+        // A composer change is in the signature: it redraws, and the new
+        // text reaches the buffer.
+        app.draft("hello".to_string());
+        assert!(
+            draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, false)
+                .expect("changed frame must not fail")
+        );
+        assert_ne!(terminal.backend().buffer(), &drawn_buffer);
+
+        // So is a scroll-only change, which touches no text at all.
+        app.scroll += 1;
+        assert!(
+            draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, false)
+                .expect("scrolled frame must not fail")
+        );
+
+        // And a forced draw redraws even an unchanged frame.
+        let before_force = perf::snapshot();
+        assert!(
+            draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, true)
+                .expect("forced draw must not fail")
+        );
+        assert_eq!(perf::snapshot().draws, before_force.draws + 1);
+
+        // A resize changes the size in the signature, so it redraws too.
+        terminal.backend_mut().resize(40, 10);
+        assert!(
+            draw_session_frame_if_changed(&mut terminal, &mut app, &mut last_drawn, false)
+                .expect("resized frame must not fail")
+        );
+    }
+
+    /// The signature moves on the visible state a frame reads — size, mode,
+    /// composer, scroll, and the newest entry — and only on state, so two
+    /// polls over the same app agree exactly.
+    #[test]
+    fn frame_signature_covers_the_drawn_state_triggers() {
+        let app = App::new("s", false);
+        let base = FrameSignature::new(&app, (80, 24));
+        assert_eq!(base, FrameSignature::new(&app, (80, 24)));
+        assert_ne!(base, FrameSignature::new(&app, (81, 24)), "terminal size");
+
+        let mut app = App::new("s", false);
+        app.mode = crate::mode::Mode::Plan;
+        assert_ne!(base, FrameSignature::new(&app, (80, 24)), "mode");
+
+        let mut app = App::new("s", false);
+        app.draft("half typed".to_string());
+        assert_ne!(
+            base,
+            FrameSignature::new(&app, (80, 24)),
+            "input and cursor"
+        );
+
+        let mut app = App::new("s", false);
+        app.scroll = 3;
+        assert_ne!(base, FrameSignature::new(&app, (80, 24)), "scroll");
+
+        let mut app = App::new("s", false);
+        app.push(EntryRole::Info, "a line lands".to_string());
+        assert_ne!(base, FrameSignature::new(&app, (80, 24)), "newest entry");
+    }
+
+    /// Frames that read the clock are never skipped: their pixels change
+    /// between polls with no state change at all.
+    #[test]
+    fn clock_dependent_frames_are_never_skipped() {
+        let mut app = App::new("s", false);
+        assert!(!frame_clock_dependent(&app), "a plain idle screen may skip");
+        app.notify("copied", Duration::from_secs(2));
+        assert!(frame_clock_dependent(&app), "a toast counts down");
+
+        let mut app = App::new("s", false);
+        app.busy = true;
+        assert!(frame_clock_dependent(&app), "a running turn spins");
+
+        let mut app = App::new("s", false);
+        app.login_busy = true;
+        assert!(frame_clock_dependent(&app), "the sign-in wait counts up");
     }
 
     /// The injected contract must not demand a repository check for a folder
