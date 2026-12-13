@@ -45,7 +45,7 @@ use memnoth_agent::ToolPattern;
 use memnoth_context::assemble::{Assembly, Layer, Piece, Receipt, assemble};
 use memnoth_context::budget::{Budget, DropReason, Slot};
 use memnoth_context::compact::{Fact, FactKind, Selection, retention_ok, select};
-use memnoth_engine::hooks::{HookCommand, run_hooks_with_detail};
+use memnoth_engine::hooks::{HookCommand, run_hooks_with_detail, scrubbed_env};
 use memnoth_engine::workflow::HookPoint;
 use memnoth_harness_api::ApiEvent;
 use memnoth_session::{Role, WriteReceipt, now_ms as session_now_ms};
@@ -2628,6 +2628,17 @@ impl<'a> Toolbox<'a> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // The child is a model-supplied shell, so it must not inherit this
+        // process's environment: provider keys and every other credential
+        // (`MEMNOTH_API_KEY`, `*_API_KEY`, `*_TOKEN`) would otherwise be one
+        // `echo` away from the model's context. It starts from a cleared
+        // environment plus the same scrubbed allowlist the engine hooks use
+        // — PATH, home, temp, locale and the other non-secret path roots a
+        // check needs. cwd, capture and the watchdog below are unchanged.
+        command_process.env_clear();
+        for (key, value) in scrubbed_env() {
+            command_process.env(key, value);
+        }
         // Own process group on unix: the watchdog kills the group, so a
         // shell that forks `sleep`/a compiler cannot leave a grandchild
         // holding the stdout pipe open — that inheritance, not the shell,
@@ -7647,6 +7658,71 @@ mod tests {
         assert!(
             !missing.contains("exit 0"),
             "a failure is reported: {missing}"
+        );
+    }
+
+    #[test]
+    fn run_command_child_inherits_only_the_scrubbed_allowlist() {
+        // A sentinel secret in this process's environment must not reach the
+        // model-supplied shell, while allowlisted variables (LANG, PATH) do.
+        // The names are unique to this test so no other test reads them; the
+        // lock keeps the process-wide mutation from racing them.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_context(dir.path());
+        struct Approve;
+        impl Approver for Approve {
+            fn approve(&mut self, _request: &ApprovalRequest) -> bool {
+                true
+            }
+        }
+        let mut tools = Toolbox::new(&ctx).with_approver(Box::new(Approve));
+
+        const SECRET_NAME: &str = "HA37_SENTINEL_SECRET_TOKEN";
+        const SECRET_VALUE: &str = "ha37-sentinel-secret-value";
+        const ALLOWED_VALUE: &str = "ha37-allowed-lang-value";
+        let _lock = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prior_secret = std::env::var_os(SECRET_NAME);
+        let prior_lang = std::env::var_os("LANG");
+        // SAFETY: ENV_LOCK is held for the whole mutation and both names are
+        // restored below before any assertion can panic.
+        unsafe {
+            std::env::set_var(SECRET_NAME, SECRET_VALUE);
+            std::env::set_var("LANG", ALLOWED_VALUE);
+        }
+        let command = if cfg!(windows) {
+            "echo HA37SECRET=%HA37_SENTINEL_SECRET_TOKEN% & echo HA37LANG=%LANG% & if defined PATH echo HA37PATH=set"
+        } else {
+            "echo HA37SECRET=${HA37_SENTINEL_SECRET_TOKEN:-unset} HA37LANG=$LANG HA37PATH=${PATH:+set}"
+        };
+        let out = tools.call("run_command", &json!({ "command": command }));
+        // SAFETY: still under ENV_LOCK; restore the prior values now.
+        unsafe {
+            match prior_secret {
+                Some(value) => std::env::set_var(SECRET_NAME, value),
+                None => std::env::remove_var(SECRET_NAME),
+            }
+            match prior_lang {
+                Some(value) => std::env::set_var("LANG", value),
+                None => std::env::remove_var("LANG"),
+            }
+        }
+
+        let out = out.unwrap();
+        assert!(out.contains("exit 0"), "{out}");
+        assert!(
+            !out.contains(SECRET_VALUE),
+            "the sentinel secret reached the child: {out}"
+        );
+        assert!(
+            out.contains(ALLOWED_VALUE),
+            "allowlisted LANG did not reach the child: {out}"
+        );
+        assert!(
+            out.contains("HA37PATH=set"),
+            "allowlisted PATH did not reach the child: {out}"
         );
     }
 

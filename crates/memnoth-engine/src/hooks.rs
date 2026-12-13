@@ -153,12 +153,17 @@ pub fn run_hooks_with_detail(
     Ok(outcomes)
 }
 
-/// Environment keys a hook child may inherit. An allowlist, not a denylist:
-/// a hook runs project-supplied shell with the user's environment one
-/// `env_clear` away from leaking every credential the session holds
-/// (`MEMNOTH_API_KEY`, provider keys, tokens of every spelling). Only what a
-/// shell needs to find and run programs crosses.
-const HOOK_ENV_ALLOWLIST: &[&str] = &[
+/// Environment keys a scrubbed shell child may inherit. An allowlist, not a
+/// denylist: a scrubbed child runs project- or model-supplied shell with the
+/// user's environment one `env_clear` away from leaking every credential the
+/// session holds (`MEMNOTH_API_KEY`, provider keys, tokens of every
+/// spelling). Only what a shell needs to find and run programs crosses, plus
+/// the non-secret path roots a build tool consults when it is customised
+/// (the cargo/rustup homes and target dir a model-run check relies on, and
+/// the Windows app-data roots). Locale keys cross by the `LC_*` prefix in
+/// [`is_scrubbed_env_allowed`]. Shared by the hook runner below and by the
+/// model's `run_command` tool, so the two shell doors cannot drift apart.
+pub const SCRUBBED_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
     "USERPROFILE",
@@ -171,6 +176,11 @@ const HOOK_ENV_ALLOWLIST: &[&str] = &[
     "ComSpec",
     "COMSPEC",
     "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "RUSTUP_HOME",
     "TEMP",
     "TMP",
     "TMPDIR",
@@ -183,20 +193,24 @@ const HOOK_ENV_ALLOWLIST: &[&str] = &[
     "SHELL",
 ];
 
-/// Whether `key` may cross into a hook child (case-insensitive on the
-/// allowlist, so `SystemRoot` and `SYSTEMROOT` are the same door).
-fn is_hook_env_allowed(key: &str) -> bool {
-    HOOK_ENV_ALLOWLIST
+/// Whether `key` may cross into a scrubbed child (case-insensitive on the
+/// allowlist, so `SystemRoot` and `SYSTEMROOT` are the same door; any `LC_*`
+/// locale key crosses too).
+pub fn is_scrubbed_env_allowed(key: &str) -> bool {
+    SCRUBBED_ENV_ALLOWLIST
         .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(key))
+        || key
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("lc_"))
 }
 
-/// The scrubbed environment for a hook child: allowlisted keys only, taken
+/// The scrubbed environment for a shell child: allowlisted keys only, taken
 /// from this process. Pure enough to reason about in tests via
-/// [`is_hook_env_allowed`].
-fn hook_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+/// [`is_scrubbed_env_allowed`].
+pub fn scrubbed_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     std::env::vars_os()
-        .filter(|(key, _)| key.to_str().is_some_and(is_hook_env_allowed))
+        .filter(|(key, _)| key.to_str().is_some_and(is_scrubbed_env_allowed))
         .collect()
 }
 
@@ -210,7 +224,7 @@ fn scrubbed_shell(command: &str, cwd: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for (key, value) in hook_env() {
+    for (key, value) in scrubbed_env() {
         cmd.env(key, value);
     }
     #[cfg(unix)]
@@ -506,19 +520,35 @@ mod tests {
 
     #[test]
     fn only_the_shell_environment_crosses_into_a_hook() {
-        for allowed in ["PATH", "HOME", "SystemRoot", "SYSTEMROOT", "TEMP", "TMPDIR"] {
-            assert!(is_hook_env_allowed(allowed), "{allowed} must be allowed");
+        for allowed in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SystemRoot",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMPDIR",
+            "LANG",
+            "LC_MESSAGES",
+            "APPDATA",
+            "CARGO_TARGET_DIR",
+        ] {
+            assert!(
+                is_scrubbed_env_allowed(allowed),
+                "{allowed} must be allowed"
+            );
         }
         for denied in [
             "MEMNOTH_API_KEY",
             "MEMNOTH_HOME",
+            "MEMNOTH_MCP_TOKEN",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
             "MY_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
             "HTTP_PROXY",
         ] {
-            assert!(!is_hook_env_allowed(denied), "{denied} must be denied");
+            assert!(!is_scrubbed_env_allowed(denied), "{denied} must be denied");
         }
     }
 
