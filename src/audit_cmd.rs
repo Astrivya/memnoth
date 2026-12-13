@@ -67,6 +67,15 @@ pub fn audit_clean_rate(records: usize, failures: usize) -> u32 {
     100 - audit_failure_rate(records, failures)
 }
 
+/// Saturating total of audit records and failures for an audit pass.
+///
+/// Pure: no I/O and no clock. Composes the two counts with a single
+/// `saturating_add`, so an overflow-sized trail reports `usize::MAX` rather
+/// than wrapping around.
+pub fn audit_total(records: usize, failures: usize) -> usize {
+    records.saturating_add(failures)
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -317,6 +326,29 @@ mod tests {
                 audit_clean_rate(records, failures) + audit_failure_rate(records, failures),
                 100,
                 "clean and failure must sum to 100"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_total_matches_exact_table() {
+        // (records, failures, expected total)
+        let cases: &[(usize, usize, usize)] = &[
+            (0, 0, 0),                            // empty trail
+            (0, 9, 9),                            // empty records, stray failures
+            (1, 0, 1),                            // single record
+            (12, 3, 15),                          // mixed, exact sum
+            (3, 1, 4),                            // mixed
+            (usize::MAX, 0, usize::MAX),          // huge records, no failures
+            (1, usize::MAX, usize::MAX),          // overflow saturates
+            (usize::MAX, 1, usize::MAX),          // overflow saturates
+            (usize::MAX, usize::MAX, usize::MAX), // both overflow-sized
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_total(records, failures),
+                expected,
+                "records={records} failures={failures}"
             );
         }
     }

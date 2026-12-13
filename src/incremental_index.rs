@@ -761,11 +761,21 @@ pub fn delta_magnitude(added: usize, removed: usize) -> usize {
     }
 }
 
+/// Render the magnitude of a reconcile delta as a one-line label.
+///
+/// Pure formatting: no state, no I/O, no clock. The arguments are the `added`
+/// and `removed` lengths of a [`ReconcileReport`]; the text is `delta=` followed
+/// by [`delta_magnitude`], so it carries the size without a direction. This is
+/// the string counterpart of [`delta_magnitude`].
+pub fn render_delta_magnitude(added: usize, removed: usize) -> String {
+    format!("delta={}", delta_magnitude(added, removed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         delta_magnitude, delta_sign, index_delta_label, index_delta_signed, index_delta_total,
-        render_index_delta,
+        render_delta_magnitude, render_index_delta,
     };
 
     #[test]
@@ -913,6 +923,24 @@ mod tests {
                 delta_magnitude(added, removed),
                 expected,
                 "delta_magnitude({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_delta_magnitude_table_driven() {
+        let cases: &[(usize, usize, String)] = &[
+            (0, 0, "delta=0".to_string()),                    // zero
+            (5, 0, "delta=5".to_string()),                    // growth
+            (3, 8, "delta=8".to_string()),                    // shrink
+            (4, 4, "delta=4".to_string()),                    // equal
+            (usize::MAX, 0, format!("delta={}", usize::MAX)), // top of the range
+        ];
+        for &(added, removed, ref expected) in cases {
+            assert_eq!(
+                render_delta_magnitude(added, removed),
+                *expected,
+                "render_delta_magnitude({added}, {removed})"
             );
         }
     }
