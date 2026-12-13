@@ -26,6 +26,14 @@
 //! skipped with a reason, so `offered + skipped == total` by
 //! construction. Edges from files outside the closure are never examined
 //! and never counted.
+//!
+//! Materialisation is a pure projection of a finished plan: one copy op
+//! per included file in sorted path order, one manifest rewrite op per
+//! rewritten manifest carrying only the rewrites the plan recorded
+//! (taken or stubbed edges), and a single receipt write last.
+//! Verification checks a supplied file set against the plan: every
+//! taken file and every declared stub identity must be present, while
+//! open and partial crossings require nothing, by design.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -611,6 +619,143 @@ pub fn plan_parcel(
     }
 }
 
+/// One declaration replacement inside a manifest rewrite op, as found
+/// and as it should read inside the parcel.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ManifestEdit {
+    /// Declaration as found.
+    pub from: String,
+    /// Declaration as it should read inside the parcel.
+    pub to: String,
+}
+
+/// One step of turning a plan into parcel contents.
+///
+/// Variant order is the execution order: copy the included files, then
+/// rewrite the manifests, then write the receipt last, so the receipt
+/// describes a parcel that already holds the files it accounts for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialiseOp {
+    /// Copy one included file into the parcel at the same path.
+    CopyFile {
+        /// Included file identity.
+        from: String,
+        /// Parcel-relative destination; the same path as `from`.
+        to: String,
+    },
+    /// Apply every recorded rewrite for one manifest file.
+    RewriteManifest {
+        /// Manifest file, workspace-relative.
+        path: String,
+        /// Replacements for this manifest, sorted and deduplicated.
+        edits: Vec<ManifestEdit>,
+    },
+    /// Write the plan's honesty receipt. Always emitted exactly once,
+    /// as the final op, even for an empty plan.
+    WriteReceipt,
+}
+
+/// Project a finished plan into the deterministic op list that
+/// materialises it.
+///
+/// Pure and IO-free: the caller executes the ops. Copy ops cover the
+/// plan's included files in sorted path order (discovery order does not
+/// leak through), rewrite ops group `plan.rewrites` by manifest file in
+/// sorted path order with sorted edits, and the receipt write is last.
+/// Because the ops are built only from what the plan already recorded,
+/// a rewrite behind an open or partial crossing can never appear here:
+/// the plan never recorded it.
+pub fn materialise_plan(plan: &ParcelPlan) -> Vec<MaterialiseOp> {
+    let mut copy_paths: BTreeSet<&str> = BTreeSet::new();
+    for file in &plan.files {
+        if !file.path.is_empty() {
+            copy_paths.insert(file.path.as_str());
+        }
+    }
+    let mut ops: Vec<MaterialiseOp> = copy_paths
+        .into_iter()
+        .map(|path| MaterialiseOp::CopyFile {
+            from: path.to_string(),
+            to: path.to_string(),
+        })
+        .collect();
+
+    let mut edits_by_path: BTreeMap<String, BTreeSet<ManifestEdit>> = BTreeMap::new();
+    for rewrite in &plan.rewrites {
+        edits_by_path
+            .entry(rewrite.file.clone())
+            .or_default()
+            .insert(ManifestEdit {
+                from: rewrite.from.clone(),
+                to: rewrite.to.clone(),
+            });
+    }
+    for (path, edits) in edits_by_path {
+        ops.push(MaterialiseOp::RewriteManifest {
+            path,
+            edits: edits.into_iter().collect(),
+        });
+    }
+
+    ops.push(MaterialiseOp::WriteReceipt);
+    ops
+}
+
+/// How a required file entered the closure, for a [`Missing`] report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingKind {
+    /// A file taken into the closure; its contents must be present.
+    Taken,
+    /// A declared external stub identity; the stub must be present.
+    /// The implementation behind the stub is not required.
+    Stubbed,
+}
+
+/// One required file absent from a supplied file set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Missing {
+    /// The taken file or stub identity that is absent.
+    pub path: String,
+    /// Whether the absent file was taken or stubbed.
+    pub kind: MissingKind,
+}
+
+/// Check a plan against the files actually present.
+///
+/// Required are the plan's taken files and its declared stub identities
+/// (closed external-stub crossings). Open and partial crossings require
+/// nothing: a denied, ambiguous, name-only, unresolved or budget-cut
+/// target is absent from the parcel by design, not by accident, so it
+/// is never reported missing. The result is sorted by path, with a taken
+/// file winning over a stub identity of the same path.
+pub fn verify_closure(plan: &ParcelPlan, present_files: &BTreeSet<String>) -> Vec<Missing> {
+    let mut required: BTreeMap<String, MissingKind> = BTreeMap::new();
+    for file in &plan.files {
+        if !file.path.is_empty() {
+            required
+                .entry(file.path.clone())
+                .or_insert(MissingKind::Taken);
+        }
+    }
+    for crossing in &plan.crossings {
+        if crossing.classification == CrossingClassification::Closed
+            && crossing.reason == CrossingReason::ExternalStub
+            && !crossing.to.is_empty()
+        {
+            required
+                .entry(crossing.to.clone())
+                .or_insert(MissingKind::Stubbed);
+        }
+    }
+    required
+        .into_iter()
+        .filter(|(path, _)| !present_files.contains(path))
+        .map(|(path, kind)| Missing { path, kind })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +768,22 @@ mod tests {
         ManifestRewrite {
             file: "Cargo.toml".into(),
             line,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn rwf(file: &str, line: usize, from: &str, to: &str) -> ManifestRewrite {
+        ManifestRewrite {
+            file: file.into(),
+            line,
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn edit(from: &str, to: &str) -> ManifestEdit {
+        ManifestEdit {
             from: from.into(),
             to: to.into(),
         }
@@ -907,6 +1068,212 @@ mod tests {
         let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a", "b"]);
         assert_eq!(plan.receipt.counts.files, 2);
+        assert_accounted(&plan);
+    }
+
+    #[test]
+    fn materialise_ops_are_sorted_copies_grouped_rewrites_then_receipt() {
+        let edges = vec![
+            e("zeta", "mid", EdgeRule::Reference, EdgeTargetKind::File).with_rewrite(rwf(
+                "ws/Cargo.toml",
+                7,
+                "../mid",
+                "mid",
+            )),
+            e("mid", "alpha", EdgeRule::Manifest, EdgeTargetKind::File).with_rewrite(rwf(
+                "ws/Cargo.toml",
+                3,
+                "../alpha",
+                "alpha",
+            )),
+            e(
+                "alpha",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            )
+            .with_rewrite(rwf("other.toml", 11, "../ext", "stubs/ext")),
+        ];
+
+        let plan = plan_parcel(&roots(&["zeta", "beta"]), &edges, &ParcelOptions::default());
+        // Discovery order reaches `mid` and `alpha` after both roots;
+        // the ops must not inherit it.
+        let discovered: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(discovered, ["beta", "zeta", "mid", "alpha"]);
+
+        let ops = materialise_plan(&plan);
+
+        assert_eq!(
+            ops,
+            [
+                MaterialiseOp::CopyFile {
+                    from: "alpha".into(),
+                    to: "alpha".into(),
+                },
+                MaterialiseOp::CopyFile {
+                    from: "beta".into(),
+                    to: "beta".into(),
+                },
+                MaterialiseOp::CopyFile {
+                    from: "mid".into(),
+                    to: "mid".into(),
+                },
+                MaterialiseOp::CopyFile {
+                    from: "zeta".into(),
+                    to: "zeta".into(),
+                },
+                // Manifests in sorted path order; edits grouped per
+                // file and sorted by their `from` text.
+                MaterialiseOp::RewriteManifest {
+                    path: "other.toml".into(),
+                    edits: vec![edit("../ext", "stubs/ext")],
+                },
+                MaterialiseOp::RewriteManifest {
+                    path: "ws/Cargo.toml".into(),
+                    edits: vec![edit("../alpha", "alpha"), edit("../mid", "mid")],
+                },
+                MaterialiseOp::WriteReceipt,
+            ]
+        );
+        // The projection is deterministic: re-deriving it changes nothing.
+        assert_eq!(materialise_plan(&plan), ops);
+    }
+
+    #[test]
+    fn materialise_rewrites_cover_only_taken_or_stubbed_edges() {
+        let edges = vec![
+            // Taken: recorded.
+            e("a", "b", EdgeRule::Manifest, EdgeTargetKind::File).with_rewrite(rw(2, "../b", "b")),
+            // Back edge to an included file: taken, recorded.
+            e("b", "a", EdgeRule::Manifest, EdgeTargetKind::File).with_rewrite(rw(4, "../a", "a")),
+            // Closed as a declared stub: recorded.
+            e(
+                "b",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            )
+            .with_rewrite(rw(6, "../ext", "stubs/ext")),
+            // Open crossings: their rewrites stay unrecorded, so no
+            // rewrite op may carry them.
+            e("b", "secrets", EdgeRule::Manifest, EdgeTargetKind::Denied).with_rewrite(rw(
+                8,
+                "../secrets",
+                "secrets",
+            )),
+            e(
+                "b",
+                "Client",
+                EdgeRule::TypeSingleton,
+                EdgeTargetKind::Ambiguous,
+            )
+            .with_candidates(roots(&["x.Client", "y.Client"]))
+            .with_rewrite(rw(10, "../x", "x")),
+            e("b", "Client", EdgeRule::NameOnly, EdgeTargetKind::File)
+                .with_rewrite(rw(12, "../n", "n")),
+            e(
+                "b",
+                "mystery",
+                EdgeRule::Reference,
+                EdgeTargetKind::Unresolved,
+            )
+            .with_rewrite(rw(14, "../m", "m")),
+            // Cut by the depth budget below: partial, not recorded.
+            e("b", "c", EdgeRule::Manifest, EdgeTargetKind::File).with_rewrite(rw(16, "../c", "c")),
+        ];
+        let options = ParcelOptions {
+            max_depth: Some(1),
+            max_files: None,
+        };
+
+        let plan = plan_parcel(&roots(&["a"]), &edges, &options);
+        assert_eq!(plan.closure_status(), CrossingClassification::Open);
+
+        let ops = materialise_plan(&plan);
+        let rewrites: Vec<&MaterialiseOp> = ops
+            .iter()
+            .filter(|op| matches!(op, MaterialiseOp::RewriteManifest { .. }))
+            .collect();
+
+        // One grouped op, holding exactly the taken and stubbed edits.
+        let expected = MaterialiseOp::RewriteManifest {
+            path: "Cargo.toml".into(),
+            edits: vec![
+                edit("../a", "a"),
+                edit("../b", "b"),
+                edit("../ext", "stubs/ext"),
+            ],
+        };
+        assert_eq!(rewrites, [&expected]);
+    }
+
+    #[test]
+    fn verify_reports_missing_taken_and_stubbed_files_only() {
+        let edges = vec![
+            e("auth", "core", EdgeRule::Reference, EdgeTargetKind::File),
+            e(
+                "core",
+                "ext.tool",
+                EdgeRule::Manifest,
+                EdgeTargetKind::ExternalStub,
+            ),
+            // Absent by design: never reported missing.
+            e(
+                "auth",
+                "secrets",
+                EdgeRule::Manifest,
+                EdgeTargetKind::Denied,
+            ),
+            e(
+                "auth",
+                "mystery",
+                EdgeRule::Reference,
+                EdgeTargetKind::Unresolved,
+            ),
+        ];
+
+        let plan = plan_parcel(&roots(&["auth"]), &edges, &ParcelOptions::default());
+
+        let present: BTreeSet<String> = ["auth"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            verify_closure(&plan, &present),
+            [
+                Missing {
+                    path: "core".into(),
+                    kind: MissingKind::Taken,
+                },
+                Missing {
+                    path: "ext.tool".into(),
+                    kind: MissingKind::Stubbed,
+                },
+            ]
+        );
+
+        // Present taken files with the stub absent reports only the stub.
+        let present: BTreeSet<String> = ["auth", "core"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            verify_closure(&plan, &present),
+            [Missing {
+                path: "ext.tool".into(),
+                kind: MissingKind::Stubbed,
+            }]
+        );
+
+        // Everything required present verifies clean, however much
+        // else the set also holds.
+        let present: BTreeSet<String> = ["auth", "core", "ext.tool", "unrelated"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(verify_closure(&plan, &present).is_empty());
+    }
+
+    #[test]
+    fn empty_plan_materialises_to_receipt_only_and_verifies_clean() {
+        let plan = plan_parcel(&roots(&[]), &[], &ParcelOptions::default());
+
+        assert_eq!(materialise_plan(&plan), [MaterialiseOp::WriteReceipt]);
+        assert!(verify_closure(&plan, &BTreeSet::new()).is_empty());
         assert_accounted(&plan);
     }
 }
