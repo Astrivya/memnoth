@@ -865,6 +865,25 @@ pub fn arm_total(indices: &[usize]) -> usize {
     arm_pairs(indices).len()
 }
 
+/// Number of distinct in-range precision-label indices for a sequence of
+/// declaration indices.
+///
+/// Pure and deterministic: this composes [`arm_pairs`] (the module's own
+/// declared source) with first-occurrence deduplication. Every in-range index
+/// is counted once no matter how often it repeats, and every out-of-range index
+/// is skipped, with no I/O, no clock, no model and no invented metric. The
+/// result never exceeds the number of declared arms.
+pub fn arm_unique_count(indices: &[usize]) -> usize {
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for (index, _) in arm_pairs(indices) {
+        if seen.insert(index) {
+            count += 1;
+        }
+    }
+    count
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1906,5 +1925,46 @@ mod tests {
         with_invalid.push(labels.len());
         with_invalid.push(usize::MAX);
         assert_eq!(arm_total(&with_invalid), labels.len());
+    }
+
+    #[test]
+    fn arm_unique_count_is_exact_for_empty_valid_mixed_duplicates_and_all_invalid() {
+        // Table-driven: arm_unique_count composes arm_pairs() with
+        // first-occurrence deduplication, so it counts each distinct in-range
+        // index once. Out-of-range indices are skipped; repeats of an in-range
+        // index collapse to one. Every case is cross-checked against the
+        // declared source so the table cannot drift; no I/O, clock or model.
+        let cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("empty", Vec::new(), 0),
+            ("valid", vec![0, 1, 2, 3], 4),
+            ("mixed", vec![3, 0, 4, 1, usize::MAX, 2], 4),
+            ("duplicates", vec![1, 1, 0, 1, 4, 4, 0], 2),
+            ("all-invalid", vec![4, 5, 99, usize::MAX], 0),
+        ];
+        for (name, indices, expected) in cases {
+            let unique = arm_unique_count(&indices);
+            assert_eq!(unique, expected, "{name}");
+            // Independent cross-check: the distinct in-range indices are
+            // exactly the indices arm_pairs() emits, deduplicated.
+            let distinct: BTreeSet<usize> = arm_pairs(&indices)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(unique, distinct.len(), "{name}: distinct in-range indices");
+            // Counting distinct can never exceed counting every pair.
+            assert!(unique <= arm_total(&indices), "{name}: bound by arm_total");
+        }
+
+        // Boundary: all declared indices count once, and appending invalid
+        // indices (including usize::MAX) cannot raise the distinct count, which
+        // never exceeds the number of declared arms.
+        let labels = precision_labels();
+        let all: Vec<usize> = (0..labels.len()).collect();
+        assert_eq!(arm_unique_count(&all), labels.len());
+        let mut with_invalid = all;
+        with_invalid.push(labels.len());
+        with_invalid.push(usize::MAX);
+        assert_eq!(arm_unique_count(&with_invalid), labels.len());
+        assert!(arm_unique_count(&with_invalid) <= labels.len());
     }
 }

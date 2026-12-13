@@ -50,6 +50,14 @@ pub fn bytes_per_chunk(chunks: usize, bytes: usize) -> usize {
     if chunks == 0 { 0 } else { bytes / chunks }
 }
 
+/// The complete one-line stats for a finished stream: the summary followed by
+/// the per-chunk average. Pure composition of [`stream_summary`] and
+/// [`bytes_per_chunk`] — no I/O, clock, or state, so the same two numbers
+/// always render the same line.
+pub fn render_stream_stats(chunks: usize, bytes: usize) -> String {
+    stream_summary(chunks, bytes) + " avg=" + &bytes_per_chunk(chunks, bytes).to_string()
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -876,6 +884,73 @@ mod tests {
                 expected,
                 "chunks={chunks} bytes={bytes}"
             );
+        }
+    }
+
+    #[test]
+    fn render_stream_stats_is_exact_for_zero_chunks() {
+        let max = usize::MAX.to_string();
+        // (chunks, bytes, expected line)
+        let cases = [
+            (0, 0, "stream chunks=0 bytes=0 avg=0".to_string()),
+            (0, 4096, "stream chunks=0 bytes=4096 avg=0".to_string()),
+            (0, usize::MAX, format!("stream chunks=0 bytes={max} avg=0")),
+        ];
+        for (chunks, bytes, expected) in cases {
+            let line = render_stream_stats(chunks, bytes);
+            assert_eq!(line, expected, "chunks={chunks} bytes={bytes}");
+            assert!(!line.contains('\n'), "stats must stay on one line");
+        }
+    }
+
+    #[test]
+    fn render_stream_stats_is_exact_for_mixed_counts() {
+        // (chunks, bytes, expected line) — averages that truncate.
+        let cases = [
+            (3, 10, "stream chunks=3 bytes=10 avg=3"),
+            (2, 1, "stream chunks=2 bytes=1 avg=0"),
+            (4, 4095, "stream chunks=4 bytes=4095 avg=1023"),
+        ];
+        for (chunks, bytes, expected) in cases {
+            let line = render_stream_stats(chunks, bytes);
+            assert_eq!(line, expected, "chunks={chunks} bytes={bytes}");
+            assert!(!line.contains('\n'), "stats must stay on one line");
+        }
+    }
+
+    #[test]
+    fn render_stream_stats_is_exact_for_divisible_counts() {
+        // (chunks, bytes, expected line) — averages that divide exactly.
+        let cases = [
+            (1, 17, "stream chunks=1 bytes=17 avg=17"),
+            (4, 4096, "stream chunks=4 bytes=4096 avg=1024"),
+            (10, 100, "stream chunks=10 bytes=100 avg=10"),
+        ];
+        for (chunks, bytes, expected) in cases {
+            assert_eq!(render_stream_stats(chunks, bytes), expected);
+        }
+    }
+
+    #[test]
+    fn render_stream_stats_is_exact_at_integer_limits() {
+        let max = usize::MAX.to_string();
+        let before_max = (usize::MAX - 1).to_string();
+        // (chunks, bytes, expected line) — largest representable inputs.
+        let cases = [
+            (
+                usize::MAX,
+                usize::MAX,
+                format!("stream chunks={max} bytes={max} avg=1"),
+            ),
+            (usize::MAX, 1, format!("stream chunks={max} bytes=1 avg=0")),
+            (
+                usize::MAX - 1,
+                usize::MAX,
+                format!("stream chunks={before_max} bytes={max} avg=1"),
+            ),
+        ];
+        for (chunks, bytes, expected) in cases {
+            assert_eq!(render_stream_stats(chunks, bytes), expected);
         }
     }
 

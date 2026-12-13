@@ -328,6 +328,21 @@ pub fn visible_tool_tail(tools: &[String], n: usize) -> Vec<&str> {
     tools[start..].iter().map(String::as_str).collect()
 }
 
+/// The first `min(n, len)` names in `tools`, in original order.
+///
+/// The window is the half-open `[0, min(n, len))`, so `n = 0` yields no names,
+/// `n >= len` yields the whole slice, and a value between the two yields
+/// exactly the first `n` elements. Names are returned in their original order
+/// and every returned `&str` borrows an actual element byte-for-byte — no
+/// trimming, case folding, Unicode normalization, de-duplication or invented
+/// placeholders — so repeats appear once per occurrence. Pure composition over
+/// `tools` and `n`: no I/O, no clock.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_tool_head(tools: &[String], n: usize) -> Vec<&str> {
+    let end = n.min(tools.len());
+    tools[..end].iter().map(String::as_str).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,6 +1098,111 @@ mod tests {
             let start = tools.len() - width;
             for (offset, name) in got.iter().enumerate() {
                 assert_eq!(*name, tools[start + offset].as_str(), "{label}: borrowed");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_tool_head_is_the_first_n_names_in_order() {
+        // (label, input, n, expected) — the first min(n, len) names in original
+        // order: n = 0 yields nothing, n >= len yields the whole slice, and an
+        // in-between n yields exactly the leading n elements. No trimming, case
+        // folding, dedup or normalization: each returned &str borrows a real
+        // element byte-for-byte, once per occurrence.
+        let cases: &[(&str, Vec<String>, usize, Vec<&str>)] = &[
+            ("empty literal", vec![], 0, vec![]),
+            ("empty owned with n", Vec::new(), 3, vec![]),
+            ("single n=0", vec!["only".into()], 0, vec![]),
+            ("single full", vec!["only".into()], 1, vec!["only"]),
+            (
+                "single clamped past end",
+                vec!["only".into()],
+                99,
+                vec!["only"],
+            ),
+            (
+                "head of four",
+                vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                2,
+                vec!["a", "b"],
+            ),
+            (
+                "head of one",
+                vec!["a".into(), "b".into(), "c".into()],
+                1,
+                vec!["a"],
+            ),
+            (
+                "n equals len",
+                vec!["a".into(), "b".into(), "c".into()],
+                3,
+                vec!["a", "b", "c"],
+            ),
+            (
+                "n greater than len",
+                vec!["a".into(), "b".into()],
+                99,
+                vec!["a", "b"],
+            ),
+            (
+                "duplicates kept per occurrence",
+                vec!["x".into(), "x".into(), "x".into()],
+                2,
+                vec!["x", "x"],
+            ),
+            (
+                "duplicates full",
+                vec!["x".into(), "x".into(), "x".into()],
+                3,
+                vec!["x", "x", "x"],
+            ),
+            (
+                "duplicates partial window",
+                vec!["a".into(), "b".into(), "a".into(), "c".into()],
+                2,
+                vec!["a", "b"],
+            ),
+            (
+                "blank element is a real name",
+                vec!["".into(), "a".into(), "".into()],
+                2,
+                vec!["", "a"],
+            ),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                2,
+                vec![" ", "a"],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                2,
+                vec!["café", "工具"],
+            ),
+            (
+                "unicode full window",
+                vec!["café".into(), "工具".into()],
+                9,
+                vec!["café", "工具"],
+            ),
+            (
+                "unicode duplicates",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                2,
+                vec!["工具", "a"],
+            ),
+        ];
+        for (label, tools, n, expected) in cases {
+            let got = visible_tool_head(tools, *n);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: width is min(n, len) and every returned
+            // name borrows the element at its position in the head — nothing is
+            // invented, trimmed, reordered or deduplicated.
+            let width = (*n).min(tools.len());
+            assert_eq!(got.len(), width, "{label}: width");
+            for (offset, name) in got.iter().enumerate() {
+                assert_eq!(*name, tools[offset].as_str(), "{label}: borrowed");
             }
         }
     }
