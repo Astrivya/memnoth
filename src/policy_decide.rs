@@ -1213,6 +1213,26 @@ pub fn outcome_pair_set(tiers: &[&str]) -> Vec<(&'static str, &'static str)> {
     pairs
 }
 
+/// The number of distinct `(tier, outcome)` pairs a batch of tiers produces —
+/// a pure composition of [`outcome_pair_set`], with no rule of its own.
+///
+/// `outcome_pair_count(tiers)` *is* `outcome_pair_set(tiers).len()`: the same
+/// distinct pairs, in the same fixed outcome declaration order, counted.
+/// Nothing is decided or re-spelled here — every pair counted is one
+/// [`outcome_pair_set`] already emits through [`tier_outcome_map`] and the two
+/// typed vocabularies. Because the pair set deduplicates and keeps only pairs
+/// the typed vocabularies allow, the count is the number of distinct pairs:
+/// `0` for an empty slice, up to `4` when all of `T0`/`deny`, `T1`/`ask`,
+/// `T2`/`ask` and `T3`/`allow` occur. Unknown, blank, padded and mis-cased
+/// labels all share the single fail-closed `T0`/`deny` pair, so together they
+/// contribute at most one to the count; repeating one label never raises it
+/// twice.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn outcome_pair_count(tiers: &[&str]) -> usize {
+    outcome_pair_set(tiers).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3599,5 +3619,60 @@ mod tests {
         let mut mutated = outcome_pair_set(&tiers);
         mutated[0] = ("changed", "changed");
         assert_ne!(mutated, first, "mutating one result leaves another intact");
+    }
+
+    #[test]
+    fn outcome_pair_count_table_empty_real_unknown_blank_and_duplicates() {
+        // Exact counts, one row per case: the count is precisely the length of
+        // outcome_pair_set. Real tiers add one distinct pair each; every label
+        // outside the typed vocabulary shares the single fail-closed T0/deny
+        // pair; repeating one label never adds a pair. Order never affects it.
+        let cases: [(&[&str], usize); 13] = [
+            (&[], 0),
+            (&["T0"], 1),
+            (&["T1"], 1),
+            (&["T2"], 1),
+            (&["T3"], 1),
+            (&["T0", "T1", "T2", "T3"], 4),
+            (&["T3", "T0", "T2", "T1"], 4),
+            (&["T0", "T3"], 2),
+            (&["T1", "T2"], 2),
+            (&["T4", "", " ", "\t", "t0", "deny", "gated", "bogus"], 1),
+            (&["bogus", "T3", ""], 2),
+            (&["T1", "T1", "T3", "T3", "T3", "T2"], 3),
+            (&["T0", "T0", "T0"], 1),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(outcome_pair_count(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_pair_count_is_exactly_the_length_of_outcome_pair_set_and_is_pure() {
+        // Composition only: the count is outcome_pair_set's length for every
+        // batch — there is no independent counting rule here to drift from the
+        // source. It is bounded by the four distinct pairs the two typed
+        // vocabularies allow, and same input gives the same answer on every
+        // call: no I/O, clock, or state leaks into the count.
+        let cases: [&[&str]; 8] = [
+            &[],
+            &["T0", "T1", "T2", "T3"],
+            &["T3", "T0", "T2", "T1"],
+            &["T4", "", " ", "t0", "deny", "gated", "bogus"],
+            &["bogus", "T3", ""],
+            &["T1", "T1", "T3", "T3", "T3", "T2"],
+            &["T0", "T0", "T0"],
+            &["T0", "t0", "T1", "T2", "T3", "T4"],
+        ];
+        for tiers in cases {
+            let set = outcome_pair_set(tiers);
+            assert!(set.len() <= Tier::ALL.len(), "tiers={tiers:?}");
+            assert_eq!(outcome_pair_count(tiers), set.len(), "tiers={tiers:?}");
+            assert_eq!(
+                outcome_pair_count(tiers),
+                outcome_pair_count(tiers),
+                "pure: tiers={tiers:?}"
+            );
+        }
     }
 }

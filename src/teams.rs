@@ -711,6 +711,19 @@ pub fn empty_share(counts: &StateCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// A short label for the empty share of a [`StateCounts`] tally.
+///
+/// Pure: no I/O, no clock, no state. It composes [`empty_share`] — the one
+/// source of truth for the empty percentage — with [`ratio_label`], so the
+/// label cannot disagree with the share: `none` when the share is 0, `partial`
+/// for 1–99, and `full` at 100. No arithmetic or classification is re-derived
+/// here. Safe for every tally, `usize::MAX` fields included, because
+/// [`empty_share`] scales through `u128`, clamps to 100, and defines an empty
+/// tally as zero.
+pub fn empty_label(counts: &StateCounts) -> &'static str {
+    ratio_label(empty_share(counts))
+}
+
 /// The blocked share of a [`StateCounts`] tally, as an integer percentage.
 ///
 /// Pure: no I/O, no clock, no state. The percentage is `blocked * 100 / total`,
@@ -851,6 +864,31 @@ pub fn state_rows_summary(rows: &[(usize, usize)]) -> String {
         counts.ready,
         counts.active
     )
+}
+
+/// The distinct state labels present in a [`StateCounts`] tally, in fixed order.
+///
+/// Pure: no I/O, no clock, no state, and no new labels. The labels are taken,
+/// in this order, from [`blocked_label`], [`ready_label`], [`active_label`],
+/// and [`empty_label`] — the same order [`share_summary`] uses — and only the
+/// first occurrence of each is kept, so the result is a deduplicated list in
+/// that fixed order rather than a set with an arbitrary iteration order. Every
+/// emitted label is one of `none`, `partial`, or `full`, exactly as the four
+/// delegates produce: this helper invents no label of its own. Safe for every
+/// tally, `usize::MAX` fields included, because each delegate is total.
+pub fn state_label_set(counts: &StateCounts) -> Vec<&'static str> {
+    let mut labels = Vec::new();
+    for label in [
+        blocked_label(counts),
+        ready_label(counts),
+        active_label(counts),
+        empty_label(counts),
+    ] {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
 }
 
 /// The list, or a sentence that says what to do next.
@@ -1705,6 +1743,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_label_is_exact_for_empty_mixed_and_all_empty() {
+        // (counts, expected label) — none when the empty share is 0, partial
+        // for 1–99, full at 100. An empty tally, a mixed tally, and an
+        // all-empty tally each render exactly one of the three labels.
+        let cases: [(StateCounts, &str); 3] = [
+            (StateCounts::default(), "none"), // empty tally: empty share is 0
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                "partial", // mixed: 2/9 truncates to 22%
+            ),
+            (
+                StateCounts {
+                    empty: 5,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                "full", // all empty: 5/5 is exactly 100%
+            ),
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(empty_label(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
     fn blocked_share_is_an_exact_integer_percent() {
         // (counts, expected percent) — truncation, not rounding. `total` is
         // the saturated sum of the four disjoint fields; an empty tally is 0.
@@ -2413,6 +2482,132 @@ mod tests {
             assert_eq!(text, expected, "rows={rows:?}");
             assert_eq!(text.lines().count(), 1, "exactly one line: {text}");
             assert!(!text.contains('\n'), "{text}");
+        }
+    }
+
+    #[test]
+    fn state_label_set_is_exact_for_empty_all_one_state_mixed_and_usize_max() {
+        // (counts, expected distinct labels) — blocked/ready/active/empty order,
+        // first occurrence kept. Each label is one of none/partial/full, straight
+        // from the four label helpers; this helper adds no label of its own.
+        let cases: [(StateCounts, &[&str]); 9] = [
+            (StateCounts::default(), &["none"]), // empty tally: all four shares are 0
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 5,
+                    ready: 0,
+                    active: 0,
+                },
+                &["full", "none"], // all blocked: blocked is first in the fixed order
+            ),
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 5,
+                    active: 0,
+                },
+                &["none", "full"], // all ready: only ready is full
+            ),
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 5,
+                },
+                &["none", "full"], // all active: only active is full
+            ),
+            (
+                StateCounts {
+                    empty: 5,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                &["none", "full"], // all empty: empty is last in the fixed order
+            ),
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                &["partial"], // mixed 2/9 and 3/9: every share is partial
+            ),
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 3,
+                    ready: 3,
+                    active: 0,
+                },
+                &["partial", "none"], // mixed: partial states first, zero states after
+            ),
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                &["full"], // all usize::MAX: total saturates, every share is 100
+            ),
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+                &["none", "full"], // saturated max: tiny blocked is none, empty is full
+            ),
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(state_label_set(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn state_label_set_is_a_deduplicated_composition_of_the_four_label_helpers() {
+        // For every tally the set is exactly the first-occurrence dedup of
+        // blocked_label/ready_label/active_label/empty_label in that order: no
+        // label is invented, none is dropped, and none repeats.
+        let cases: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(5, 5)],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+            &[(0, usize::MAX), (usize::MAX, 0), (usize::MAX, 1)],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let mut expected: Vec<&'static str> = Vec::new();
+            for label in [
+                blocked_label(&counts),
+                ready_label(&counts),
+                active_label(&counts),
+                empty_label(&counts),
+            ] {
+                if !expected.contains(&label) {
+                    expected.push(label);
+                }
+            }
+            let labels = state_label_set(&counts);
+            assert_eq!(labels, expected, "rows={rows:?}");
+            // Every emitted label is one the ratio label helper can produce.
+            for label in &labels {
+                assert!(
+                    matches!(*label, "none" | "partial" | "full"),
+                    "no new labels: {label}"
+                );
+            }
+            // Distinct: no label appears twice.
+            for (i, label) in labels.iter().enumerate() {
+                assert!(!labels[..i].contains(label), "duplicate label: {label}");
+            }
         }
     }
 
