@@ -963,6 +963,19 @@ pub fn gate_index_list() -> Vec<usize> {
     (0..gate_count()).collect()
 }
 
+/// Real gate label at declaration index `index`, or `"none"` when `index` is
+/// out of range.
+///
+/// Pure composition: this delegates entirely to [`gate_label`] and substitutes
+/// the literal `"none"` only when that returns `None` — no I/O, no clock, no
+/// invented gate label. Every non-`"none"` result comes from the real
+/// [`GATE_NAMES`] constant via [`gate_label`], so this label can never drift from
+/// the canonical gate set. Out-of-range indices (including `usize::MAX`) yield
+/// the single fallback `"none"`, which is not itself a real gate label.
+pub fn gate_index_label(index: usize) -> &'static str {
+    gate_label(index).unwrap_or("none")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2010,5 +2023,54 @@ mod tests {
         mutated[0] = usize::MAX;
         assert_eq!(second[0], 0);
         assert_eq!(gate_index_list()[0], 0);
+    }
+
+    #[test]
+    fn gate_index_label_matches_exact_table() {
+        // Exact label at each real declaration index; out-of-range -> "none".
+        let cases: [(usize, &'static str); 8] = [
+            (0, "handshake"),
+            (1, "tools_list_stability"),
+            (2, "call_latency"),
+            (3, "read_only_denial"),
+            (4, "config_parity"),
+            (5, "none"),
+            (6, "none"),
+            (usize::MAX, "none"),
+        ];
+        for (index, expected) in cases {
+            assert_eq!(gate_index_label(index), expected, "index: {index}");
+            // Composition invariant: the result is exactly gate_label with the
+            // "none" fallback, so the two helpers can never disagree.
+            assert_eq!(
+                gate_index_label(index),
+                gate_label(index).unwrap_or("none"),
+                "index: {index}"
+            );
+            if let Some(label) = gate_label(index) {
+                assert!(GATE_NAMES.contains(&label), "invented label: {label}");
+                assert_ne!(label, "none", "real label collides with fallback");
+            }
+        }
+    }
+
+    #[test]
+    fn gate_index_label_agrees_with_gate_label() {
+        // Round trip over every real label: index -> label -> index and back,
+        // with the fallback never appearing for a real index.
+        for (index, name) in GATE_NAMES.iter().enumerate() {
+            assert_eq!(gate_index_label(index), *name);
+            assert_eq!(gate_label(index), Some(gate_index_label(index)));
+            assert_eq!(gate_index(gate_index_label(index)), Some(index));
+            assert_ne!(gate_index_label(index), "none");
+        }
+        // Out-of-range indices all fall back to "none" and lie beyond the count.
+        for index in [GATE_NAMES.len(), GATE_NAMES.len() + 1, usize::MAX] {
+            assert_eq!(gate_index_label(index), "none", "index: {index}");
+            assert_eq!(gate_label(index), None, "index: {index}");
+            assert!(index >= gate_count());
+        }
+        // The fallback is not itself a real gate label.
+        assert!(!GATE_NAMES.contains(&"none"));
     }
 }

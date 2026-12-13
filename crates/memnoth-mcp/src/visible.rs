@@ -392,6 +392,25 @@ pub fn visible_pair_count(tools: &[String]) -> usize {
     visible_tool_pairs(tools).len()
 }
 
+/// The original positions of the `(index, name)` pairs in `tools`, in order.
+///
+/// Pure composition over [`visible_tool_pairs`]: the indices are that
+/// function's zero-based positions, so there is exactly one per element in
+/// original order — `[0, 1, ..., len - 1]` for a slice of length `len`. Nothing
+/// is filtered, trimmed, case folded, Unicode-normalized, de-duplicated or
+/// reordered — a blank is a real name at its position, a whitespace-only string
+/// is a name in its own right, and a repeat appears once per occurrence. No
+/// I/O, no clock, no invented placeholders. It agrees with
+/// [`visible_pair_count`] and [`visible_tool_count`], the one-index-per-element
+/// counts the pairs are built from.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_pair_indices(tools: &[String]) -> Vec<usize> {
+    visible_tool_pairs(tools)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,6 +1451,84 @@ mod tests {
             assert_eq!(got, visible_tool_pairs(tools).len(), "{label}: pair count");
             assert_eq!(got, visible_tool_count(tools), "{label}: count parity");
             assert_eq!(got, tools.len(), "{label}: width");
+        }
+    }
+
+    #[test]
+    fn visible_pair_indices_are_the_positions_of_the_pairs_in_order() {
+        // (label, input, expected) — one index per element, in original order:
+        // the zero-based positions of the pairs from visible_tool_pairs, i.e.
+        // [0, 1, ..., len - 1]. Nothing is filtered, trimmed, case folded,
+        // Unicode-normalized, de-duplicated or reordered — blanks, whitespace
+        // and repeats are real names at their positions.
+        let cases: &[(&str, Vec<String>, Vec<usize>)] = &[
+            ("empty literal", vec![], vec![]),
+            ("empty owned", Vec::new(), vec![]),
+            ("single", vec!["only".into()], vec![0]),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                vec![0, 1, 2],
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                vec![0, 1, 2],
+            ),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                vec![0, 1, 2, 3, 4],
+            ),
+            (
+                "blanks are real names at their positions",
+                vec!["".into(), "a".into(), "".into(), "b".into()],
+                vec![0, 1, 2, 3],
+            ),
+            ("all blanks", vec!["".into(), "".into()], vec![0, 1]),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                vec![0, 1, 2],
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                vec![0, 1, 2],
+            ),
+            (
+                "unicode duplicates keep their positions",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                vec![0, 1, 2],
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_pair_indices(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: the indices are exactly the first field
+            // of every pair from visible_tool_pairs, which enumerates the input
+            // — one index per element, in original order, nothing invented,
+            // trimmed, reordered or deduplicated.
+            assert_eq!(
+                got,
+                visible_tool_pairs(tools)
+                    .into_iter()
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+                "{label}: composition invariant"
+            );
+            assert_eq!(
+                got,
+                (0..tools.len()).collect::<Vec<_>>(),
+                "{label}: indices are 0..len"
+            );
+            assert_eq!(got.len(), visible_pair_count(tools), "{label}: pair count");
+            assert_eq!(
+                got.len(),
+                visible_tool_count(tools),
+                "{label}: count parity"
+            );
+            assert_eq!(got.len(), tools.len(), "{label}: width");
         }
     }
 }

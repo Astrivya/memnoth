@@ -406,6 +406,19 @@ pub fn min_name_length(names: &[String]) -> usize {
         .unwrap_or(0)
 }
 
+/// Return the `(minimum, maximum)` length, counted in Unicode scalar values,
+/// of the exact non-blank names. Pure — it only reads its input, with no store
+/// access, I/O, or clock. This composes `min_name_length` and `max_name_length`
+/// rather than re-deriving either: the first tuple element is the least length
+/// and the second is the greatest, both measured on the exact stored string
+/// via `chars().count()` (characters, not bytes), with no trimming or
+/// normalization applied, and ignoring blank (empty or whitespace-only)
+/// entries entirely. An empty slice, or one whose every entry is blank,
+/// returns `(0, 0)`.
+pub fn name_length_range(names: &[String]) -> (usize, usize) {
+    (min_name_length(names), max_name_length(names))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,6 +1289,59 @@ mod tests {
         ];
         for (label, names, expected) in cases {
             assert_eq!(min_name_length(&names), expected, "case: {label}");
+        }
+    }
+
+    #[test]
+    fn name_length_range_table_driven() {
+        let cases: Vec<(&str, Vec<String>, (usize, usize))> = vec![
+            ("empty", vec![], (0, 0)),
+            ("single", vec!["a".into()], (1, 1)),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                (3, 5),
+            ),
+            (
+                "duplicates",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                (4, 5),
+            ),
+            (
+                "blanks ignored",
+                vec!["alpha".into(), "".into(), "   ".into(), "\t".into()],
+                (5, 5),
+            ),
+            (
+                "all blanks",
+                vec!["".into(), "   ".into(), "\t".into(), "\n".into()],
+                (0, 0),
+            ),
+            (
+                "unicode whitespace is blank",
+                vec!["\u{2003}".into(), "\u{00A0}".into(), "\u{3000}".into()],
+                (0, 0),
+            ),
+            (
+                "length is exact, not trimmed",
+                vec!["  beta  ".into(), "alpha".into()],
+                (5, 8),
+            ),
+            ("chars not bytes for accented", vec!["é".into()], (1, 1)),
+            (
+                "unicode chars not bytes",
+                vec!["café".into(), "日本語".into()],
+                (3, 4),
+            ),
+            ("CJK chars not bytes", vec!["日本語".into()], (3, 3)),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(name_length_range(&names), expected, "case: {label}");
+            assert_eq!(
+                name_length_range(&names),
+                (min_name_length(&names), max_name_length(&names)),
+                "composition case: {label}"
+            );
         }
     }
 }
