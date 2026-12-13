@@ -12,6 +12,9 @@
 //! I/O, and does not decide visibility against vault rows: [`diff_facts`]
 //! compares two fact lists by id and content hash, deterministically, and
 //! accounts for every input row as either offered or skipped with a reason.
+//! [`replay_branch`] folds overlay ops in branch-seq order over trunk facts
+//! into a [`BranchState`], accounting for every overlay entry as applied
+//! or skipped with a reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -647,6 +650,215 @@ pub fn plan_promotion(
     }
 }
 
+/// Why an overlay entry was not applied by [`replay_branch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaySkipReason {
+    /// An earlier entry already claimed this branch-local sequence; the
+    /// first entry in slice order with that sequence wins.
+    DuplicateBranchSeq,
+    /// The op's fact or target id was blank.
+    EmptyFactId,
+    /// The target was world-closed earlier in the branch. A world-close is
+    /// terminal for its id in-branch: later asserts and corrections on the
+    /// same id do not resurrect it.
+    TargetClosedInBranch,
+    /// The target was revoked earlier in the branch. Revocation is likewise
+    /// terminal for its id in-branch in this model.
+    TargetRevokedInBranch,
+    /// The target is not a live fact once earlier ops have replayed
+    /// (never asserted, already corrected away, or already removed).
+    UnknownTarget,
+}
+
+/// An overlay entry not applied by [`replay_branch`], with its reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedReplay {
+    pub branch_seq: u64,
+    pub subject_id: String,
+    pub reason: ReplaySkipReason,
+}
+
+/// The result of folding an overlay over trunk facts.
+///
+/// `facts` are the live branch facts after replay, sorted by id.
+/// `closed` holds ids world-closed in-branch and `revoked` holds ids
+/// revoked in-branch; both are terminal for their id within this replay
+/// (a later assert or correction on such an id is skipped, never a
+/// resurrection). Accounting mirrors [`FactDiff`]: every overlay entry
+/// offered to the replay is either applied or skipped, so
+/// `offered == applied + skipped.len()` always.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchState {
+    /// Live facts after replay, sorted by id.
+    pub facts: Vec<FactRef>,
+    /// Ids world-closed in-branch, in id order.
+    pub closed: BTreeSet<String>,
+    /// Ids revoked in-branch, in id order.
+    pub revoked: BTreeSet<String>,
+    /// Entries not applied, each with a reason.
+    pub skipped: Vec<SkippedReplay>,
+    /// Total overlay entries considered.
+    pub total: usize,
+    /// Entries offered to the replay (equals `total`).
+    pub offered: usize,
+    /// Entries applied (`offered - skipped.len()`).
+    pub applied: usize,
+}
+
+impl BranchState {
+    /// `(total, applied, skipped)` — offered == applied + skipped.
+    pub fn accounting(&self) -> (usize, usize, usize) {
+        (self.total, self.applied, self.skipped.len())
+    }
+
+    /// True when every offered entry applied with no skips.
+    pub fn is_clean(&self) -> bool {
+        self.skipped.is_empty()
+    }
+}
+
+/// Replay an overlay onto trunk facts, purely in memory.
+///
+/// Entries apply in branch-seq order, not slice order (stable sort, so
+/// the first entry in slice order wins a duplicated sequence, exactly as
+/// in [`plan_promotion`]); a duplicated sequence is skipped with
+/// [`ReplaySkipReason::DuplicateBranchSeq`]. Seqs need only increase:
+/// [`BranchOverlay::apply`] permits jumps, so a jump between successive
+/// seqs is not itself a gap to skip over.
+///
+/// Trunk facts seed the live set by id, first occurrence winning (as in
+/// [`diff_facts`]). Per op, in seq order:
+///
+/// - `Assert` inserts the fact, replacing any live fact with the same id
+///   (an assert is a new version of that lineage, so the latest wins).
+/// - `Correct` removes the target and inserts the replacement under the
+///   replacement's id — for the usual same-id correction this simply
+///   replaces the content hash.
+/// - `WorldClose` removes the target and records its id in `closed`;
+///   `Revoke` removes it and records it in `revoked`.
+/// - Terminal ids (in `closed` or `revoked`, including a correction's
+///   replacement id) block later asserts and corrections on that id;
+///   ops on a target that is not live are skipped as unknown.
+///
+/// Inputs are borrowed and never mutated; every overlay entry is
+/// accounted as applied or skipped, so `offered == applied + skipped`.
+pub fn replay_branch(trunk: &[FactRef], overlay: &[BranchOverlayEntry]) -> BranchState {
+    let mut facts: BTreeMap<String, FactRef> = BTreeMap::new();
+    for fact in trunk {
+        facts.entry(fact.id.clone()).or_insert_with(|| fact.clone());
+    }
+    let mut closed: BTreeSet<String> = BTreeSet::new();
+    let mut revoked: BTreeSet<String> = BTreeSet::new();
+
+    let mut ordered: Vec<&BranchOverlayEntry> = overlay.iter().collect();
+    ordered.sort_by_key(|entry| entry.branch_seq);
+
+    let mut seen_seqs: BTreeSet<u64> = BTreeSet::new();
+    let mut skipped: Vec<SkippedReplay> = Vec::new();
+    let mut applied: usize = 0;
+
+    for entry in ordered {
+        if !seen_seqs.insert(entry.branch_seq) {
+            skipped.push(SkippedReplay {
+                branch_seq: entry.branch_seq,
+                subject_id: entry.op.subject_id().to_string(),
+                reason: ReplaySkipReason::DuplicateBranchSeq,
+            });
+            continue;
+        }
+        let terminal = |id: &str| -> Option<ReplaySkipReason> {
+            if closed.contains(id) {
+                Some(ReplaySkipReason::TargetClosedInBranch)
+            } else if revoked.contains(id) {
+                Some(ReplaySkipReason::TargetRevokedInBranch)
+            } else {
+                None
+            }
+        };
+        let blank = |id: &str| id.trim().is_empty();
+        let skip_reason = match &entry.op {
+            OverlayOp::Assert { fact } => {
+                if blank(&fact.id) {
+                    Some(ReplaySkipReason::EmptyFactId)
+                } else if let Some(reason) = terminal(&fact.id) {
+                    Some(reason)
+                } else {
+                    facts.insert(fact.id.clone(), fact.clone());
+                    None
+                }
+            }
+            OverlayOp::Correct {
+                target_id,
+                replacement,
+                ..
+            } => {
+                if blank(target_id) || blank(&replacement.id) {
+                    Some(ReplaySkipReason::EmptyFactId)
+                } else if let Some(reason) = terminal(target_id) {
+                    Some(reason)
+                } else if let Some(reason) = terminal(&replacement.id) {
+                    Some(reason)
+                } else if !facts.contains_key(target_id) {
+                    Some(ReplaySkipReason::UnknownTarget)
+                } else {
+                    facts.remove(target_id);
+                    facts.insert(replacement.id.clone(), replacement.clone());
+                    None
+                }
+            }
+            OverlayOp::WorldClose { target_id } => {
+                if blank(target_id) {
+                    Some(ReplaySkipReason::EmptyFactId)
+                } else if closed.contains(target_id) {
+                    Some(ReplaySkipReason::TargetClosedInBranch)
+                } else if revoked.contains(target_id) {
+                    Some(ReplaySkipReason::TargetRevokedInBranch)
+                } else if !facts.contains_key(target_id) {
+                    Some(ReplaySkipReason::UnknownTarget)
+                } else {
+                    facts.remove(target_id);
+                    closed.insert(target_id.clone());
+                    None
+                }
+            }
+            OverlayOp::Revoke { target_id } => {
+                if blank(target_id) {
+                    Some(ReplaySkipReason::EmptyFactId)
+                } else if revoked.contains(target_id) {
+                    Some(ReplaySkipReason::TargetRevokedInBranch)
+                } else if closed.contains(target_id) {
+                    Some(ReplaySkipReason::TargetClosedInBranch)
+                } else if !facts.contains_key(target_id) {
+                    Some(ReplaySkipReason::UnknownTarget)
+                } else {
+                    facts.remove(target_id);
+                    revoked.insert(target_id.clone());
+                    None
+                }
+            }
+        };
+        match skip_reason {
+            Some(reason) => skipped.push(SkippedReplay {
+                branch_seq: entry.branch_seq,
+                subject_id: entry.op.subject_id().to_string(),
+                reason,
+            }),
+            None => applied += 1,
+        }
+    }
+
+    BranchState {
+        facts: facts.into_values().collect(),
+        closed,
+        revoked,
+        skipped,
+        total: overlay.len(),
+        offered: overlay.len(),
+        applied,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,6 +1188,302 @@ mod tests {
         let plan = overlay.plan_promotion(&BTreeSet::new());
         assert!(plan.is_clean(), "empty branch promotes to nothing");
         assert_eq!(plan.accounting(), (0, 0, 0));
+    }
+
+    #[test]
+    fn replay_empty_overlay_returns_trunk_sorted_first_occurrence_wins() {
+        let trunk = vec![fact("b", "2"), fact("a", "1"), fact("a", "9")];
+        let state = replay_branch(&trunk, &[]);
+        assert!(state.is_clean());
+        assert_eq!(state.facts, vec![fact("a", "1"), fact("b", "2")]);
+        assert!(state.closed.is_empty() && state.revoked.is_empty());
+        assert_eq!(state.accounting(), (0, 0, 0));
+        assert_eq!(state.offered, state.applied + state.skipped.len());
+    }
+
+    #[test]
+    fn replay_applies_in_branch_seq_order_not_slice_order() {
+        let trunk = vec![fact("svc.port", "8080")];
+        // Slice order is reversed: in seq order the assert lands first and
+        // the correction then overwrites it, so the result is "2".
+        let overlay = vec![
+            entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "svc.new".to_string(),
+                    replacement: fact("svc.new", "2"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                1,
+                OverlayOp::Assert {
+                    fact: fact("svc.new", "1"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        assert!(state.is_clean());
+        assert_eq!(
+            state.facts,
+            vec![fact("svc.new", "2"), fact("svc.port", "8080")]
+        );
+        assert_eq!(state.accounting(), (2, 2, 0));
+    }
+
+    #[test]
+    fn replay_duplicate_branch_seq_skipped_first_entry_wins() {
+        let trunk = vec![fact("base", "0")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::Assert {
+                    fact: fact("a", "1"),
+                },
+            ),
+            entry(
+                1,
+                OverlayOp::Revoke {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                4,
+                OverlayOp::Assert {
+                    fact: fact("b", "2"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        // The jump from seq 1 to seq 4 is not a skip: seqs only increase.
+        assert_eq!(
+            state.facts,
+            vec![fact("a", "1"), fact("b", "2"), fact("base", "0")]
+        );
+        assert_eq!(state.skipped.len(), 1);
+        assert_eq!(state.skipped[0].branch_seq, 1);
+        assert_eq!(state.skipped[0].subject_id, "a");
+        assert_eq!(
+            state.skipped[0].reason,
+            ReplaySkipReason::DuplicateBranchSeq
+        );
+        assert_eq!(state.offered, 3);
+        assert_eq!(state.offered, state.applied + state.skipped.len());
+        assert_eq!(state.accounting(), (3, 2, 1));
+    }
+
+    #[test]
+    fn replay_correct_overwrites_hash_and_inserts_under_replacement_id() {
+        let trunk = vec![fact("svc.host", "x"), fact("svc.port", "8080")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::Correct {
+                    target_id: "svc.port".to_string(),
+                    replacement: fact("svc.port", "9090"),
+                    valid_from: Some("2026-09-10".to_string()),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "svc.host".to_string(),
+                    replacement: fact("svc.host.new", "y"),
+                    valid_from: None,
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        assert!(state.is_clean());
+        assert_eq!(
+            state.facts,
+            vec![fact("svc.host.new", "y"), fact("svc.port", "9090")]
+        );
+        assert_eq!(state.accounting(), (2, 2, 0));
+    }
+
+    #[test]
+    fn replay_assert_of_live_id_replaces_it_as_new_version() {
+        let trunk = vec![fact("svc.port", "8080")];
+        let overlay = vec![entry(
+            1,
+            OverlayOp::Assert {
+                fact: fact("svc.port", "9090"),
+            },
+        )];
+        let state = replay_branch(&trunk, &overlay);
+        assert!(state.is_clean());
+        assert_eq!(state.facts, vec![fact("svc.port", "9090")]);
+    }
+
+    #[test]
+    fn replay_revoke_removes_and_blocks_later_reassert() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::Revoke {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Assert {
+                    fact: fact("a", "9"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        assert_eq!(state.facts, vec![fact("b", "2")]);
+        assert_eq!(state.revoked, BTreeSet::from(["a".to_string()]));
+        assert!(state.closed.is_empty());
+        assert_eq!(state.skipped.len(), 1);
+        assert_eq!(
+            state.skipped[0].reason,
+            ReplaySkipReason::TargetRevokedInBranch
+        );
+        assert_eq!(state.offered, state.applied + state.skipped.len());
+    }
+
+    #[test]
+    fn replay_worldclose_marks_closed_and_blocks_later_ops_on_that_id() {
+        let trunk = vec![fact("a", "1"), fact("b", "2")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::WorldClose {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Assert {
+                    fact: fact("a", "9"),
+                },
+            ),
+            entry(
+                3,
+                OverlayOp::Correct {
+                    target_id: "a".to_string(),
+                    replacement: fact("a", "9"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                4,
+                OverlayOp::Correct {
+                    target_id: "b".to_string(),
+                    replacement: fact("a", "9"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                5,
+                OverlayOp::Assert {
+                    fact: fact("c", "3"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        // The world-closed fact leaves the live set but is recorded in
+        // `closed`, distinct from revoked; neither a re-assert nor a
+        // correction onto that id resurrects it, but other ids proceed.
+        assert_eq!(state.facts, vec![fact("b", "2"), fact("c", "3")]);
+        assert_eq!(state.closed, BTreeSet::from(["a".to_string()]));
+        assert!(state.revoked.is_empty());
+        assert_eq!(state.skipped.len(), 3);
+        for skipped in &state.skipped {
+            assert_eq!(skipped.reason, ReplaySkipReason::TargetClosedInBranch);
+        }
+        assert_eq!(state.skipped[0].subject_id, "a");
+        assert_eq!(state.skipped[2].subject_id, "b");
+        assert_eq!(state.offered, 5);
+        assert_eq!(state.offered, state.applied + state.skipped.len());
+        assert_eq!(state.accounting(), (5, 2, 3));
+    }
+
+    #[test]
+    fn replay_unknown_and_blank_targets_skipped_without_marking_terminal() {
+        let trunk = vec![fact("a", "1")];
+        let blank = FactRef {
+            id: "  ".to_string(),
+            content_hash: ContentHash::from_text("x"),
+        };
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::Correct {
+                    target_id: "missing".to_string(),
+                    replacement: fact("missing", "9"),
+                    valid_from: None,
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Revoke {
+                    target_id: "missing".to_string(),
+                },
+            ),
+            entry(
+                3,
+                OverlayOp::WorldClose {
+                    target_id: "missing".to_string(),
+                },
+            ),
+            entry(4, OverlayOp::Assert { fact: blank }),
+            entry(
+                5,
+                OverlayOp::Assert {
+                    fact: fact("missing", "now"),
+                },
+            ),
+        ];
+        let state = replay_branch(&trunk, &overlay);
+        // Skipped close/revoke ops mark nothing terminal, so the later
+        // assert of the same id still applies.
+        assert_eq!(state.facts, vec![fact("a", "1"), fact("missing", "now")]);
+        assert!(state.closed.is_empty() && state.revoked.is_empty());
+        let reasons: Vec<ReplaySkipReason> = state.skipped.iter().map(|s| s.reason).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ReplaySkipReason::UnknownTarget,
+                ReplaySkipReason::UnknownTarget,
+                ReplaySkipReason::UnknownTarget,
+                ReplaySkipReason::EmptyFactId,
+            ]
+        );
+        assert_eq!(state.offered, state.applied + state.skipped.len());
+        assert_eq!(state.accounting(), (5, 1, 4));
+    }
+
+    #[test]
+    fn replay_does_not_mutate_inputs_and_is_deterministic() {
+        let trunk = vec![fact("b", "2"), fact("a", "1")];
+        let overlay = vec![
+            entry(
+                1,
+                OverlayOp::WorldClose {
+                    target_id: "a".to_string(),
+                },
+            ),
+            entry(
+                2,
+                OverlayOp::Correct {
+                    target_id: "b".to_string(),
+                    replacement: fact("b", "9"),
+                    valid_from: None,
+                },
+            ),
+        ];
+        let trunk_before = trunk.clone();
+        let overlay_before = overlay.clone();
+        let first = replay_branch(&trunk, &overlay);
+        let second = replay_branch(&trunk, &overlay);
+        assert_eq!(first, second);
+        assert_eq!(trunk, trunk_before);
+        assert_eq!(overlay, overlay_before);
+        assert_eq!(first.facts, vec![fact("b", "9")]);
     }
 
     #[test]
