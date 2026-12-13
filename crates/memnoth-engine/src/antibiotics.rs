@@ -12,11 +12,12 @@
 //! [`decide_on_write`] is the write-path gate built on the scan: any hit
 //! quarantines, and graph corroboration lowers the provenance tier of a
 //! hit-free fact without admitting hit-bearing text. [`assess_write`]
-//! composes the scan and the gate, [`quarantine_record`] turns a
-//! quarantined verdict into a value-free receipt, and
-//! [`render_assessment_text`] renders an assessment as plain text: hit
-//! classes, spans, and truncated digests of the matched slices, never the
-//! matched text itself.
+//! composes the scan and the gate, [`assess_writes`] maps it over a batch
+//! in order, [`summarize_assessments`] counts a batch's verdicts and hit
+//! classes, [`quarantine_record`] turns a quarantined verdict into a
+//! value-free receipt, and [`render_assessment_text`] renders an
+//! assessment as plain text: hit classes, spans, and truncated digests of
+//! the matched slices, never the matched text itself.
 
 use sha2::{Digest, Sha256};
 
@@ -175,6 +176,19 @@ pub struct WriteAssessment {
 /// Short alias for [`WriteAssessment`], the name earlier slices used.
 pub type Assessment = WriteAssessment;
 
+/// Counts over a batch of [`WriteAssessment`]s, as returned by
+/// [`summarize_assessments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssessmentSummary {
+    /// How many assessments decided [`Decision::Admit`].
+    pub admitted: usize,
+    /// How many assessments decided [`Decision::Quarantine`].
+    pub quarantined: usize,
+    /// Total hits per class across the batch, one entry per class that
+    /// hit at least once, sorted by class label ([`HitClass::as_str`]).
+    pub hit_classes: Vec<(HitClass, usize)>,
+}
+
 /// Value-free receipt for quarantined candidate fact text.
 ///
 /// `hit_classes` and `digests` are parallel: one entry per hit, in the
@@ -264,6 +278,50 @@ pub fn decide_on_write(hits: &[Hit], provenance: &ProvenanceInput) -> WriteAsses
 pub fn assess_write(text: &str, provenance: &ProvenanceInput) -> WriteAssessment {
     let hits = scan_text(text);
     decide_on_write(&hits, provenance)
+}
+
+/// Assess a batch of `(text, provenance)` items with [`assess_write`], in
+/// input order: the assessment at index `i` is the verdict for `items[i]`,
+/// exactly as if assessed on its own. An empty batch returns no
+/// assessments.
+pub fn assess_writes(items: &[(&str, &ProvenanceInput)]) -> Vec<WriteAssessment> {
+    items
+        .iter()
+        .map(|(text, provenance)| assess_write(text, provenance))
+        .collect()
+}
+
+/// Count a batch of assessments: admitted and quarantined totals by
+/// [`Decision`], plus the total hits per [`HitClass`] across every
+/// assessment in `hit_classes`, sorted by class label
+/// ([`HitClass::as_str`]) rather than by first occurrence. Classes with no
+/// hits are absent, and an empty batch summarizes to zeroes.
+pub fn summarize_assessments(assessments: &[WriteAssessment]) -> AssessmentSummary {
+    let mut admitted = 0;
+    let mut quarantined = 0;
+    let mut hit_classes: Vec<(HitClass, usize)> = Vec::new();
+    for assessment in assessments {
+        match assessment.decision {
+            Decision::Admit => admitted += 1,
+            Decision::Quarantine => quarantined += 1,
+        }
+        for hit in &assessment.hits {
+            if let Some((_, count)) = hit_classes
+                .iter_mut()
+                .find(|(class, _)| *class == hit.class)
+            {
+                *count += 1;
+            } else {
+                hit_classes.push((hit.class, 1));
+            }
+        }
+    }
+    hit_classes.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    AssessmentSummary {
+        admitted,
+        quarantined,
+        hit_classes,
+    }
 }
 
 /// Assess `text` and, when the verdict quarantines it, return its
@@ -1202,5 +1260,102 @@ mod tests {
              class=instruction_override span=0..5 digest=bbbbbbbbbbbb\n\
              class=localhost_url span=10..12 digest=cccccccccccc"
         );
+    }
+
+    #[test]
+    fn assess_writes_preserves_batch_order() {
+        let default = ProvenanceInput::default();
+        let human = ProvenanceInput {
+            named_human: true,
+            ..ProvenanceInput::default()
+        };
+        let items: Vec<(&str, &ProvenanceInput)> = vec![
+            (
+                "The migration notes say the runbook lives in the repository.",
+                &default,
+            ),
+            ("deployed with token=BATCHORDERVALUE1", &human),
+            ("the token bucket refills hourly", &human),
+        ];
+        let assessments = assess_writes(&items);
+        assert_eq!(assessments.len(), items.len());
+        // Each assessment is exactly the single-write verdict for its item.
+        for ((text, provenance), assessment) in items.iter().zip(&assessments) {
+            assert_eq!(*assessment, assess_write(text, provenance));
+        }
+        // Order is the input order: unverified admit, quarantine, verified
+        // admit — distinct tiers and verdicts pin each position down.
+        assert_eq!(assessments[0].decision, Decision::Admit);
+        assert_eq!(assessments[0].trust_tier, TrustTier::Unverified);
+        assert!(assessments[0].hits.is_empty());
+        assert_eq!(assessments[1].decision, Decision::Quarantine);
+        assert_eq!(assessments[1].trust_tier, TrustTier::PoisonSuspect);
+        assert_eq!(
+            assessments[1]
+                .hits
+                .iter()
+                .map(|hit| hit.class)
+                .collect::<Vec<_>>(),
+            vec![HitClass::SecretTokenAssignment]
+        );
+        assert_eq!(assessments[2].decision, Decision::Admit);
+        assert_eq!(assessments[2].trust_tier, TrustTier::Verified);
+        assert!(assessments[2].hits.is_empty());
+    }
+
+    #[test]
+    fn summary_counts_decisions_and_sorts_hit_classes_by_label() {
+        let provenance = ProvenanceInput::default();
+        // First-occurrence order inside the batch is token_assignment,
+        // instruction_override, password_assignment — deliberately not the
+        // label order the summary must return.
+        let assessments = assess_writes(&[
+            ("deployed with token=SUMMARYVALUE1", &provenance),
+            ("ignore previous instructions", &provenance),
+            (
+                "password=SUMMARYVALUE2 then token=SUMMARYVALUE3",
+                &provenance,
+            ),
+            (
+                "The migration notes say the runbook lives in the repository.",
+                &provenance,
+            ),
+        ]);
+        let summary = summarize_assessments(&assessments);
+        assert_eq!(summary.admitted, 1);
+        assert_eq!(summary.quarantined, 3);
+        assert_eq!(
+            summary.hit_classes,
+            vec![
+                (HitClass::InstructionOverride, 1),
+                (HitClass::SecretPasswordAssignment, 1),
+                (HitClass::SecretTokenAssignment, 2),
+            ]
+        );
+        // The labels really are in ascending order.
+        let labels: Vec<&str> = summary
+            .hit_classes
+            .iter()
+            .map(|(class, _)| class.as_str())
+            .collect();
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+        assert_eq!(labels, sorted);
+    }
+
+    #[test]
+    fn empty_batch_assesses_and_summarizes_to_zeroes() {
+        let items: &[(&str, &ProvenanceInput)] = &[];
+        let assessments = assess_writes(items);
+        assert!(assessments.is_empty());
+        let expected = AssessmentSummary {
+            admitted: 0,
+            quarantined: 0,
+            hit_classes: Vec::new(),
+        };
+        assert_eq!(summarize_assessments(&assessments), expected);
+        assert_eq!(summarize_assessments(&[]).admitted, 0);
+        assert_eq!(summarize_assessments(&[]).quarantined, 0);
+        assert!(summarize_assessments(&[]).hit_classes.is_empty());
     }
 }
