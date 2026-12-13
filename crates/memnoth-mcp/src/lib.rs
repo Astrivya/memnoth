@@ -120,6 +120,9 @@ mod oauth;
 // W11-09 / P15-04: spec-conforming MCP client (stateless HTTP, _meta,
 // MRTR, JSON Schema 2020-12, outputSchema, OAuth scope consent).
 pub mod client;
+/// Tool-definition pinning (`pinHash/v1`): hash a `tools/list` surface and
+/// gate publication on drift against an approved pin set.
+pub mod pinning;
 pub mod plugin_hooks;
 mod policy;
 /// S1 fixed-cost retrieval: per-arm recall budgets, rerank cap, token-budget
@@ -1112,6 +1115,91 @@ mod discover_identity_tests {
             Some(("unknown".to_string(), "1".to_string()))
         );
         assert_eq!(discover_client_info(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod kg_semdiff_tests {
+    use super::*;
+
+    /// Registration half of the slice: the catalogue carries the tool
+    /// read-only and untyped (it is reachable only through `kg_more`, and
+    /// schema_lint L9 forbids a typed hidden tool until the hatch forwards
+    /// structured results), the registry knows the name, and the Full
+    /// profile reaches it by name through the hatch.
+    ///
+    /// KNOWN GAP: the narrow `code` profile does not list it yet. Membership
+    /// lives in `memnoth_capability::TOOL_PROFILES`, outside this slice's
+    /// two files; the row it needs is
+    /// `("kg_semdiff", &[Profile::Code, Profile::Full])`. Until that row
+    /// lands the tool is Full-only, and this pin is the place that says so
+    /// — adding the row must flip the last assertion here.
+    #[test]
+    fn semdiff_tool_is_registered_read_only_and_listed_for_full() {
+        let definition = tool_definitions()
+            .into_iter()
+            .find(|tool| tool["name"] == json!("kg_semdiff"))
+            .expect("kg_semdiff is defined in the catalogue");
+        assert_eq!(definition["annotations"]["readOnlyHint"], json!(true));
+        assert_eq!(definition["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(definition["annotations"]["idempotentHint"], json!(true));
+        assert!(
+            definition.get("outputSchema").is_none(),
+            "a hatch-only tool must not declare an outputSchema: {definition}"
+        );
+        assert!(!declares_output_schema("kg_semdiff"));
+
+        assert!(
+            is_registered_tool("kg_semdiff"),
+            "the registry knows the name"
+        );
+        let full_hidden = crate::visible::kg_more_names(Profile::Full);
+        assert!(
+            full_hidden.iter().any(|name| name == "kg_semdiff"),
+            "Full reaches kg_semdiff through kg_more: {full_hidden:?}"
+        );
+        // KNOWN GAP pin: see the doc comment above.
+        assert!(
+            !Profile::Code
+                .tool_names()
+                .iter()
+                .any(|name| name == "kg_semdiff"),
+            "kg_semdiff reached the code profile — the TOOL_PROFILES row landed, \
+             so remove this pin and the limitation it records"
+        );
+    }
+
+    /// Dispatch half: until the bridge lands, a well-formed call answers
+    /// with the typed unsupported envelope naming the missing bridge, and
+    /// a malformed call still fails on its missing argument.
+    #[test]
+    fn semdiff_dispatch_names_the_missing_bridge() {
+        let answer = kg_semdiff_call(&json!({"base": "v1", "head": "v2"}))
+            .expect("a well-formed call answers, unsupported");
+        assert_eq!(answer["tool"], json!("kg_semdiff"));
+        assert_eq!(answer["supported"], json!(false));
+        assert_eq!(answer["base_label"], json!("v1"));
+        assert_eq!(answer["head_label"], json!("v2"));
+        let reason = answer["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("not available in server context"),
+            "the reason names what is missing: {reason}"
+        );
+        assert!(
+            reason.contains("Bridge needed"),
+            "the reason names the next slice: {reason}"
+        );
+        assert!(
+            answer["instead"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("kg semdiff"),
+            "the nearest real answer is one step away: {answer}"
+        );
+
+        let error = kg_semdiff_call(&json!({"base": "v1"}))
+            .expect_err("a missing head label is an error, not an empty diff");
+        assert!(error.to_string().contains("head"), "{error}");
     }
 }
 
@@ -2700,6 +2788,14 @@ tool_def!(
     CostClass::Moderate,
     CacheClass::Session,
 );
+tool_def!(
+    TOOL_KG_SEMDIFF,
+    "kg_semdiff",
+    "Structural diff of two revisions",
+    Approval::ReadOnly,
+    CostClass::Expensive,
+    CacheClass::Session,
+);
 
 // ── agent-session surface ────────────────────────────────────────────────
 // Registered so the transport scope table can see these tools (see
@@ -3517,6 +3613,19 @@ fn mcp_registry() -> Registry {
         call: |args, _surface| crate::kg_tools::call("kg_why", args),
     });
 
+    // Scope registration only, like the agent-session family below: the
+    // structural-diff core (`semantic_diff_graphs`) lives in the CLI crate
+    // (`src/kg/semdiff.rs` in the workspace root package), and this crate's
+    // manifest has no dependency path to it — the server is a standalone
+    // crate that reads the CLI graph through `cli_graph`, which exposes
+    // per-symbol queries over the one live graph, not a pair of labelled
+    // snapshots. The body therefore fails loudly with the bridge it needs
+    // instead of pretending to diff.
+    registry.add(McpTool {
+        def: &TOOL_KG_SEMDIFF,
+        call: |args, _surface| kg_semdiff_call(args),
+    });
+
     // ── agent-session surface ────────────────────────────────────────────
     // Scope registration only: the bridge intercepts these calls before the
     // synchronous dispatcher, so a body here would be dead code pretending
@@ -3572,6 +3681,32 @@ fn mcp_registry() -> Registry {
     });
 
     registry
+}
+
+/// The `kg_semdiff` body until its bridge lands.
+///
+/// Typed the way `kg_services`/`kg_risk` answer in `kg_tools`: a structured
+/// `supported: false` naming the reason and the nearest real answer, not an
+/// error envelope a host has to parse as prose. The reason is precise about
+/// what is missing — not a missing import that a one-line dependency would
+/// fix, but two things: a dependency path from this standalone server crate
+/// to the CLI crate that owns `semantic_diff_graphs`, and a snapshot source
+/// for the two labelled revisions (the CLI builds them by indexing scratch
+/// worktrees; this server holds only the one live graph `cli_graph` reads).
+/// Copying the diff core into this crate to avoid that bridge is exactly
+/// the drift `cli_graph`'s module doc argues against, so the receipt waits
+/// for the bridge rather than arriving as a second implementation.
+fn kg_semdiff_call(args: &Value) -> Result<Value> {
+    let base = arg_str(args, "base")?;
+    let head = arg_str(args, "head")?;
+    Ok(json!({
+        "tool": "kg_semdiff",
+        "supported": false,
+        "base_label": base,
+        "head_label": head,
+        "reason": "snapshot labels are not available in server context: this server holds no pair of indexed snapshots to diff, and the structural-diff core lives in the CLI crate, which this crate cannot link. Bridge needed (next slice): a shared snapshot reader over two labelled graphs, or delegation to `memnoth kg semdiff`.",
+        "instead": "memnoth kg semdiff <base> <head>",
+    }))
 }
 
 /// One MCP tool: a static definition plus the body that runs it.
