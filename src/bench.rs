@@ -540,6 +540,14 @@ pub fn bench_fail_rate(cases: usize, passed: usize) -> u32 {
     percent.min(100) as u32
 }
 
+/// Integer percentage of passed cases, derived as the exact complement of
+/// [`bench_fail_rate`]. Composition only: no I/O, no clock access and no
+/// floating-point arithmetic. Because the fail rate of an empty suite is 0,
+/// an empty suite has a pass rate of 100.
+pub fn bench_pass_rate(cases: usize, passed: usize) -> u32 {
+    100 - bench_fail_rate(cases, passed)
+}
+
 /// Percentile-bootstrap CI on the mean of `scores`.
 fn bootstrap_ci(scores: &[f64], ci_level: f64, n_bootstrap: usize, seed: u64) -> (f64, f64) {
     let n = scores.len();
@@ -815,6 +823,42 @@ mod tests {
             assert_eq!(
                 bench_fail_rate(cases, passed),
                 expected,
+                "cases={cases} passed={passed}"
+            );
+        }
+    }
+
+    #[test]
+    fn bench_pass_rate_exact_table() {
+        // (cases, passed, expected percent) = 100 - fail rate — empty, mixed,
+        // over-count, usize::MAX.
+        let table: &[(usize, usize, u32)] = &[
+            (0, 0, 100),                       // empty: fail rate 0, complement 100
+            (0, 5, 100),                       // empty, over-count
+            (10, 7, 70),                       // mixed: 7/10 = 70%
+            (3, 0, 0),                         // mixed, none passed: 0/3 = 0%
+            (256, 255, 100),                   // mixed, near-full: fail floors to 0%
+            (10, 10, 100),                     // exact, all passed
+            (5, 9, 100),                       // over-count clamps to 100%
+            (1, usize::MAX, 100),              // over-count clamps to 100%
+            (usize::MAX, usize::MAX, 100),     // max boundary, equal
+            (usize::MAX, 0, 0),                // max cases, zero passed: 0%
+            (usize::MAX - 1, usize::MAX, 100), // over-count at the max boundary
+            (3, 2, 67),                        // 100 - floor(1/3) = 67
+            (8, 7, 88),                        // 100 - floor(1/8) = 88
+            (100, 0, 0),                       // all failed
+            (1000, 999, 100),                  // 1/1000 fail floors to 0%
+        ];
+        for &(cases, passed, expected) in table {
+            assert_eq!(
+                bench_pass_rate(cases, passed),
+                expected,
+                "cases={cases} passed={passed}"
+            );
+            // Composition invariant: pass and fail rates always sum to 100.
+            assert_eq!(
+                bench_pass_rate(cases, passed) + bench_fail_rate(cases, passed),
+                100,
                 "cases={cases} passed={passed}"
             );
         }

@@ -353,6 +353,12 @@ pub fn run(args: &RepoQaVerifyArgs) -> Result<Outcome> {
     Ok(outcome)
 }
 
+/// Render the one-line RepoQA summary from repository and failure counts.
+/// Pure and self-contained: no engine, fixture, or I/O involved.
+pub fn render_repoqa_summary(repos: usize, failures: usize) -> String {
+    format!("repoqa repos={repos} failures={failures}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +439,25 @@ mod tests {
         assert_eq!(percentile(&[], 0.5), 0.0);
         assert_eq!(percentile(&[7.0], 0.95), 7.0);
         assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0], 0.5), 3.0);
+    }
+
+    #[test]
+    fn render_repoqa_summary_is_one_line_and_exact() {
+        assert_eq!(render_repoqa_summary(0, 0), "repoqa repos=0 failures=0");
+        assert_eq!(render_repoqa_summary(1, 0), "repoqa repos=1 failures=0");
+        assert_eq!(render_repoqa_summary(3, 2), "repoqa repos=3 failures=2");
+        assert_eq!(render_repoqa_summary(21, 1), "repoqa repos=21 failures=1");
+        assert_eq!(
+            render_repoqa_summary(1_000, 999),
+            "repoqa repos=1000 failures=999"
+        );
+        for rendered in [
+            render_repoqa_summary(0, 0),
+            render_repoqa_summary(3, 2),
+            render_repoqa_summary(usize::MAX, usize::MAX),
+        ] {
+            assert!(!rendered.contains('\n'), "multi-line output: {rendered}");
+            assert!(!rendered.contains('\r'), "carriage return: {rendered}");
+        }
     }
 }
