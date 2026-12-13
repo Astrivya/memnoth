@@ -635,6 +635,23 @@ pub fn render_report_summary(sections: usize, warnings: usize) -> String {
     format!("report sections={sections} warnings={warnings}")
 }
 
+/// The warnings as the console renders them: one `warning <text>` line per
+/// entry, in input order, or a single `no warnings` line when there are none.
+///
+/// Pure and deterministic: no I/O, no clock, no trimming. Each entry's text is
+/// reproduced verbatim, so an empty string stays an empty `warning ` line and a
+/// duplicate stays a duplicate rather than being dropped by a set.
+pub fn render_report_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return "no warnings".to_string();
+    }
+    warnings
+        .iter()
+        .map(|text| format!("warning {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,5 +923,45 @@ mod tests {
             line,
             format!("report sections={} warnings={}", usize::MAX, usize::MAX)
         );
+    }
+
+    #[test]
+    fn render_report_warnings_exact_strings() {
+        let cases: &[(&str, &[String], &str)] = &[
+            ("empty", &[], "no warnings"),
+            ("single", &["a".to_string()], "warning a"),
+            (
+                "mixed",
+                &[
+                    "first".to_string(),
+                    "second thing".to_string(),
+                    "third".to_string(),
+                ],
+                "warning first\nwarning second thing\nwarning third",
+            ),
+            (
+                "duplicate",
+                &["again".to_string(), "again".to_string()],
+                "warning again\nwarning again",
+            ),
+            (
+                "unicode is verbatim",
+                &["café ☕".to_string(), "日本語".to_string()],
+                "warning café ☕\nwarning 日本語",
+            ),
+            (
+                "empty entries are kept verbatim",
+                &["".to_string(), "after".to_string(), "".to_string()],
+                "warning \nwarning after\nwarning ",
+            ),
+        ];
+
+        for (name, warnings, expected) in cases {
+            assert_eq!(
+                render_report_warnings(*warnings),
+                *expected,
+                "case '{name}' rendered differently"
+            );
+        }
     }
 }

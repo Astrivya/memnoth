@@ -110,6 +110,45 @@ pub fn is_loopback_host(host: &str) -> bool {
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Render one outbound-policy state line: the verdict, then the host it
+/// applies to, or `none` when there is no host. Pure — no network, no
+/// environment, no global state — so it can be rendered anywhere.
+pub fn render_net_guard_state(allowed: bool, host: &str) -> String {
+    let verdict = if allowed { "allow" } else { "deny" };
+    let shown = if host.trim().is_empty() { "none" } else { host };
+    format!("net_guard {verdict} host={shown}")
+}
+
+/// The result of splitting hosts by an exact-match allowlist. Pure — no
+/// network, no environment, no global state — so it can be computed anywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetHostVerdict {
+    /// Hosts that matched an allowlist entry exactly (case-sensitive).
+    pub allowed: Vec<String>,
+    /// Hosts that did not match, including every blank host.
+    pub denied: Vec<String>,
+}
+
+/// Split `hosts` into allowed and denied by exact, case-sensitive membership
+/// in `allowlist`. Both buckets keep the input order and every duplicate; no
+/// trimming, lowercasing, normalising or DNS lookup is performed. A blank host
+/// (`trim().is_empty()`) is always denied, even when the allowlist itself has
+/// a blank entry, because an unnamed host can never be an approved endpoint.
+pub fn classify_hosts(hosts: &[String], allowlist: &[String]) -> NetHostVerdict {
+    let mut allowed = Vec::new();
+    let mut denied = Vec::new();
+    for host in hosts {
+        if host.trim().is_empty() {
+            denied.push(host.clone());
+        } else if allowlist.iter().any(|entry| entry == host) {
+            allowed.push(host.clone());
+        } else {
+            denied.push(host.clone());
+        }
+    }
+    NetHostVerdict { allowed, denied }
+}
+
 /// Validate a control-plane base URL (`MEMNOTH_CLOUD_URL` and friends).
 ///
 /// Stricter than a provider endpoint: `https` only, except `http` to a
@@ -270,6 +309,103 @@ fn is_disallowed(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_guard_state_renders_one_exact_line() {
+        assert_eq!(
+            render_net_guard_state(true, "api.example.com"),
+            "net_guard allow host=api.example.com"
+        );
+        assert_eq!(
+            render_net_guard_state(false, "api.example.com"),
+            "net_guard deny host=api.example.com"
+        );
+        assert_eq!(
+            render_net_guard_state(true, ""),
+            "net_guard allow host=none"
+        );
+        assert_eq!(
+            render_net_guard_state(false, ""),
+            "net_guard deny host=none"
+        );
+        assert_eq!(
+            render_net_guard_state(true, "   "),
+            "net_guard allow host=none"
+        );
+        assert_eq!(
+            render_net_guard_state(false, "   "),
+            "net_guard deny host=none"
+        );
+        assert_eq!(
+            render_net_guard_state(false, "127.0.0.1"),
+            "net_guard deny host=127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn classify_hosts_splits_by_exact_case_sensitive_membership() {
+        let hosts = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let verdict = |a: &[&str], d: &[&str]| NetHostVerdict {
+            allowed: hosts(a),
+            denied: hosts(d),
+        };
+        let cases: &[(&str, Vec<String>, Vec<String>, NetHostVerdict)] = &[
+            ("empty", hosts(&[]), hosts(&[]), verdict(&[], &[])),
+            (
+                "single exact allow",
+                hosts(&["api.example.com"]),
+                hosts(&["api.example.com"]),
+                verdict(&["api.example.com"], &[]),
+            ),
+            (
+                "mixed",
+                hosts(&["api.example.com", "evil.example.com", "second.example.com"]),
+                hosts(&["api.example.com", "second.example.com"]),
+                verdict(
+                    &["api.example.com", "second.example.com"],
+                    &["evil.example.com"],
+                ),
+            ),
+            (
+                "case sensitive",
+                hosts(&["API.example.com", "api.example.com", "Api.Example.com"]),
+                hosts(&["api.example.com"]),
+                verdict(
+                    &["api.example.com"],
+                    &["API.example.com", "Api.Example.com"],
+                ),
+            ),
+            (
+                "duplicates preserved",
+                hosts(&["a.example", "a.example", "b.example", "a.example"]),
+                hosts(&["a.example"]),
+                verdict(&["a.example", "a.example", "a.example"], &["b.example"]),
+            ),
+            (
+                "blank hosts always denied",
+                hosts(&["", "   ", "api.example.com", " api.example.com"]),
+                hosts(&["api.example.com", "", "   "]),
+                verdict(&["api.example.com"], &["", "   ", " api.example.com"]),
+            ),
+            (
+                "unicode exact and case sensitive",
+                hosts(&[
+                    "münchen.example",
+                    "MÜNCHEN.example",
+                    "例え.テスト",
+                    "münchen.example",
+                ]),
+                hosts(&["münchen.example"]),
+                verdict(
+                    &["münchen.example", "münchen.example"],
+                    &["MÜNCHEN.example", "例え.テスト"],
+                ),
+            ),
+        ];
+        for (name, input, allowlist, expected) in cases {
+            assert_eq!(classify_hosts(input, allowlist), *expected, "{name}");
+        }
+    }
 
     #[test]
     fn public_https_and_explicit_local_endpoints_are_allowed() {

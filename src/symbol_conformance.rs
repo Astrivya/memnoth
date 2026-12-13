@@ -511,6 +511,13 @@ impl ConformanceReport {
     }
 }
 
+/// One-line roll-up of a conformance run, safe to print from a test or a CLI
+/// verb. Pure: the counts are passed in, and the result is a single line with no
+/// trailing newline, so callers can print it themselves.
+pub fn render_conformance_summary(checked: usize, failed: usize) -> String {
+    format!("conformance checked={checked} failed={failed}")
+}
+
 /// Grade one case by asking the subject the four public questions.
 ///
 /// Indexing is the caller's job; this function only reads. No oracle is invented
@@ -691,6 +698,29 @@ mod tests {
         assert!(!Resolution::UnresolvedDynamic.is_identity_resolved());
         assert!(Oracle::GroundTruthDump("oracle/v1.json").allows_lsp());
         assert!(!Oracle::Absent.allows_lsp());
+    }
+
+    #[test]
+    fn render_conformance_summary_formats_exact_cases() {
+        assert_eq!(
+            render_conformance_summary(0, 0),
+            "conformance checked=0 failed=0"
+        );
+        assert_eq!(
+            render_conformance_summary(1, 0),
+            "conformance checked=1 failed=0"
+        );
+        assert_eq!(
+            render_conformance_summary(12, 3),
+            "conformance checked=12 failed=3"
+        );
+        assert_eq!(
+            render_conformance_summary(usize::MAX, usize::MAX),
+            format!("conformance checked={} failed={}", usize::MAX, usize::MAX)
+        );
+        let line = render_conformance_summary(9, 2);
+        assert!(!line.contains('\n'));
+        assert!(!line.ends_with('\n'));
     }
 
     #[test]
