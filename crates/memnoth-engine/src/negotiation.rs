@@ -13,7 +13,10 @@
 //! hash, and an expiry. [`lease_is_valid`] checks a lease against an
 //! attempted tool and scope at a caller-supplied instant: the match must
 //! be exact, the lease must be unexpired, and a consumed single-use lease
-//! never validates again.
+//! never validates again. [`accept_offer`] moves an open offer to
+//! [`OfferState::Accepted`] when the counter does not widen it, and
+//! [`mint_lease_from_counter`] mints that single-use lease, refusing an
+//! expired counter, a blank pin hash, or a non-positive TTL.
 //!
 //! Everything here is pure: no I/O, no clocks, no storage, and no hashing.
 //! Callers supply the current instant (`now_ms`), the counter-offer TTL,
@@ -300,6 +303,17 @@ pub struct CounterOffer {
     pub expires_at_ms: i64,
 }
 
+/// True when `counter` is for `offer`'s tool and scope and widens
+/// neither axis: class tier and scope width are no greater than the ask.
+/// Unlike [`CounterOffer::narrows`], this allows a saturating counter
+/// whose axes are both already at their floor.
+fn counter_does_not_widen(offer: &NegotiationOffer, counter: &CounterOffer) -> bool {
+    counter.tool == offer.tool
+        && counter.narrowed_scope == offer.requested_scope
+        && counter.narrowed_class.tier() <= offer.requested_class.tier()
+        && counter.narrowed_scope_class.width() <= offer.requested_scope_class.width()
+}
+
 impl CounterOffer {
     /// True when `now_ms` is at or past the counter expiry. A
     /// non-positive expiry is already expired.
@@ -311,10 +325,7 @@ impl CounterOffer {
     /// tool and scope text, class tier and scope width no greater than
     /// the ask, and at least one of the two axes strictly narrower.
     pub fn narrows(&self, offer: &NegotiationOffer) -> bool {
-        self.tool == offer.tool
-            && self.narrowed_scope == offer.requested_scope
-            && self.narrowed_class.tier() <= offer.requested_class.tier()
-            && self.narrowed_scope_class.width() <= offer.requested_scope_class.width()
+        counter_does_not_widen(offer, self)
             && (self.narrowed_class.tier() < offer.requested_class.tier()
                 || self.narrowed_scope_class.width() < offer.requested_scope_class.width())
     }
@@ -390,6 +401,67 @@ pub fn evaluate(offer: &NegotiationOffer, now_ms: i64, ttl_ms: i64) -> Evaluatio
         narrowed_class,
         expires_at_ms: now_ms.saturating_add(ttl_ms),
     })
+}
+
+/// Why an offer could not be moved to [`OfferState::Accepted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AcceptOfferError {
+    /// The offer is no longer open (accepted, refused, or expired).
+    InactiveState(OfferState),
+    /// The counter is for a different tool or scope, or widens the
+    /// class or scope width beyond the ask.
+    IncompatibleCounter,
+}
+
+impl AcceptOfferError {
+    /// Lowercase name for the refusal.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InactiveState(_) => "inactive_state",
+            Self::IncompatibleCounter => "incompatible_counter",
+        }
+    }
+}
+
+impl fmt::Display for AcceptOfferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InactiveState(state) => write!(f, "offer is not open: {state}"),
+            Self::IncompatibleCounter => {
+                f.write_str("counter is for a different tool or scope, or widens the ask")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AcceptOfferError {}
+
+/// Move an open offer to [`OfferState::Accepted`] in response to
+/// `counter`. Pure and read-only: neither input is mutated, and the
+/// accepted offer is returned with every other field unchanged.
+///
+/// Checks run in a fixed order, failing closed at the first defect: the
+/// offer must be open ([`OfferState::Offered`] or
+/// [`OfferState::Countered`]), and the counter must be for the same tool
+/// and scope without widening either axis. The widening check allows a
+/// saturating counter — both axes already at their floor, so
+/// [`CounterOffer::narrows`] is false — because such a counter is what
+/// [`evaluate`] produces for a safe-read, exact-item ask. Expiry is not
+/// checked here (no instant is supplied); [`mint_lease_from_counter`]
+/// refuses an expired counter before any lease exists.
+pub fn accept_offer(
+    offer: &NegotiationOffer,
+    counter: &CounterOffer,
+) -> Result<NegotiationOffer, AcceptOfferError> {
+    if !matches!(offer.state, OfferState::Offered | OfferState::Countered) {
+        return Err(AcceptOfferError::InactiveState(offer.state));
+    }
+    if !counter_does_not_widen(offer, counter) {
+        return Err(AcceptOfferError::IncompatibleCounter);
+    }
+    let mut accepted = offer.clone();
+    accepted.state = OfferState::Accepted;
+    Ok(accepted)
 }
 
 /// A hash-bound token minted from an accepted counter-offer.
@@ -492,6 +564,75 @@ pub fn lease_is_valid(lease: &Lease, tool: &str, workspace_scope: &str, now_ms: 
         return false;
     }
     !(lease.single_use && lease.consumed)
+}
+
+/// Why minting a lease from a counter-offer was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MintLeaseError {
+    /// The counter-offer deadline has passed at `now_ms`.
+    CounterExpired,
+    /// The pin hash is blank; whitespace-only counts as blank.
+    EmptyPinHash,
+    /// The lease TTL must be positive.
+    InvalidTtl,
+}
+
+impl MintLeaseError {
+    /// Lowercase name for the refusal.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CounterExpired => "counter_expired",
+            Self::EmptyPinHash => "empty_pin_hash",
+            Self::InvalidTtl => "invalid_ttl",
+        }
+    }
+}
+
+impl fmt::Display for MintLeaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CounterExpired => f.write_str("counter-offer deadline has passed"),
+            Self::EmptyPinHash => f.write_str("pin hash is empty"),
+            Self::InvalidTtl => f.write_str("lease ttl must be positive"),
+        }
+    }
+}
+
+impl std::error::Error for MintLeaseError {}
+
+/// Mint a single-use [`Lease`] from an accepted counter-offer, binding
+/// its tool, narrowed scope, and `pin_hash`. Pure: the counter is only
+/// read, hashing stays with the caller, and the pin hash is carried
+/// unchanged (stored as given, as in [`Lease::new`]).
+///
+/// Checks run in a fixed order, failing closed at the first defect: the
+/// counter must be unexpired at `now_ms`, the pin hash must be non-blank,
+/// and `ttl_ms` must be positive. The lease expiry is the earlier of the
+/// counter expiry and `now_ms + ttl_ms`: minting never extends the
+/// accepted counter, and the TTL can only shorten it. The resulting
+/// lease is single-use and unconsumed, like [`Lease::from_counter_offer`].
+pub fn mint_lease_from_counter(
+    counter: &CounterOffer,
+    pin_hash: &str,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> Result<Lease, MintLeaseError> {
+    if counter.is_expired(now_ms) {
+        return Err(MintLeaseError::CounterExpired);
+    }
+    if pin_hash.trim().is_empty() {
+        return Err(MintLeaseError::EmptyPinHash);
+    }
+    if ttl_ms <= 0 {
+        return Err(MintLeaseError::InvalidTtl);
+    }
+    let expires_at_ms = counter.expires_at_ms.min(now_ms.saturating_add(ttl_ms));
+    Ok(Lease::new(
+        counter.tool.clone(),
+        counter.narrowed_scope.clone(),
+        pin_hash,
+        expires_at_ms,
+    ))
 }
 
 #[cfg(test)]
@@ -730,6 +871,164 @@ mod tests {
         assert_eq!(
             RefusalReason::DestructiveClass.to_string(),
             "destructive class: gated every time, never countered"
+        );
+    }
+
+    fn sample_counter() -> CounterOffer {
+        let ask = offer(RequestClass::Mutating, ScopeClass::Anywhere);
+        evaluate(&ask, NOW, TTL).counter().unwrap().clone()
+    }
+
+    #[test]
+    fn mint_lease_from_counter_mints_a_single_use_lease() {
+        let counter = sample_counter();
+        let mut lease = mint_lease_from_counter(&counter, "sha256:placeholder", NOW, TTL).unwrap();
+        assert_eq!(lease.tool, "fs_read");
+        assert_eq!(lease.workspace_scope, "repo-b");
+        assert_eq!(lease.pin_hash, "sha256:placeholder");
+        assert_eq!(lease.expires_at_ms, NOW + TTL);
+        assert!(lease.single_use);
+        assert!(!lease.consumed);
+
+        assert!(lease.is_valid("fs_read", "repo-b", NOW));
+        lease.mark_consumed();
+        assert!(!lease.is_valid("fs_read", "repo-b", NOW));
+    }
+
+    #[test]
+    fn mint_lease_expiry_is_capped_by_counter_and_ttl() {
+        let counter = sample_counter();
+
+        let shortened =
+            mint_lease_from_counter(&counter, "sha256:placeholder", NOW, 60_000).unwrap();
+        assert_eq!(shortened.expires_at_ms, NOW + 60_000);
+
+        let capped = mint_lease_from_counter(&counter, "sha256:placeholder", NOW, TTL * 2).unwrap();
+        assert_eq!(capped.expires_at_ms, counter.expires_at_ms);
+    }
+
+    #[test]
+    fn mint_lease_from_expired_counter_is_refused() {
+        let counter = sample_counter();
+        assert_eq!(
+            mint_lease_from_counter(&counter, "sha256:placeholder", counter.expires_at_ms, TTL),
+            Err(MintLeaseError::CounterExpired)
+        );
+        assert_eq!(
+            mint_lease_from_counter(
+                &counter,
+                "sha256:placeholder",
+                counter.expires_at_ms + 1,
+                TTL
+            ),
+            Err(MintLeaseError::CounterExpired)
+        );
+
+        let mut no_expiry = counter;
+        no_expiry.expires_at_ms = 0;
+        assert_eq!(
+            mint_lease_from_counter(&no_expiry, "sha256:placeholder", NOW, TTL),
+            Err(MintLeaseError::CounterExpired)
+        );
+    }
+
+    #[test]
+    fn mint_lease_from_blank_pin_is_refused() {
+        let counter = sample_counter();
+        for pin_hash in ["", "   "] {
+            assert_eq!(
+                mint_lease_from_counter(&counter, pin_hash, NOW, TTL),
+                Err(MintLeaseError::EmptyPinHash)
+            );
+        }
+    }
+
+    #[test]
+    fn mint_lease_with_nonpositive_ttl_is_refused() {
+        let counter = sample_counter();
+        for ttl in [0, -1] {
+            assert_eq!(
+                mint_lease_from_counter(&counter, "sha256:placeholder", NOW, ttl),
+                Err(MintLeaseError::InvalidTtl)
+            );
+        }
+    }
+
+    #[test]
+    fn accept_offer_moves_an_open_offer_to_accepted_without_mutating_it() {
+        let ask = offer(RequestClass::Mutating, ScopeClass::Anywhere);
+        let counter = evaluate(&ask, NOW, TTL).counter().unwrap().clone();
+
+        let accepted = accept_offer(&ask, &counter).unwrap();
+        assert_eq!(accepted.state, OfferState::Accepted);
+        assert_eq!(accepted.tool, ask.tool);
+        assert_eq!(accepted.requested_scope, ask.requested_scope);
+        assert_eq!(accepted.requested_scope_class, ask.requested_scope_class);
+        assert_eq!(accepted.requested_class, ask.requested_class);
+        assert_eq!(accepted.expires_at_ms, ask.expires_at_ms);
+        assert_eq!(ask.state, OfferState::Offered);
+
+        let countered = NegotiationOffer {
+            state: OfferState::Countered,
+            ..ask.clone()
+        };
+        assert_eq!(
+            accept_offer(&countered, &counter).unwrap().state,
+            OfferState::Accepted
+        );
+    }
+
+    #[test]
+    fn accept_offer_refuses_inactive_and_incompatible_counters() {
+        let counter = sample_counter();
+        for state in [
+            OfferState::Accepted,
+            OfferState::Refused,
+            OfferState::Expired,
+        ] {
+            let ask = NegotiationOffer {
+                state,
+                ..offer(RequestClass::Mutating, ScopeClass::Anywhere)
+            };
+            assert_eq!(
+                accept_offer(&ask, &counter),
+                Err(AcceptOfferError::InactiveState(state))
+            );
+        }
+
+        let ask = offer(RequestClass::Mutating, ScopeClass::Anywhere);
+
+        let mut other_tool = counter.clone();
+        other_tool.tool = "fs_write".to_string();
+        assert_eq!(
+            accept_offer(&ask, &other_tool),
+            Err(AcceptOfferError::IncompatibleCounter)
+        );
+
+        let mut widened_class = counter.clone();
+        widened_class.narrowed_class = RequestClass::Destructive;
+        assert_eq!(
+            accept_offer(&ask, &widened_class),
+            Err(AcceptOfferError::IncompatibleCounter)
+        );
+
+        let exact_ask = offer(RequestClass::Mutating, ScopeClass::ExactItem);
+        let mut widened_scope = evaluate(&exact_ask, NOW, TTL).counter().unwrap().clone();
+        widened_scope.narrowed_scope_class = ScopeClass::Workspace;
+        assert_eq!(
+            accept_offer(&exact_ask, &widened_scope),
+            Err(AcceptOfferError::IncompatibleCounter)
+        );
+    }
+
+    #[test]
+    fn accept_offer_allows_a_saturating_counter() {
+        let ask = offer(RequestClass::SafeRead, ScopeClass::ExactItem);
+        let counter = evaluate(&ask, NOW, TTL).counter().unwrap().clone();
+        assert!(!counter.narrows(&ask));
+        assert_eq!(
+            accept_offer(&ask, &counter).unwrap().state,
+            OfferState::Accepted
         );
     }
 }

@@ -7,7 +7,9 @@
 //! the proposer. There is no auto-promotion — every transition is an
 //! explicit, validated call. Rollback from a post-shadow stage
 //! de-registers the revival root and returns the symbol to the candidate
-//! pool with its characterization corpus retained.
+//! pool with its characterization corpus retained. The [`advance`] runner
+//! maps lifecycle events onto [`transition`], validating each event
+//! payload before any stage moves.
 //!
 //! Timestamps are caller-supplied milliseconds since the Unix epoch, so
 //! derivation stays pure and replayable. Burn-down accounting keeps the
@@ -187,6 +189,8 @@ pub struct RevivalRecord {
     pub promoted_at_ms: Option<i64>,
     /// Rollback time, if rolled back.
     pub rolled_back_at_ms: Option<i64>,
+    /// Rollback reason recorded by [`advance`]; `None` until rolled back.
+    pub rolled_back_reason: Option<String>,
 }
 
 impl RevivalRecord {
@@ -228,6 +232,7 @@ impl RevivalRecord {
             updated_at_ms: now_ms,
             promoted_at_ms: None,
             rolled_back_at_ms: None,
+            rolled_back_reason: None,
         })
     }
 
@@ -443,6 +448,162 @@ pub fn transition(
     Ok(())
 }
 
+/// One lifecycle event for the [`advance`] runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevivalEvent<'a> {
+    /// Characterization tests are ready; `refs` pins current behaviour.
+    CharacterizationReady {
+        /// Characterization test refs. At least one non-blank ref is
+        /// required: `Characterized` and every stage after it stand on a
+        /// pinned corpus, never on an empty claim.
+        refs: &'a [String],
+    },
+    /// Enter shadow wiring. From `Characterized` the revival root is
+    /// registered first (`Quarantined`) and shadow follows in the same
+    /// event; from `Quarantined` shadow is entered directly.
+    EnterShadow,
+    /// Promote to live. The approver must be the record owner and must
+    /// differ from the proposer; both rules are enforced by [`transition`].
+    Promote {
+        /// Promotion approver.
+        approver: &'a str,
+    },
+    /// Roll back a post-shadow revival. The reason is mandatory, is
+    /// retained on the returned record, and the characterization corpus
+    /// is retained with it.
+    Rollback {
+        /// Why the revival is being revoked.
+        reason: &'a str,
+    },
+}
+
+/// Why [`advance`] refused an event. A refused event returns no record
+/// and leaves the input record untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevivalAdvanceError {
+    /// The event needs characterization refs — supplied by the event or
+    /// pinned on the record, depending on the event — and none non-blank
+    /// are available.
+    MissingCharacterizationRefs,
+    /// Rollback was requested without a reason.
+    MissingRollbackReason,
+    /// The mapped [`transition`] refused the stage move: stage order,
+    /// approver rules, rollback eligibility, terminal stage, or a
+    /// non-monotonic timestamp.
+    Transition(RevivalTransitionError),
+}
+
+impl fmt::Display for RevivalAdvanceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCharacterizationRefs => {
+                f.write_str("event requires characterization test refs, none are pinned")
+            }
+            Self::MissingRollbackReason => f.write_str("rollback requires a reason"),
+            Self::Transition(inner) => write!(f, "{inner}"),
+        }
+    }
+}
+
+impl std::error::Error for RevivalAdvanceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transition(inner) => Some(inner),
+            Self::MissingCharacterizationRefs | Self::MissingRollbackReason => None,
+        }
+    }
+}
+
+impl From<RevivalTransitionError> for RevivalAdvanceError {
+    fn from(inner: RevivalTransitionError) -> Self {
+        Self::Transition(inner)
+    }
+}
+
+/// Apply one lifecycle event to a revival record and return the advanced
+/// record. The input record is never mutated: the event runs on a clone,
+/// so a refused event (including a refused second step of the two-step
+/// `EnterShadow` from `Characterized`) leaves the caller's record exactly
+/// as it was. Callers keep the returned record on success.
+///
+/// Event mapping, with runner validation ahead of [`transition`]:
+///
+/// - `CharacterizationReady` enters `Characterized`; the event must carry
+///   at least one non-blank ref, even if the record already pins some.
+/// - `EnterShadow` requires characterization refs pinned on the record
+///   and enters `Shadow`, passing through `Quarantined` when the record
+///   is only `Characterized`.
+/// - `Promote` enters `OwnerPromoted` through the existing approver
+///   rules: approver must equal the owner and differ from the proposer.
+/// - `Rollback` requires a non-blank reason and enters `RolledBack`
+///   from a post-shadow stage, retaining the corpus refs and the reason.
+pub fn advance(
+    record: &RevivalRecord,
+    event: RevivalEvent<'_>,
+    now_ms: i64,
+) -> Result<RevivalRecord, RevivalAdvanceError> {
+    let mut working = record.clone();
+    match event {
+        RevivalEvent::CharacterizationReady { refs } => {
+            if !refs.iter().any(|r| non_blank(r)) {
+                return Err(RevivalAdvanceError::MissingCharacterizationRefs);
+            }
+            transition(
+                &mut working,
+                RevivalStage::Characterized,
+                &TransitionInput::with_characterization(&record.proposer, refs),
+                now_ms,
+            )?;
+        }
+        RevivalEvent::EnterShadow => {
+            if !record
+                .characterization_test_refs
+                .iter()
+                .any(|r| non_blank(r))
+            {
+                return Err(RevivalAdvanceError::MissingCharacterizationRefs);
+            }
+            match working.stage {
+                RevivalStage::Characterized => {
+                    let input = TransitionInput::new(&record.proposer);
+                    transition(&mut working, RevivalStage::Quarantined, &input, now_ms)?;
+                    transition(&mut working, RevivalStage::Shadow, &input, now_ms)?;
+                }
+                _ => {
+                    transition(
+                        &mut working,
+                        RevivalStage::Shadow,
+                        &TransitionInput::new(&record.proposer),
+                        now_ms,
+                    )?;
+                }
+            }
+        }
+        RevivalEvent::Promote { approver } => {
+            transition(
+                &mut working,
+                RevivalStage::OwnerPromoted,
+                &TransitionInput::with_approver(&record.proposer, approver),
+                now_ms,
+            )?;
+        }
+        RevivalEvent::Rollback { reason } => {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                return Err(RevivalAdvanceError::MissingRollbackReason);
+            }
+            transition(
+                &mut working,
+                RevivalStage::RolledBack,
+                &TransitionInput::new(&record.proposer),
+                now_ms,
+            )?;
+            working.rolled_back_reason = Some(reason.to_string());
+        }
+    }
+    Ok(working)
+}
+
 /// Burn-down accounting over a revival scope: everything in scope is
 /// either offered (in the pipeline or presented) or skipped (abstained),
 /// and the two always reconcile against the in-scope total.
@@ -495,5 +656,289 @@ impl RevivalBurnDown {
             }
         }
         tally
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: &str = "owner";
+    const PROPOSER: &str = "proposer";
+
+    fn characterization_refs() -> Vec<String> {
+        vec![
+            "tests/characterize_legacy::pins_current_behaviour".to_string(),
+            "tests/characterize_legacy::pins_edge_case".to_string(),
+        ]
+    }
+
+    fn proven_dead() -> RevivalRecord {
+        RevivalRecord::new(
+            SymbolIdentity::new("src/legacy.rs", "legacy::revive_me", "fingerprint-1")
+                .expect("identity"),
+            OWNER,
+            PROPOSER,
+            vec!["receipt-1".to_string()],
+            100,
+        )
+        .expect("record")
+    }
+
+    fn characterized() -> RevivalRecord {
+        let refs = characterization_refs();
+        advance(
+            &proven_dead(),
+            RevivalEvent::CharacterizationReady { refs: &refs },
+            110,
+        )
+        .expect("characterize")
+    }
+
+    fn shadowed() -> RevivalRecord {
+        advance(&characterized(), RevivalEvent::EnterShadow, 120).expect("shadow")
+    }
+
+    #[test]
+    fn advance_walks_proven_dead_to_owner_promoted() {
+        let start = proven_dead();
+        let refs = characterization_refs();
+        let characterized = advance(
+            &start,
+            RevivalEvent::CharacterizationReady { refs: &refs },
+            110,
+        )
+        .expect("characterize");
+        assert_eq!(start.stage, RevivalStage::ProvenDead);
+        assert_eq!(characterized.stage, RevivalStage::Characterized);
+        assert_eq!(characterized.characterization_test_refs, refs);
+        assert_eq!(characterized.updated_at_ms, 110);
+
+        let shadowed = advance(&characterized, RevivalEvent::EnterShadow, 120).expect("shadow");
+        assert_eq!(characterized.stage, RevivalStage::Characterized);
+        assert_eq!(shadowed.stage, RevivalStage::Shadow);
+        assert_eq!(shadowed.characterization_test_refs, refs);
+        assert_eq!(shadowed.updated_at_ms, 120);
+
+        let promoted =
+            advance(&shadowed, RevivalEvent::Promote { approver: OWNER }, 130).expect("promote");
+        assert_eq!(shadowed.stage, RevivalStage::Shadow);
+        assert_eq!(promoted.stage, RevivalStage::OwnerPromoted);
+        assert_eq!(promoted.approved_by.as_deref(), Some(OWNER));
+        assert_eq!(promoted.promoted_at_ms, Some(130));
+        assert_eq!(promoted.characterization_test_refs, refs);
+        assert_eq!(promoted.evidence_refs, vec!["receipt-1".to_string()]);
+        assert_eq!(promoted.rolled_back_reason, None);
+    }
+
+    #[test]
+    fn rollback_from_shadow_retains_corpus_refs() {
+        let shadowed = shadowed();
+        let refs = shadowed.characterization_test_refs.clone();
+        let rolled = advance(
+            &shadowed,
+            RevivalEvent::Rollback {
+                reason: "shadow parity diverged",
+            },
+            140,
+        )
+        .expect("rollback");
+        assert_eq!(shadowed.stage, RevivalStage::Shadow);
+        assert_eq!(rolled.stage, RevivalStage::RolledBack);
+        assert_eq!(rolled.characterization_test_refs, refs);
+        assert_eq!(rolled.characterization_count(), refs.len());
+        assert_eq!(rolled.rolled_back_at_ms, Some(140));
+        assert_eq!(
+            rolled.rolled_back_reason.as_deref(),
+            Some("shadow parity diverged")
+        );
+        assert_eq!(rolled.promoted_at_ms, None);
+
+        assert_eq!(
+            advance(&rolled, RevivalEvent::EnterShadow, 150),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::Terminal {
+                    from: RevivalStage::RolledBack,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn rollback_after_promotion_retains_history() {
+        let promoted =
+            advance(&shadowed(), RevivalEvent::Promote { approver: OWNER }, 130).expect("promote");
+        let refs = promoted.characterization_test_refs.clone();
+        let rolled = advance(
+            &promoted,
+            RevivalEvent::Rollback {
+                reason: "regression after promotion",
+            },
+            140,
+        )
+        .expect("rollback");
+        assert_eq!(rolled.stage, RevivalStage::RolledBack);
+        assert_eq!(rolled.characterization_test_refs, refs);
+        assert_eq!(rolled.promoted_at_ms, Some(130));
+        assert_eq!(rolled.approved_by.as_deref(), Some(OWNER));
+        assert_eq!(
+            rolled.rolled_back_reason.as_deref(),
+            Some("regression after promotion")
+        );
+    }
+
+    #[test]
+    fn advance_refuses_characterization_ready_without_refs() {
+        let start = proven_dead();
+        assert_eq!(
+            advance(
+                &start,
+                RevivalEvent::CharacterizationReady { refs: &[] },
+                110,
+            ),
+            Err(RevivalAdvanceError::MissingCharacterizationRefs)
+        );
+        let blank = vec!["  ".to_string()];
+        assert_eq!(
+            advance(
+                &start,
+                RevivalEvent::CharacterizationReady { refs: &blank },
+                110,
+            ),
+            Err(RevivalAdvanceError::MissingCharacterizationRefs)
+        );
+        assert_eq!(start.stage, RevivalStage::ProvenDead);
+
+        let characterized = characterized();
+        let refs = characterization_refs();
+        assert_eq!(
+            advance(
+                &characterized,
+                RevivalEvent::CharacterizationReady { refs: &refs },
+                120,
+            ),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::OutOfOrder {
+                    from: RevivalStage::Characterized,
+                    to: RevivalStage::Characterized,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn advance_refuses_shadow_without_pinned_refs() {
+        assert_eq!(
+            advance(&proven_dead(), RevivalEvent::EnterShadow, 110),
+            Err(RevivalAdvanceError::MissingCharacterizationRefs)
+        );
+
+        let mut stripped = characterized();
+        stripped.characterization_test_refs.clear();
+        assert_eq!(
+            advance(&stripped, RevivalEvent::EnterShadow, 120),
+            Err(RevivalAdvanceError::MissingCharacterizationRefs)
+        );
+        assert_eq!(stripped.stage, RevivalStage::Characterized);
+    }
+
+    #[test]
+    fn advance_refuses_promotion_by_wrong_approver() {
+        let shadowed = shadowed();
+        assert_eq!(
+            advance(&shadowed, RevivalEvent::Promote { approver: PROPOSER }, 130,),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::SelfApproval {
+                    proposer: PROPOSER.to_string(),
+                }
+            ))
+        );
+        assert_eq!(
+            advance(
+                &shadowed,
+                RevivalEvent::Promote {
+                    approver: "someone-else",
+                },
+                130,
+            ),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::ApproverNotOwner {
+                    approver: "someone-else".to_string(),
+                    owner: OWNER.to_string(),
+                }
+            ))
+        );
+        assert_eq!(
+            advance(&shadowed, RevivalEvent::Promote { approver: "  " }, 130,),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::MissingApprover
+            ))
+        );
+        assert_eq!(
+            advance(
+                &characterized(),
+                RevivalEvent::Promote { approver: OWNER },
+                120,
+            ),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::OutOfOrder {
+                    from: RevivalStage::Characterized,
+                    to: RevivalStage::OwnerPromoted,
+                }
+            ))
+        );
+        assert_eq!(shadowed.stage, RevivalStage::Shadow);
+    }
+
+    #[test]
+    fn advance_refuses_rollback_without_reason_or_before_shadow() {
+        let shadowed = shadowed();
+        assert_eq!(
+            advance(&shadowed, RevivalEvent::Rollback { reason: "  " }, 140,),
+            Err(RevivalAdvanceError::MissingRollbackReason)
+        );
+        assert_eq!(
+            advance(
+                &characterized(),
+                RevivalEvent::Rollback { reason: "too soon" },
+                120,
+            ),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::RollbackNotAllowed {
+                    from: RevivalStage::Characterized,
+                }
+            ))
+        );
+        assert_eq!(shadowed.stage, RevivalStage::Shadow);
+    }
+
+    #[test]
+    fn advance_refuses_out_of_order_events() {
+        let mut manually_pinned = proven_dead();
+        manually_pinned.characterization_test_refs = characterization_refs();
+        assert_eq!(
+            advance(&manually_pinned, RevivalEvent::EnterShadow, 110),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::OutOfOrder {
+                    from: RevivalStage::ProvenDead,
+                    to: RevivalStage::Shadow,
+                }
+            ))
+        );
+
+        let refs = characterization_refs();
+        assert_eq!(
+            advance(
+                &proven_dead(),
+                RevivalEvent::CharacterizationReady { refs: &refs },
+                99,
+            ),
+            Err(RevivalAdvanceError::Transition(
+                RevivalTransitionError::NonMonotonicTimestamp {
+                    now_ms: 99,
+                    updated_at_ms: 100,
+                }
+            ))
+        );
     }
 }
