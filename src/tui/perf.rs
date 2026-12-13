@@ -104,6 +104,28 @@ impl FrameCounters {
     }
 }
 
+/// The counter set for the running process.
+///
+/// The session screen is one per process, and later readers (tests, a
+/// doctor report) may run after the loop that recorded the counts has
+/// exited, so the counts live here rather than on the `App` the loop owns.
+static FRAME_COUNTERS: FrameCounters = FrameCounters::new();
+
+/// Record one drawn frame in the process counters.
+pub(crate) fn record_draw() {
+    FRAME_COUNTERS.record_draw();
+}
+
+/// The process counters as they stand now.
+pub(crate) fn snapshot() -> PerfSnapshot {
+    FRAME_COUNTERS.snapshot()
+}
+
+/// Zero the process counters, so a measurement window starts empty.
+pub(crate) fn reset() {
+    FRAME_COUNTERS.reset();
+}
+
 /// One reading of [`FrameCounters`]: the same counts, as plain values.
 ///
 /// This is the serialisable shape. It owns no atomics, so it can be stored,
