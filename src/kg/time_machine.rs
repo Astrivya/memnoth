@@ -15,6 +15,11 @@
 //!   the anchor, else fragment reuse only when every needed fragment is
 //!   retained for that anchor, else a cold parse — and its cost estimates
 //!   are pure counts of the fragments demanded, never measured time;
+//! * executing a plan is fail-closed against the plan's own fields: a
+//!   cached plan must name its generation, a reuse plan must list the
+//!   fragments it reuses and no missing ones, and a cold plan reports
+//!   its missing fragments for the caller to parse rather than claiming
+//!   reuse it did not earn;
 //! * an answer always states which materialisation tier produced it
 //!   (cached generation, fragment reuse, or cold parse), always states the
 //!   precision its edges carried *at the anchor*, and lists its witnesses
@@ -386,6 +391,160 @@ pub fn plan_materialisation(
         missing_fragments,
         cost_estimate,
     }
+}
+
+/// What executing one [`MaterialisationPlan`] came to.
+///
+/// The first three variants are the plan's tier carried through honestly:
+/// a cached generation named, the fragments a reuse plan reuses, or the
+/// fragments a cold plan is missing. A cold outcome parses nothing here —
+/// it is the instruction for the caller to parse those missing fragments,
+/// and it never claims reuse for them. [`Self::Refused`] is the fail-closed
+/// remainder: the plan contradicted its own tier, so there is no honest
+/// outcome to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterialisationOutcome {
+    /// Answered from the retained generation with this id; nothing parsed.
+    Cached {
+        /// The retained generation's identifier, trimmed as the planner
+        /// records it.
+        generation_id: String,
+    },
+    /// Assembled from exactly these retained fragments.
+    Reused {
+        /// The needed fragments the plan reuses for the anchor.
+        fragments: Vec<String>,
+    },
+    /// Nothing reusable covered the tree; the caller must parse the
+    /// missing fragments itself before the anchor can be answered.
+    ColdParse {
+        /// Needed fragments with no retained cover for the anchor.
+        missing: Vec<String>,
+    },
+    /// The plan contradicted its own tier, so execution refused it.
+    Refused,
+}
+
+impl MaterialisationOutcome {
+    /// The tier that produced this outcome, when it produced one.
+    pub fn tier(&self) -> Option<MaterialisationTier> {
+        match self {
+            Self::Cached { .. } => Some(MaterialisationTier::CachedGeneration),
+            Self::Reused { .. } => Some(MaterialisationTier::FragmentReuse),
+            Self::ColdParse { .. } => Some(MaterialisationTier::ColdParse),
+            Self::Refused => None,
+        }
+    }
+
+    /// Whether this outcome can be acted on, as opposed to refused.
+    pub fn is_servable(&self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+
+    /// The generation served, when the outcome is cached.
+    pub fn generation_id(&self) -> Option<&str> {
+        match self {
+            Self::Cached { generation_id } => Some(generation_id),
+            _ => None,
+        }
+    }
+
+    /// The fragments reused, when the outcome is reuse.
+    pub fn fragments(&self) -> &[String] {
+        match self {
+            Self::Reused { fragments } => fragments,
+            _ => &[],
+        }
+    }
+
+    /// The fragments left to parse, when the outcome is cold.
+    pub fn missing(&self) -> &[String] {
+        match self {
+            Self::ColdParse { missing } => missing,
+            _ => &[],
+        }
+    }
+}
+
+/// Execute `plan`: carry its tier through to the outcome it honestly earns.
+///
+/// Pure and fail-closed — it opens nothing and parses nothing, and it
+/// recomputes the reading from the plan's fields as given, so a hand-built
+/// plan gets the same verdict as a planned one:
+///
+/// * a [`MaterialisationTier::CachedGeneration`] plan yields
+///   [`MaterialisationOutcome::Cached`] naming its generation, but is
+///   refused when the generation id is `None` or blank, or when the plan
+///   also lists reused or missing fragments a cached generation
+///   supersedes;
+/// * a [`MaterialisationTier::FragmentReuse`] plan yields
+///   [`MaterialisationOutcome::Reused`] with its fragments, but is refused
+///   when it reuses nothing, when any fragment is still missing, or when
+///   it also names a generation;
+/// * a [`MaterialisationTier::ColdParse`] plan yields
+///   [`MaterialisationOutcome::ColdParse`] with its missing fragments for
+///   the caller to parse — never a reuse claim — but is refused when it
+///   lists reused fragments or names a generation, either of which
+///   contradicts a cold parse.
+///
+/// A plan produced by [`plan_materialisation`] always satisfies these
+/// checks. Execution does not re-derive fragment cover against an index:
+/// retention is the planner's job, and this function only refuses
+/// contradictions within the plan itself. The generation id is reported
+/// trimmed, as the planner records it; fragment lists are carried exactly
+/// as the plan lists them.
+pub fn execute_plan(plan: &MaterialisationPlan) -> MaterialisationOutcome {
+    match plan.tier {
+        MaterialisationTier::CachedGeneration => {
+            let generation_id = plan
+                .generation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|generation_id| !generation_id.is_empty());
+            match generation_id {
+                Some(generation_id)
+                    if plan.reused_fragments.is_empty() && plan.missing_fragments.is_empty() =>
+                {
+                    MaterialisationOutcome::Cached {
+                        generation_id: generation_id.to_owned(),
+                    }
+                }
+                _ => MaterialisationOutcome::Refused,
+            }
+        }
+        MaterialisationTier::FragmentReuse => {
+            if plan.generation_id.is_some()
+                || plan.reused_fragments.is_empty()
+                || !plan.missing_fragments.is_empty()
+            {
+                MaterialisationOutcome::Refused
+            } else {
+                MaterialisationOutcome::Reused {
+                    fragments: plan.reused_fragments.clone(),
+                }
+            }
+        }
+        MaterialisationTier::ColdParse => {
+            if plan.generation_id.is_some() || !plan.reused_fragments.is_empty() {
+                MaterialisationOutcome::Refused
+            } else {
+                MaterialisationOutcome::ColdParse {
+                    missing: plan.missing_fragments.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Whether `plan` can be executed without being refused.
+///
+/// A convenience wrapper over [`execute_plan`]: consistent plans are
+/// servable at every tier, inconsistent ones are not. Servable does not
+/// mean answered without parsing — a cold plan is servable because its
+/// outcome instructs the caller to parse the missing fragments, so the
+/// cost of answering still shows in the outcome's tier.
+pub fn plan_is_servable(plan: &MaterialisationPlan) -> bool {
+    execute_plan(plan).is_servable()
 }
 
 /// Precision tier of the edges behind an answer, weakest first, as they
@@ -931,6 +1090,26 @@ mod tests {
         PastQuery::new(commit, "charge").expect("non-blank query")
     }
 
+    fn hand_plan(
+        tier: MaterialisationTier,
+        generation_id: Option<&str>,
+        reused: &[&str],
+        missing: &[&str],
+    ) -> MaterialisationPlan {
+        MaterialisationPlan {
+            commit: "c1".to_owned(),
+            tier,
+            generation_id: generation_id.map(ToOwned::to_owned),
+            reused_fragments: reused.iter().map(|fragment| fragment.to_string()).collect(),
+            missing_fragments: missing
+                .iter()
+                .map(|fragment| fragment.to_string())
+                .collect(),
+            estimated_cost_units: 0,
+            cost_estimate: MaterialisationCostEstimate::default(),
+        }
+    }
+
     #[test]
     fn query_trims_and_refuses_blank_parts() {
         let query = PastQuery::new("  v1.2  ", "  charge  ").expect("non-blank parts");
@@ -1400,5 +1579,191 @@ mod tests {
         );
         assert_eq!(first, shuffled);
         assert_eq!(first.tier, MaterialisationTier::FragmentReuse);
+    }
+
+    #[test]
+    fn execute_cached_plan_reports_its_generation() {
+        let query = query_at("c1");
+        let cached = vec![cached_generation("c1", "g-1")];
+
+        // The cache wins even though the demanded fragment is absent.
+        let plan = plan_materialisation(&query, &cached, &BTreeMap::new(), &needed(&["frag-x"]));
+        assert_eq!(plan.tier, MaterialisationTier::CachedGeneration);
+
+        let outcome = execute_plan(&plan);
+        assert_eq!(
+            outcome,
+            MaterialisationOutcome::Cached {
+                generation_id: "g-1".to_owned()
+            }
+        );
+        assert_eq!(outcome.tier(), Some(MaterialisationTier::CachedGeneration));
+        assert_eq!(outcome.generation_id(), Some("g-1"));
+        assert!(outcome.fragments().is_empty());
+        assert!(outcome.missing().is_empty());
+        assert!(outcome.is_servable());
+        assert!(plan_is_servable(&plan));
+    }
+
+    #[test]
+    fn execute_reuse_plan_reports_the_fragments_it_reuses() {
+        let query = query_at("c1");
+        let index = fragment_index(&[("frag-a", "c1", "blob-a"), ("frag-b", "c1", "blob-b")]);
+
+        let plan = plan_materialisation(&query, &[], &index, &needed(&["frag-b", "frag-a"]));
+        assert_eq!(plan.tier, MaterialisationTier::FragmentReuse);
+
+        let outcome = execute_plan(&plan);
+        assert_eq!(
+            outcome,
+            MaterialisationOutcome::Reused {
+                fragments: vec!["frag-a".to_owned(), "frag-b".to_owned()]
+            }
+        );
+        assert_eq!(outcome.tier(), Some(MaterialisationTier::FragmentReuse));
+        assert_eq!(outcome.fragments(), ["frag-a", "frag-b"]);
+        assert_eq!(outcome.generation_id(), None);
+        assert!(outcome.missing().is_empty());
+        assert!(outcome.is_servable());
+        assert!(plan_is_servable(&plan));
+    }
+
+    #[test]
+    fn execute_cold_plan_reports_missing_and_claims_no_reuse() {
+        let query = query_at("c1");
+        let index = fragment_index(&[("frag-a", "c1", "blob-a")]);
+
+        // Partial cover is not reuse: the planner discards it, and the cold
+        // outcome lists only the fragment the caller must now parse.
+        let plan = plan_materialisation(&query, &[], &index, &needed(&["frag-a", "frag-b"]));
+        assert_eq!(plan.tier, MaterialisationTier::ColdParse);
+        assert!(plan.reused_fragments.is_empty());
+
+        let outcome = execute_plan(&plan);
+        assert_eq!(
+            outcome,
+            MaterialisationOutcome::ColdParse {
+                missing: vec!["frag-b".to_owned()]
+            }
+        );
+        assert_eq!(outcome.tier(), Some(MaterialisationTier::ColdParse));
+        assert_eq!(outcome.missing(), ["frag-b"]);
+        assert!(outcome.fragments().is_empty());
+        assert_eq!(outcome.generation_id(), None);
+        // Servable, but at a parse: the outcome's tier still shows the cost.
+        assert!(outcome.is_servable());
+        assert!(plan_is_servable(&plan));
+
+        // No demand and no cache is still a cold outcome, with nothing missing.
+        let plan = plan_materialisation(&query, &[], &BTreeMap::new(), &[]);
+        assert_eq!(
+            execute_plan(&plan),
+            MaterialisationOutcome::ColdParse {
+                missing: Vec::new()
+            }
+        );
+        assert!(plan_is_servable(&plan));
+    }
+
+    #[test]
+    fn execute_refuses_a_cached_plan_with_no_usable_generation_id() {
+        for generation_id in [None, Some(""), Some("  ")] {
+            let plan = hand_plan(
+                MaterialisationTier::CachedGeneration,
+                generation_id,
+                &[],
+                &[],
+            );
+            let outcome = execute_plan(&plan);
+            assert_eq!(outcome, MaterialisationOutcome::Refused);
+            assert_eq!(outcome.tier(), None);
+            assert_eq!(outcome.generation_id(), None);
+            assert!(outcome.fragments().is_empty());
+            assert!(outcome.missing().is_empty());
+            assert!(!outcome.is_servable());
+            assert!(!plan_is_servable(&plan));
+        }
+
+        // Surrounding whitespace does not hide the id the planner records.
+        let plan = hand_plan(
+            MaterialisationTier::CachedGeneration,
+            Some(" g-1 "),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            execute_plan(&plan),
+            MaterialisationOutcome::Cached {
+                generation_id: "g-1".to_owned()
+            }
+        );
+
+        // A cached generation supersedes the fragments, so a plan listing
+        // some contradicts its own tier.
+        for plan in [
+            hand_plan(
+                MaterialisationTier::CachedGeneration,
+                Some("g-1"),
+                &["frag-a"],
+                &[],
+            ),
+            hand_plan(
+                MaterialisationTier::CachedGeneration,
+                Some("g-1"),
+                &[],
+                &["frag-a"],
+            ),
+        ] {
+            assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
+            assert!(!plan_is_servable(&plan));
+        }
+    }
+
+    #[test]
+    fn execute_refuses_a_reuse_plan_that_reuses_nothing_or_still_misses_fragments() {
+        for plan in [
+            // Reuses nothing: nothing was actually reused.
+            hand_plan(MaterialisationTier::FragmentReuse, None, &[], &[]),
+            // Still missing a fragment despite claiming reuse.
+            hand_plan(
+                MaterialisationTier::FragmentReuse,
+                None,
+                &["frag-a"],
+                &["frag-b"],
+            ),
+            // Names a generation a reuse plan must not carry.
+            hand_plan(
+                MaterialisationTier::FragmentReuse,
+                Some("g-1"),
+                &["frag-a"],
+                &[],
+            ),
+        ] {
+            assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
+            assert!(!plan_is_servable(&plan));
+        }
+    }
+
+    #[test]
+    fn execute_refuses_a_cold_plan_claiming_reuse_or_a_generation() {
+        for plan in [
+            hand_plan(
+                MaterialisationTier::ColdParse,
+                None,
+                &["frag-a"],
+                &["frag-b"],
+            ),
+            hand_plan(
+                MaterialisationTier::ColdParse,
+                Some("g-1"),
+                &[],
+                &["frag-b"],
+            ),
+        ] {
+            // Refused outright, rather than silently dropping the claim or
+            // reporting reuse that a cold parse never earned.
+            assert_eq!(execute_plan(&plan), MaterialisationOutcome::Refused);
+            assert!(!plan_is_servable(&plan));
+        }
     }
 }
