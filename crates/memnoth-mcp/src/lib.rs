@@ -129,6 +129,7 @@ mod policy;
 /// packing, exact per-stage accounting (scale lane).
 mod recall_budget;
 mod resource_templates;
+mod surface_status;
 mod symbol_resource;
 mod tasks;
 mod tools_agent;
@@ -145,6 +146,10 @@ pub use memnoth_harness_api::runtime_dir as harness_runtime_dir;
 pub use plugin_hooks::{
     HookEvent, PluginHookSpec, dispatch_plugin_hook, matching_plugin_hooks, parse_plugin_hooks,
 };
+/// The whole MCP surface as one newline-joined status block, built from each
+/// subsystem's own formatter. Re-exported so a CLI status surface and the
+/// doctor report render the exact same bytes.
+pub use surface_status::render_surface_status;
 
 use memnoth_coord::{ClaimResult, Coord, MessageRow, SessionStatus, TaskRow};
 
@@ -789,6 +794,7 @@ pub async fn doctor(db: &Path) -> Result<DoctorReport> {
         tools,
         handshake,
         error,
+        surface: render_surface_status(),
     };
     Ok(report)
 }
@@ -806,6 +812,9 @@ pub struct DoctorReport {
     pub handshake: bool,
     /// Any error encountered while probing, if any.
     pub error: Option<String>,
+    /// Human-readable surface status, one line per subsystem, built from the
+    /// same pure formatters each subsystem uses in its own diagnostics.
+    pub surface: String,
 }
 
 impl DoctorReport {

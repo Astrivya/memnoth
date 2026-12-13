@@ -1051,7 +1051,8 @@ mod tests {
     fn native_pairs_maps_indices_exactly() {
         // (description, indices, expected (index, label) pairs) — one row per
         // behavior. Every pair carries the exact input index that produced it.
-        let cases: [(&str, &[usize], Vec<(usize, &str)>); 5] = [
+        type NativeCase<'a> = (&'a str, &'a [usize], Vec<(usize, &'a str)>);
+        let cases: [NativeCase<'_>; 5] = [
             ("empty", &[], vec![]),
             (
                 "valid",
