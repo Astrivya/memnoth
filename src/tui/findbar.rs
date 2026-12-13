@@ -37,6 +37,10 @@
 //! [`FindBar::clear`] resets the query, cursor, matches and selection
 //! without touching `open`; [`FindHistory`] is external to the bar
 //! and is never touched by `clear`.
+//! [`FindBar::move_cursor_left`] and [`FindBar::move_cursor_right`]
+//! step the cursor within the query by one char, clamped to the
+//! query's char range, without recomputing matches or changing the
+//! selection.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -52,7 +56,9 @@ pub struct FindBar {
     /// Cursor position within `query`, counted in chars rather than
     /// bytes: `0` is before the first char, `query.chars().count()` is
     /// just past the last one. [`FindBar::set_query`] only clamps this
-    /// into range; moving it while typing is the caller's editing.
+    /// into range and otherwise leaves it where it was;
+    /// [`FindBar::move_cursor_left`] and [`FindBar::move_cursor_right`]
+    /// step it one char at a time, likewise clamped.
     pub cursor_in_query: usize,
     /// 0-based indices into the line slice last handed to
     /// [`FindBar::set_query`], in line order: one entry per matching
@@ -111,6 +117,34 @@ impl FindBar {
             .map(|(index, _)| index)
             .collect();
         self.selected = (!self.matches.is_empty()).then_some(0);
+    }
+
+    /// Step the cursor one char to the left, returning the new cursor.
+    ///
+    /// The cursor is counted in chars, not bytes, and the result is
+    /// clamped to `[0, query.chars().count()]`: at `0` it stays at `0`.
+    /// Only `cursor_in_query` changes — the query is not edited,
+    /// `matches` are not recomputed, and the selection and `open` are
+    /// untouched, so moving the cursor never affects which lines match
+    /// or which match is current.
+    pub fn move_cursor_left(&mut self) -> usize {
+        let char_count = self.query.chars().count();
+        self.cursor_in_query = self.cursor_in_query.saturating_sub(1).min(char_count);
+        self.cursor_in_query
+    }
+
+    /// Step the cursor one char to the right, returning the new cursor.
+    ///
+    /// The cursor is counted in chars, not bytes, and the result is
+    /// clamped to `[0, query.chars().count()]`: just past the last char
+    /// it stays there. Only `cursor_in_query` changes — the query is
+    /// not edited, `matches` are not recomputed, and the selection and
+    /// `open` are untouched, so moving the cursor never affects which
+    /// lines match or which match is current.
+    pub fn move_cursor_right(&mut self) -> usize {
+        let char_count = self.query.chars().count();
+        self.cursor_in_query = self.cursor_in_query.saturating_add(1).min(char_count);
+        self.cursor_in_query
     }
 
     /// The transcript line of the current match, if any.
@@ -910,5 +944,107 @@ mod tests {
         assert_eq!(closed_bar.selected, None);
         assert_eq!(closed_bar.selected_line(), None);
         assert_eq!(closed_bar.status_text(), "");
+    }
+
+    #[test]
+    fn move_cursor_left_at_zero_stays_at_zero() {
+        let mut bar = FindBar::open_with("foo");
+        bar.cursor_in_query = 0;
+        assert_eq!(bar.move_cursor_left(), 0);
+        assert_eq!(bar.cursor_in_query, 0);
+
+        // An empty query has nowhere to move in either direction.
+        let mut empty = FindBar::default();
+        assert_eq!(empty.move_cursor_left(), 0);
+        assert_eq!(empty.move_cursor_right(), 0);
+        assert_eq!(empty.cursor_in_query, 0);
+    }
+
+    #[test]
+    fn move_cursor_right_at_end_stays_at_end() {
+        let mut bar = FindBar::open_with("foo");
+        assert_eq!(bar.cursor_in_query, 3);
+        assert_eq!(bar.move_cursor_right(), 3);
+        assert_eq!(bar.cursor_in_query, 3);
+
+        // A manually assembled out-of-range cursor is clamped back
+        // into the query's char range by either move.
+        bar.cursor_in_query = 99;
+        assert_eq!(bar.move_cursor_right(), 3);
+        bar.cursor_in_query = 99;
+        assert_eq!(bar.move_cursor_left(), 3);
+    }
+
+    #[test]
+    fn move_cursor_steps_by_one_char_in_the_middle_without_touching_search_state() {
+        let lines = ["foo a", "bar", "foo b"];
+        let mut bar = FindBar::open_with("foo");
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.next_match(), Some(2));
+        bar.cursor_in_query = 1;
+
+        assert_eq!(bar.move_cursor_left(), 0);
+        assert_eq!(bar.cursor_in_query, 0);
+        assert_eq!(bar.move_cursor_right(), 1);
+        assert_eq!(bar.move_cursor_right(), 2);
+        assert_eq!(bar.move_cursor_right(), 3);
+        assert_eq!(bar.cursor_in_query, 3);
+
+        // Moving the cursor edits nothing and recomputes nothing:
+        // matches, selection and status are exactly as they were.
+        assert_eq!(bar.query, "foo");
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected, Some(1));
+        assert_eq!(bar.selected_line(), Some(2));
+        assert!(bar.open);
+        assert_eq!(bar.status_text(), "2 of 2");
+    }
+
+    #[test]
+    fn move_cursor_uses_char_count_for_unicode_query() {
+        // Six chars but ten bytes: `é` is two bytes and the globe
+        // is four, so the bound is the char count, not the byte len.
+        let mut bar = FindBar::open_with("héllo🌍");
+        assert!(bar.query.len() > 6);
+        assert_eq!(bar.cursor_in_query, 6);
+
+        assert_eq!(bar.move_cursor_right(), 6);
+        assert_eq!(bar.move_cursor_left(), 5);
+        assert_eq!(bar.move_cursor_left(), 4);
+        assert_eq!(bar.move_cursor_right(), 5);
+        assert_eq!(bar.move_cursor_right(), 6);
+        assert_eq!(bar.move_cursor_right(), 6);
+        assert_eq!(bar.cursor_in_query, 6);
+    }
+
+    #[test]
+    fn move_cursor_after_set_query_uses_its_clamp_only_cursor() {
+        let lines = ["foobar one", "nope", "foobar two"];
+        let mut bar = FindBar::open_with("longerquery");
+        bar.cursor_in_query = 2;
+
+        // A query at least as long as the cursor leaves it where it
+        // was: `set_query` only clamps, so the mid-query cursor is
+        // preserved and further moves step from there.
+        bar.set_query("foobar", &lines);
+        assert_eq!(bar.cursor_in_query, 2);
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected, Some(0));
+        assert_eq!(bar.move_cursor_left(), 1);
+        assert_eq!(bar.move_cursor_right(), 2);
+        assert_eq!(bar.move_cursor_right(), 3);
+
+        // A shorter query clamps the cursor to its end, and moves
+        // from that clamped position behave as usual.
+        bar.set_query("foo", &lines);
+        assert_eq!(bar.cursor_in_query, 3);
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.move_cursor_right(), 3);
+        assert_eq!(bar.move_cursor_left(), 2);
+
+        // None of the moves disturbed the search state.
+        assert_eq!(bar.query, "foo");
+        assert_eq!(bar.matches, vec![0, 2]);
+        assert_eq!(bar.selected, Some(0));
     }
 }
