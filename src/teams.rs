@@ -783,6 +783,17 @@ pub fn share_summary(counts: &StateCounts) -> String {
     )
 }
 
+/// A labelled one-line share summary of a [`StateCounts`] tally.
+///
+/// Pure: no I/O, no clock, no state. It delegates to [`share_summary`] verbatim
+/// and adds only the `share: ` prefix, so the line cannot disagree with the
+/// canonical summary and performs no arithmetic or classification of its own.
+/// Safe for every tally, `usize::MAX` fields included, because [`share_summary`]
+/// is total.
+pub fn render_share_summary(counts: &StateCounts) -> String {
+    format!("share: {}", share_summary(counts))
+}
+
 /// A one-line summary of a table of team headcounts.
 ///
 /// Pure: no I/O, no clock, no state. The five numbers come from one
@@ -2022,6 +2033,111 @@ mod tests {
                 empty_share(&counts)
             );
             let text = share_summary(&counts);
+            assert_eq!(text, expected, "rows={rows:?}");
+            assert_eq!(text.lines().count(), 1, "exactly one line: {text}");
+            assert!(!text.contains('\n'), "{text}");
+        }
+    }
+
+    #[test]
+    fn render_share_summary_is_exact_for_empty_mixed_each_state_and_usize_max() {
+        // (counts, expected line) — the canonical share line with a `share: `
+        // prefix. Empty, all-one-state, mixed, and usize::MAX tallies all render
+        // exactly the four values from share_summary and nothing else.
+        let cases: [(StateCounts, &str); 8] = [
+            (
+                StateCounts::default(),
+                "share: blocked=0% ready=0% active=0% empty=0%",
+            ), // empty tally: no divide-by-zero
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 5,
+                    ready: 0,
+                    active: 0,
+                },
+                "share: blocked=100% ready=0% active=0% empty=0%",
+            ), // all blocked
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 5,
+                    active: 0,
+                },
+                "share: blocked=0% ready=100% active=0% empty=0%",
+            ), // all ready
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 5,
+                },
+                "share: blocked=0% ready=0% active=100% empty=0%",
+            ), // all active
+            (
+                StateCounts {
+                    empty: 5,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                "share: blocked=0% ready=0% active=0% empty=100%",
+            ), // all empty
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                "share: blocked=33% ready=22% active=22% empty=22%",
+            ), // mixed: 3/9=33, 2/9=22, truncation not rounding
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                "share: blocked=100% ready=100% active=100% empty=100%",
+            ), // usize::MAX fields: u128 avoids overflow, total saturates
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+                "share: blocked=0% ready=0% active=0% empty=100%",
+            ), // one of a saturated max: u128 avoids overflow, truncates to 0
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(render_share_summary(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn render_share_summary_adds_only_a_prefix_to_share_summary() {
+        // The rendered line adds no arithmetic or labels: for every tally it is
+        // exactly `share: ` followed by share_summary, on one line with no
+        // newline.
+        let cases: [&[(usize, usize)]; 4] = [
+            &[],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+            &[
+                (0, usize::MAX),
+                (usize::MAX, 0),
+                (usize::MAX, 1),
+                (usize::MAX, usize::MAX),
+            ],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let expected = format!("share: {}", share_summary(&counts));
+            let text = render_share_summary(&counts);
             assert_eq!(text, expected, "rows={rows:?}");
             assert_eq!(text.lines().count(), 1, "exactly one line: {text}");
             assert!(!text.contains('\n'), "{text}");

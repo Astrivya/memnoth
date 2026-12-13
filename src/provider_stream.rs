@@ -125,6 +125,17 @@ pub fn byte_spread(rows: &[(usize, usize)]) -> usize {
     max_bytes(rows).saturating_sub(min)
 }
 
+/// Integer average byte count per stream row, where each row is `(chunks,
+/// bytes)`. Pure composition of [`stream_total_bytes`], [`stream_row_count`]
+/// and [`bytes_per_chunk`]: the byte halves are summed with saturating
+/// addition so a long stream cannot wrap back down, then divided by the number
+/// of rows using the same zero-guarded integer division — no I/O, clock, or
+/// floats. An empty slice has no rows, so it is defined to be zero rather than
+/// dividing by zero.
+pub fn bytes_per_row(rows: &[(usize, usize)]) -> usize {
+    bytes_per_chunk(stream_row_count(rows), stream_total_bytes(rows))
+}
+
 /// One tool call the stream asked for, rebuilt from its deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamCall {
@@ -1134,6 +1145,30 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(byte_spread(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_per_row_is_exact_for_empty_single_mixed_truncation_and_overflow() {
+        // (rows of (chunks, bytes), expected integer bytes-per-row) — the byte
+        // halves are summed with saturating addition, the chunk halves are
+        // ignored, then the total is divided by the row count with the zero
+        // guard from bytes_per_chunk.
+        let max = usize::MAX;
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                           // empty: defined as zero, no divide by zero
+            (&[(3, 10)], 10),                   // single row: 10 / 1 = 10
+            (&[(7, 0)], 0),                     // single zero-byte row: 0 / 1 = 0
+            (&[(1000, 10)], 10),                // chunk halves ignored by the total
+            (&[(1, 10), (2, 20)], 15),          // mixed exact division: 30 / 2 = 15
+            (&[(3, 10), (2, 20), (0, 5)], 11),  // mixed truncation: 35 / 3 = 11
+            (&[(1, 1), (1, 0)], 0),             // truncation all the way to zero: 1 / 2 = 0
+            (&[(0, max), (0, 1)], max / 2),     // overflow saturates to MAX, then MAX / 2
+            (&[(0, max), (0, max)], max / 2),   // repeated max still saturates: MAX / 2
+            (&[(usize::MAX, usize::MAX)], max), // single largest row: MAX / 1 = MAX
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(bytes_per_row(rows), *expected, "rows={rows:?}");
         }
     }
 

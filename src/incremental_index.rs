@@ -729,6 +729,17 @@ pub fn index_delta_label(delta: i64) -> &'static str {
     }
 }
 
+/// Direction label for a reconcile delta given raw `added` and `removed` counts.
+///
+/// Pure formatting: no state, no I/O, no clock. This composes
+/// [`index_delta_signed`] with [`index_delta_label`] directly, returning just the
+/// direction word (`"added"`, `"removed"` or `"unchanged"`) with no size or
+/// prefix. It is the unformatted counterpart of [`render_delta_label`], which
+/// adds the `delta: ` prefix around the same composed label.
+pub fn signed_label(added: usize, removed: usize) -> &'static str {
+    index_delta_label(index_delta_signed(added, removed))
+}
+
 /// Sign of a signed reconcile delta: `-1`, `0` or `1`.
 ///
 /// Pure arithmetic: no state, no I/O, no clock. Implemented via
@@ -806,6 +817,7 @@ mod tests {
     use super::{
         delta_magnitude, delta_sign, delta_summary, index_delta_label, index_delta_signed,
         index_delta_total, render_delta_label, render_delta_magnitude, render_index_delta,
+        signed_label,
     };
 
     #[test]
@@ -907,6 +919,26 @@ mod tests {
                 index_delta_label(delta),
                 expected,
                 "index_delta_label({delta})"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_label_table_driven() {
+        let cases: &[(usize, usize, &'static str)] = &[
+            (0, 0, "unchanged"),                   // zero
+            (5, 0, "added"),                       // growth
+            (3, 8, "removed"),                     // shrink
+            (4, 4, "unchanged"),                   // equal
+            (usize::MAX, 0, "added"),              // growth saturates to added
+            (0, usize::MAX, "removed"),            // shrink saturates to removed
+            (usize::MAX, usize::MAX, "unchanged"), // equal at the cap
+        ];
+        for &(added, removed, expected) in cases {
+            assert_eq!(
+                signed_label(added, removed),
+                expected,
+                "signed_label({added}, {removed})"
             );
         }
     }
