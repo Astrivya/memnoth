@@ -106,6 +106,12 @@ jobs:
       # profile count/includes and the memory profile table, statically.
       - name: Docker tools manifest
         run: python3 scripts/check_tools_json.py
+      # check_catalog_submission.py validates the catalog definition beside
+      # the stdio image. Non-strict on purpose for now: the 17 expected
+      # submission-time confirmations and placeholder tag are warnings
+      # today, and --strict would fail CI on them before submission.
+      - name: Catalog submission readiness
+        run: python3 scripts/check_catalog_submission.py
       # The smoke script SKIPS the MCP surfaces when no memnoth-mcp binary
       # exists, which read green in CI for as long as nobody built one here.
       # Build it, point MEMNOTH_MCP_BIN at it, and pass --strict so a missing
