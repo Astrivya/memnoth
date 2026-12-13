@@ -15,11 +15,15 @@
 //! `tools/list` advertises the three tools above, and `tools/call` answers
 //! with a text content block. [`handle_message`] is pure (message in, reply
 //! out) so the whole surface is testable without spawning a process;
-//! [`serve`] is the thin stdio loop over it.
+//! [`serve`] is the thin stdio loop over it. [`serve_http`] runs the same
+//! handler over a socket instead: one stateless HTTP request per
+//! connection, `POST /mcp` for JSON-RPC and `GET /healthz` for a liveness
+//! probe, with no authentication (see [`serve_http`] for the framing).
 
 use std::fmt;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -38,6 +42,22 @@ pub const DEFAULT_DOCS_DIR: &str = "content/docs";
 
 /// The environment variable that overrides the default docs directory.
 pub const DOCS_DIR_ENV: &str = "MEMNOTH_DOCS_DIR";
+
+/// Default port for HTTP mode when neither the bind address nor `--port`
+/// names one.
+pub const DEFAULT_HTTP_PORT: u16 = 7843;
+
+/// Default bind address for HTTP mode: loopback on [`DEFAULT_HTTP_PORT`].
+///
+/// The port sits next to the main MCP server's `127.0.0.1:7842`, so the
+/// docs server can run beside it on the same machine without either side
+/// having to be re-ported first.
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:7843";
+
+/// The environment variable that names the HTTP bind address when neither
+/// `--http <addr>` nor `--bind` does. The name mirrors the main MCP
+/// server's `MEMNOTH_MCP_HTTP_BIND`.
+pub const HTTP_BIND_ENV: &str = "MEMNOTH_DOCS_HTTP_BIND";
 
 /// Default hit count for `docs_search` when the caller does not say.
 pub const DEFAULT_SEARCH_LIMIT: usize = 20;
@@ -489,11 +509,283 @@ pub fn serve<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Largest request header block accepted over HTTP. Tool calls carry small
+/// JSON bodies and a handful of headers; anything past this is not a docs
+/// request and gets a `431` instead of an unbounded read.
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+/// Largest `POST /mcp` body accepted over HTTP. A `tools/call` is a few
+/// hundred bytes; the cap only stops a peer from making the server buffer
+/// an unbounded body before it can answer anything.
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+/// Resolve the HTTP bind address: the explicit address wins, then the
+/// [`HTTP_BIND_ENV`] value, then loopback on [`DEFAULT_HTTP_PORT`].
+///
+/// The explicit and environment values may be a full `host:port`, a bare
+/// port (`7843`, bound on loopback), or a bare host (`127.0.0.1`, given
+/// the `--port` value or the default). A `port` argument always replaces
+/// the port part, which is what `--port` is for. Empty strings count as
+/// unset, matching [`docs_dir_from`]. The result is not validated here —
+/// an unparsable address fails at bind time, where the error can name
+/// the whole string the operator typed.
+pub fn http_bind_from(bind: Option<&str>, env_value: Option<&str>, port: Option<u16>) -> String {
+    let candidate = [bind, env_value]
+        .into_iter()
+        .filter_map(|value| value.map(str::trim).filter(|value| !value.is_empty()))
+        .next();
+    let Some(value) = candidate else {
+        return format!("127.0.0.1:{}", port.unwrap_or(DEFAULT_HTTP_PORT));
+    };
+    if let Ok(parsed) = value.parse::<u16>() {
+        return format!("127.0.0.1:{}", port.unwrap_or(parsed));
+    }
+    // A bracketed IPv6 literal with no port, e.g. `[::1]`: its inner
+    // colons are address, not a host/port split.
+    if value.starts_with('[') && value.ends_with(']') {
+        return format!("{value}:{}", port.unwrap_or(DEFAULT_HTTP_PORT));
+    }
+    if let Some((host, tail)) = value.rsplit_once(':') {
+        if tail.parse::<u16>().is_ok() || tail.is_empty() || port.is_some() {
+            let host = if host.is_empty() { "127.0.0.1" } else { host };
+            let chosen = port.unwrap_or_else(|| tail.parse().unwrap_or(DEFAULT_HTTP_PORT));
+            return format!("{host}:{chosen}");
+        }
+        // `host:not-a-port` with no `--port` override: hand it back
+        // unchanged so the bind error names what was actually typed.
+        return value.to_string();
+    }
+    format!("{value}:{}", port.unwrap_or(DEFAULT_HTTP_PORT))
+}
+
+/// Run the stateless HTTP loop over an already-bound `listener`: one
+/// request per connection, each connection on its own thread because the
+/// docs server is read-only file access behind a clone.
+///
+/// The surface is intentionally minimal — no sessions, no server push, no
+/// authentication:
+///
+/// * `POST /mcp` — one JSON-RPC message in, the [`handle_message`] reply
+///   out as `200 application/json` (a notification gets `202` and no
+///   body; unparsable JSON gets the same `-32700` reply stdio gives).
+/// * `GET /healthz` — `200` with the plain-text body `ok`.
+///
+/// Framing is `Content-Length` only: a `Transfer-Encoding` header other
+/// than `identity` (chunked included) is rejected with a `400` naming
+/// the expected framing, a missing or invalid `Content-Length` is a
+/// `400`, and an oversized body is a `413`. Callers that need a stream
+/// should use stdio instead.
+pub fn serve_http(server: &DocsServer, listener: TcpListener) -> std::io::Result<()> {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let server = server.clone();
+                std::thread::spawn(move || {
+                    let _ = handle_http_connection(&server, stream);
+                });
+            }
+            // A transient accept failure must not take the server down
+            // with it; log it and keep serving the next connection.
+            Err(error) => eprintln!("memnoth-docs: accept failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+/// Answer the single HTTP request arriving on `stream`, then return so
+/// the caller drops the socket (`Connection: close` semantics: this
+/// transport never keeps a connection open for a second request).
+pub fn handle_http_connection(server: &DocsServer, mut stream: TcpStream) -> std::io::Result<()> {
+    // A peer that connects and stalls must not hold its thread forever:
+    // thirty seconds is far beyond a docs request and bounds the damage
+    // of an idle connection to one thread for one budget.
+    let budget = Some(std::time::Duration::from_secs(30));
+    stream.set_read_timeout(budget).ok();
+    stream.set_write_timeout(budget).ok();
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        // The peer hung up before sending anything; there is nobody to
+        // answer, and nothing went wrong worth reporting.
+        return Ok(());
+    }
+    if request_line.len() > MAX_HTTP_HEADER_BYTES {
+        return write_response(
+            &mut stream,
+            "431 Request Header Fields Too Large",
+            "text/plain; charset=utf-8",
+            b"request headers too large",
+        );
+    }
+    let mut header_bytes = request_line.len();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        header_bytes += line.len();
+        if header_bytes > MAX_HTTP_HEADER_BYTES {
+            return write_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                b"request headers too large",
+            );
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return write_response(
+            &mut stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"malformed request line",
+        );
+    };
+    let path = target.split('?').next().unwrap_or(target);
+
+    match (method, path) {
+        ("GET", "/healthz") => write_response(
+            &mut stream,
+            "200 OK",
+            "text/plain; charset=utf-8",
+            b"ok",
+        ),
+        ("POST", "/mcp") => handle_http_post(server, &mut reader, &headers, &mut stream),
+        (_, "/healthz") => write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"method not allowed: use GET /healthz",
+        ),
+        (_, "/mcp") => write_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            b"method not allowed: this stateless endpoint takes POST /mcp with one JSON-RPC message per request",
+        ),
+        _ => write_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            format!("not found: {path}").as_bytes(),
+        ),
+    }
+}
+
+/// Handle one `POST /mcp`: frame-check the headers, read exactly the
+/// `Content-Length` body, and answer through [`handle_message`].
+fn handle_http_post(
+    server: &DocsServer,
+    reader: &mut std::io::BufReader<TcpStream>,
+    headers: &[(String, String)],
+    stream: &mut TcpStream,
+) -> std::io::Result<()> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.as_str())
+    };
+    // Chunked framing cannot be answered with `handle_message` — the
+    // body is not one buffer until it is fully read — so it is refused
+    // up front with the framing this endpoint does speak named in the
+    // error, rather than silently mis-read.
+    if let Some(encoding) = header("transfer-encoding")
+        && !encoding.eq_ignore_ascii_case("identity")
+    {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"chunked transfer encoding is not supported: send the body with Content-Length framing",
+        );
+    }
+    let Some(length_raw) = header("content-length") else {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"missing Content-Length: this endpoint needs Content-Length framing",
+        );
+    };
+    let Ok(length) = length_raw.parse::<usize>() else {
+        return write_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"invalid Content-Length header",
+        );
+    };
+    if length > MAX_HTTP_BODY_BYTES {
+        return write_response(
+            stream,
+            "413 Content Too Large",
+            "text/plain; charset=utf-8",
+            format!("request body too large: Content-Length {length} exceeds the {MAX_HTTP_BODY_BYTES} byte limit").as_bytes(),
+        );
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body)?;
+    // Lossy on purpose: invalid UTF-8 cannot be JSON, so it lands on the
+    // same parse-error reply a garbled stdio line gets.
+    let text = String::from_utf8_lossy(&body);
+    let reply = match serde_json::from_str::<Value>(&text) {
+        Ok(message) => handle_message(server, &message),
+        Err(error) => Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32700, "message": format!("Parse error: {error}") },
+        })),
+    };
+    match reply {
+        Some(reply) => write_response(
+            stream,
+            "200 OK",
+            "application/json",
+            reply.to_string().as_bytes(),
+        ),
+        // A notification is acknowledged by silence, which over HTTP is
+        // an empty `202`: accepted, and nothing to send back.
+        None => write_response(stream, "202 Accepted", "text/plain; charset=utf-8", b""),
+    }
+}
+
+/// Write one complete HTTP response. `Connection: close` is unconditional:
+/// the loop answers one request per connection and then drops the socket,
+/// so promising keep-alive would only invite a second request onto a
+/// connection that is about to vanish.
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
 
     /// A docs tree with a secret sitting next to it, outside the root:
     /// `base/docs/guide.md`, `base/docs/sub/notes.md`, `base/secret.md`.
@@ -734,5 +1026,148 @@ mod tests {
         assert_eq!(replies[1]["error"]["code"], -32700);
         assert_eq!(replies[2]["id"], 2);
         assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn http_bind_resolution_defaults_to_loopback_and_honours_overrides() {
+        // The named default and the derived default are one fact stated
+        // twice; pinning them together keeps the port from drifting.
+        assert_eq!(DEFAULT_HTTP_BIND, format!("127.0.0.1:{DEFAULT_HTTP_PORT}"));
+        assert_eq!(http_bind_from(None, None, None), "127.0.0.1:7843");
+        assert_eq!(http_bind_from(None, None, Some(7844)), "127.0.0.1:7844");
+        // Full addresses pass through; `--port` replaces only the port part.
+        assert_eq!(
+            http_bind_from(Some("127.0.0.1:9000"), None, None),
+            "127.0.0.1:9000"
+        );
+        assert_eq!(
+            http_bind_from(Some("127.0.0.1:9000"), None, Some(9001)),
+            "127.0.0.1:9001"
+        );
+        // Bare ports land on loopback; bare hosts take `--port`/the default.
+        assert_eq!(http_bind_from(Some("9003"), None, None), "127.0.0.1:9003");
+        assert_eq!(
+            http_bind_from(Some("0.0.0.0"), None, Some(9002)),
+            "0.0.0.0:9002"
+        );
+        // The environment sits between the flag and the default, and an
+        // empty value anywhere counts as unset rather than as an address.
+        assert_eq!(
+            http_bind_from(None, Some("127.0.0.1:9100"), None),
+            "127.0.0.1:9100"
+        );
+        assert_eq!(
+            http_bind_from(Some("127.0.0.1:9200"), Some("127.0.0.1:9100"), None),
+            "127.0.0.1:9200"
+        );
+        assert_eq!(http_bind_from(Some("  "), Some(""), None), "127.0.0.1:7843");
+    }
+
+    /// Start `serve_http` on an ephemeral loopback port and hand back the
+    /// port. The listener is bound before the thread spawns, so there is
+    /// no startup race for the first client to lose.
+    fn http_port(server: DocsServer) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _ = serve_http(&server, listener);
+        });
+        port
+    }
+
+    /// Send one raw HTTP request and read the whole response. The server
+    /// answers one request per connection and then closes, so reading to
+    /// EOF is the framing.
+    fn raw_http(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn http_parts(response: &str) -> (String, String) {
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("response has no header/body split: {response:?}"));
+        (head.lines().next().unwrap().to_string(), body.to_string())
+    }
+
+    /// One JSON-RPC round trip over a real socket: `POST /mcp` in, the
+    /// parsed reply out, asserting the `200` on the way through.
+    fn post_mcp(port: u16, id: u64, method: &str, params: Value) -> Value {
+        let payload = rpc(id, method, params).to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let response = raw_http(port, &request);
+        let (status, body) = http_parts(&response);
+        assert!(status.contains("200"), "{response}");
+        serde_json::from_str(&body)
+            .unwrap_or_else(|error| panic!("reply body is not JSON ({error}): {body}"))
+    }
+
+    #[test]
+    fn http_endpoint_answers_initialize_tools_and_search_over_a_socket() {
+        let (_fixture, server) = server();
+        let port = http_port(server);
+
+        let initialize = post_mcp(
+            port,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "tester", "version": "1" },
+            }),
+        );
+        assert_eq!(initialize["id"], 1);
+        assert_eq!(initialize["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(initialize["result"]["serverInfo"]["name"], SERVER_NAME);
+
+        let listed = post_mcp(port, 2, "tools/list", json!({}));
+        assert_eq!(listed["id"], 2);
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["docs_list", "docs_search", "docs_read"]);
+
+        let searched = post_mcp(
+            port,
+            3,
+            "tools/call",
+            json!({ "name": "docs_search", "arguments": { "query": "serve" } }),
+        );
+        assert_eq!(searched["id"], 3);
+        assert_eq!(searched["result"]["isError"], false);
+        let text = searched["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("sub/notes.md"), "{text}");
+
+        let response = raw_http(
+            port,
+            "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        let (status, body) = http_parts(&response);
+        assert!(status.contains("200"), "{response}");
+        assert_eq!(body, "ok");
+    }
+
+    #[test]
+    fn http_rejects_chunked_bodies_naming_content_length_framing() {
+        let (_fixture, server) = server();
+        let port = http_port(server);
+        let response = raw_http(
+            port,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        let (status, body) = http_parts(&response);
+        assert!(status.contains("400"), "{response}");
+        assert!(body.contains("chunked"), "{body}");
+        assert!(body.contains("Content-Length"), "{body}");
     }
 }
