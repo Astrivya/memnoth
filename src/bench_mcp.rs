@@ -773,6 +773,17 @@ pub fn all_gates_passed(summary: &GateSummary) -> bool {
     real_rows > 0
 }
 
+/// Whether `name` is exactly one of the real gates reported by [`gate_names`].
+///
+/// Pure: delegates entirely to [`gate_names`] and compares labels with exact,
+/// case-sensitive string equality — no I/O, no clock, no invented strings.
+/// Matching is on the whole label: blank, case-variant, prefixed, suffixed and
+/// unknown names are all rejected. The canonical gate set lives in exactly one
+/// place, so this membership test can never drift from [`GATE_NAMES`].
+pub fn has_gate(name: &str) -> bool {
+    gate_names().iter().any(|candidate| *candidate == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,6 +1149,44 @@ mod tests {
                 .map(|gate| (gate.name.as_str(), gate.passed))
                 .collect();
             assert_eq!(all_gates_passed(&summary), expected, "rows: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn has_gate_matches_exact_table() {
+        // Exact, case-sensitive, whole-label membership. Every real gate is
+        // true; unknown, blank, case-variant, whitespace and partial names are
+        // false. The table pins each expectation as a literal.
+        let cases: [(&str, bool); 14] = [
+            // all five real gates, exact -> true
+            ("handshake", true),
+            ("tools_list_stability", true),
+            ("call_latency", true),
+            ("read_only_denial", true),
+            ("config_parity", true),
+            // unknown names -> false
+            ("unexpected_row", false),
+            ("not_a_gate", false),
+            // blank -> false
+            ("", false),
+            ("   ", false),
+            // case variants -> false (matching is case-sensitive)
+            ("Handshake", false),
+            ("TOOLS_LIST_STABILITY", false),
+            ("Call_Latency", false),
+            // whitespace and partial label -> false (whole-label match)
+            (" handshake", false),
+            ("handshake ", false),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(has_gate(name), expected, "name: {name:?}");
+            // Composition invariant: has_gate is true exactly when the label is
+            // in gate_names(), and every true case is a real GATE_NAMES entry.
+            assert_eq!(
+                has_gate(name),
+                gate_names().iter().any(|real| *real == name)
+            );
+            assert_eq!(has_gate(name), GATE_NAMES.contains(&name));
         }
     }
 }

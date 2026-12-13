@@ -813,6 +813,27 @@ pub fn fail_closed_tier(tier: &str) -> &'static str {
         .unwrap_or(Tier::T0.as_str())
 }
 
+/// The real outcome label implied by [`fail_closed_tier`]: the strictest tier
+/// `T0` denies, `T1` and `T2` ask, and `T3` allows.
+///
+/// The input is first resolved through [`fail_closed_tier`], so an unknown,
+/// blank, padded or wrong-case label fails closed to `T0` and therefore
+/// denies — a caller can never turn a guess into an allowing outcome. The
+/// canonical label is read back through [`Tier::from_label`] rather than
+/// re-spelled, and every emitted outcome word comes from
+/// [`DecisionOutcome::as_str`], so no new label is invented here.
+///
+/// Pure and total: no I/O, no clock, no state, and no new vocabulary.
+pub fn outcome_for_tier(tier: &str) -> &'static str {
+    let canonical = fail_closed_tier(tier);
+    let resolved = Tier::from_label(canonical).unwrap_or(Tier::T0);
+    match resolved {
+        Tier::T0 => DecisionOutcome::Deny.as_str(),
+        Tier::T1 | Tier::T2 => DecisionOutcome::Ask.as_str(),
+        Tier::T3 => DecisionOutcome::Allow.as_str(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,6 +1903,75 @@ mod tests {
                 fail_closed_tier(input),
                 fail_closed_tier(input),
                 "pure: input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_for_tier_maps_each_real_tier_to_its_outcome() {
+        // Exact table: T0 denies, T1 and T2 ask, T3 allows. Every expected
+        // label comes from DecisionOutcome::as_str, never re-spelled here.
+        let cases: [(&str, &str); 4] = [
+            ("T0", DecisionOutcome::Deny.as_str()),
+            ("T1", DecisionOutcome::Ask.as_str()),
+            ("T2", DecisionOutcome::Ask.as_str()),
+            ("T3", DecisionOutcome::Allow.as_str()),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(outcome_for_tier(tier), expected, "tier={tier:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_for_tier_fails_closed_to_deny_for_unknown_blank_and_case_variants() {
+        // fail_closed_tier maps every label outside the four exact words to
+        // T0, so each of these inputs denies: an invented tier, a wire/outcome
+        // word, a blank, padding, whitespace, or a wrong case.
+        for input in [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated",
+        ] {
+            assert_eq!(
+                outcome_for_tier(input),
+                DecisionOutcome::Deny.as_str(),
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_for_tier_agrees_with_fail_closed_tier_and_is_pure() {
+        // The outcome is a pure projection of fail_closed_tier: resolve its
+        // canonical label through the typed tier, then the typed outcome. Same
+        // input, same bytes: no I/O, clock, or state leaks into the result.
+        for input in [
+            "T0", "T1", "T2", "T3", "T4", "t0", "", " ", "deny", "T0 ", "allow",
+        ] {
+            let canonical = fail_closed_tier(input);
+            let resolved = Tier::from_label(canonical).unwrap_or(Tier::T0);
+            let expected = match resolved {
+                Tier::T0 => DecisionOutcome::Deny.as_str(),
+                Tier::T1 | Tier::T2 => DecisionOutcome::Ask.as_str(),
+                Tier::T3 => DecisionOutcome::Allow.as_str(),
+            };
+            assert_eq!(outcome_for_tier(input), expected, "input={input:?}");
+            assert_eq!(
+                outcome_for_tier(input),
+                outcome_for_tier(input),
+                "pure: input={input:?}"
+            );
+        }
+        // Every emitted word is one of the three typed outcome labels.
+        for input in ["T0", "T1", "T2", "T3", "T4", ""] {
+            let emitted = outcome_for_tier(input);
+            assert!(
+                [
+                    DecisionOutcome::Allow.as_str(),
+                    DecisionOutcome::Ask.as_str(),
+                    DecisionOutcome::Deny.as_str(),
+                ]
+                .contains(&emitted),
+                "input={input:?} emitted={emitted:?}"
             );
         }
     }

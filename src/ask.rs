@@ -77,6 +77,23 @@ fn turn_prompt(prompt: &str) -> String {
     )
 }
 
+/// Render the headless gate decision as one line: `allow` or `deny`, then a
+/// literal ` reason=` and either the caller's reason or `none` when it is blank.
+/// A reason that slips in a line break is folded to a space so the result stays
+/// a single line.
+pub fn render_ask_gate_text(allowed: bool, reason: &str) -> String {
+    let verdict = if allowed { "allow" } else { "deny" };
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return format!("{verdict} reason=none");
+    }
+    let reason: String = reason
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    format!("{verdict} reason={reason}")
+}
+
 pub fn run(ctx: &AppContext, args: &AskArgs) -> Result<Outcome, ErrorOutcome> {
     let format = format_of(ctx, args)?;
     let prompt = read_prompt(args)?;
@@ -407,5 +424,26 @@ mod tests {
         assert_eq!(server.code, 5);
         let bad = failure(&anyhow::anyhow!("https://x.test answered 400: bad body"));
         assert_eq!(bad.code, 1);
+    }
+
+    #[test]
+    fn ask_gate_text_renders_exact_lines() {
+        assert_eq!(render_ask_gate_text(true, ""), "allow reason=none");
+        assert_eq!(render_ask_gate_text(false, ""), "deny reason=none");
+        assert_eq!(render_ask_gate_text(true, "ready"), "allow reason=ready");
+        assert_eq!(
+            render_ask_gate_text(false, "blocked by policy"),
+            "deny reason=blocked by policy"
+        );
+    }
+
+    #[test]
+    fn ask_gate_text_blank_reason_is_none_and_line_breaks_are_folded() {
+        assert_eq!(render_ask_gate_text(true, "  \t "), "allow reason=none");
+        assert_eq!(render_ask_gate_text(false, "\n"), "deny reason=none");
+        assert_eq!(
+            render_ask_gate_text(false, "no\napprover"),
+            "deny reason=no approver"
+        );
     }
 }
