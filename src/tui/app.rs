@@ -5237,6 +5237,9 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                     || words.iter().any(|word| word == "no-verify"),
                 rollback: flags.contains_key("rollback")
                     || words.iter().any(|word| word == "rollback"),
+                list: flags.contains_key("list") || words.iter().any(|word| word == "list"),
+                history: flags.contains_key("history")
+                    || words.iter().any(|word| word == "history"),
             }))
         }
         "sync" => {
@@ -6688,6 +6691,18 @@ fn parse_kg(args: &[String]) -> Parsed {
                 },
             }))
         }
+        "semdiff" => {
+            let (_, positional) = split_flags(rest);
+            if positional.len() < 2 {
+                return Parsed::Usage("usage: /kg semdiff <base> <head>".to_string());
+            }
+            Parsed::Run(Verb::Kg(KgArgs {
+                action: KgCommand::Semdiff {
+                    base: positional[0].clone(),
+                    head: positional[1].clone(),
+                },
+            }))
+        }
         "tests-for" => match rest.first() {
             Some(symbol) => Parsed::Run(Verb::Kg(KgArgs {
                 action: KgCommand::TestsFor {
@@ -7986,7 +8001,7 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 
 const VAULT_USAGE: &str = "usage: /vault init|status|asof|history|contradictions|remember|recall|forget|correct|link|unlink|search|export|import|gc|prune|reindex|stats|backup|restore|audit|merge|duplicates|top|timeline|explain|graph";
 const SKILL_USAGE: &str = "usage: /skill add|list|remove|run|edit";
-const KG_USAGE: &str = "usage: /kg index|status|viz|impact|search|explore|refs|callers|callees|def|diff-impact|callpath|outline|tree|review|tests-for|owners|dead-code|cycles|hotspots|unused-exports|deps|query|watch|serve";
+const KG_USAGE: &str = "usage: /kg index|status|viz|impact|search|explore|refs|callers|callees|def|diff-impact|semdiff|callpath|outline|tree|review|tests-for|owners|dead-code|cycles|hotspots|unused-exports|deps|query|watch|serve";
 
 /// Plain text search results as one answer, with the empty case said plainly.
 ///

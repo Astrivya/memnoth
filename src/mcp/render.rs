@@ -7,6 +7,7 @@
 use crate::context::{McpServer, version_line};
 use crate::output::{ellipsize, rfc3339};
 
+use super::clients::ClientKind;
 use super::{
     AddReport, DoctorReport, ExposesReport, ListReport, LogsReport, ProfileSetReport,
     ProfileShowReport, RemoveReport, RestartReport, SelftestReport, TestReport, TokenReport,
@@ -158,7 +159,14 @@ pub fn render_add(report: &AddReport) -> String {
         text.push_str("           (set MEMNOTH_MCP_TOKEN or pass --token)\n");
     }
     if report.results.is_empty() {
-        text.push_str("\n  no client was detected; pass --clients claude,cursor,codex,zed\n");
+        let clients = ClientKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        text.push_str(&format!(
+            "\n  no client was detected; pass --clients {clients}\n"
+        ));
     } else {
         text.push_str("\nresults\n");
         for status in &report.results {
@@ -429,4 +437,38 @@ pub fn render_restart(report: &RestartReport) -> String {
         text.push_str(&format!("  server: {}\n", server));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_with_no_results_lists_every_client_kind() {
+        let report = AddReport {
+            url: String::new(),
+            profile: "code".to_string(),
+            local: false,
+            command: None,
+            vault: None,
+            dry_run: false,
+            read_only: false,
+            token_used: true,
+            results: Vec::new(),
+            snippets: Vec::new(),
+            verification: None,
+        };
+        let text = render_add(&report);
+        assert!(text.contains("opencode"), "{text}");
+        assert!(text.contains("gemini"), "{text}");
+        let expected = ClientKind::ALL
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            text.contains(&format!("pass --clients {expected}\n")),
+            "{text}"
+        );
+    }
 }

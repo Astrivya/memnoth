@@ -40,11 +40,17 @@
 //! the publishing step — an exported file set is written into a directory
 //! only as a whole, never overwriting differing content — and
 //! [`verify_export_dir`] re-checks a written directory end to end.
+//! [`plan_apply`] then resolves each disclosed section's body through a
+//! caller-supplied lookup, verifies it against the pinned hash, and plans
+//! (never performs) an apply; [`apply_pack`] proposes each planned body
+//! through the engine's existing propose path, so applied sections stay
+//! invisible to recall until a person accepts them.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use memnoth_engine::{EntityKind, MemoryEngine, now_ms};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1078,6 +1084,351 @@ fn verify_agents_manifest_hash(dir: &Path, manifest_hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why a disclosed section was not planned by [`plan_apply`]. Checks run in
+/// this order: a malformed pinned hash is refused before any body is fetched,
+/// then a missing body, then a hash mismatch, then non-UTF-8 content, then
+/// empty content — so the reason names the first check that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplySkipReason {
+    /// The callback returned no body for this section, so there is nothing
+    /// whose hash could be verified.
+    BodyMissing,
+    /// The section's `content_hash` is not canonical lowercase SHA-256 hex,
+    /// so no fetched body could ever be verified against it.
+    HashMissing,
+    /// The fetched body's SHA-256 does not equal the pinned `content_hash`.
+    HashMismatch,
+    /// The fetched body hashes correctly but is not valid UTF-8. Refused
+    /// rather than lossily converted: a lossy rendering is not the pinned
+    /// content, and proposing it would record text nobody verified.
+    NonUtf8,
+    /// The verified body is empty or whitespace only; the proposal path
+    /// cannot record an empty belief.
+    EmptyContent,
+}
+
+/// One disclosed section withheld from an apply plan: kind, id and reason.
+/// Bodies of skipped sections are never proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplySkippedSection {
+    /// The kind of the withheld source.
+    pub kind: SectionKind,
+    /// The withheld source id.
+    pub id: String,
+    /// Why it was withheld.
+    pub reason: ApplySkipReason,
+}
+
+/// One verified section body, ready to propose. `content_hash` is the
+/// pinned hash the body was verified against (equal to
+/// [`sha256_hex`] of the fetched bytes by construction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyItem {
+    /// The kind of the source this body came from.
+    pub kind: SectionKind,
+    /// The source id.
+    pub id: String,
+    /// The verified body as text (UTF-8 checked; never lossily converted).
+    pub content: String,
+    /// The pinned content hash the body verified against.
+    pub content_hash: String,
+}
+
+/// The result of [`plan_apply`]: the verified bodies to apply, beside every
+/// disclosed section that was skipped with a reason. Planning is the dry
+/// run — it writes nothing; a caller that does not apply simply reports or
+/// renders this plan and never calls [`apply_pack`].
+///
+/// Accounting: [`offered`](ApplyPlan::offered) counts the disclosed sections
+/// handed to [`plan_apply`], and `offered == items.len() + skipped.len()`
+/// always. Sections already withheld by the trim are counted separately in
+/// `trim_skipped`; they are not fetched, not planned, and not part of this
+/// accounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyPlan {
+    /// Pack name from the trimmed pack, carried into proposal provenance.
+    pub pack_name: String,
+    /// Pack version from the trimmed pack.
+    pub pack_version: u32,
+    /// Manifest hash of the trimmed pack (its disclosed sections only).
+    pub pack_manifest_hash: String,
+    /// Verified bodies, in disclosed-section order.
+    pub items: Vec<ApplyItem>,
+    /// Disclosed sections that could not be verified, with reasons.
+    pub skipped: Vec<ApplySkippedSection>,
+    /// Sections withheld by the trim before planning; reported for
+    /// completeness, never fetched or applied.
+    pub trim_skipped: usize,
+}
+
+impl ApplyPlan {
+    /// Disclosed sections considered by the plan: planned plus skipped.
+    pub fn offered(&self) -> usize {
+        self.items.len() + self.skipped.len()
+    }
+}
+
+/// Plan an apply for a trimmed pack without writing anything.
+///
+/// For each disclosed section (`trimmed.pack.sections`, in order) the body
+/// is fetched through `bodies` — the caller owns the store that holds the
+/// bodies, so this module stays I/O-free — and checked, in order:
+///
+/// 1. the pinned `content_hash` must be canonical lowercase SHA-256 hex,
+///    otherwise the section is skipped [`ApplySkipReason::HashMissing`]
+///    and no body is fetched for it;
+/// 2. `bodies` must return bytes, otherwise
+///    [`ApplySkipReason::BodyMissing`];
+/// 3. `sha256(body)` must equal the pinned hash, otherwise
+///    [`ApplySkipReason::HashMismatch`] — a mismatched body is never
+///    applied, whatever it contains;
+/// 4. the verified bytes must be valid UTF-8, otherwise
+///    [`ApplySkipReason::NonUtf8`] (refused, never lossily converted);
+/// 5. the text must be non-empty after trimming, otherwise
+///    [`ApplySkipReason::EmptyContent`].
+///
+/// A section passing every check becomes an [`ApplyItem`]. Sections the
+/// trim already withheld (`trimmed.skipped`) are never passed to `bodies`
+/// and never planned; only their count is carried into the plan.
+///
+/// This is the dry run: rendering or reporting the plan applies nothing.
+/// A caller with apply disabled (`apply == false`) stops here; only a
+/// caller that applies calls [`apply_pack`] with the plan.
+///
+/// Like [`trim_pack`], this function does not validate the pack; build
+/// through [`build_pack`] or load through [`load_pack`] first.
+pub fn plan_apply(
+    trimmed: &TrimmedPack,
+    bodies: &dyn Fn(&PackSectionRef) -> Option<Vec<u8>>,
+) -> ApplyPlan {
+    let mut items: Vec<ApplyItem> = Vec::new();
+    let mut skipped: Vec<ApplySkippedSection> = Vec::new();
+    for section in &trimmed.pack.sections {
+        let reason = if !is_sha256_hex(&section.content_hash) {
+            Some(ApplySkipReason::HashMissing)
+        } else if let Some(body) = bodies(section) {
+            if sha256_hex(&body) != section.content_hash {
+                Some(ApplySkipReason::HashMismatch)
+            } else {
+                match String::from_utf8(body) {
+                    Err(_) => Some(ApplySkipReason::NonUtf8),
+                    Ok(content) if content.trim().is_empty() => Some(ApplySkipReason::EmptyContent),
+                    Ok(content) => {
+                        items.push(ApplyItem {
+                            kind: section.kind,
+                            id: section.id.clone(),
+                            content,
+                            content_hash: section.content_hash.clone(),
+                        });
+                        None
+                    }
+                }
+            }
+        } else {
+            Some(ApplySkipReason::BodyMissing)
+        };
+        if let Some(reason) = reason {
+            skipped.push(ApplySkippedSection {
+                kind: section.kind,
+                id: section.id.clone(),
+                reason,
+            });
+        }
+    }
+    ApplyPlan {
+        pack_name: trimmed.pack.name.clone(),
+        pack_version: trimmed.pack.version,
+        pack_manifest_hash: trimmed.pack.manifest_hash(),
+        items,
+        skipped,
+        trim_skipped: trimmed.skipped.len(),
+    }
+}
+
+/// The entity an applied pack section is proposed about: one bucket per
+/// pack, following the external-import bucket pattern — a fixed generic
+/// prefix plus the pack name with whitespace run to `-`, capped so a long
+/// name cannot mint an unbounded entity. The pack name is identity here,
+/// never an inference about structure the pack does not have.
+fn apply_entity_name(pack_name: &str) -> String {
+    let bucket: String = pack_name
+        .chars()
+        .map(|ch| if ch.is_whitespace() { '-' } else { ch })
+        .take(80)
+        .collect();
+    let bucket = bucket.trim_matches('-');
+    if bucket.is_empty() {
+        "pack:unnamed".to_string()
+    } else {
+        format!("pack:{bucket}")
+    }
+}
+
+/// The vault observation kind a proposed section is recorded under.
+/// Acceptance carries this kind into the observation, and the vault only
+/// reads the kinds it knows, so a section kind the vault has no word for
+/// is proposed as a fact and keeps its real kind in the provenance;
+/// decisions keep their own kind.
+fn apply_observation_kind(kind: SectionKind) -> &'static str {
+    match kind {
+        SectionKind::Decision => "decision",
+        SectionKind::Rule | SectionKind::Skill | SectionKind::Connection => "fact",
+    }
+}
+
+/// Provenance for one applied proposal: who proposed it, and the pack and
+/// section identity it came from, so acceptance keeps the full lineage.
+fn apply_provenance(plan: &ApplyPlan, item: &ApplyItem) -> serde_json::Value {
+    serde_json::json!({
+        "user": crate::vault::acting_user(None),
+        "agent": "cli",
+        "source_kind": "context-pack",
+        "pack_name": plan.pack_name,
+        "pack_version": plan.pack_version,
+        "pack_manifest_hash": plan.pack_manifest_hash,
+        "section_kind": section_kind_name(item.kind),
+        "section_id": item.id,
+        "content_hash": item.content_hash,
+    })
+}
+
+/// One proposal an apply created or joined, in plan order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedProposal {
+    /// The kind of the source that was proposed.
+    pub kind: SectionKind,
+    /// The source id that was proposed.
+    pub id: String,
+    /// The proposal row id in the engine.
+    pub proposal_id: i64,
+    /// `true` when this call created the proposal; `false` when an
+    /// identical proposal was already waiting and this call joined it
+    /// (the engine's dedupe — re-applying a plan creates no duplicates).
+    pub created: bool,
+}
+
+/// The outcome of [`apply_pack`]: one [`AppliedProposal`] per planned item,
+/// beside the plan's skipped sections for a complete receipt.
+/// `offered == created + joined + skipped` always.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyReport {
+    /// Pack name from the plan.
+    pub pack_name: String,
+    /// Pack version from the plan.
+    pub pack_version: u32,
+    /// Manifest hash of the trimmed pack the plan was made from.
+    pub pack_manifest_hash: String,
+    /// Proposals created or joined, in plan order.
+    pub proposals: Vec<AppliedProposal>,
+    /// Disclosed sections the plan skipped; never proposed.
+    pub skipped: Vec<ApplySkippedSection>,
+}
+
+impl ApplyReport {
+    /// Disclosed sections considered: proposed (created or joined) plus
+    /// skipped.
+    pub fn offered(&self) -> usize {
+        self.proposals.len() + self.skipped.len()
+    }
+
+    /// Proposals newly created by this apply.
+    pub fn created_count(&self) -> usize {
+        self.proposals.iter().filter(|p| p.created).count()
+    }
+
+    /// Proposals that were already waiting and were joined, not duplicated.
+    pub fn joined_count(&self) -> usize {
+        self.proposals.len() - self.created_count()
+    }
+
+    /// Ids of proposals this apply created, in plan order.
+    pub fn created_ids(&self) -> Vec<i64> {
+        self.proposals
+            .iter()
+            .filter(|p| p.created)
+            .map(|p| p.proposal_id)
+            .collect()
+    }
+
+    /// Ids of already-waiting proposals this apply joined, in plan order.
+    pub fn joined_ids(&self) -> Vec<i64> {
+        self.proposals
+            .iter()
+            .filter(|p| !p.created)
+            .map(|p| p.proposal_id)
+            .collect()
+    }
+}
+
+/// Apply a plan: propose each planned body through the engine's existing
+/// propose path — the same call `vault propose` and the external importer
+/// make ([`MemoryEngine::propose_belief_with`]), with richer provenance.
+///
+/// Each item is proposed about the entity [`apply_entity_name`] derives
+/// from the pack name (`pack:<pack name>`), as a `fact` (a `decision`
+/// section keeps the `decision` kind), at confidence 0.9, with provenance
+/// naming the pack, its manifest hash and the section. Proposals are not
+/// beliefs: they land in the proposals table, so recall and search cannot
+/// see them until a person accepts one.
+///
+/// Idempotent: the engine dedupes an identical still-open proposal for the
+/// same entity, so re-applying the same plan joins the waiting proposals
+/// (`created == false`) instead of duplicating them.
+///
+/// Returns `Err` on the first engine failure, naming the section; items
+/// already proposed by this call stay proposed (each propose is its own
+/// insert, as in the external importer). An item with empty content —
+/// impossible from [`plan_apply`], possible in a hand-built plan — is
+/// refused before anything is proposed.
+pub fn apply_pack(engine: &MemoryEngine, plan: &ApplyPlan) -> Result<ApplyReport> {
+    for item in &plan.items {
+        ensure!(
+            !item.content.trim().is_empty(),
+            "pack section {}:{} has empty content and cannot be proposed",
+            section_kind_name(item.kind),
+            item.id
+        );
+    }
+    let entity_name = apply_entity_name(&plan.pack_name);
+    let now = now_ms();
+    let mut proposals: Vec<AppliedProposal> = Vec::with_capacity(plan.items.len());
+    for item in &plan.items {
+        let (proposal_id, created) = engine
+            .propose_belief_with(
+                &entity_name,
+                EntityKind::Other,
+                item.content.trim(),
+                apply_observation_kind(item.kind),
+                0.9,
+                &apply_provenance(plan, item).to_string(),
+                now,
+                None,
+                None,
+            )
+            .with_context(|| {
+                format!(
+                    "cannot propose pack section {}:{}",
+                    section_kind_name(item.kind),
+                    item.id
+                )
+            })?;
+        proposals.push(AppliedProposal {
+            kind: item.kind,
+            id: item.id.clone(),
+            proposal_id,
+            created,
+        });
+    }
+    Ok(ApplyReport {
+        pack_name: plan.pack_name.clone(),
+        pack_version: plan.pack_version,
+        pack_manifest_hash: plan.pack_manifest_hash.clone(),
+        proposals,
+        skipped: plan.skipped.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1915,5 +2266,270 @@ mod tests {
         );
         let verified = verify_export_dir(dir.path()).expect("manifest-only export verifies");
         assert_eq!(verified, pack);
+    }
+
+    fn sample_bodies() -> std::collections::HashMap<String, Vec<u8>> {
+        [
+            ("rule-base", b"always run tests".to_vec()),
+            ("skill-triage", b"skill body".to_vec()),
+            ("decision-118", b"ship weekly".to_vec()),
+            ("repo-api", b"repo pointer".to_vec()),
+        ]
+        .into_iter()
+        .map(|(id, body)| (id.to_string(), body))
+        .collect()
+    }
+
+    fn apply_skip_pairs(plan: &ApplyPlan) -> Vec<(&str, ApplySkipReason)> {
+        plan.skipped
+            .iter()
+            .map(|s| (s.id.as_str(), s.reason))
+            .collect()
+    }
+
+    fn full_sample_plan() -> (ContextPack, TrimmedPack, ApplyPlan) {
+        let pack = sample_pack();
+        let viewer = grants(&["team-payments"], &["proj-payments"]);
+        let trimmed = trim_pack(&pack, &viewer, &denied(&[]), None);
+        let bodies = sample_bodies();
+        let plan = plan_apply(&trimmed, &|section: &PackSectionRef| {
+            bodies.get(&section.id).cloned()
+        });
+        (pack, trimmed, plan)
+    }
+
+    #[test]
+    fn plan_apply_verifies_hashes_and_reconciles() {
+        let pack = sample_pack();
+        let viewer = grants(&["team-payments"], &["proj-payments"]);
+        let trimmed = trim_pack(&pack, &viewer, &denied(&[]), None);
+
+        // The skill body was tampered with after pinning; the decision body
+        // cannot be fetched at all. Neither may be planned, let alone applied.
+        let mut bodies = sample_bodies();
+        bodies.insert("skill-triage".to_string(), b"tampered skill".to_vec());
+        bodies.remove("decision-118");
+
+        let plan = plan_apply(&trimmed, &|section: &PackSectionRef| {
+            bodies.get(&section.id).cloned()
+        });
+        assert_eq!(plan.pack_name, pack.name);
+        assert_eq!(plan.pack_version, pack.version);
+        assert_eq!(plan.pack_manifest_hash, trimmed.pack.manifest_hash());
+        assert_eq!(plan.trim_skipped, 1, "repo-api was withheld by the trim");
+        assert_eq!(plan.offered(), trimmed.disclosed());
+        assert_eq!(plan.offered(), plan.items.len() + plan.skipped.len());
+        assert_eq!(
+            apply_skip_pairs(&plan),
+            vec![
+                ("skill-triage", ApplySkipReason::HashMismatch),
+                ("decision-118", ApplySkipReason::BodyMissing),
+            ]
+        );
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].id, "rule-base");
+        assert_eq!(plan.items[0].kind, SectionKind::Rule);
+        assert_eq!(plan.items[0].content, "always run tests");
+        assert_eq!(
+            plan.items[0].content_hash,
+            section_by_id(&pack, "rule-base").content_hash
+        );
+
+        // Applying the plan proposes only the verified body.
+        let engine = MemoryEngine::open_in_memory().expect("in-memory vault");
+        let report = apply_pack(&engine, &plan).expect("plan applies");
+        assert_eq!(report.created_count(), 1);
+        let waiting = engine
+            .list_proposals(Some("proposed"), now_ms())
+            .expect("proposals list");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].content, "always run tests");
+    }
+
+    #[test]
+    fn plan_apply_refuses_non_utf8_empty_and_hashless_bodies() {
+        let pack = build_pack(
+            spec(),
+            vec![
+                PackSectionRef::from_content(SectionKind::Rule, "rule-binary", &[0xff, 0x00, 0xfe]),
+                PackSectionRef::from_content(SectionKind::Skill, "skill-blank", b"   "),
+                PackSectionRef::from_content(SectionKind::Decision, "decision-ok", b"ship weekly"),
+            ],
+        )
+        .expect("pack builds");
+        let viewer = grants(&["team-payments"], &["proj-payments"]);
+        let mut trimmed = trim_pack(&pack, &viewer, &denied(&[]), None);
+        assert_eq!(trimmed.disclosed(), 3);
+
+        let bodies: std::collections::HashMap<String, Vec<u8>> = [
+            ("rule-binary", vec![0xff, 0x00, 0xfe]),
+            ("skill-blank", b"   ".to_vec()),
+            ("decision-ok", b"ship weekly".to_vec()),
+            ("conn-hashless", b"anything".to_vec()),
+        ]
+        .into_iter()
+        .map(|(id, body)| (id.to_string(), body))
+        .collect();
+
+        // A hand-built ref whose pinned hash is not canonical can never be
+        // verified, whatever body the callback returns for it.
+        trimmed.pack.sections.push(PackSectionRef::with_hash(
+            SectionKind::Connection,
+            "conn-hashless",
+            "not-a-hash",
+        ));
+
+        let plan = plan_apply(&trimmed, &|section: &PackSectionRef| {
+            bodies.get(&section.id).cloned()
+        });
+        assert_eq!(plan.offered(), 4);
+        assert_eq!(plan.offered(), plan.items.len() + plan.skipped.len());
+        assert_eq!(
+            apply_skip_pairs(&plan),
+            vec![
+                ("rule-binary", ApplySkipReason::NonUtf8),
+                ("skill-blank", ApplySkipReason::EmptyContent),
+                ("conn-hashless", ApplySkipReason::HashMissing),
+            ]
+        );
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].id, "decision-ok");
+        assert_eq!(plan.items[0].content, "ship weekly");
+    }
+
+    #[test]
+    fn apply_pack_creates_proposals_invisible_until_accepted() {
+        let (_pack, _trimmed, plan) = full_sample_plan();
+        assert_eq!(plan.items.len(), 3);
+        assert!(plan.skipped.is_empty(), "{plan:?}");
+
+        let engine = MemoryEngine::open_in_memory().expect("in-memory vault");
+        let now = now_ms();
+        // Planning is the dry run: nothing has been written yet.
+        assert!(
+            engine
+                .list_proposals(Some("proposed"), now)
+                .expect("proposals list")
+                .is_empty(),
+            "plan_apply alone must not write"
+        );
+
+        let report = apply_pack(&engine, &plan).expect("plan applies");
+        assert_eq!(report.offered(), 3);
+        assert_eq!(
+            report.offered(),
+            report.created_count() + report.joined_count() + report.skipped.len()
+        );
+        assert_eq!(report.created_count(), 3);
+        assert_eq!(report.joined_count(), 0);
+        let created = report.created_ids();
+        assert_eq!(created.len(), 3);
+        let unique: BTreeSet<i64> = created.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "each proposal has its own id");
+
+        let waiting = engine
+            .list_proposals(Some("proposed"), now_ms())
+            .expect("proposals list");
+        assert_eq!(waiting.len(), 3);
+        for proposal in &waiting {
+            assert_eq!(proposal.entity_name, "pack:backend-cohort");
+            assert_eq!(proposal.status, "proposed");
+            assert!(
+                proposal
+                    .provenance
+                    .contains("\"source_kind\":\"context-pack\"")
+            );
+            assert!(
+                proposal
+                    .provenance
+                    .contains("\"pack_name\":\"backend cohort\"")
+            );
+        }
+        let by_content = |content: &str| {
+            waiting
+                .iter()
+                .find(|p| p.content == content)
+                .unwrap_or_else(|| panic!("no proposal with content {content:?}"))
+        };
+        assert_eq!(by_content("always run tests").kind, "fact");
+        let decision = by_content("ship weekly");
+        assert_eq!(decision.kind, "decision");
+        assert!(
+            decision
+                .provenance
+                .contains("\"section_id\":\"decision-118\"")
+        );
+        assert!(
+            decision
+                .provenance
+                .contains(&section_by_id(&_pack, "decision-118").content_hash)
+        );
+
+        // Invisible until accepted: observation search sees none of it.
+        let after = now_ms();
+        assert!(
+            engine
+                .search_observations("always", 10, after)
+                .expect("search")
+                .is_empty(),
+            "unaccepted pack content must not surface in search"
+        );
+        assert!(
+            engine
+                .search_observations("weekly", 10, after)
+                .expect("search")
+                .is_empty()
+        );
+
+        // Accepting one proposal makes exactly that one visible.
+        let rule_id = report.proposals[0].proposal_id;
+        assert_eq!(report.proposals[0].id, "rule-base");
+        engine
+            .accept_proposal(rule_id, "tester", after)
+            .expect("acceptance");
+        let hits = engine
+            .search_observations("always", 10, now_ms())
+            .expect("search after acceptance");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0.content, "always run tests");
+        assert!(
+            engine
+                .search_observations("weekly", 10, now_ms())
+                .expect("search")
+                .is_empty(),
+            "still-unaccepted sections stay invisible"
+        );
+    }
+
+    #[test]
+    fn reapplying_a_plan_joins_proposals_without_duplicates() {
+        let (_pack, _trimmed, plan) = full_sample_plan();
+        let engine = MemoryEngine::open_in_memory().expect("in-memory vault");
+
+        let first = apply_pack(&engine, &plan).expect("first apply");
+        assert_eq!(first.created_count(), 3);
+        assert_eq!(first.joined_count(), 0);
+
+        let second = apply_pack(&engine, &plan).expect("second apply");
+        assert_eq!(second.created_count(), 0);
+        assert_eq!(second.joined_count(), 3);
+        assert_eq!(
+            second.joined_ids(),
+            first.created_ids(),
+            "re-apply joins the same waiting proposals"
+        );
+        assert_eq!(
+            second
+                .proposals
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rule-base", "skill-triage", "decision-118"]
+        );
+
+        let waiting = engine
+            .list_proposals(Some("proposed"), now_ms())
+            .expect("proposals list");
+        assert_eq!(waiting.len(), 3, "no duplicate proposals were created");
     }
 }
