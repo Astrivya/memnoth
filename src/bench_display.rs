@@ -348,6 +348,18 @@ pub fn total_solved(observations: &[Observation]) -> usize {
     })
 }
 
+/// The total number of attempted trials across every observation.
+///
+/// "Attempted" and "cases" name the same recorded `observation.total`, so this
+/// is exactly [`total_cases`] — a pure composition of that helper, not a second
+/// summation. No I/O, clock or global state is touched and nothing is invented:
+/// every caller gets the very figure [`total_cases`] already reports, so the two
+/// can never drift. The sum saturates at [`usize::MAX`] just as [`total_cases`]
+/// does, and an empty slice yields zero.
+pub fn total_attempted(observations: &[Observation]) -> usize {
+    total_cases(observations)
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -822,5 +834,75 @@ mod total_solved_tests {
         obs.seed = None;
         obs.dataset.clear();
         assert_eq!(total_solved(&[obs]), 47);
+    }
+}
+
+#[cfg(test)]
+mod total_attempted_tests {
+    use super::*;
+
+    fn observation(total: usize) -> Observation {
+        Observation {
+            solved: 0,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_sums_for_empty_single_mixed_and_overflow() {
+        // (totals, expected attempted count) — identical to `total_cases`.
+        let cases: [(&[usize], usize); 6] = [
+            (&[], 0),                                   // empty slice
+            (&[500], 500),                              // single observation
+            (&[47, 500, 1, 0], 548),                    // mixed totals
+            (&[usize::MAX - 1, 1], usize::MAX),         // exactly max, no overflow
+            (&[usize::MAX, 1], usize::MAX),             // overflow saturates
+            (&[usize::MAX, usize::MAX, 1], usize::MAX), // repeated overflow
+        ];
+
+        for (totals, expected) in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            assert_eq!(
+                total_attempted(&observations),
+                expected,
+                "totals={totals:?}"
+            );
+            // Deterministic: the same slice gives the same count.
+            assert_eq!(
+                total_attempted(&observations),
+                total_attempted(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn equals_total_cases_for_every_table_row() {
+        // Pure composition: attempted is the very count `total_cases` already
+        // reports — never a second, independently-derived figure.
+        let cases: [&[usize]; 6] = [
+            &[],
+            &[500],
+            &[47, 500, 1, 0],
+            &[usize::MAX - 1, 1],
+            &[usize::MAX, 1],
+            &[usize::MAX, usize::MAX, 1],
+        ];
+
+        for totals in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            assert_eq!(
+                total_attempted(&observations),
+                total_cases(&observations),
+                "totals={totals:?}"
+            );
+        }
     }
 }

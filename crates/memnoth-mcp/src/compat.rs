@@ -102,6 +102,15 @@ pub fn canonical_for_alias(alias: &str) -> Option<&'static str> {
     resolve(alias)
 }
 
+/// Whether `alias` is an exact, case-sensitive compat alias key — the boolean
+/// view of `canonical_for_alias`, composed from it rather than re-derived from
+/// the table, so there is no second alias map to drift. Unknown keys and blank
+/// input are `false`; matching follows the same exact rule `resolve` applies.
+/// No I/O, no clock.
+pub fn is_alias(alias: &str) -> bool {
+    canonical_for_alias(alias).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +401,71 @@ mod tests {
                 "canonical_for_alias({rival}) left the native surface"
             );
         }
+    }
+
+    #[test]
+    fn is_alias_accepts_every_real_alias_exactly() {
+        // (exact alias key, canonical target) — one row per table entry.
+        let cases: [(&str, &str); 6] = [
+            ("add_memory", "mem_add_fact"),
+            ("create_entities", "mem_add_fact"),
+            ("recall", "mem_search"),
+            ("retain", "mem_ingest"),
+            ("search_memory", "mem_search"),
+            ("search_nodes", "mem_search"),
+        ];
+        for (alias, target) in cases {
+            assert!(is_alias(alias), "is_alias({alias}) must be true");
+            assert_eq!(canonical_for_alias(alias), Some(target));
+            assert_eq!(
+                is_alias(alias),
+                canonical_for_alias(alias).is_some(),
+                "is_alias({alias}) disagrees with canonical_for_alias"
+            );
+        }
+    }
+
+    #[test]
+    fn is_alias_rejects_unknown_blank_and_case_variants() {
+        // Every one of these must be false: no invented key, no fuzzy match.
+        let cases: [&str; 9] = [
+            "",                  // blank
+            "   ",               // whitespace-only is not a key
+            "forget_everything", // unmapped rival name
+            "mem_search",        // native names pass through, never aliases
+            "mem_ingest",
+            "mem_add_fact",
+            "Retain", // case variants are not exact keys
+            "RECALL",
+            "Add_Memory",
+        ];
+        for alias in cases {
+            assert!(!is_alias(alias), "is_alias({alias:?}) must be false");
+            assert_eq!(
+                is_alias(alias),
+                canonical_for_alias(alias).is_some(),
+                "is_alias({alias:?}) disagrees with canonical_for_alias"
+            );
+        }
+    }
+
+    #[test]
+    fn is_alias_agrees_with_alias_pairs() {
+        for (rival, native) in alias_pairs() {
+            assert!(
+                is_alias(rival),
+                "is_alias({rival}) disagrees with alias_pairs"
+            );
+            assert_eq!(canonical_for_alias(rival), Some(native));
+            assert_eq!(is_alias(rival), canonical_for_alias(rival).is_some());
+        }
+        // Every pair alias_pairs reports is an alias, with no invented `true`.
+        assert_eq!(
+            alias_pairs()
+                .iter()
+                .filter(|(rival, _)| is_alias(rival))
+                .count(),
+            alias_pairs().len()
+        );
     }
 }
