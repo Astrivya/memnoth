@@ -539,22 +539,24 @@ fn schema_lint_annotations_present_and_destructive_set_pinned() {
             destructive.push(name.to_string());
         }
     }
-    // KNOWN GAP (expected-failure): the spec's own test for `false` is "only
-    // additive updates". Closing or releasing environment state is not
-    // additive, so `agent_session_close`, `coord_leave` and `coord_release`
-    // belong in the set beside the vault closers already pinned there.
-    // Marking them destructive (the builder already has the annotation
-    // shape) empties the gap; this pin then inverts to the full set.
+    // The spec's own test for `false` is "only additive updates". Closing or
+    // releasing environment state is not additive, so the closers and
+    // releasers (`agent_session_close`, `coord_leave`, `coord_release`) are
+    // pinned beside the vault closers. A new destructive tool must join this
+    // set deliberately.
     assert_eq!(
         destructive,
         vec![
+            "agent_session_close".to_string(),
+            "coord_leave".to_string(),
+            "coord_release".to_string(),
             "mem_forget".to_string(),
             "mem_ingest".to_string(),
             "mem_merge".to_string(),
             "mem_supersede".to_string(),
         ],
-        "KNOWN GAP pin: destructive set changed — if the missing closers were \
-         marked, assert the full expected set here instead"
+        "destructive set changed: a closing/releasing verb needs a deliberate \
+         decision here"
     );
 }
 

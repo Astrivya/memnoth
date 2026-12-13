@@ -78,16 +78,16 @@
       "toolSchemaCost": {
         "//": "Bytes of the tools/list payload each profile makes a host pay - the context tax, published instead of asserted. Every rival in this category publishes this number (1.9K / ~7K / 11.6K / 170 tokens); memnoth published none. Filled in by `cargo test -p memnoth-mcp -- --ignored regenerate_manifest_schema_cost` after a build, and a test fails if these ever drift from the shipping definitions.",
         "bytesPerProfile": {
-          "agent": 3396,
+          "agent": 3395,
           "code": 21757,
-          "coord": 7531,
-          "full": 44605,
+          "coord": 7529,
+          "full": 44603,
           "memory": 22177,
           "micro": 3203
         }
       },
       "writeApproval": {
-        "//": "Bulk or identity-changing writes (mem_ingest, mem_merge, mem_supersede, mem_forget) are confirmed before they run, using multi-round-trip elicitation (SEP-2322). Elicitation is a core client capability, NOT an extension id, so it is named here rather than in `extensions`. Hosts that do not declare it are never asked and keep the old synchronous behaviour. Set MEMNOTH_MCP_WRITE_APPROVAL=off to answer without asking.",
+        "//": "Bulk or identity-changing writes (mem_ingest, mem_merge, mem_supersede, mem_forget) are confirmed before they run, using multi-round-trip elicitation (SEP-2322). Elicitation is a core client capability, NOT an extension id, so it is named here rather than in `extensions`. Hosts that do not declare it are refused confirmed writes rather than run unasked. Set MEMNOTH_MCP_WRITE_APPROVAL=off only if the operator accepts running confirmed writes without confirmation.",
         "confirmedTools": [
           "mem_ingest",
           "mem_merge",

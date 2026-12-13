@@ -960,10 +960,12 @@ fn csrf_ok(required: bool, header: Option<&str>) -> bool {
 
 /// The scope that would allow this call, when the presented token lacks it.
 ///
-/// `None` covers two cases that both mean "nothing to enforce": a read-only
-/// tool, and a transport with no OAuth boundary (`scopes == None`, which is
-/// stdio and open loopback). `Some(scope)` is a refusal that names the smallest
-/// grant that fixes it.
+/// `None` means there is nothing to refuse: an unknown tool (the dispatcher
+/// reports it), or a transport with no OAuth boundary (`scopes == None`,
+/// which is stdio, open loopback and the static bearer). On an authenticated
+/// transport a known read tool still needs a read grant — `mcp:read` or
+/// `mcp:write` — and a mutating tool needs its exact scope. `Some(scope)` is
+/// a refusal that names the smallest grant that fixes it.
 fn denied_scope(
     tool: &str,
     scopes: Option<&[String]>,
@@ -971,15 +973,31 @@ fn denied_scope(
 ) -> Option<&'static str> {
     // Team tools read a shared vault. A static bearer has no per-user identity,
     // so "which teammate did this?" would be unanswerable; refuse fail-closed
-    // even when a long-lived token carries the scope.
+    // even when a long-lived token carries the scope. This gate is stricter
+    // than the read grant below, and the mint pairs the team scope with
+    // `mcp:read`, so it stays the only check these two tools need.
     if matches!(tool, "mem_search_team" | "vault_asof_team") {
         let granted = scopes?;
         return (principal.is_none() || !granted.iter().any(|scope| scope == TEAM_VAULT_SCOPE))
             .then_some(TEAM_VAULT_SCOPE);
     }
-    let required = crate::required_scope(tool)?;
     let granted = scopes?;
-    (!granted.iter().any(|scope| scope == required)).then_some(required)
+    if let Some(required) = crate::required_scope(tool) {
+        return (!granted.iter().any(|scope| scope == required)).then_some(required);
+    }
+    // No mutating scope: a registered read-only tool, the `kg_more` hatch
+    // that reaches read tools by name, or a name nothing owns. Only the
+    // first two are this gate's business — an unknown tool is the
+    // dispatcher's error to report, not a scope refusal.
+    let is_known_read = crate::is_registered_tool(tool) || tool == "kg_more";
+    if is_known_read
+        && !granted
+            .iter()
+            .any(|scope| matches!(scope.as_str(), "mcp:read" | "mcp:write"))
+    {
+        return Some("mcp:read");
+    }
+    None
 }
 
 async fn read_request<R>(reader: &mut R) -> Result<Option<HttpRequest>>
@@ -1211,11 +1229,28 @@ mod tests {
     #[test]
     fn an_authenticated_transport_requires_the_scope_the_tool_needs() {
         let none: &[String] = &[];
+        let read = vec!["mcp:read".to_string()];
         let write = vec!["mcp:write".to_string()];
+        // A read still needs a read grant on an authenticated transport: a
+        // verified token carrying neither `mcp:read` nor `mcp:write` reads
+        // nothing, and the refusal names the smallest grant that fixes it.
         assert_eq!(
             denied_scope("mem_search", Some(none), Some("user-1")),
+            Some("mcp:read")
+        );
+        assert_eq!(
+            denied_scope("mem_search", Some(&read), Some("user-1")),
+            None
+        );
+        assert_eq!(
+            denied_scope("mem_search", Some(&write), Some("user-1")),
             None,
-            "a read needs nothing beyond the profile"
+            "the write tier satisfies a read"
+        );
+        assert_eq!(
+            denied_scope("kg_more", Some(none), Some("user-1")),
+            Some("mcp:read"),
+            "the hatch that reaches read tools by name needs the read grant too"
         );
         assert_eq!(
             denied_scope("mem_add_fact", None, None),
@@ -1232,10 +1267,44 @@ mod tests {
             None
         );
         assert_eq!(
+            denied_scope("mem_add_fact", Some(&read), Some("user-1")),
+            Some("mcp:write"),
+            "the read tier never satisfies a write"
+        );
+        assert_eq!(
             denied_scope("not_a_tool", Some(none), Some("user-1")),
             None,
             "unknown tools are the dispatcher's error, not a scope refusal"
         );
+    }
+
+    #[test]
+    fn agent_tools_need_the_write_scope_on_an_authenticated_transport() {
+        // These tools dispatch through the bridge after this check, so the
+        // registry row is the only thing standing between a read-only
+        // bearer and a harness session. Every member of the family needs
+        // the write tier.
+        let none: &[String] = &[];
+        let read = vec!["mcp:read".to_string()];
+        let write = vec!["mcp:write".to_string()];
+        for tool in crate::agent::AGENT_TOOLS {
+            assert_eq!(
+                denied_scope(tool, Some(none), Some("user-1")),
+                Some("mcp:write"),
+                "{tool} without any scope"
+            );
+            assert_eq!(
+                denied_scope(tool, Some(&read), Some("user-1")),
+                Some("mcp:write"),
+                "{tool} with only the read tier"
+            );
+            assert_eq!(denied_scope(tool, Some(&write), Some("user-1")), None);
+            assert_eq!(
+                denied_scope(tool, None, None),
+                None,
+                "{tool} on a transport with no OAuth boundary"
+            );
+        }
     }
 
     #[test]

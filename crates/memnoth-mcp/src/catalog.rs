@@ -237,7 +237,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 "string",
                 "Session id returned by coord_join",
             )],
-            WRITE,
+            DESTRUCTIVE,
             coord_ok_schema(),
         ),
         tool(
@@ -269,7 +269,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "Path glob previously claimed via coord_claim",
                 ),
             ],
-            WRITE,
+            DESTRUCTIVE,
         ),
         tool(
             "coord_status",

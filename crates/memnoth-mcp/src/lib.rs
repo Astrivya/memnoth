@@ -2681,6 +2681,62 @@ tool_def!(
     CacheClass::Session,
 );
 
+// ── agent-session surface ────────────────────────────────────────────────
+// Registered so the transport scope table can see these tools (see
+// `required_scope`): execution stays with the async bridge in `agent.rs`,
+// which intercepts `agent_*` calls before this registry ever runs. Every
+// member of the family is classified mutating, including the two the wire
+// advertises as reads, so a read-only bearer cannot drive or observe a
+// harness session someone else's token created.
+tool_def!(
+    TOOL_AGENT_SESSION_NEW,
+    "agent_session_new",
+    "Start a harness agent session",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_AGENT_SESSION_CLOSE,
+    "agent_session_close",
+    "Close a harness agent session",
+    Approval::MutatesWorkspace,
+    CostClass::Cheap,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_AGENT_PROMPT,
+    "agent_prompt",
+    "Submit a prompt to a harness agent session",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::Session,
+);
+tool_def!(
+    TOOL_AGENT_WAIT,
+    "agent_wait",
+    "Wait for a harness session condition",
+    Approval::MutatesWorkspace,
+    CostClass::Moderate,
+    CacheClass::NoStore,
+);
+tool_def!(
+    TOOL_AGENT_EVENTS,
+    "agent_events",
+    "Read a harness session's event tail",
+    Approval::MutatesWorkspace,
+    CostClass::Cheap,
+    CacheClass::NoStore,
+);
+tool_def!(
+    TOOL_AGENT_SET_MODEL,
+    "agent_set_model",
+    "Switch a harness session's model",
+    Approval::MutatesWorkspace,
+    CostClass::Cheap,
+    CacheClass::Session,
+);
+
 /// Build the [`Registry`] that backs [`tools/call`] for the full tool set.
 ///
 /// Every [`Tool`] impl is a thin shim: argument parsing and the actual work
@@ -2698,11 +2754,22 @@ static MCP_REGISTRY: LazyLock<Registry> = LazyLock::new(mcp_registry);
 
 /// The scope an authenticated transport must present to call `tool`.
 ///
-/// Read-only tools need none; a mutating tool needs `mcp:write`, a destructive
-/// one `mcp:admin`. `None` also means "not a registry tool" — the transport
+/// Read-only tools need none beyond the read grant the transport checks
+/// separately; a mutating tool needs `mcp:write`, a destructive one
+/// `mcp:admin`. `None` also means "not a registry tool" — the transport
 /// lets the dispatcher answer that with its own unknown-tool error.
 pub fn required_scope(tool: &str) -> Option<&'static str> {
     MCP_REGISTRY.required_scope(tool)
+}
+
+/// Whether `tool` is in the registry at all, read-only tools included.
+///
+/// `required_scope` cannot answer this: it returns `None` for a read-only
+/// tool and for a tool that does not exist alike, and the transport must
+/// tell them apart (a known read still needs its read grant; an unknown
+/// name is the dispatcher's error to report).
+pub fn is_registered_tool(tool: &str) -> bool {
+    MCP_REGISTRY.names().contains(&tool)
 }
 
 /// Environment switch for a memory reader that must not mutate the vault.
@@ -3430,6 +3497,60 @@ fn mcp_registry() -> Registry {
         call: |args, _surface| crate::kg_tools::call("kg_why", args),
     });
 
+    // ── agent-session surface ────────────────────────────────────────────
+    // Scope registration only: the bridge intercepts these calls before the
+    // synchronous dispatcher, so a body here would be dead code pretending
+    // to run. Failing loudly keeps a future dispatch change from silently
+    // executing a stub in place of the bridge.
+    registry.add(McpTool {
+        def: &TOOL_AGENT_SESSION_NEW,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_session_new` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_AGENT_SESSION_CLOSE,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_session_close` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_AGENT_PROMPT,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_prompt` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_AGENT_WAIT,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_wait` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_AGENT_EVENTS,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_events` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+    registry.add(McpTool {
+        def: &TOOL_AGENT_SET_MODEL,
+        call: |_args, _surface| {
+            anyhow::bail!(
+                "`agent_set_model` is dispatched by the harness bridge, not the synchronous registry"
+            )
+        },
+    });
+
     registry
 }
 
@@ -3655,12 +3776,36 @@ mod tool_bus_tests {
             }
         }
         for name in &names {
+            // The agent-session family is registered for its scope tier but
+            // deliberately has no `full` row: it is transport-gated to the
+            // Agent profile behind the bridge, never advertised by Full
+            // over stdio — the same exception the profile-membership test
+            // makes for `TOOL_PROFILES`.
+            if agent::AGENT_TOOLS.contains(name) {
+                continue;
+            }
             assert!(
                 memnoth_capability::TOOL_PROFILES
                     .iter()
                     .any(|(row, profiles)| row == name
                         && profiles.contains(&memnoth_capability::Profile::Full)),
                 "`{name}` is in the MCP registry but has no `full` row in the shared table"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_tools_are_registered_as_mutating_for_scope_checks() {
+        // The bridge dispatches these tools outside the registry, so without
+        // a row here the transport saw no required scope and a read-only
+        // bearer could drive harness sessions. Registration is what makes
+        // `required_scope` (and the read-only-server refusal) see them.
+        for name in agent::AGENT_TOOLS {
+            assert!(is_registered_tool(name), "`{name}` is not registered");
+            assert_eq!(
+                required_scope(name),
+                Some("mcp:write"),
+                "`{name}` must require the write scope on authenticated transports"
             );
         }
     }
@@ -7302,7 +7447,7 @@ fn agent_tool_definitions() -> Vec<Value> {
                 "string",
                 "Session id returned by agent_session_new",
             )],
-            WRITE,
+            DESTRUCTIVE,
         ),
         tool(
             "agent_prompt",
