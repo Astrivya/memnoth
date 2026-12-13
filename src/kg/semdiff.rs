@@ -554,6 +554,48 @@ pub(crate) fn semantic_diff_graphs(
     Ok(semantic_diff(&base, &head))
 }
 
+/// Counts-only view of a [`SemanticDiffReceipt`]: the row counts a caller
+/// needs without carrying the receipt's lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DiffSummary {
+    /// Declarations only in the head snapshot (`receipt.added` rows).
+    pub added: usize,
+    /// Declarations only in the base snapshot (`receipt.removed` rows).
+    pub removed: usize,
+    /// Matched identities with differing attributes (`receipt.changed` rows).
+    pub changed: usize,
+    /// Renames identified by identity matching. Always zero for a receipt
+    /// from [`semantic_diff`]: a rename changes the identity (path or
+    /// qualified name), so it surfaces as one removal plus one addition
+    /// and is never guessed into a rename.
+    pub renamed: usize,
+}
+
+/// Summarize a receipt into its added, removed, changed and renamed counts.
+///
+/// Pure: the counts are the lengths of the receipt's own rows, matching
+/// `receipt.counts.added` / `removed` / `changed`. There is no renamed
+/// row in a receipt to count — see [`DiffSummary::renamed`].
+#[allow(dead_code)] // a later slice wires this into rendering; tests exercise it here
+pub fn summarize_diff(diff: &SemanticDiffReceipt) -> DiffSummary {
+    DiffSummary {
+        added: diff.added.len(),
+        removed: diff.removed.len(),
+        changed: diff.changed.len(),
+        renamed: 0,
+    }
+}
+
+/// Render a summary as deterministic text: one `name: count` line per
+/// count, in field order, each line newline-terminated.
+#[allow(dead_code)] // a later slice wires this into rendering; tests exercise it here
+pub fn render_summary_text(summary: &DiffSummary) -> String {
+    format!(
+        "added: {}\nremoved: {}\nchanged: {}\nrenamed: {}\n",
+        summary.added, summary.removed, summary.changed, summary.renamed
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -899,6 +941,128 @@ mod tests {
         assert_eq!(
             receipt.counts.offered + receipt.counts.skipped,
             receipt.counts.total
+        );
+    }
+
+    #[test]
+    fn summary_counts_match_the_receipt_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_graph(
+            &dir.path().join("base.db"),
+            &[
+                ("src/b.rs", &[sym("gone", "fn", 3, None, false)]),
+                (
+                    "src/a.rs",
+                    &[
+                        sym("beta", "fn", 20, None, false),
+                        sym("stable", "fn", 1, None, true),
+                        sym("alpha", "fn", 10, Some("Outer"), true),
+                    ],
+                ),
+            ],
+            &[],
+        );
+        let head = write_graph(
+            &dir.path().join("head.db"),
+            &[
+                (
+                    "src/a.rs",
+                    &[
+                        sym("alpha", "fn", 13, Some("Outer"), true),
+                        sym("stable", "fn", 1, None, true),
+                        sym("beta", "method", 20, None, true),
+                    ],
+                ),
+                ("src/b.rs", &[sym("newbie", "fn", 3, None, false)]),
+            ],
+            &[],
+        );
+
+        let receipt = semantic_diff(
+            &snapshot(&base, "base", Precision::Lexical),
+            &snapshot(&head, "head", Precision::Lexical),
+        );
+        let summary = summarize_diff(&receipt);
+
+        assert_eq!(
+            summary,
+            DiffSummary {
+                added: 1,
+                removed: 1,
+                changed: 2,
+                renamed: 0,
+            }
+        );
+        assert_eq!(summary.added, receipt.counts.added);
+        assert_eq!(summary.removed, receipt.counts.removed);
+        assert_eq!(summary.changed, receipt.counts.changed);
+
+        let expected = "added: 1\nremoved: 1\nchanged: 2\nrenamed: 0\n";
+        assert_eq!(render_summary_text(&summary), expected);
+        // Same summary, same bytes: rendering carries no hidden state.
+        assert_eq!(render_summary_text(&summary), expected);
+    }
+
+    #[test]
+    fn empty_diff_summarizes_to_zeroes() {
+        let receipt = semantic_diff(
+            &GraphSnapshot::new("base", Precision::Lexical, Vec::new(), Vec::new()),
+            &GraphSnapshot::new("head", Precision::Lexical, Vec::new(), Vec::new()),
+        );
+
+        let summary = summarize_diff(&receipt);
+
+        assert_eq!(summary, DiffSummary::default());
+        assert_eq!(
+            summary,
+            DiffSummary {
+                added: 0,
+                removed: 0,
+                changed: 0,
+                renamed: 0,
+            }
+        );
+        assert_eq!(
+            render_summary_text(&summary),
+            "added: 0\nremoved: 0\nchanged: 0\nrenamed: 0\n"
+        );
+    }
+
+    #[test]
+    fn a_rename_surfaces_as_added_plus_removed_never_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write_graph(
+            &dir.path().join("base.db"),
+            &[("src/a.rs", &[sym("old_name", "fn", 1, None, false)])],
+            &[],
+        );
+        let head = write_graph(
+            &dir.path().join("head.db"),
+            &[("src/a.rs", &[sym("new_name", "fn", 1, None, false)])],
+            &[],
+        );
+
+        let receipt = semantic_diff(
+            &snapshot(&base, "base", Precision::Lexical),
+            &snapshot(&head, "head", Precision::Lexical),
+        );
+        let summary = summarize_diff(&receipt);
+
+        // Same file, kind and position, new name: identity changed, so the
+        // diff reports a removal plus an addition. The summary does not
+        // guess that pair back into a rename.
+        assert_eq!(
+            summary,
+            DiffSummary {
+                added: 1,
+                removed: 1,
+                changed: 0,
+                renamed: 0,
+            }
+        );
+        assert_eq!(
+            render_summary_text(&summary),
+            "added: 1\nremoved: 1\nchanged: 0\nrenamed: 0\n"
         );
     }
 }

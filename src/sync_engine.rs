@@ -465,6 +465,17 @@ pub fn pull(
     })
 }
 
+/// The manifest version that follows `generation`.
+///
+/// This is the expression `prepare_upload` used inline, moved verbatim:
+/// `generation.saturating_add(1).max(1)`. Generation 0 yields version 1 and
+/// any positive generation yields the next version. At `u64::MAX`,
+/// `saturating_add` stays at `u64::MAX` (and `.max(1)` is then a no-op), so
+/// the version saturates at `u64::MAX` rather than wrapping to 0.
+fn next_manifest_version(generation: u64) -> u64 {
+    generation.saturating_add(1).max(1)
+}
+
 fn prepare_upload(
     paths: &SyncPaths,
     state: &SyncState,
@@ -490,7 +501,7 @@ fn prepare_upload(
     let plaintext = read_vault(paths)?;
     let object = encrypt(key, &plaintext)?;
     let object_hash = content_hash(&object);
-    let version = state.generation.saturating_add(1).max(1);
+    let version = next_manifest_version(state.generation);
     let manifest = Manifest {
         org: org.to_string(),
         device: device.to_string(),
@@ -1377,6 +1388,21 @@ mod tests {
             )
             .unwrap();
         engine.checkpoint().unwrap();
+    }
+
+    #[test]
+    fn next_manifest_version_advances_from_zero_and_positive_generations() {
+        assert_eq!(next_manifest_version(0), 1);
+        assert_eq!(next_manifest_version(1), 2);
+        assert_eq!(next_manifest_version(41), 42);
+    }
+
+    #[test]
+    fn next_manifest_version_saturates_at_u64_max() {
+        // Documented overflow behaviour: saturating_add keeps u64::MAX and
+        // .max(1) is then a no-op, so the version stays at u64::MAX instead
+        // of wrapping to 0 or advancing.
+        assert_eq!(next_manifest_version(u64::MAX), u64::MAX);
     }
 
     #[test]
