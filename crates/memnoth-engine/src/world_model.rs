@@ -378,6 +378,99 @@ impl BacktestResult {
     }
 }
 
+/// Predict the adverse-outcome rate for one subsystem from a ledger's
+/// full history.
+///
+/// The event is an adverse outcome ([`OutcomeKind::is_adverse`]): a
+/// revert, review friction, or a collision. Trials are every entry
+/// attributed to `subsystem_id`; entries for other subsystems do not
+/// contribute. An empty ledger, or a subsystem with no entries, yields
+/// the prior mean with `n == 0` and the whole `[0, 1]` interval.
+pub fn predict_subsystem(
+    ledger: &OutcomeLedger,
+    subsystem_id: &str,
+    prior: BetaPrior,
+) -> Prediction {
+    let (successes, trials) = adverse_counts_through(ledger, subsystem_id, i64::MAX);
+    Prediction::from_counts(subsystem_id, prior, successes, trials)
+}
+
+/// Rolling-origin backtest over `entries`, scored with
+/// [`BacktestResult::from_scored`] against the constant prior-mean
+/// baseline.
+///
+/// Entries are considered in `observed_at` order (stable for equal
+/// timestamps), regardless of slice order. Each entry is predicted from
+/// the counts of same-subsystem entries observed strictly before it,
+/// obtained via `counts_through` with a cutoff of `observed_at - 1`:
+/// no entry trains on itself or on future outcomes, and entries that
+/// share a timestamp do not train on each other. The prediction is the
+/// empirical-Bayes posterior mean from those counts, and the realised
+/// side is whether the entry's kind was adverse. An entry is scored
+/// only when at least `min_history` same-subsystem trials precede it;
+/// earlier entries still become training counts for later origins.
+pub fn rolling_origin_backtest(
+    entries: &[OutcomeEntry],
+    prior: BetaPrior,
+    min_history: u64,
+) -> BacktestResult {
+    let scored = scored_predictions(entries, prior, min_history);
+    BacktestResult::from_scored(&scored, empirical_bayes_rate(prior, 0, 0))
+}
+
+/// `(adverse, trials)` for one subsystem considering only entries
+/// observed at or before `through_ms`.
+fn adverse_counts_through(
+    ledger: &OutcomeLedger,
+    subsystem_id: &str,
+    through_ms: i64,
+) -> (u64, u64) {
+    let (none, trials) = ledger.counts_through(subsystem_id, OutcomeKind::None, through_ms);
+    (trials.saturating_sub(none), trials)
+}
+
+/// `(adverse, trials)` from entries observed strictly before
+/// `observed_at`: the training counts available at that origin.
+fn adverse_counts_before(
+    ledger: &OutcomeLedger,
+    subsystem_id: &str,
+    observed_at: i64,
+) -> (u64, u64) {
+    match observed_at.checked_sub(1) {
+        Some(through_ms) => adverse_counts_through(ledger, subsystem_id, through_ms),
+        // At the epoch floor nothing can have been observed earlier.
+        None => (0, 0),
+    }
+}
+
+/// The `(probability, realised)` pairs a rolling-origin backtest scores,
+/// in `observed_at` order.
+fn scored_predictions(
+    entries: &[OutcomeEntry],
+    prior: BetaPrior,
+    min_history: u64,
+) -> Vec<(f64, bool)> {
+    let mut ledger = OutcomeLedger::new();
+    for entry in entries {
+        ledger.record(entry.clone());
+    }
+    let mut ordered: Vec<&OutcomeEntry> = entries.iter().collect();
+    ordered.sort_by_key(|entry| entry.observed_at);
+    let mut scored = Vec::new();
+    for entry in ordered {
+        let (successes, trials) =
+            adverse_counts_before(&ledger, &entry.subsystem_id, entry.observed_at);
+        if trials < min_history {
+            continue;
+        }
+        scored.push((
+            empirical_bayes_rate(prior, successes, trials),
+            entry.kind.is_adverse(),
+        ));
+    }
+    scored
+}
+
 /// Clamp to `[0, 1]`, mapping non-finite input to `0.5`.
 fn sanitize_rate(value: f64) -> f64 {
     if value.is_finite() {
@@ -569,5 +662,154 @@ mod tests {
         let pred = Prediction::from_counts("auth", prior(), events, trials);
         assert_eq!(pred.n, 10);
         assert!((pred.probability - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn predict_subsystem_counts_any_adverse_kind_as_event() {
+        let mut ledger = OutcomeLedger::new();
+        ledger.record(OutcomeEntry::new("c1", "auth", OutcomeKind::Revert, 100));
+        ledger.record(OutcomeEntry::new("c2", "auth", OutcomeKind::Collision, 200));
+        ledger.record(OutcomeEntry::new(
+            "c3",
+            "auth",
+            OutcomeKind::ReviewFriction,
+            300,
+        ));
+        ledger.record(OutcomeEntry::new("c4", "auth", OutcomeKind::None, 400));
+        ledger.record(OutcomeEntry::new("c5", "auth", OutcomeKind::None, 500));
+        ledger.record(OutcomeEntry::new("c6", "billing", OutcomeKind::Revert, 600));
+
+        // Three adverse kinds in five auth trials; billing does not leak in.
+        let pred = predict_subsystem(&ledger, "auth", prior());
+        assert_eq!(pred.subsystem_id, "auth");
+        assert_eq!(pred.n, 5);
+        // (2 + 3) / (10 + 5) with the prior above.
+        assert!((pred.probability - 5.0 / 15.0).abs() < 1e-12);
+        assert_eq!(pred.interval, wilson_interval_95(3, 5));
+
+        // An unknown subsystem is cold, not an error.
+        let cold = predict_subsystem(&ledger, "unknown", prior());
+        assert_eq!(cold.n, 0);
+        assert!((cold.probability - 0.2).abs() < 1e-12);
+        assert_eq!(cold.interval.width(), 1.0);
+    }
+
+    #[test]
+    fn predict_subsystem_on_empty_history_reports_whole_interval() {
+        let pred = predict_subsystem(&OutcomeLedger::new(), "auth", prior());
+        assert_eq!(pred.subsystem_id, "auth");
+        assert_eq!(pred.n, 0);
+        assert!((pred.probability - 0.2).abs() < 1e-12);
+        assert_eq!(
+            pred.interval,
+            Interval {
+                low: 0.0,
+                high: 1.0
+            }
+        );
+
+        // Nothing to score: reported as nothing scored, not a win.
+        let empty = rolling_origin_backtest(&[], prior(), 0);
+        assert_eq!(empty.n, 0);
+        assert!(!empty.beats_baseline());
+
+        // A `min_history` above the available history also scores nothing.
+        let entries = vec![OutcomeEntry::new("c1", "auth", OutcomeKind::Revert, 100)];
+        let gated = rolling_origin_backtest(&entries, prior(), 5);
+        assert_eq!(gated.n, 0);
+        assert!(!gated.beats_baseline());
+    }
+
+    #[test]
+    fn rolling_origin_first_prediction_ignores_future_entries() {
+        let early = vec![
+            OutcomeEntry::new("c1", "auth", OutcomeKind::None, 100),
+            OutcomeEntry::new("c2", "auth", OutcomeKind::None, 200),
+            OutcomeEntry::new("c3", "auth", OutcomeKind::Revert, 300),
+        ];
+        let mut full = early.clone();
+        full.push(OutcomeEntry::new("c4", "auth", OutcomeKind::Revert, 400));
+        full.push(OutcomeEntry::new("c5", "auth", OutcomeKind::Collision, 500));
+        full.push(OutcomeEntry::new(
+            "future",
+            "auth",
+            OutcomeKind::Revert,
+            10_000,
+        ));
+
+        // With `min_history` 2 the first scored entry is c3, predicted
+        // from c1 and c2 only.
+        let truncated_scored = scored_predictions(&early, prior(), 2);
+        let full_scored = scored_predictions(&full, prior(), 2);
+        assert_eq!(truncated_scored.len(), 1);
+        assert!(full_scored.len() > truncated_scored.len());
+        // The future entries are scored later, but the first prediction
+        // is bit-identical to the truncated run's.
+        assert_eq!(full_scored[0], truncated_scored[0]);
+        // No adverse outcomes in the two training entries: (2 + 0) / (10 + 2).
+        assert!((truncated_scored[0].0 - 2.0 / 12.0).abs() < 1e-12);
+        assert!(truncated_scored[0].1);
+
+        // A ledger truncated to before the first scored entry predicts
+        // the same probability through the convenience function.
+        let mut ledger_before = OutcomeLedger::new();
+        for entry in &early[..2] {
+            ledger_before.record(entry.clone());
+        }
+        let pred = predict_subsystem(&ledger_before, "auth", prior());
+        assert_eq!(pred.n, 2);
+        assert_eq!(pred.probability, truncated_scored[0].0);
+
+        // Origins follow `observed_at`, not slice order.
+        let mut shuffled = full.clone();
+        shuffled.reverse();
+        assert_eq!(scored_predictions(&shuffled, prior(), 2), full_scored);
+    }
+
+    #[test]
+    fn rolling_origin_beats_prior_baseline_on_skewed_subsystems() {
+        // Flat prior centred on 0.5, so the constant baseline always
+        // predicts 0.5 for both subsystems.
+        let skewed_prior = BetaPrior::from_mean_strength(0.5, 2.0);
+        let mut entries = Vec::new();
+        let mut observed_at = 1_000;
+        for i in 0..20 {
+            // "bad" is adverse 18 times in 20; "good" only twice.
+            let bad_kind = if i == 9 || i == 19 {
+                OutcomeKind::None
+            } else {
+                OutcomeKind::Revert
+            };
+            entries.push(OutcomeEntry::new(
+                format!("bad-{i}"),
+                "bad",
+                bad_kind,
+                observed_at,
+            ));
+            observed_at += 1;
+            let good_kind = if i == 0 || i == 10 {
+                OutcomeKind::ReviewFriction
+            } else {
+                OutcomeKind::None
+            };
+            entries.push(OutcomeEntry::new(
+                format!("good-{i}"),
+                "good",
+                good_kind,
+                observed_at,
+            ));
+            observed_at += 1;
+        }
+
+        let result = rolling_origin_backtest(&entries, skewed_prior, 5);
+        // Five warm-up trials per subsystem are not scored: 40 - 2 * 5.
+        assert_eq!(result.n, 30);
+        assert!(
+            result.brier < result.baseline_brier,
+            "brier={} baseline_brier={}",
+            result.brier,
+            result.baseline_brier
+        );
+        assert!(result.beats_baseline());
     }
 }
