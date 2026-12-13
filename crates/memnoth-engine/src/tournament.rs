@@ -17,6 +17,14 @@
 //!
 //! This module depends only on `std` so the election rules can be
 //! exercised standalone, before any store or wiring lands around them.
+//!
+//! [`run_tournament`] is the pure runner over already-collected
+//! scorecards: it pairs entrants with scorecards by position (a missing
+//! scorecard is an empty, fail-closed card; extra scorecards have no
+//! entrant and are ignored), records a [`TamperRefusal`] per entrant
+//! whose verifier pin mismatches the policy pin, elects via
+//! [`elect_winner`], and retains drafted lessons for gated-out entrants
+//! only. It runs no processes; collecting scorecards is the caller's job.
 
 use std::collections::BTreeMap;
 
@@ -524,6 +532,87 @@ pub fn draft_loser_lessons(
     lessons
 }
 
+/// One entrant refused over its verifier hash pin: the pin it carries
+/// does not match the pin the policy expected. The entrant is knocked
+/// out under [`GATE_NO_TAMPER`] and can never win this round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TamperRefusal {
+    /// Branch ref of the refused entrant.
+    pub branch: String,
+    /// Verifier hash the policy expected.
+    pub expected_verifier_hash: String,
+    /// Verifier hash the entrant actually carried.
+    pub actual_verifier_hash: String,
+}
+
+/// The result of [`run_tournament`]: the election outcome plus the
+/// accounting around it — retained loser lessons and tamper refusals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TournamentOutcome {
+    /// Election result, passed through from [`elect_winner`]: a winner,
+    /// a tie needing round 2, or no winner with per-entrant knockouts.
+    pub election: ElectionOutcome,
+    /// Draft lessons for gated-out entrants only (those with non-empty
+    /// `failed_gates`), in input order. The winner gets none, and neither
+    /// does a survivor that merely lost on score or tied — callers that
+    /// need a draft for every non-winner use [`draft_loser_lessons`]
+    /// directly. A tamper-refused entrant is gated out, so it gets one.
+    pub lessons: Vec<LoserLesson>,
+    /// One entry per entrant whose verifier pin mismatched the policy
+    /// pin, in input order. Empty when the policy pins no expected hash.
+    pub refusals: Vec<TamperRefusal>,
+}
+
+/// Run one tournament round over already-collected scorecards. Pure: no
+/// processes are executed and no clock is read; the caller collects a
+/// [`Scorecard`] per entrant (for example by re-running pinned verifier
+/// commands) and this function only judges them.
+///
+/// Entrants and scorecards are paired by position: an entrant with no
+/// scorecard is scored from an empty card and knocked out fail-closed,
+/// and scorecards past the last entrant have no branch to attach to and
+/// are ignored. When the policy pins an expected verifier hash, every
+/// entrant whose pin mismatches is recorded in
+/// [`TournamentOutcome::refusals`] (and knocked out by the election
+/// under [`GATE_NO_TAMPER`]); with no expected pin there is nothing to
+/// compare against and no refusals are recorded.
+pub fn run_tournament(
+    entrants: &[Entrant],
+    scorecards: &[Scorecard],
+    policy: &ElectionPolicy,
+) -> TournamentOutcome {
+    let scored: Vec<ScoredEntrant> = entrants
+        .iter()
+        .enumerate()
+        .map(|(index, entrant)| ScoredEntrant {
+            entrant: entrant.clone(),
+            scorecard: scorecards.get(index).cloned().unwrap_or_default(),
+        })
+        .collect();
+    let refusals: Vec<TamperRefusal> = match &policy.expected_verifier_hash {
+        Some(expected) => entrants
+            .iter()
+            .filter(|entrant| !entrant.verifier_pin_matches(expected))
+            .map(|entrant| TamperRefusal {
+                branch: entrant.branch.clone(),
+                expected_verifier_hash: expected.clone(),
+                actual_verifier_hash: entrant.verifier_hash.clone(),
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let election = elect_winner(&scored, policy);
+    let lessons: Vec<LoserLesson> = draft_loser_lessons(&scored, policy, &election)
+        .into_iter()
+        .filter(|lesson| !lesson.failed_gates.is_empty())
+        .collect();
+    TournamentOutcome {
+        election,
+        lessons,
+        refusals,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +819,144 @@ mod tests {
         lessons[1].reject();
         assert_eq!(lessons[1].state, LessonState::Rejected);
         assert!(!lessons[1].is_injectable());
+    }
+
+    fn entrant_with_pin(branch: &str, pin: &str) -> Entrant {
+        Entrant {
+            branch: branch.to_string(),
+            verifier_hash: pin.to_string(),
+        }
+    }
+
+    #[test]
+    fn tamper_entrant_is_refused_and_excluded_from_election() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![
+            entrant_with_pin("clean", "pin-1"),
+            entrant_with_pin("sneaky", "pin-other"),
+        ];
+        let scorecards = vec![
+            passing(&[("bench", 0.2, 1.0)]),
+            passing(&[("bench", 1.0, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        // The tamper entrant outscores the clean one but is knocked out,
+        // leaving the clean entrant as sole survivor.
+        assert_eq!(
+            outcome.election,
+            ElectionOutcome::Winner(Winner {
+                branch: "clean".to_string(),
+                total: 0.2,
+                margin: None,
+            })
+        );
+        assert_eq!(
+            outcome.refusals,
+            vec![TamperRefusal {
+                branch: "sneaky".to_string(),
+                expected_verifier_hash: "pin-1".to_string(),
+                actual_verifier_hash: "pin-other".to_string(),
+            }]
+        );
+        // Refused is gated out, so exactly one draft lesson: a gotcha.
+        assert_eq!(outcome.lessons.len(), 1);
+        assert_eq!(outcome.lessons[0].branch, "sneaky");
+        assert_eq!(outcome.lessons[0].kind, LessonKind::Gotcha);
+        assert_eq!(outcome.lessons[0].state, LessonState::Draft);
+        assert_eq!(
+            outcome.lessons[0].failed_gates,
+            vec![GATE_NO_TAMPER.to_string()]
+        );
+    }
+
+    #[test]
+    fn tie_outcome_passes_through_from_election() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            tie_margin: 0.05,
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![entrant("w1"), entrant("w2")];
+        let scorecards = vec![
+            passing(&[("bench", 0.5, 1.0)]),
+            passing(&[("bench", 0.5, 1.0)]),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        let expected_rows: Vec<ScoredEntrant> = entrants
+            .iter()
+            .cloned()
+            .zip(scorecards.iter().cloned())
+            .map(|(entrant, scorecard)| ScoredEntrant { entrant, scorecard })
+            .collect();
+        assert_eq!(outcome.election, elect_winner(&expected_rows, &policy));
+        match &outcome.election {
+            ElectionOutcome::NeedsRound2(tie) => {
+                assert_eq!(tie.branches, vec!["w1".to_string(), "w2".to_string()]);
+            }
+            other => panic!("expected NeedsRound2, got {other:?}"),
+        }
+        assert!(outcome.refusals.is_empty());
+        // Tied survivors are not gated out, so no lessons are retained.
+        assert!(outcome.lessons.is_empty());
+    }
+
+    #[test]
+    fn lessons_are_drafted_only_for_gated_out_entrants() {
+        let policy = ElectionPolicy {
+            expected_verifier_hash: Some("pin-1".to_string()),
+            ..ElectionPolicy::default()
+        };
+        let entrants = vec![
+            entrant("winner"),
+            entrant("eligible-loser"),
+            entrant("broken"),
+        ];
+        let scorecards = vec![
+            passing(&[("bench", 0.9, 1.0)]),
+            passing(&[("bench", 0.1, 1.0)]),
+            Scorecard::new().with_gate(GATE_VERIFIER, GateResult::Fail),
+        ];
+        let outcome = run_tournament(&entrants, &scorecards, &policy);
+        assert_eq!(
+            outcome.election,
+            ElectionOutcome::Winner(Winner {
+                branch: "winner".to_string(),
+                total: 0.9,
+                margin: Some(0.8),
+            })
+        );
+        assert!(outcome.refusals.is_empty());
+        assert_eq!(outcome.lessons.len(), 1);
+        let lesson = &outcome.lessons[0];
+        assert_eq!(lesson.branch, "broken");
+        assert_eq!(lesson.kind, LessonKind::Gotcha);
+        assert_eq!(lesson.state, LessonState::Draft);
+        assert_eq!(lesson.total, None);
+        assert_eq!(lesson.failed_gates, vec![GATE_VERIFIER.to_string()]);
+    }
+
+    #[test]
+    fn missing_scorecard_is_fail_closed_and_unpinned_records_no_refusal() {
+        let policy = ElectionPolicy::default();
+        let entrants = vec![entrant("unscored")];
+        let outcome = run_tournament(&entrants, &[], &policy);
+        match &outcome.election {
+            ElectionOutcome::NoWinner { knockouts } => {
+                assert_eq!(knockouts.len(), 1);
+                assert_eq!(knockouts[0].branch, "unscored");
+                assert!(
+                    knockouts[0]
+                        .failed_gates
+                        .contains(&GATE_EVIDENCE.to_string())
+                );
+            }
+            other => panic!("expected NoWinner, got {other:?}"),
+        }
+        assert!(outcome.refusals.is_empty());
+        assert_eq!(outcome.lessons.len(), 1);
+        assert_eq!(outcome.lessons[0].branch, "unscored");
     }
 }
