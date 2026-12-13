@@ -33,6 +33,27 @@ fn render_sandbox_status(active: bool, level: &str) -> String {
     format!("sandbox active={active} level={level}")
 }
 
+/// Render the one-line sandbox policy summary used in statuslines and reports.
+///
+/// Pure formatting only: no machine access and no policy lookup. `rules` are
+/// exactly the caller-supplied names, in input order with no dedup or sorting,
+/// so nothing beyond those names (no secret patterns, no resolved paths) can
+/// appear in the output. `entries` is the number of names supplied; an empty
+/// list renders `rules=none`. The bool is Rust's lowercase `true`/`false`.
+fn render_sandbox_policy(allowlist: &[String], deny_by_default: bool) -> String {
+    let rules = if allowlist.is_empty() {
+        "none".to_string()
+    } else {
+        allowlist.join(",")
+    };
+    format!(
+        "sandbox_policy entries={} deny_by_default={} rules={}",
+        allowlist.len(),
+        deny_by_default,
+        rules
+    )
+}
+
 /// Run the `mn sandbox` verb.
 pub fn run(ctx: &crate::AppContext, args: &crate::cli::SandboxArgs) -> anyhow::Result<Outcome> {
     match &args.command {
@@ -188,7 +209,7 @@ fn run_setup(ctx: &crate::AppContext) -> anyhow::Result<Outcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::render_sandbox_status;
+    use super::{render_sandbox_policy, render_sandbox_status};
 
     #[test]
     fn renders_active_level_on_one_line() {
@@ -224,5 +245,47 @@ mod tests {
         assert_eq!(line, "sandbox active=false level=basic");
         assert!(!line.contains("True") && !line.contains("False"));
         assert!(!line.contains('\n') && !line.contains('\r'));
+    }
+
+    #[test]
+    fn renders_policy_table_driven() {
+        let cases: &[(&[&str], bool, &str)] = &[
+            (
+                &[],
+                false,
+                "sandbox_policy entries=0 deny_by_default=false rules=none",
+            ),
+            (
+                &["read"],
+                true,
+                "sandbox_policy entries=1 deny_by_default=true rules=read",
+            ),
+            (
+                &["net", "fs", "env"],
+                false,
+                "sandbox_policy entries=3 deny_by_default=false rules=net,fs,env",
+            ),
+            (
+                &["dup", "dup"],
+                true,
+                "sandbox_policy entries=2 deny_by_default=true rules=dup,dup",
+            ),
+        ];
+        for (names, deny_by_default, expected) in cases {
+            let allowlist: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            assert_eq!(
+                render_sandbox_policy(&allowlist, *deny_by_default),
+                *expected
+            );
+        }
+    }
+
+    #[test]
+    fn policy_is_one_line_with_lowercase_bool() {
+        let allowlist: Vec<String> = vec!["alpha".into(), "beta".into()];
+        let line = render_sandbox_policy(&allowlist, false);
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert!(!line.contains("True") && !line.contains("False"));
+        assert_eq!(line.matches("sandbox_policy").count(), 1);
     }
 }

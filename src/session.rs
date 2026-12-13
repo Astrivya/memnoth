@@ -644,9 +644,35 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// A one-line summary of a session's size, for status lines and logs.
+///
+/// Pure: the counts are handed in by the caller, not measured here, so the
+/// same string can be rendered from a store, a recovered prefix, or a test
+/// without touching disk.
+pub fn render_session_summary(turns: usize, bytes: usize) -> String {
+    format!("session turns={turns} bytes={bytes}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_session_summary_is_one_exact_line() {
+        assert_eq!(render_session_summary(0, 0), "session turns=0 bytes=0");
+        assert_eq!(render_session_summary(1, 42), "session turns=1 bytes=42");
+        assert_eq!(
+            render_session_summary(12, 4096),
+            "session turns=12 bytes=4096"
+        );
+        // No embedded newline or trailing whitespace, whatever the counts.
+        let rendered = render_session_summary(usize::MAX, usize::MAX);
+        assert!(!rendered.contains('\n'));
+        assert_eq!(
+            rendered,
+            format!("session turns={} bytes={}", usize::MAX, usize::MAX)
+        );
+    }
 
     #[test]
     fn names_reach_the_filesystem_only_after_validation() {

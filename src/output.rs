@@ -611,6 +611,14 @@ pub fn emit(json: bool, outcome: &Outcome) {
     }
 }
 
+/// Render the active output-mode flags as one stable, lowercase line.
+///
+/// Pure: no I/O, no environment, no clock. The same two flags always produce
+/// the same string, so a caller can log or compare it without side effects.
+pub fn render_output_mode(json: bool, plain: bool) -> String {
+    format!("output json={json} plain={plain}")
+}
+
 /// The follow-ups an outcome names, ready to print or run.
 ///
 /// Commands put them in `data.next_commands` so the text can stay a report;
@@ -969,6 +977,37 @@ pub fn ellipsize(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_output_mode_formats_all_four_combos() {
+        assert_eq!(
+            render_output_mode(false, false),
+            "output json=false plain=false"
+        );
+        assert_eq!(
+            render_output_mode(true, false),
+            "output json=true plain=false"
+        );
+        assert_eq!(
+            render_output_mode(false, true),
+            "output json=false plain=true"
+        );
+        assert_eq!(
+            render_output_mode(true, true),
+            "output json=true plain=true"
+        );
+        // One line, lowercase bools, no trailing newline.
+        for rendered in [
+            render_output_mode(false, false),
+            render_output_mode(true, false),
+            render_output_mode(false, true),
+            render_output_mode(true, true),
+        ] {
+            assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+            assert!(!rendered.contains('\n'), "{rendered:?}");
+            assert!(rendered.starts_with("output json="), "{rendered:?}");
+        }
+    }
 
     #[test]
     fn ellipsize_cuts_on_a_character_not_a_byte() {
