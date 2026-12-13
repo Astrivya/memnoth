@@ -790,6 +790,19 @@ pub fn active_share(counts: &StateCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// A short label for the active share of a [`StateCounts`] tally.
+///
+/// Pure: no I/O, no clock, no state. It composes [`active_share`] — the one
+/// source of truth for the active percentage — with [`ratio_label`], so the
+/// label cannot disagree with the share: `none` when the share is 0, `partial`
+/// for 1–99, and `full` at 100. No arithmetic or classification is re-derived
+/// here. Safe for every tally, `usize::MAX` fields included, because
+/// [`active_share`] scales through `u128`, clamps to 100, and defines an empty
+/// tally as zero.
+pub fn active_label(counts: &StateCounts) -> &'static str {
+    ratio_label(active_share(counts))
+}
+
 /// A one-line share summary of a [`StateCounts`] tally, in blocked/ready/
 /// active/empty order.
 ///
@@ -2054,6 +2067,57 @@ mod tests {
                 ((counts.active as u128) * 100 / (total as u128)).min(100) as u32
             };
             assert_eq!(active_share(&counts), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn active_label_is_exact_for_empty_mixed_and_all_active() {
+        // (counts, expected label) — none when the active share is 0, partial
+        // for 1–99, full at 100. An empty tally, a mixed tally, and an
+        // all-active tally each render exactly one of the three labels.
+        let cases: [(StateCounts, &str); 3] = [
+            (StateCounts::default(), "none"), // empty tally: active share is 0
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                "partial", // mixed: 2/9 truncates to 22%
+            ),
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 5,
+                },
+                "full", // all active: 5/5 is exactly 100%
+            ),
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(active_label(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn active_label_composes_active_share_and_ratio_label() {
+        // The label adds no arithmetic or classification: for every tally it
+        // must be exactly ratio_label(active_share(&counts)). Covers the empty
+        // tally, the truncation boundary, a mixed table, and the usize::MAX
+        // extremes, all of which the two delegates handle.
+        let cases: [&[(usize, usize)]; 5] = [
+            &[],
+            &[(5, 2)],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+            &[(0, usize::MAX), (usize::MAX, 0)],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let expected = ratio_label(active_share(&counts));
+            assert_eq!(active_label(&counts), expected, "rows={rows:?}");
         }
     }
 

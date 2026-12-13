@@ -837,12 +837,35 @@ pub fn unequal_delta_count(pairs: &[(usize, usize)]) -> usize {
     pairs.len() - equal_delta_count(pairs)
 }
 
+/// Direction that dominates a slice of reconcile deltas.
+///
+/// Pure arithmetic: no state, no I/O, no clock. Each pair is a reconcile delta
+/// compressed to the `added` and `removed` lengths of a [`ReconcileReport`]. The
+/// two columns are summed independently with [`index_delta_total`], which
+/// saturates at [`usize::MAX`] rather than wrapping. The totals are then
+/// compared exactly: `added` when total added exceeds total removed, `removed`
+/// when it is smaller, and `unchanged` when they are equal — which also covers
+/// the empty slice, where both sums are zero.
+pub fn dominant_delta(pairs: &[(usize, usize)]) -> &'static str {
+    let total_added = pairs
+        .iter()
+        .fold(0usize, |sum, &(added, _)| index_delta_total(sum, added, 0));
+    let total_removed = pairs.iter().fold(0usize, |sum, &(_, removed)| {
+        index_delta_total(sum, removed, 0)
+    });
+    match total_added.cmp(&total_removed) {
+        std::cmp::Ordering::Greater => "added",
+        std::cmp::Ordering::Less => "removed",
+        std::cmp::Ordering::Equal => "unchanged",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_sign, delta_summary, equal_delta_count, index_delta_label,
-        index_delta_signed, index_delta_total, render_delta_label, render_delta_magnitude,
-        render_index_delta, signed_label, unequal_delta_count,
+        delta_magnitude, delta_sign, delta_summary, dominant_delta, equal_delta_count,
+        index_delta_label, index_delta_signed, index_delta_total, render_delta_label,
+        render_delta_magnitude, render_index_delta, signed_label, unequal_delta_count,
     };
 
     #[test]
@@ -1141,6 +1164,23 @@ mod tests {
                 expected,
                 "unequal_delta_count({pairs:?})"
             );
+        }
+    }
+
+    #[test]
+    fn dominant_delta_table_driven() {
+        let cases: &[(&[(usize, usize)], &'static str)] = &[
+            (&[], "unchanged"),                                 // empty
+            (&[(5, 0), (3, 2)], "added"),                       // added-heavy
+            (&[(1, 7), (2, 9)], "removed"),                     // removed-heavy
+            (&[(4, 4), (3, 3), (0, 0)], "unchanged"),           // equal
+            (&[(usize::MAX, 0), (0, usize::MAX)], "unchanged"), // usize::MAX cancels
+            (&[(usize::MAX, 1)], "added"),                      // usize::MAX dominates
+            (&[(1, usize::MAX)], "removed"),                    // usize::MAX dominates
+            (&[(usize::MAX, 0), (usize::MAX, 0)], "added"),     // saturating sum
+        ];
+        for &(pairs, expected) in cases {
+            assert_eq!(dominant_delta(pairs), expected, "dominant_delta({pairs:?})");
         }
     }
 }
