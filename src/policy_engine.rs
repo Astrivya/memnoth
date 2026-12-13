@@ -50,6 +50,14 @@ const FAIL_CLOSED_RULE: &str = "<malformed-policy:fail-closed>";
 const READ_FALLBACK_RULE: &str = "<malformed-policy:read-fallback>";
 const DEFAULT_RULE: &str = "<default>";
 
+/// Render a single-line summary of allowed and denied counts.
+///
+/// Pure: the output depends only on the two inputs, with no state, I/O or
+/// formatting of the caller's data beyond decimal integer display.
+pub fn render_policy_summary(allowed: usize, denied: usize) -> String {
+    format!("policy allowed={allowed} denied={denied}")
+}
+
 /// The decision a rule carries, and the outcome of an evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Mode {
@@ -874,5 +882,36 @@ impl Request {
             Action::Delete => "delete",
             Action::Network => "network",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_policy_summary_exact_cases() {
+        let cases = [
+            (0, 0, "policy allowed=0 denied=0"),
+            (1, 0, "policy allowed=1 denied=0"),
+            (0, 1, "policy allowed=0 denied=1"),
+            (1, 2, "policy allowed=1 denied=2"),
+            (12, 34, "policy allowed=12 denied=34"),
+            (
+                1_000_000,
+                2_000_000,
+                "policy allowed=1000000 denied=2000000",
+            ),
+        ];
+        for (allowed, denied, expected) in cases {
+            assert_eq!(render_policy_summary(allowed, denied), expected);
+        }
+    }
+
+    #[test]
+    fn render_policy_summary_is_a_single_line() {
+        let rendered = render_policy_summary(7, 9);
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
     }
 }

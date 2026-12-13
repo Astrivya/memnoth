@@ -933,6 +933,14 @@ impl Paths {
     }
 }
 
+/// Render a one-line, single-source summary of a graph sync run.
+///
+/// Pure formatting only: it performs no I/O and derives nothing from global
+/// state, so the same counts always produce the same line.
+pub fn render_sync_summary(pushed: usize, pulled: usize, conflicts: usize) -> String {
+    format!("sync pushed={pushed} pulled={pulled} conflicts={conflicts}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,5 +1661,34 @@ mod tests {
             format!("{error:#}").contains("stale source file"),
             "changed workspace source should reject stale graph: {error:#}"
         );
+    }
+
+    #[test]
+    fn render_sync_summary_formats_counts_on_one_line() {
+        assert_eq!(
+            render_sync_summary(0, 0, 0),
+            "sync pushed=0 pulled=0 conflicts=0"
+        );
+        assert_eq!(
+            render_sync_summary(3, 7, 2),
+            "sync pushed=3 pulled=7 conflicts=2"
+        );
+        assert_eq!(
+            render_sync_summary(12, 0, 1),
+            "sync pushed=12 pulled=0 conflicts=1"
+        );
+        assert_eq!(
+            render_sync_summary(0, 25, 0),
+            "sync pushed=0 pulled=25 conflicts=0"
+        );
+    }
+
+    #[test]
+    fn render_sync_summary_is_single_line_and_pure() {
+        let summary = render_sync_summary(4, 5, 6);
+        assert_eq!(summary.lines().count(), 1);
+        assert!(!summary.contains('\n'));
+        assert!(!summary.contains('\r'));
+        assert_eq!(summary, render_sync_summary(4, 5, 6));
     }
 }
