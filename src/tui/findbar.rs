@@ -19,6 +19,12 @@
 //! non-overlapping occurrence of the query inside one line, for
 //! highlighting; [`FindBar::spans_for_line`] is that lookup gated on
 //! [`FindBar::matches`].
+//!
+//! [`FindHistory`] is the recall list of past queries, oldest first:
+//! pushing a query records it (consecutive duplicates collapse, a
+//! blank query is refused without touching any state), and recalling
+//! walks it older or newer from the newest entry, with walking past
+//! the newest returning to the not-recalling state.
 
 /// The find bar for the transcript: what was typed, where the cursor
 /// sits in it, and which matching line is current.
@@ -219,6 +225,118 @@ pub fn highlight_spans(line: &str, query: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Past find queries available for recall, oldest first:
+/// `entries[0]` is the oldest query and `entries.last()` the newest.
+///
+/// `cursor` is the index into `entries` of the entry currently being
+/// recalled, or `None` when not recalling — the state after a push
+/// and after [`FindHistory::recall_newer`] walks past the newest
+/// entry. `Default` is an empty history, not recalling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FindHistory {
+    /// Recorded queries, oldest first, exactly as pushed (see
+    /// [`FindHistory::push`]).
+    pub entries: Vec<String>,
+    /// Index into `entries` of the recalled entry, or `None` when
+    /// not recalling any entry.
+    pub cursor: Option<usize>,
+}
+
+impl FindHistory {
+    /// An empty history, not recalling. Same as `FindHistory::default()`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `query` as the newest entry.
+    ///
+    /// The query is stored exactly as given — nothing is trimmed or
+    /// case-folded, so `" foo "` and `"foo"` are different entries.
+    /// A blank query (empty or all whitespace) is refused as a strict
+    /// no-op: neither `entries` nor `cursor` changes. A query equal
+    /// to the current newest entry is not appended again (consecutive
+    /// duplicates collapse), though a non-consecutive repeat is.
+    ///
+    /// Any non-blank push — including one collapsed as a consecutive
+    /// duplicate — resets `cursor` to `None`, so the next
+    /// [`FindHistory::recall_older`] starts again from the newest
+    /// entry. There is no length limit here; see
+    /// [`FindHistory::push_recent`] for the capped form.
+    pub fn push(&mut self, query: &str) {
+        self.push_inner(query, None);
+    }
+
+    /// Record `query` as the newest entry, keeping at most `cap`
+    /// entries by dropping the oldest beyond the cap.
+    ///
+    /// Blank handling, verbatim storage, consecutive-duplicate
+    /// collapsing and the cursor reset are exactly as in
+    /// [`FindHistory::push`]; the cap is enforced after the append,
+    /// so an accepted call leaves `entries.len() <= cap`. A cap of
+    /// `0` therefore retains nothing.
+    pub fn push_recent(&mut self, query: &str, cap: usize) {
+        self.push_inner(query, Some(cap));
+    }
+
+    fn push_inner(&mut self, query: &str, cap: Option<usize>) {
+        // Blank is the only refused input, and refusing it must not
+        // disturb recall state either: a blank push is a no-op.
+        if query.trim().is_empty() {
+            return;
+        }
+        if self.entries.last().map(String::as_str) != Some(query) {
+            self.entries.push(query.to_string());
+        }
+        if let Some(cap) = cap {
+            let excess = self.entries.len().saturating_sub(cap);
+            if excess > 0 {
+                self.entries.drain(..excess);
+            }
+        }
+        self.cursor = None;
+    }
+
+    /// Recall the next older entry, returning it.
+    ///
+    /// From the not-recalling state this returns the newest entry;
+    /// each further call steps one entry older. At the oldest entry
+    /// it stays there: the cursor remains on it and the same entry is
+    /// returned again. Returns `None` only when there are no entries.
+    pub fn recall_older(&mut self) -> Option<&str> {
+        if self.entries.is_empty() {
+            self.cursor = None;
+            return None;
+        }
+        let next = match self.cursor {
+            // `saturating_sub` is what makes the walk stay at the
+            // oldest entry (index 0) instead of falling off.
+            Some(current) if current < self.entries.len() => current.saturating_sub(1),
+            _ => self.entries.len() - 1,
+        };
+        self.cursor = Some(next);
+        self.entries.get(next).map(String::as_str)
+    }
+
+    /// Recall the next newer entry, returning it.
+    ///
+    /// Each call steps one entry newer from the recalled position.
+    /// Walking past the newest entry returns `None` and resets
+    /// `cursor` to `None` — the not-recalling state the caller can
+    /// treat as "back to the current query". Calling it while not
+    /// recalling likewise returns `None`, as does calling it (in any
+    /// state) with no entries.
+    pub fn recall_newer(&mut self) -> Option<&str> {
+        let current = self.cursor?;
+        let next = current.saturating_add(1);
+        if next >= self.entries.len() {
+            self.cursor = None;
+            return None;
+        }
+        self.cursor = Some(next);
+        self.entries.get(next).map(String::as_str)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +454,141 @@ mod tests {
         let mut empty = FindBar::default();
         empty.set_query("", &["foo here"]);
         assert!(empty.spans_for_line(0, &["foo here"]).is_empty());
+    }
+
+    #[test]
+    fn push_records_oldest_first_and_collapses_consecutive_duplicates() {
+        let mut history = FindHistory::default();
+        history.push("alpha");
+        history.push("alpha");
+        history.push("beta");
+        // Only consecutive duplicates collapse: a repeat after a
+        // different newest entry is recorded again.
+        history.push("alpha");
+        assert_eq!(history.entries, vec!["alpha", "beta", "alpha"]);
+        assert_eq!(history.cursor, None);
+    }
+
+    #[test]
+    fn push_stores_query_as_given() {
+        let mut history = FindHistory::default();
+        history.push("  Foo  ");
+        // No trimming and no case-folding: this is a different entry,
+        // not a consecutive duplicate of the padded one.
+        history.push("foo");
+        assert_eq!(history.entries, vec!["  Foo  ", "foo"]);
+    }
+
+    #[test]
+    fn blank_push_is_ignored_without_touching_state() {
+        let mut history = FindHistory::default();
+        history.push("");
+        history.push("   ");
+        assert!(history.entries.is_empty());
+        assert_eq!(history.cursor, None);
+
+        history.push("alpha");
+        history.push("beta");
+        assert_eq!(history.recall_older(), Some("beta"));
+        assert_eq!(history.cursor, Some(1));
+        // A refused blank push must not reset an in-progress recall.
+        history.push("");
+        history.push(" \t ");
+        assert_eq!(history.entries, vec!["alpha", "beta"]);
+        assert_eq!(history.cursor, Some(1));
+    }
+
+    #[test]
+    fn push_resets_cursor_after_recall() {
+        let mut history = FindHistory::default();
+        history.push("alpha");
+        history.push("beta");
+        assert_eq!(history.recall_older(), Some("beta"));
+        assert_eq!(history.recall_older(), Some("alpha"));
+        assert_eq!(history.cursor, Some(0));
+
+        history.push("gamma");
+        assert_eq!(history.cursor, None);
+        // Recall therefore starts again from the newest entry.
+        assert_eq!(history.recall_older(), Some("gamma"));
+    }
+
+    #[test]
+    fn recall_older_walks_from_newest_and_stays_at_oldest() {
+        let mut history = FindHistory::default();
+        assert_eq!(history.recall_older(), None);
+        assert_eq!(history.cursor, None);
+
+        history.push("alpha");
+        history.push("beta");
+        history.push("gamma");
+        assert_eq!(history.recall_older(), Some("gamma"));
+        assert_eq!(history.cursor, Some(2));
+        assert_eq!(history.recall_older(), Some("beta"));
+        assert_eq!(history.cursor, Some(1));
+        assert_eq!(history.recall_older(), Some("alpha"));
+        assert_eq!(history.cursor, Some(0));
+        // At the oldest entry the walk stops moving instead of
+        // falling off the front.
+        assert_eq!(history.recall_older(), Some("alpha"));
+        assert_eq!(history.cursor, Some(0));
+    }
+
+    #[test]
+    fn recall_newer_walks_back_and_past_newest_clears_cursor() {
+        let mut history = FindHistory::default();
+        // Not recalling: newer has nowhere to go.
+        assert_eq!(history.recall_newer(), None);
+        assert_eq!(history.cursor, None);
+
+        history.push("alpha");
+        history.push("beta");
+        history.push("gamma");
+        assert_eq!(history.recall_newer(), None);
+        assert_eq!(history.cursor, None);
+
+        assert_eq!(history.recall_older(), Some("gamma"));
+        assert_eq!(history.recall_older(), Some("beta"));
+        assert_eq!(history.recall_newer(), Some("gamma"));
+        assert_eq!(history.cursor, Some(2));
+        // Past the newest entry: back to not recalling.
+        assert_eq!(history.recall_newer(), None);
+        assert_eq!(history.cursor, None);
+        assert_eq!(history.recall_newer(), None);
+        assert_eq!(history.cursor, None);
+        // And older from there starts at the newest again.
+        assert_eq!(history.recall_older(), Some("gamma"));
+    }
+
+    #[test]
+    fn push_recent_evicts_oldest_beyond_cap() {
+        let mut history = FindHistory::default();
+        history.push_recent("alpha", 2);
+        history.push_recent("beta", 2);
+        assert_eq!(history.entries, vec!["alpha", "beta"]);
+        history.push_recent("gamma", 2);
+        assert_eq!(history.entries, vec!["beta", "gamma"]);
+        history.push_recent("delta", 2);
+        assert_eq!(history.entries, vec!["gamma", "delta"]);
+        assert_eq!(history.cursor, None);
+    }
+
+    #[test]
+    fn push_recent_collapses_duplicate_without_growing_past_cap() {
+        let mut history = FindHistory::default();
+        history.push_recent("alpha", 2);
+        history.push_recent("beta", 2);
+        history.push_recent("beta", 2);
+        assert_eq!(history.entries, vec!["alpha", "beta"]);
+        assert_eq!(history.cursor, None);
+    }
+
+    #[test]
+    fn push_recent_with_zero_cap_retains_nothing() {
+        let mut history = FindHistory::default();
+        history.push_recent("alpha", 0);
+        assert!(history.entries.is_empty());
+        assert_eq!(history.cursor, None);
+        assert_eq!(history.recall_older(), None);
     }
 }
