@@ -104,11 +104,17 @@ pub fn may_query_org_brain(
 /// any change to a field changes the digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct QueryReceipt {
+    /// Trimmed id of the organisation the caller acts for.
     pub caller_org: String,
+    /// Trimmed id of the organisation that owns the queried brain.
     pub owner_org: String,
+    /// Scope the gate decided for this query.
     pub scope: QueryScope,
+    /// Whether the gate permits the query to proceed.
     pub allowed: bool,
+    /// Caller-supplied instant the decision was made at, in milliseconds.
     pub at_ms: i64,
+    /// Lowercase hex SHA-256 sealing the fields above.
     pub digest: String,
 }
 
@@ -189,7 +195,7 @@ pub fn receipts_allow_all(receipts: &[QueryReceipt]) -> bool {
 }
 
 /// The receipts in `receipts` that were denied, in input order.
-pub fn denied_receipts<'a>(receipts: &'a [QueryReceipt]) -> Vec<&'a QueryReceipt> {
+pub fn denied_receipts(receipts: &[QueryReceipt]) -> Vec<&QueryReceipt> {
     receipts.iter().filter(|receipt| !receipt.allowed).collect()
 }
 

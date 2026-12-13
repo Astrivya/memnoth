@@ -348,6 +348,9 @@ impl Coord {
     /// Open (or create) a room at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // A contending writer waits for the claim transaction below instead
+        // of failing with `database is locked`.
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Coord { conn })
     }
@@ -355,6 +358,7 @@ impl Coord {
     /// A room in memory — used by tests and by a dry run.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open(":memory:")?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Coord { conn })
     }
@@ -383,6 +387,37 @@ impl Coord {
         let now = now_ms();
         let ttl_ms = (ttl_secs as i64).saturating_mul(1000).max(1);
 
+        // `BEGIN IMMEDIATE` takes the write lock up front, so the live-claim
+        // scan and the insert below are serialized across connections: a
+        // concurrent claim waits (see the busy timeout in `open`), then sees
+        // the winner's row in its scan and is refused. Without it, two
+        // callers could both pass the scan and both insert.
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match self.claim_locked(session_id, path_glob, now, ttl_ms) {
+            Ok(result) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(result),
+                Err(err) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(err.into())
+                }
+            },
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// The scan-and-insert half of [`Coord::claim`], run under the write lock
+    /// that `claim` took. Returns the stored row's id as the claim id, so a
+    /// fresh grant and a re-claim name the same row.
+    fn claim_locked(
+        &self,
+        session_id: &str,
+        path_glob: &str,
+        now: i64,
+        ttl_ms: i64,
+    ) -> Result<ClaimResult> {
         // Overlap, not equality: a claim on `src/auth/*.rs` must refuse
         // `src/auth/login.rs`, or the lock protects nothing.
         let live: Vec<(i64, String, String)> = {
@@ -416,12 +451,12 @@ impl Coord {
             }
         }
 
-        let claim_id = Uuid::new_v4().to_string();
         self.conn.execute(
             "INSERT INTO coord_claims (session_id, path_glob, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![session_id, path_glob, now, now + ttl_ms],
         )?;
+        let claim_id = self.conn.last_insert_rowid().to_string();
         Ok(ClaimResult::Granted { claim_id })
     }
 
@@ -938,6 +973,148 @@ mod tests {
             coord.claim(&b, "src/x/*", 60).unwrap(),
             ClaimResult::Granted { .. }
         ));
+    }
+
+    #[test]
+    fn granted_claim_id_matches_stored_row() {
+        let coord = Coord::open_in_memory().unwrap();
+        let a = coord.join("a", 1, "/w").unwrap();
+
+        let claim_id = match coord.claim(&a, "src/auth/*.rs", 60).unwrap() {
+            ClaimResult::Granted { claim_id } => claim_id,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        let row_id: i64 = claim_id
+            .parse()
+            .expect("a fresh grant's claim id is the stored row id");
+        let stored: (String, String) = coord
+            .conn
+            .query_row(
+                "SELECT session_id, path_glob FROM coord_claims WHERE id = ?1",
+                rusqlite::params![row_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (a.clone(), "src/auth/*.rs".to_string()));
+
+        // Re-claiming the same tree hands back the same stored id.
+        match coord.claim(&a, "src/auth/login.rs", 60).unwrap() {
+            ClaimResult::Granted { claim_id: again } => assert_eq!(again, claim_id),
+            other => panic!("expected the existing claim back, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concurrent_claims_one_winner() {
+        fn claim_rounds(
+            coord: Coord,
+            session: String,
+            barrier: std::sync::Arc<std::sync::Barrier>,
+            rounds: usize,
+        ) -> Vec<std::result::Result<ClaimResult, anyhow::Error>> {
+            let mut results = Vec::with_capacity(rounds);
+            for round in 0..rounds {
+                barrier.wait();
+                let glob = format!("src/race-{round}/*");
+                results.push(coord.claim(&session, &glob, 60));
+            }
+            results
+        }
+
+        const ROUNDS: usize = 16;
+        let dir = std::env::temp_dir().join(format!(
+            "memnoth-coord-race-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("coord.db");
+
+        // Two connections to one file room, one per thread, released at the
+        // same barrier each round: the scan-then-insert window a
+        // cross-connection race needs.
+        let coord_a = Coord::open(&db).unwrap();
+        let coord_b = Coord::open(&db).unwrap();
+        let a = coord_a.join("a", 1, "/w").unwrap();
+        let b = coord_b.join("b", 2, "/w").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handle_a = {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let session = a.clone();
+            std::thread::spawn(move || claim_rounds(coord_a, session, barrier, ROUNDS))
+        };
+        let handle_b = {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let session = b.clone();
+            std::thread::spawn(move || claim_rounds(coord_b, session, barrier, ROUNDS))
+        };
+        let results_a: Vec<ClaimResult> = handle_a
+            .join()
+            .unwrap()
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .expect("every claim by a resolves to grant or refusal");
+        let results_b: Vec<ClaimResult> = handle_b
+            .join()
+            .unwrap()
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .expect("every claim by b resolves to grant or refusal");
+
+        let mut granted_ids = Vec::new();
+        for round in 0..ROUNDS {
+            let (winner_session, granted_id, refused) = match (&results_a[round], &results_b[round])
+            {
+                (ClaimResult::Granted { claim_id }, refused @ ClaimResult::Refused { .. }) => {
+                    (&a, claim_id, refused)
+                }
+                (refused @ ClaimResult::Refused { .. }, ClaimResult::Granted { claim_id }) => {
+                    (&b, claim_id, refused)
+                }
+                (x, y) => {
+                    panic!("round {round}: expected one grant and one refusal, got {x:?} and {y:?}")
+                }
+            };
+            granted_ids.push(granted_id.clone());
+            match refused {
+                ClaimResult::Refused {
+                    holder_session,
+                    holder_glob,
+                } => {
+                    assert_eq!(holder_session, winner_session);
+                    assert_eq!(holder_glob, &format!("src/race-{round}/*"));
+                }
+                other => panic!("expected refusal, got {other:?}"),
+            }
+        }
+
+        // Exactly one stored live claim per round, and every granted id
+        // resolves to one of those rows.
+        {
+            let verify = Coord::open(&db).unwrap();
+            let stored: Vec<i64> = {
+                let mut stmt = verify
+                    .conn
+                    .prepare("SELECT id FROM coord_claims WHERE expires_at > ?1")
+                    .unwrap();
+                let rows = stmt
+                    .query_map(rusqlite::params![now_ms()], |row| row.get::<_, i64>(0))
+                    .unwrap();
+                rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+            };
+            assert_eq!(stored.len(), ROUNDS);
+            for claim_id in &granted_ids {
+                let row_id: i64 = claim_id
+                    .parse()
+                    .expect("granted claim id is a stored row id");
+                assert!(
+                    stored.contains(&row_id),
+                    "claim {claim_id} has no stored row"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
