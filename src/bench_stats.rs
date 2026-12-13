@@ -574,6 +574,28 @@ pub fn verdict_labels_slice(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The set of verdict labels named by a sequence of positions.
+///
+/// Defined purely by composition over [`verdict_labels_slice`] and
+/// [`verdict_labels`]: the labels of the in-range positions are collected,
+/// deduplicated and emitted in enum declaration order — [`Verdict::Win`]
+/// (`"win"`) first, then [`Verdict::NoWin`] (`"no-win"`). Input order and
+/// duplicates therefore do not affect the result, and an index out of range
+/// (including [`usize::MAX`]) contributes nothing. Because the output is a
+/// subset of [`verdict_labels`] taken in that list's own order, it can never
+/// disagree with the verdict vocabulary, even if that vocabulary changes
+/// later. The result is a fresh `Vec`: the strings are `'static`, but the
+/// container is owned by the caller and may be mutated freely without
+/// affecting any other call. Pure and deterministic: no clock, randomness,
+/// floats or I/O.
+pub fn verdict_label_set(indices: &[usize]) -> Vec<&'static str> {
+    let present = verdict_labels_slice(indices);
+    verdict_labels()
+        .into_iter()
+        .filter(|label| present.contains(label))
+        .collect()
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -1231,5 +1253,88 @@ mod tests {
             .filter_map(|index| verdict_label_at(*index))
             .collect();
         assert_eq!(verdict_labels_slice(&indices), expected);
+    }
+
+    #[test]
+    fn verdict_label_set_table_driven() {
+        let cases: &[(&str, &[usize], Vec<&'static str>)] = &[
+            ("empty input", &[], vec![]),
+            ("single win", &[0], vec!["win"]),
+            ("single no-win", &[1], vec!["no-win"]),
+            ("both in declaration order", &[0, 1], vec!["win", "no-win"]),
+            (
+                "both reversed are sorted into declaration order",
+                &[1, 0],
+                vec!["win", "no-win"],
+            ),
+            (
+                "duplicates collapse to unique labels",
+                &[0, 0, 1, 1, 0],
+                vec!["win", "no-win"],
+            ),
+            (
+                "mixed invalid indices are skipped, then deduplicated and sorted",
+                &[1, 2, 0, 99, 1, usize::MAX, 0],
+                vec!["win", "no-win"],
+            ),
+            (
+                "all-invalid input yields nothing",
+                &[2, 99, usize::MAX],
+                vec![],
+            ),
+            (
+                "repeated valid amid invalid keeps declaration order",
+                &[1, 7, 1, 0],
+                vec!["win", "no-win"],
+            ),
+        ];
+
+        for (name, indices, expected) in cases {
+            assert_eq!(
+                verdict_label_set(indices),
+                *expected,
+                "case '{name}' (indices {indices:?}) produced a different set"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_label_set_agrees_with_verdict_labels_slice() {
+        // Composition: the set is the deduplicated, declaration-ordered subset
+        // of the labels the slice helper produces, so it can never drift.
+        let indices = [1, 0, 2, 0, usize::MAX, 1, 7, 0];
+        let present = verdict_labels_slice(&indices);
+        let expected: Vec<&'static str> = verdict_labels()
+            .into_iter()
+            .filter(|label| present.contains(label))
+            .collect();
+        assert_eq!(verdict_label_set(&indices), expected);
+    }
+
+    #[test]
+    fn verdict_label_set_is_sorted_unique_subset_of_labels() {
+        let indices = [1, 0, 1, 0, 2, usize::MAX];
+        let set = verdict_label_set(&indices);
+        // Unique: no element repeats.
+        let mut seen: Vec<&'static str> = Vec::new();
+        for label in &set {
+            assert!(!seen.contains(label), "label {label:?} appeared twice");
+            seen.push(*label);
+        }
+        // Sorted by declaration order and a subset of the vocabulary.
+        let labels = verdict_labels();
+        let positions: Vec<usize> = set
+            .iter()
+            .map(|label| {
+                labels
+                    .iter()
+                    .position(|candidate| candidate == label)
+                    .unwrap()
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "labels are not in declaration order: {set:?}"
+        );
     }
 }

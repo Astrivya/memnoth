@@ -324,6 +324,16 @@ pub fn both_encrypted(a: bool, b: bool) -> bool {
     a && b
 }
 
+/// Logical OR of two real encryption-state booleans.
+///
+/// Pure: it takes two `bool` values — never key bytes or a recovery phrase —
+/// and returns `true` exactly when either is `true`. No I/O, no clock. The
+/// result is `a || b`, driven by the same booleans [`encrypted_label`] reports.
+/// It is the inclusive-or counterpart of [`both_encrypted`].
+pub fn either_encrypted(a: bool, b: bool) -> bool {
+    a || b
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -1018,6 +1028,45 @@ mod tests {
             let expected_label = if *a && *b { "encrypted" } else { "plaintext" };
             assert_eq!(both, *a && *b, "a={a}, b={b}");
             assert_eq!(encrypted_label(both), expected_label, "a={a}, b={b}");
+        }
+    }
+
+    /// Exact, table-driven semantics for `either_encrypted`: logical OR over
+    /// all four boolean combinations. No I/O, clock or key material involved.
+    #[test]
+    fn either_encrypted_exact_cases() {
+        // (a, b, expected logical OR).
+        let cases: &[(bool, bool, bool)] = &[
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(either_encrypted(*a, *b), *expected, "a={a}, b={b}");
+        }
+    }
+
+    /// `either_encrypted` relates to `both_encrypted` by De Morgan: OR is true
+    /// unless both inputs are false, and AND is true only when both are true.
+    /// The expected values use an independent hard-coded `a || b` oracle, not
+    /// the function under test.
+    #[test]
+    fn either_encrypted_agrees_with_both_encrypted() {
+        let cases: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+        for (a, b) in cases {
+            let either = either_encrypted(*a, *b);
+            let both = both_encrypted(*a, *b);
+            // Independent oracle: hard-coded from the input booleans.
+            let expected_either = *a || *b;
+            let expected_both = *a && *b;
+            assert_eq!(either, expected_either, "a={a}, b={b}");
+            assert_eq!(both, expected_both, "a={a}, b={b}");
+            assert!(
+                either || !both,
+                "AND result must imply OR result: a={a}, b={b}"
+            );
+            assert_eq!(both && either, both, "AND implies OR: a={a}, b={b}");
         }
     }
 }
