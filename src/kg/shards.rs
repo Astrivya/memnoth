@@ -803,7 +803,7 @@ mod tests {
         let auth = endpoint("auth", "Charge", "src/client.rs", 41);
         let offered = candidate("app", vec![billing.clone(), auth.clone()]);
         let generations = vec![generation("auth", 3), generation("billing", 3)];
-        let outcomes = resolve_seams(&[offered.clone()], &generations);
+        let outcomes = resolve_seams(std::slice::from_ref(&offered), &generations);
         assert_eq!(
             outcomes,
             vec![ResolvedSeam::Ambiguous {
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn seam_with_no_surviving_candidate_is_carried_unresolved() {
         let offered = candidate("app", vec![]);
-        let outcomes = resolve_seams(&[offered.clone()], &[generation("auth", 1)]);
+        let outcomes = resolve_seams(std::slice::from_ref(&offered), &[generation("auth", 1)]);
         assert_eq!(
             outcomes,
             vec![ResolvedSeam::Unresolved {
@@ -848,7 +848,7 @@ mod tests {
         let offered = candidate("app", vec![hit]);
         // Auth is absent from the generations list: no current generation
         // exists to pin the seam to, so it is reported, not emitted.
-        let outcomes = resolve_seams(&[offered.clone()], &[generation("billing", 1)]);
+        let outcomes = resolve_seams(std::slice::from_ref(&offered), &[generation("billing", 1)]);
         assert_eq!(
             outcomes,
             vec![ResolvedSeam::Unresolved {

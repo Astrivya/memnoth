@@ -1013,11 +1013,10 @@ pub fn detect_moved_governed_symbol(
 
     let mut alarms = Vec::new();
     for (symbol, (expected_paths, governed_refs)) in expected_by_symbol {
-        if let Some(seen) = paths_by_symbol.get(&symbol) {
-            if seen.intersection(&expected_paths).next().is_some() {
+        if let Some(seen) = paths_by_symbol.get(&symbol)
+            && seen.intersection(&expected_paths).next().is_some() {
                 continue;
             }
-        }
         let mut evidence = valid_evidence(&governed_refs);
         if let Some(seen_refs) = refs_by_symbol.get(&symbol) {
             evidence.extend(valid_evidence(seen_refs));
@@ -1303,11 +1302,10 @@ pub fn detect_introduced_cycle(
         }
         let mut refs = Vec::new();
         for edge in current {
-            if let Some((from, to, _kind)) = edge.key() {
-                if component.contains(&from) && component.contains(&to) {
+            if let Some((from, to, _kind)) = edge.key()
+                && component.contains(&from) && component.contains(&to) {
                     refs.extend(edge.evidence.iter().cloned());
                 }
-            }
         }
         let evidence = valid_evidence(&refs);
         if evidence.is_empty() {
