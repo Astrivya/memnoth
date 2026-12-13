@@ -1114,6 +1114,64 @@ pub fn tier_outcome_map(tiers: &[&str]) -> Vec<(&'static str, &'static str)> {
     tiers.iter().map(|&tier| tier_pair(Some(tier))).collect()
 }
 
+/// Render the pairs from [`tier_outcome_map`] as one `<tier>=<outcome>` line
+/// per pair, in input order, joined by `\n`.
+///
+/// This is a pure composition: every pair comes from [`tier_outcome_map`], so
+/// each line holds the canonical tier label and the outcome projected for it —
+/// both words stay inside the typed vocabularies and no label is invented here.
+/// Because [`tier_outcome_map`] resolves each input through [`explicit_tier`]
+/// (itself [`fail_closed_tier`] over `tier.unwrap_or("")`), a label that is
+/// unknown, blank, padded or of the wrong case renders as the `T0`/`deny` pair
+/// rather than echoing the caller's guess. Duplicates are kept — one line per
+/// input tier, in arrival order — so each line maps back to its tier by index.
+/// An empty slice renders the stable sentinel `no tiers`.
+///
+/// Pure and deterministic: no I/O, no clock, no state, and no new labels.
+pub fn render_tier_outcome_map(tiers: &[&str]) -> String {
+    if tiers.is_empty() {
+        return "no tiers".to_string();
+    }
+    tier_outcome_map(tiers)
+        .into_iter()
+        .map(|(tier, outcome)| format!("{tier}={outcome}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The distinct outcome labels a batch of tiers produces, in this module's
+/// canonical outcome order: `deny`, then `ask`, then `allow`.
+///
+/// This is a pure composition of [`tier_outcome_map`]: every candidate word is
+/// the second element of one of its `(tier, outcome)` pairs, which comes from
+/// [`outcome_for_tier`] and ultimately [`DecisionOutcome::as_str`], so no new
+/// label is invented here. The order is fixed rather than arrival-based — the
+/// same `(deny, ask, allow)` order [`outcome_counts`] and
+/// [`render_outcome_summary`] declare — so two batches that produce the same
+/// set of outcomes yield the same vector however their tiers are ordered.
+/// Duplicates collapse: a word appears at most once even when many tiers
+/// project to it (unknown, blank and mis-cased labels all fail closed to
+/// `T0`/`deny`, so together they contribute a single `deny`). An empty slice
+/// yields an empty vector.
+///
+/// Pure and total: no I/O, no clock, no state, and no new labels.
+pub fn tier_outcome_set(tiers: &[&str]) -> Vec<&'static str> {
+    let mapped = tier_outcome_map(tiers);
+    [
+        DecisionOutcome::Deny,
+        DecisionOutcome::Ask,
+        DecisionOutcome::Allow,
+    ]
+    .into_iter()
+    .filter(|outcome| {
+        mapped
+            .iter()
+            .any(|&(_, outcome_label)| outcome_label == outcome.as_str())
+    })
+    .map(DecisionOutcome::as_str)
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3249,5 +3307,142 @@ mod tests {
             ],
             "next call fresh"
         );
+    }
+
+    #[test]
+    fn render_tier_outcome_map_table_empty_real_unknown_blank_and_duplicates() {
+        // Exact bytes: one `<tier>=<outcome>` line per tier_outcome_map pair,
+        // in arrival order. Unknown/blank/mis-cased labels resolve to the
+        // canonical T0/deny pair through tier_outcome_map, so they render as
+        // `T0=deny` — the caller's guess is never echoed. Duplicates render one
+        // line per occurrence. An empty slice yields the `no tiers` sentinel.
+        let cases: [(&[&str], &str); 8] = [
+            (&[], "no tiers"),
+            (&["T0"], "T0=deny"),
+            (&["T1"], "T1=ask"),
+            (&["T2"], "T2=ask"),
+            (&["T3"], "T3=allow"),
+            (
+                &["T0", "T3", "T1", "T2"],
+                "T0=deny\nT3=allow\nT1=ask\nT2=ask",
+            ),
+            (
+                &["T4", "", " ", "t0", "deny", "gated", "bogus"],
+                "T0=deny\nT0=deny\nT0=deny\nT0=deny\nT0=deny\nT0=deny\nT0=deny",
+            ),
+            (
+                &["T1", "T1", "T3", "T3", "T3"],
+                "T1=ask\nT1=ask\nT3=allow\nT3=allow\nT3=allow",
+            ),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(render_tier_outcome_map(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn render_tier_outcome_map_is_a_pure_composition_of_tier_outcome_map() {
+        // Every line is exactly `<pair.0>=<pair.1>` from tier_outcome_map, in
+        // order, and a second call returns the same bytes: no I/O, clock, or
+        // state leaks into the result. Every word comes from the typed
+        // vocabularies, so no new tier or outcome label is introduced.
+        let tiers = [
+            "T0", "T1", "T2", "T3", "T4", "", " ", "t0", "deny", "T0 ", "T3", "T1",
+        ];
+        let expected = tier_outcome_map(&tiers)
+            .into_iter()
+            .map(|(tier, outcome)| format!("{tier}={outcome}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(render_tier_outcome_map(&tiers), expected);
+        assert_eq!(
+            render_tier_outcome_map(&tiers),
+            render_tier_outcome_map(&tiers)
+        );
+        for (tier_label, outcome_label) in tier_outcome_map(&tiers) {
+            assert!(
+                Tier::from_label(tier_label).is_ok(),
+                "typed tier: {tier_label:?}"
+            );
+            assert!(
+                DecisionOutcome::from_label(outcome_label).is_ok(),
+                "typed outcome: {outcome_label:?}"
+            );
+        }
+        // Mixing a valid tier with unknown ones keeps order and canonicalises
+        // only the guesses.
+        assert_eq!(
+            render_tier_outcome_map(&["T3", "bogus", "T0", ""]),
+            "T3=allow\nT0=deny\nT0=deny\nT0=deny"
+        );
+    }
+
+    #[test]
+    fn tier_outcome_set_table_empty_real_unknown_blank_and_duplicates() {
+        // Exact vectors, one row per case, in the fixed (deny, ask, allow)
+        // order. Argument order never affects the result; duplicates collapse.
+        let deny = DecisionOutcome::Deny.as_str();
+        let ask = DecisionOutcome::Ask.as_str();
+        let allow = DecisionOutcome::Allow.as_str();
+        let cases: [(&[&str], &[&str]); 13] = [
+            (&[], &[]),
+            (&["T0"], &[deny]),
+            (&["T1"], &[ask]),
+            (&["T2"], &[ask]),
+            (&["T3"], &[allow]),
+            (&["T0", "T1", "T2", "T3"], &[deny, ask, allow]),
+            (&["T3", "T0", "T2", "T1"], &[deny, ask, allow]),
+            (&["T0", "T3"], &[deny, allow]),
+            (&["T2", "T3"], &[ask, allow]),
+            (
+                &["T4", "", " ", "\t", "t0", "deny", "gated", "bogus"],
+                &[deny],
+            ),
+            (&["bogus", "T3", ""], &[deny, allow]),
+            (&["T0", "T0", "T0"], &[deny]),
+            (&["T1", "T1", "T3", "T3", "T3", "T2"], &[ask, allow]),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(tier_outcome_set(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn tier_outcome_set_is_distinct_outcomes_of_tier_outcome_map_in_fixed_order() {
+        // Every emitted word is the second element of a tier_outcome_map pair,
+        // each is a typed outcome label, and the order is fixed rather than
+        // arrival-based: reversing the input yields the same bytes. The result
+        // is a fresh allocation, and same input gives same bytes (no I/O,
+        // clock, or state).
+        let tiers = ["T0", "T3", "T1", "T4", "", "T2", "t0", "T3", "T0"];
+        let mapped = tier_outcome_map(&tiers);
+        let actual = tier_outcome_set(&tiers);
+        let deny = DecisionOutcome::Deny.as_str();
+        let ask = DecisionOutcome::Ask.as_str();
+        let allow = DecisionOutcome::Allow.as_str();
+
+        for &word in &actual {
+            assert!(
+                mapped.iter().any(|&(_, outcome)| outcome == word),
+                "word={word:?} must come from tier_outcome_map"
+            );
+            assert!(
+                DecisionOutcome::from_label(word).is_ok(),
+                "typed outcome: word={word:?}"
+            );
+        }
+        assert_eq!(actual, [deny, ask, allow], "distinct, canonical order");
+
+        let reordered = ["T3", "T2", "T1", "T0", "T4", "", "T3", "t0", "T0"];
+        assert_eq!(tier_outcome_set(&reordered), actual, "order independent");
+
+        let first = tier_outcome_set(&tiers);
+        let second = tier_outcome_set(&tiers);
+        assert_eq!(first, second, "pure: same bytes each call");
+        assert_ne!(first.as_ptr(), second.as_ptr(), "distinct backing storage");
+        let mut mutated = tier_outcome_set(&tiers);
+        mutated[0] = "changed";
+        assert_ne!(mutated, first, "mutating one result leaves another intact");
+        assert_eq!(first, [deny, ask, allow], "first unchanged");
     }
 }

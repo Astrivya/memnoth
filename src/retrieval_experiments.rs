@@ -971,6 +971,28 @@ pub fn render_coverage_label(indices: &[usize]) -> String {
     format!("coverage: {}", coverage_label(indices))
 }
 
+/// One-line `present=<n>/<total> missing=<m> state=<label>` coverage summary
+/// for a sequence of declaration indices.
+///
+/// Pure and deterministic: `present` comes only from [`arm_total`] (the number
+/// of in-range pairs, duplicates included), `total` only from
+/// [`precision_labels`] (the declared arms), `missing` only from
+/// [`missing_arms`] and `state` only from [`coverage_label`] — no I/O, no clock,
+/// no new math and no invented label. Because [`arm_total`] counts every
+/// in-range entry, `present` can exceed `total` when indices repeat; the two
+/// are reported as stored rather than reconciled. Each of the four numbers and
+/// the label is carried through verbatim, and the result never contains a
+/// newline.
+pub fn coverage_summary(indices: &[usize]) -> String {
+    format!(
+        "present={}/{} missing={} state={}",
+        arm_total(indices),
+        precision_labels().len(),
+        missing_arms(indices).len(),
+        coverage_label(indices)
+    )
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2298,6 +2320,65 @@ mod tests {
                 line,
                 render_arm_coverage(&indices),
                 "{name}: distinct from the numeric rendering"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_summary_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: the line is exactly
+        // "present=<n>/<total> missing=<m> state=<label>", with n from arm_total(),
+        // total from precision_labels(), m from missing_arms().len() and the
+        // label from coverage_label(). No I/O, clock, new math or invented label;
+        // every result is a single line. Duplicates are counted by arm_total(),
+        // so `present` may exceed `total` while `missing` stays distinct-aware.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let total = precision_labels().len();
+        let cases: Vec<(&str, Vec<usize>, &str)> = vec![
+            ("empty", Vec::new(), "present=0/4 missing=4 state=none"),
+            ("all", all.clone(), "present=4/4 missing=0 state=full"),
+            ("partial", vec![0, 2], "present=2/4 missing=2 state=partial"),
+            (
+                "duplicates",
+                vec![1, 1, 3, 3, 1],
+                "present=5/4 missing=2 state=partial",
+            ),
+            (
+                "invalid-only",
+                vec![4, 5, 99, usize::MAX],
+                "present=0/4 missing=4 state=none",
+            ),
+        ];
+        for (name, indices, expected) in cases {
+            let line = coverage_summary(&indices);
+            assert_eq!(line, expected, "{name}");
+            assert!(!line.contains('\n'), "{name}: must be one line");
+            // Composition: the line is exactly the formatting of the three
+            // declared helpers plus the declared total, so the table cannot
+            // drift from them.
+            assert_eq!(
+                line,
+                format!(
+                    "present={}/{} missing={} state={}",
+                    arm_total(&indices),
+                    total,
+                    missing_arms(&indices).len(),
+                    coverage_label(&indices)
+                ),
+                "{name}: composition"
+            );
+            // Hard-code the declared total in the table expectations so a seed
+            // change cannot silently pass: the `total` field must be the real
+            // declared arm count, and `missing` must be distinct-aware.
+            assert_eq!(total, 4, "{name}: declared arm count");
+            assert_eq!(
+                missing_arms(&indices).len() + arm_unique_count(&indices),
+                total,
+                "{name}: present + missing == declared"
+            );
+            assert!(
+                matches!(coverage_label(&indices), "none" | "partial" | "full"),
+                "{name}: invented state label"
             );
         }
     }

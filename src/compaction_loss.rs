@@ -458,6 +458,17 @@ pub fn share_labels(counts: &LossPathCounts) -> [&'static str; 3] {
     ]
 }
 
+/// The three loss-share labels as a sequence, in `selection`, `manual`,
+/// `other` order.
+///
+/// Pure: a direct composition of [`share_labels`] — the one source of truth
+/// for the labels — with no I/O, no clock access and no re-derived arithmetic
+/// or classification. Every case [`share_labels`] handles, empty counts and
+/// `usize::MAX` fields included, is returned identically here.
+pub fn label_sequence(counts: &LossPathCounts) -> [&'static str; 3] {
+    share_labels(counts)
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1757,6 +1768,62 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(share_labels(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn label_sequence_is_share_labels_composition() {
+        let cases: &[(&str, LossPathCounts, [&str; 3])] = &[
+            ("empty", LossPathCounts::default(), ["none", "none", "none"]),
+            (
+                "all-selection",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                ["full", "none", "none"],
+            ),
+            (
+                "all-manual",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                ["none", "full", "none"],
+            ),
+            (
+                "all-other",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 0,
+                    total: 3,
+                },
+                ["none", "none", "full"],
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                ["partial", "partial", "none"],
+            ),
+            (
+                "mixed-with-other",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                ["partial", "partial", "partial"],
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(label_sequence(counts), *expected, "case: {name}");
+            assert_eq!(label_sequence(counts), share_labels(counts), "case: {name}");
         }
     }
 }
