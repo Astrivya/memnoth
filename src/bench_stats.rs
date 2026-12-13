@@ -555,6 +555,25 @@ pub fn verdict_label_at(index: usize) -> Option<&'static str> {
     verdict_labels().get(index).copied()
 }
 
+/// Verdict labels for a sequence of positions in [`verdict_labels`].
+///
+/// Defined purely by composition over [`verdict_label_at`]: every position in
+/// `indices` is translated through that helper and appended in order, so this
+/// function can never disagree with the verdict vocabulary. A position past
+/// the end of [`verdict_labels`] (including [`usize::MAX`]) is skipped — no
+/// placeholder, error or zero-fill — rather than stopping the mapping. Input
+/// order and duplicates are preserved verbatim: a later, smaller index never
+/// reorders an earlier one, and repeating an index repeats its label. The
+/// result is a fresh `Vec`: the strings are `'static`, but the container is
+/// owned by the caller and may be mutated freely without affecting any other
+/// call. Pure and deterministic: no clock, randomness, floats or I/O.
+pub fn verdict_labels_slice(indices: &[usize]) -> Vec<&'static str> {
+    indices
+        .iter()
+        .filter_map(|index| verdict_label_at(*index))
+        .collect()
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -1158,5 +1177,59 @@ mod tests {
         // Positions outside the list have no label, including the extreme.
         assert_eq!(verdict_label_at(labels.len()), None);
         assert_eq!(verdict_label_at(usize::MAX), None);
+    }
+
+    #[test]
+    fn verdict_labels_slice_table_driven() {
+        let cases: &[(&str, &[usize], Vec<&'static str>)] = &[
+            ("empty input", &[], vec![]),
+            ("single valid first index", &[0], vec!["win"]),
+            ("single valid second index", &[1], vec!["no-win"]),
+            (
+                "all valid in declaration order",
+                &[0, 1],
+                vec!["win", "no-win"],
+            ),
+            (
+                "valid indices reversed keep input order",
+                &[1, 0],
+                vec!["no-win", "win"],
+            ),
+            (
+                "mixed: out-of-range skipped in place",
+                &[0, 2, 1],
+                vec!["win", "no-win"],
+            ),
+            (
+                "all-invalid input yields nothing",
+                &[2, 99, usize::MAX],
+                vec![],
+            ),
+            (
+                "duplicates are preserved verbatim",
+                &[0, 0, 1, 1, 0],
+                vec!["win", "win", "no-win", "no-win", "win"],
+            ),
+        ];
+
+        for (name, indices, expected) in cases {
+            assert_eq!(
+                verdict_labels_slice(indices),
+                *expected,
+                "case '{name}' (indices {indices:?}) produced a different slice"
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_labels_slice_agrees_with_verdict_label_at() {
+        // Composition: the slice is exactly the in-range labels of the inputs,
+        // in the same order, so it can never drift from the single-index helper.
+        let indices = [0, 1, 2, 0, usize::MAX, 1, 7, 0];
+        let expected: Vec<&'static str> = indices
+            .iter()
+            .filter_map(|index| verdict_label_at(*index))
+            .collect();
+        assert_eq!(verdict_labels_slice(&indices), expected);
     }
 }

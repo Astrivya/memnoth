@@ -67,6 +67,16 @@ pub fn audit_clean_rate(records: usize, failures: usize) -> u32 {
     100 - audit_failure_rate(records, failures)
 }
 
+/// Whole-number percentage of records that survived an audit pass, expressed
+/// as `(records - failures) / records`.
+///
+/// Pure: no I/O and no clock. Defined by composing `audit_clean_rate` — one
+/// minus the failed share — so it reports exactly the same value without
+/// re-deriving the division or scaling.
+pub fn audit_balanced_rate(records: usize, failures: usize) -> u32 {
+    audit_clean_rate(records, failures)
+}
+
 /// Saturating total of audit records and failures for an audit pass.
 ///
 /// Pure: no I/O and no clock. Composes the two counts with a single
@@ -326,6 +336,36 @@ mod tests {
                 audit_clean_rate(records, failures) + audit_failure_rate(records, failures),
                 100,
                 "clean and failure must sum to 100"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_balanced_rate_matches_exact_table() {
+        // (records, failures, expected balanced percent) — the surviving
+        // share of the trail, identical to `audit_clean_rate`.
+        let cases: &[(usize, usize, u32)] = &[
+            (0, 0, 100),                 // empty trail is fully balanced
+            (0, 9, 100),                 // empty trail ignores stray failures
+            (1, 0, 100),                 // single success
+            (12, 3, 75),                 // mixed, exact
+            (3, 1, 67),                  // mixed, complement of floored failure rate
+            (1, 1, 0),                   // all fail, single record
+            (7, 7, 0),                   // all fail
+            (4, 9, 0),                   // failures beyond records clamp to 0
+            (usize::MAX, 0, 100),        // huge record count, no failures
+            (usize::MAX, usize::MAX, 0), // both overflow-sized
+        ];
+        for &(records, failures, expected) in cases {
+            assert_eq!(
+                audit_balanced_rate(records, failures),
+                expected,
+                "records={records} failures={failures}"
+            );
+            assert_eq!(
+                audit_balanced_rate(records, failures),
+                audit_clean_rate(records, failures),
+                "balanced rate must equal the clean-rate composition"
             );
         }
     }
