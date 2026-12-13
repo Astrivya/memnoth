@@ -721,6 +721,16 @@ pub fn failed_gate_labels(summary: &GateSummary) -> Vec<&'static str> {
         .collect()
 }
 
+/// Number of gates that failed, as reported by [`failed_gate_labels`].
+///
+/// Pure composition: this delegates entirely to [`failed_gate_labels`] and
+/// counts its labels, so the count can never disagree with the labels about
+/// what a failure is. No I/O, no clock, and no duplicated gate logic — the
+/// failed-gate rule lives in exactly one place.
+pub fn failed_gate_count(summary: &GateSummary) -> usize {
+    failed_gate_labels(summary).len()
+}
+
 /// The [`GATE_NAMES`] labels in declaration order as a fresh, owned vector.
 ///
 /// Pure: copies labels out of the real [`GATE_NAMES`] constant — no I/O, no
@@ -854,6 +864,79 @@ mod tests {
                 labels.iter().all(|label| GATE_NAMES.contains(label)),
                 "invented label: {labels:?}"
             );
+        }
+    }
+
+    #[test]
+    fn failed_gate_count_matches_exact_table() {
+        let make = |index: usize, passed: bool| Gate {
+            name: GATE_NAMES[index].to_string(),
+            passed,
+            ms: 0,
+            detail: String::new(),
+        };
+        // A row the runner never produces: it must not be counted.
+        let surplus = Gate {
+            name: "unexpected_row".to_string(),
+            passed: false,
+            ms: 0,
+            detail: String::new(),
+        };
+
+        let cases: Vec<(GateSummary, usize)> = vec![
+            // zero: nothing measured yet
+            (GateSummary { gates: vec![] }, 0),
+            // zero: every measured gate passed
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, true)).collect(),
+                },
+                0,
+            ),
+            // mixed: two failures out of five
+            (
+                GateSummary {
+                    gates: vec![
+                        make(3, false),
+                        make(0, false),
+                        make(1, true),
+                        make(2, true),
+                        make(4, true),
+                    ],
+                },
+                2,
+            ),
+            // all failed: the full canonical set
+            (
+                GateSummary {
+                    gates: (0..GATE_NAMES.len()).map(|i| make(i, false)).collect(),
+                },
+                GATE_NAMES.len(),
+            ),
+            // surplus: a duplicate real failure, an unknown failed row, and
+            // extra passing rows still count only real failing gates once each
+            (
+                GateSummary {
+                    gates: vec![
+                        make(4, false),
+                        make(4, false), // duplicate
+                        surplus,        // unknown, failed
+                        make(0, false),
+                        make(1, true),
+                        make(2, true),
+                        make(3, true),
+                    ],
+                },
+                2,
+            ),
+        ];
+
+        for (summary, expected) in cases {
+            let count = failed_gate_count(&summary);
+            assert_eq!(count, expected);
+            // Composition invariant: the count is exactly the label length, so
+            // the two helpers can never disagree about what a failure is.
+            assert_eq!(count, failed_gate_labels(&summary).len());
         }
     }
 

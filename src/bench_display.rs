@@ -225,15 +225,28 @@ pub fn comparison(a: Option<&Observation>, b: &Observation) -> Option<String> {
     ))
 }
 
+/// The real unsolved-trial count: `total - solved`, saturating at zero.
+///
+/// Pure and deterministic: no I/O, clock or global state is read, so the same
+/// observation always yields the same count, and nothing is invented. This is
+/// the single definition of "errors" in this module: [`summary_line`] prints it
+/// as its `unsolved=` figure and [`is_clean`] tests it against zero, so the two
+/// can never drift. Saturating subtraction keeps a malformed row with
+/// `solved > total` at zero instead of wrapping into a fabricated positive
+/// count.
+pub fn unsolved_count(observation: &Observation) -> usize {
+    observation.total.saturating_sub(observation.solved)
+}
+
 /// A compact one-line summary drawn entirely from an observation's own fields.
 ///
 /// Pure and deterministic: no I/O, clock or global state is read, so the same
 /// observation always renders the same single line, with no trailing newline.
 /// Nothing is invented: an absent seed reads as `seed=?`, never `seed=0`.
-/// `unsolved` uses saturating subtraction, so a malformed row with
-/// `solved > total` reads as `unsolved=0` instead of wrapping.
+/// The `unsolved=` figure comes from [`unsolved_count`], so a malformed row
+/// with `solved > total` reads as `unsolved=0` instead of wrapping.
 pub fn summary_line(obs: &Observation) -> String {
-    let unsolved = obs.total.saturating_sub(obs.solved);
+    let unsolved = unsolved_count(obs);
     let seed = match obs.seed {
         Some(seed) => seed.to_string(),
         None => "?".to_owned(),
@@ -298,13 +311,27 @@ pub fn ci_method_label(observation: &Observation) -> String {
 ///
 /// Pure and deterministic: no I/O, clock or global state is read, so the same
 /// observation always yields the same answer. "Errors" means the real
-/// unsolved-trial count, computed exactly as [`summary_line`] computes the
-/// `unsolved=` figure it prints: `total.saturating_sub(solved)`. A run is clean
-/// iff that count is zero. Saturating subtraction keeps a malformed row with
-/// `solved > total` at zero errors — matching the `unsolved=0` `summary_line`
-/// reports — instead of wrapping into a fabricated positive error count.
+/// unsolved-trial count from [`unsolved_count`] — the same figure
+/// [`summary_line`] prints as `unsolved=`. A run is clean iff that count is
+/// zero. Saturating subtraction keeps a malformed row with `solved > total` at
+/// zero errors — matching the `unsolved=0` [`summary_line`] reports — instead
+/// of wrapping into a fabricated positive error count.
 pub fn is_clean(observation: &Observation) -> bool {
-    observation.total.saturating_sub(observation.solved) == 0
+    unsolved_count(observation) == 0
+}
+
+/// The total number of trials across every observation, summed with saturation.
+///
+/// Pure and deterministic: only each real `observation.total` is read — no I/O,
+/// clock or global state is touched, and nothing is invented (a row contributes
+/// its recorded `total` verbatim, even when other fields are malformed). Every
+/// addition saturates at [`usize::MAX`] rather than wrapping, so an overflowing
+/// sum reports the largest representable count instead of a fabricated small
+/// one. An empty slice sums to zero.
+pub fn total_cases(observations: &[Observation]) -> usize {
+    observations.iter().fold(0usize, |sum, observation| {
+        sum.saturating_add(observation.total)
+    })
 }
 
 /// Format a float without trailing zeroes so a CI reads like a measurement.
@@ -608,5 +635,127 @@ mod is_clean_tests {
                 "solved={solved}, total={total}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unsolved_count_tests {
+    use super::*;
+
+    fn observation(solved: usize, total: usize) -> Observation {
+        Observation {
+            solved,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_counts_for_zero_mixed_full_malformed_and_max() {
+        // (solved, total, expected unsolved) — exact `total.saturating_sub(solved)`.
+        let cases: [(usize, usize, usize); 11] = [
+            (0, 0, 0),                       // zero trials, zero errors
+            (0, 500, 500),                   // zero solved: every trial errored
+            (10, 10, 0),                     // full solve
+            (500, 500, 0),                   // full solve
+            (47, 500, 453),                  // mixed
+            (499, 500, 1),                   // one error, near the top
+            (usize::MAX - 1, usize::MAX, 1), // large, one error
+            (5, usize::MAX, usize::MAX - 5), // large total
+            (usize::MAX, 10, 0),             // malformed solved > total saturates to 0
+            (usize::MAX, usize::MAX, 0),     // usize::MAX full solve
+            (usize::MAX, usize::MAX - 1, 0), // malformed solved > total saturates to 0
+        ];
+
+        for (solved, total, expected) in cases {
+            let obs = observation(solved, total);
+            assert_eq!(
+                unsolved_count(&obs),
+                expected,
+                "solved={solved}, total={total}"
+            );
+            // Deterministic: the same observation gives the same count.
+            assert_eq!(unsolved_count(&obs), unsolved_count(&obs));
+        }
+    }
+
+    #[test]
+    fn is_the_single_rule_behind_summary_line_and_is_clean() {
+        // Composition: the helper is the one source of the `unsolved` figure.
+        for (solved, total) in [
+            (0usize, 0usize),
+            (0, 500),
+            (10, 10),
+            (47, 500),
+            (usize::MAX, usize::MAX),
+            (usize::MAX - 1, usize::MAX),
+            (usize::MAX, 10),
+        ] {
+            let obs = observation(solved, total);
+            let count = unsolved_count(&obs);
+            assert_eq!(is_clean(&obs), count == 0, "solved={solved}, total={total}");
+            assert!(
+                summary_line(&obs).contains(&format!("unsolved={count} ")),
+                "solved={solved}, total={total}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod total_cases_tests {
+    use super::*;
+
+    fn observation(total: usize) -> Observation {
+        Observation {
+            solved: 0,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_sums_for_empty_single_mixed_and_overflow() {
+        // (totals, expected sum) — saturating addition of each real `total`.
+        let cases: [(&[usize], usize); 6] = [
+            (&[], 0),                                   // empty slice
+            (&[500], 500),                              // single observation
+            (&[47, 500, 1, 0], 548),                    // mixed totals
+            (&[usize::MAX - 1, 1], usize::MAX),         // exactly max, no overflow
+            (&[usize::MAX, 1], usize::MAX),             // overflow saturates
+            (&[usize::MAX, usize::MAX, 1], usize::MAX), // repeated overflow
+        ];
+
+        for (totals, expected) in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            assert_eq!(total_cases(&observations), expected, "totals={totals:?}");
+            // Deterministic: the same slice gives the same sum.
+            assert_eq!(total_cases(&observations), total_cases(&observations));
+        }
+    }
+
+    #[test]
+    fn uses_only_the_real_total_field_not_other_fields() {
+        // A row contributes its recorded `total` verbatim; no other field,
+        // including a malformed solved > total, changes the sum.
+        let mut obs = observation(500);
+        obs.solved = usize::MAX;
+        obs.seed = None;
+        obs.dataset.clear();
+        assert_eq!(total_cases(&[obs]), 500);
     }
 }

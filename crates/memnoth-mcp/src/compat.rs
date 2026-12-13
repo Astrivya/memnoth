@@ -17,7 +17,7 @@
 //!   silently routing `forget_everything` to `mem_search`.
 #![allow(dead_code)] // M3 surface: the alias table is consumed through resolve().
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Native tools this module is allowed to route to. `alias_targets_exist`
 /// fences the table below against a rename: a target that leaves this list must
@@ -92,6 +92,14 @@ pub fn native_targets() -> Vec<&'static str> {
 /// no I/O, no clock, and no count that is not already implied by the table.
 pub fn alias_count() -> usize {
     aliases().len()
+}
+
+/// The real canonical target for an exact alias key — the `resolve` answer,
+/// composed rather than re-derived from the table, so there is no second alias
+/// map to drift. Unknown keys and blank input yield `None`; matching is exact
+/// and case-sensitive (the same rule `resolve` applies). No I/O, no clock.
+pub fn canonical_for_alias(alias: &str) -> Option<&'static str> {
+    resolve(alias)
 }
 
 #[cfg(test)]
@@ -320,5 +328,69 @@ mod tests {
         }
         // The summary must also report the exact pinned number.
         assert!(render_alias_summary().contains("aliases=6"));
+    }
+
+    #[test]
+    fn canonical_for_alias_pins_all_six_aliases_exactly() {
+        // (exact alias key, canonical target) — one row per table entry.
+        let cases: [(&str, &str); 6] = [
+            ("add_memory", "mem_add_fact"),
+            ("create_entities", "mem_add_fact"),
+            ("recall", "mem_search"),
+            ("retain", "mem_ingest"),
+            ("search_memory", "mem_search"),
+            ("search_nodes", "mem_search"),
+        ];
+        for (alias, expected) in cases {
+            assert_eq!(
+                canonical_for_alias(alias),
+                Some(expected),
+                "canonical_for_alias({alias}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_for_alias_rejects_unknown_blank_and_case_variants() {
+        // Every one of these must be None: no invented target, no fuzzy match.
+        let cases: [&str; 9] = [
+            "",                  // blank
+            "   ",               // whitespace-only is not a key
+            "forget_everything", // unmapped rival name
+            "mem_search",        // native names pass through, never canonical targets
+            "mem_ingest",
+            "mem_add_fact",
+            "Retain", // case variants are not exact keys
+            "RECALL",
+            "Add_Memory",
+        ];
+        for alias in cases {
+            assert_eq!(
+                canonical_for_alias(alias),
+                None,
+                "canonical_for_alias({alias:?}) must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_for_alias_agrees_with_alias_pairs_and_resolve() {
+        for (rival, native) in alias_pairs() {
+            assert_eq!(
+                canonical_for_alias(rival),
+                Some(native),
+                "canonical_for_alias({rival}) disagrees with alias_pairs"
+            );
+            assert_eq!(
+                canonical_for_alias(rival),
+                resolve(rival),
+                "canonical_for_alias({rival}) disagrees with resolve"
+            );
+            let target = canonical_for_alias(rival).expect("known alias must resolve");
+            assert!(
+                NATIVE_TARGETS.contains(&target),
+                "canonical_for_alias({rival}) left the native surface"
+            );
+        }
     }
 }
