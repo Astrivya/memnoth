@@ -40,6 +40,11 @@ pub fn log_path(ctx: &AppContext) -> PathBuf {
     ctx.audit_path()
 }
 
+/// A one-line, machine-readable summary of an audit pass.
+pub fn render_audit_summary(records: usize, failures: usize) -> String {
+    format!("audit records={records} failures={failures}")
+}
+
 /// Read every event. A missing log is an empty trail, not an error: a fresh
 /// install has made no decisions yet.
 pub fn read_events(path: &Path) -> Result<Vec<AuditEvent>> {
@@ -220,6 +225,25 @@ mod tests {
         ledger
             .emit("entity.revoke", "buried-lore", "applied", json!({}), 2)
             .expect("emit");
+    }
+
+    #[test]
+    fn audit_summary_renders_exact_cases() {
+        assert_eq!(render_audit_summary(0, 0), "audit records=0 failures=0");
+        assert_eq!(render_audit_summary(1, 0), "audit records=1 failures=0");
+        assert_eq!(render_audit_summary(0, 1), "audit records=0 failures=1");
+        assert_eq!(render_audit_summary(12, 3), "audit records=12 failures=3");
+        assert_eq!(
+            render_audit_summary(usize::MAX, usize::MAX),
+            format!("audit records={} failures={}", usize::MAX, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn audit_summary_is_a_single_line() {
+        let summary = render_audit_summary(7, 2);
+        assert!(!summary.contains('\n'));
+        assert_eq!(summary.lines().count(), 1);
     }
 
     #[test]

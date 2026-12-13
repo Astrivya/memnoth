@@ -1180,6 +1180,16 @@ pub fn connect_target_label(target: &str) -> &str {
     if trimmed.is_empty() { "none" } else { trimmed }
 }
 
+/// Pure composition of [`connect_target_label`] and [`render_connect_status`].
+///
+/// The target is labelled first (blank becomes `none`) and then rendered, so
+/// the two earlier helpers cannot disagree about the spelling of a target.
+/// This is a formatter only: it reads no context, performs no I/O and consults
+/// no clock.
+pub fn connect_state_summary(connected: bool, target: &str) -> String {
+    render_connect_status(connected, connect_target_label(target))
+}
+
 // ── `mn connect --watch` — opt-in agent-host watcher ────────────────────────
 //
 // Deliberately additive to the provider configuration above. This half never
@@ -1863,6 +1873,47 @@ mod tests {
                 expected,
                 "connect_target_label({input:?})"
             );
+        }
+    }
+
+    #[test]
+    fn connect_state_summary_is_the_exact_composition() {
+        // (connected, target, expected line) — connected/disconnected crossed
+        // with real and blank targets. Expected strings are literal exact
+        // output, not values borrowed from either helper.
+        let cases: &[(bool, &str, &str)] = &[
+            (true, "provider-a", "connect connected target=provider-a"),
+            (
+                false,
+                "provider-a",
+                "connect disconnected target=provider-a",
+            ),
+            (true, "", "connect connected target=none"),
+            (false, "", "connect disconnected target=none"),
+            // Whitespace-only is blank on either state.
+            (true, "   ", "connect connected target=none"),
+            (false, "\t\n", "connect disconnected target=none"),
+            // The label trims a padded real target before it is rendered.
+            (
+                true,
+                "  gateway.example  ",
+                "connect connected target=gateway.example",
+            ),
+        ];
+        for &(connected, target, expected) in cases {
+            let actual = connect_state_summary(connected, target);
+            assert_eq!(
+                actual, expected,
+                "connect_state_summary({connected}, {target:?})"
+            );
+            // It is exactly the composition of the two earlier helpers — not a
+            // third spelling that could drift from either one.
+            assert_eq!(
+                actual,
+                render_connect_status(connected, connect_target_label(target))
+            );
+            assert_eq!(actual.lines().count(), 1, "{actual}");
+            assert!(!actual.ends_with('\n'), "{actual}");
         }
     }
 
