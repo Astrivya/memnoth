@@ -928,6 +928,18 @@ pub fn arm_coverage(indices: &[usize]) -> u32 {
     percent.min(100) as u32
 }
 
+/// One-line `coverage=<pct>%` rendering of [`arm_coverage`] for a sequence of
+/// declaration indices.
+///
+/// Pure and deterministic: this is exactly
+/// `format!("coverage={}%", arm_coverage(indices))`. The percentage comes only
+/// from [`arm_coverage`], the module's own declared source, with no I/O, no
+/// clock, no model, no new math and no invented metric. The result never
+/// contains a newline.
+pub fn render_arm_coverage(indices: &[usize]) -> String {
+    format!("coverage={}%", arm_coverage(indices))
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -2130,5 +2142,31 @@ mod tests {
             assert_eq!(arm_coverage(&with_invalid), coverage, "invalid is inert");
         }
         assert_eq!(ordered, vec![0, 25, 50, 75, 100]);
+    }
+
+    #[test]
+    fn render_arm_coverage_is_exact_for_empty_all_partial_duplicates_and_invalid_only() {
+        // Table-driven: the rendered line is exactly "coverage=<pct>%" where the
+        // percentage comes only from arm_coverage(), the module's own declared
+        // source. No I/O, clock, new math or invented metric; every result is a
+        // single line.
+        let all: Vec<usize> = (0..precision_labels().len()).collect();
+        let cases: Vec<(&str, Vec<usize>, &str)> = vec![
+            ("empty", Vec::new(), "coverage=0%"),
+            ("all", all.clone(), "coverage=100%"),
+            ("partial", vec![0, 2], "coverage=50%"),
+            ("duplicates", vec![1, 1, 3, 3, 1], "coverage=50%"),
+            ("invalid-only", vec![4, 5, 99, usize::MAX], "coverage=0%"),
+        ];
+        for (name, indices, expected) in cases {
+            let line = render_arm_coverage(&indices);
+            assert_eq!(line, expected, "{name}");
+            assert!(!line.contains('\n'), "{name}: must be one line");
+            assert_eq!(
+                line,
+                format!("coverage={}%", arm_coverage(&indices)),
+                "{name}: composition"
+            );
+        }
     }
 }
