@@ -179,6 +179,26 @@ impl Client {
         self.auto_approve
     }
 
+    /// A pure one-line summary of this client's real fields: the endpoint
+    /// base, whether a bearer token is presented, the MRTR approval mode, and
+    /// the issued request count with its remaining id headroom. The headroom
+    /// uses saturating subtraction, so a counter at `u64::MAX` reports `0`
+    /// instead of underflowing. Reads no clock, does no I/O or network.
+    pub fn summary(&self) -> String {
+        let auth = if self.token.is_some() {
+            "bearer"
+        } else {
+            "anon"
+        };
+        let approval = if self.auto_approve { "auto" } else { "manual" };
+        let issued = self.next_id.load(Ordering::Relaxed);
+        let headroom = u64::MAX.saturating_sub(issued);
+        format!(
+            "mcp-client base={} auth={auth} approval={approval} issued={issued} headroom={headroom}",
+            self.base
+        )
+    }
+
     /// The next JSON-RPC request id. One counter per client so replies are
     /// never matched to the wrong request.
     fn next_id(&self) -> u64 {
@@ -681,5 +701,60 @@ mod tests {
     #[test]
     fn oauth_metadata_path_is_the_rfc9728_fixed_path() {
         assert_eq!(METADATA_PATH, "/.well-known/oauth-protected-resource");
+    }
+
+    #[test]
+    fn summary_is_one_line_over_real_fields() {
+        // The stateless client holds no connection state, so the table varies
+        // only fields the struct actually has (never a connected/failed enum).
+        let base = "http://127.0.0.1:7842";
+        let mut anon_auto_zero = Client::new(base).unwrap();
+        anon_auto_zero.auto_approve = true;
+        let mut bearer_manual_zero = Client::new(base).unwrap();
+        bearer_manual_zero.auto_approve = false;
+        bearer_manual_zero.token = Some("tok".to_string());
+        let mut anon_auto_mid = Client::new(base).unwrap();
+        anon_auto_mid.auto_approve = true;
+        anon_auto_mid.next_id = AtomicU64::new(41);
+        let mut bearer_auto_max = Client::new(base).unwrap();
+        bearer_auto_max.auto_approve = true;
+        bearer_auto_max.token = Some("tok".to_string());
+        bearer_auto_max.next_id = AtomicU64::new(u64::MAX);
+
+        let cases = [
+            (
+                "anon-auto-zero",
+                &anon_auto_zero,
+                format!(
+                    "mcp-client base={base} auth=anon approval=auto issued=0 headroom=18446744073709551615"
+                ),
+            ),
+            (
+                "bearer-manual-zero",
+                &bearer_manual_zero,
+                format!(
+                    "mcp-client base={base} auth=bearer approval=manual issued=0 headroom=18446744073709551615"
+                ),
+            ),
+            (
+                "anon-auto-mid",
+                &anon_auto_mid,
+                format!(
+                    "mcp-client base={base} auth=anon approval=auto issued=41 headroom=18446744073709551574"
+                ),
+            ),
+            (
+                "bearer-auto-overflow",
+                &bearer_auto_max,
+                format!(
+                    "mcp-client base={base} auth=bearer approval=auto issued=18446744073709551615 headroom=0"
+                ),
+            ),
+        ];
+        for (label, client, expected) in cases {
+            let got = client.summary();
+            assert_eq!(got, expected, "case {label}");
+            assert!(!got.contains('\n'), "case {label} must be one line");
+        }
     }
 }

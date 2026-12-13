@@ -1001,6 +1001,30 @@ pub fn version_line(version: Option<&str>) -> String {
     }
 }
 
+/// Render a cache-freshness verdict as one line.
+///
+/// Pure and dependency-free, so any caller that already holds an age and a TTL
+/// can print the same verdict without re-deriving the comparison. The boundary
+/// is inclusive: an entry exactly at its TTL is stale. The subtraction
+/// saturates, so extreme `i64` inputs cannot overflow the verdict.
+pub fn render_context_freshness(age_ms: i64, ttl_ms: i64) -> String {
+    let stale = age_ms.saturating_sub(ttl_ms) >= 0;
+    format!("freshness age={age_ms} ttl={ttl_ms} stale={stale}")
+}
+
+/// Render a context-window verdict as one line.
+///
+/// Pure and dependency-free: any caller already holding a piece count, a token
+/// count and a budget can print the same verdict without re-deriving the
+/// comparison. `over` is lowercase so the line stays a stable thing to parse,
+/// and is true exactly when `tokens > budget` — at budget is *not* over. There
+/// is no I/O, clock read or mutation, and the comparison needs no arithmetic at
+/// all, so extreme `usize` inputs need no saturation.
+pub fn render_context_window(pieces: usize, tokens: usize, budget: usize) -> String {
+    let over = tokens > budget;
+    format!("context pieces={pieces} tokens={tokens} budget={budget} over={over}")
+}
+
 /// One stderr line, once per process, for a server this CLI did not build.
 fn warn_about_path_server(server: &McpServer) {
     use std::sync::Once;
@@ -1622,6 +1646,89 @@ mod tests {
                 Some(value) => std::env::set_var("MEMNOTH_INCOGNITO", value),
                 None => std::env::remove_var("MEMNOTH_INCOGNITO"),
             }
+        }
+    }
+
+    #[test]
+    fn context_freshness_line_is_exact_and_stale_at_the_ttl_boundary() {
+        // Whole lines, not substrings: the verdict is a contract callers parse.
+        let cases: [(i64, i64, &str); 9] = [
+            (100, 200, "freshness age=100 ttl=200 stale=false"),
+            (100, 100, "freshness age=100 ttl=100 stale=true"),
+            (200, 100, "freshness age=200 ttl=100 stale=true"),
+            (0, 0, "freshness age=0 ttl=0 stale=true"),
+            (-1, 100, "freshness age=-1 ttl=100 stale=false"),
+            (0, -1, "freshness age=0 ttl=-1 stale=true"),
+            (
+                i64::MAX,
+                i64::MAX,
+                "freshness age=9223372036854775807 ttl=9223372036854775807 stale=true",
+            ),
+            (
+                i64::MIN,
+                i64::MAX,
+                "freshness age=-9223372036854775808 ttl=9223372036854775807 stale=false",
+            ),
+            (
+                i64::MAX,
+                i64::MIN,
+                "freshness age=9223372036854775807 ttl=-9223372036854775808 stale=true",
+            ),
+        ];
+        for (age, ttl, expected) in cases {
+            assert_eq!(
+                render_context_freshness(age, ttl),
+                expected,
+                "age={age} ttl={ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_window_line_is_exact_with_lowercase_bool() {
+        // Whole lines, not substrings: the verdict is a contract callers parse.
+        // `over` is true exactly when tokens > budget; at budget is not over.
+        // `usize::MAX` is built into the expectation rather than hard-coded so
+        // the test holds on both 32- and 64-bit targets.
+        let max = usize::MAX;
+        let cases: [(usize, usize, usize, String); 5] = [
+            (
+                0,
+                0,
+                0,
+                "context pieces=0 tokens=0 budget=0 over=false".into(),
+            ),
+            (
+                3,
+                100,
+                100,
+                "context pieces=3 tokens=100 budget=100 over=false".into(),
+            ),
+            (
+                4,
+                101,
+                100,
+                "context pieces=4 tokens=101 budget=100 over=true".into(),
+            ),
+            (
+                max,
+                max,
+                max,
+                format!("context pieces={max} tokens={max} budget={max} over=false"),
+            ),
+            (
+                max,
+                max,
+                0,
+                format!("context pieces={max} tokens={max} budget=0 over=true"),
+            ),
+        ];
+        for (pieces, tokens, budget, expected) in cases {
+            assert_eq!(
+                render_context_window(pieces, tokens, budget),
+                expected,
+                "pieces={pieces} tokens={tokens} budget={budget}"
+            );
         }
     }
 }

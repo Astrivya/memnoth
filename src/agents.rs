@@ -4,7 +4,7 @@
 //! `--json` output for scripts.
 
 use anyhow::Result;
-use memnoth_coord::Coord;
+use memnoth_coord::{Coord, WorkerRow, WorkerStatus};
 use serde_json::json;
 
 use crate::cli::{
@@ -12,6 +12,39 @@ use crate::cli::{
 };
 use crate::context::AppContext;
 use crate::output::{ErrorOutcome, Outcome};
+
+/// One-line roll-up of the headless-agent board, built only from each worker's
+/// `status`. Pure: no I/O, no clock, no state beyond the slice. Counts saturate.
+fn worker_summary(workers: &[WorkerRow]) -> String {
+    let mut pending = 0usize;
+    let mut running = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for worker in workers {
+        match worker.status {
+            WorkerStatus::Pending => pending = pending.saturating_add(1),
+            WorkerStatus::Running => running = running.saturating_add(1),
+            WorkerStatus::Done => done = done.saturating_add(1),
+            WorkerStatus::Failed => failed = failed.saturating_add(1),
+            WorkerStatus::Cancelled => cancelled = cancelled.saturating_add(1),
+        }
+    }
+    format!(
+        "{} agents: {} {}, {} {}, {} {}, {} {}, {} {}",
+        workers.len(),
+        pending,
+        WorkerStatus::Pending.as_str(),
+        running,
+        WorkerStatus::Running.as_str(),
+        done,
+        WorkerStatus::Done.as_str(),
+        failed,
+        WorkerStatus::Failed.as_str(),
+        cancelled,
+        WorkerStatus::Cancelled.as_str(),
+    )
+}
 
 /// Run the agents command.
 pub fn run(ctx: &AppContext, args: &AgentsArgs) -> Result<Outcome, ErrorOutcome> {
@@ -37,6 +70,9 @@ fn list(ctx: &AppContext, _args: &AgentListArgs) -> Result<Outcome, ErrorOutcome
     });
 
     let mut lines: Vec<String> = Vec::new();
+    if !workers.is_empty() {
+        lines.push(worker_summary(&workers));
+    }
     for w in &workers {
         lines.push(format!(
             "{}  {}  {}  {}",
@@ -158,4 +194,48 @@ fn unpack(ctx: &AppContext, args: &AgentUnpackArgs) -> Result<Outcome, ErrorOutc
         format!("agent {} result: {}\n", worker.id, result),
         data,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memnoth_coord::WorkerStatus::{Cancelled, Done, Failed, Pending, Running};
+
+    fn row(status: WorkerStatus) -> WorkerRow {
+        WorkerRow {
+            id: "w".to_string(),
+            name: "agent".to_string(),
+            session_id: "s".to_string(),
+            task: "task".to_string(),
+            status,
+            started_at: 0,
+            completed_at: None,
+            result: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn worker_summary_counts_zero_mixed_and_terminal_states() {
+        for (case, statuses, expected) in [
+            (
+                "zero",
+                vec![],
+                "0 agents: 0 pending, 0 running, 0 done, 0 failed, 0 cancelled",
+            ),
+            (
+                "mixed",
+                vec![Pending, Running, Done, Running, Failed],
+                "5 agents: 1 pending, 2 running, 1 done, 1 failed, 0 cancelled",
+            ),
+            (
+                "terminal",
+                vec![Done, Done, Failed, Cancelled],
+                "4 agents: 0 pending, 0 running, 2 done, 1 failed, 1 cancelled",
+            ),
+        ] {
+            let workers: Vec<WorkerRow> = statuses.into_iter().map(row).collect();
+            assert_eq!(worker_summary(&workers), expected, "{case}");
+        }
+    }
 }
