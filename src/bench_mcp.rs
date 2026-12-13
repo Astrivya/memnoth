@@ -1065,6 +1065,24 @@ pub fn gate_label_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
         .collect()
 }
 
+/// The indices of the distinct in-range pairs from [`gate_label_pairs`], in
+/// order.
+///
+/// Pure composition: this delegates entirely to [`gate_label_pairs`] and keeps
+/// only each pair's index, in the same order — no I/O, no clock, no invented
+/// indices. Because [`gate_label_pairs`] is distinct and ordered by declaration
+/// index, the result is distinct and declaration-ordered too: input order does
+/// not matter, out-of-range indices are skipped, and duplicates collapse to a
+/// single index. An empty input or all-out-of-range indices yields an empty
+/// vector. Every returned index is one for which [`gate_label`] returns a real
+/// label.
+pub fn gate_pair_indices(indices: &[usize]) -> Vec<usize> {
+    gate_label_pairs(indices)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Number of distinct in-range gate label pairs from [`gate_label_pairs`].
 ///
 /// Pure composition: this delegates entirely to [`gate_label_pairs`] and counts
@@ -2849,5 +2867,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gate_pair_indices_matches_exact_table() {
+        // Table-driven exact expectations: the indices are exactly those of the
+        // distinct in-range pairs from gate_label_pairs, in declaration order.
+        // Out-of-range indices are skipped; duplicates collapse to one index.
+        let cases: Vec<(Vec<usize>, Vec<usize>)> = vec![
+            // empty: no indices
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3, 4]),
+            // valid but reversed: output is declaration order, not input order
+            (vec![4, 3, 2, 1, 0], vec![0, 1, 2, 3, 4]),
+            // mixed: out-of-range skipped, survivors in declaration order
+            (vec![0, 5, 2, 99, 4], vec![0, 2, 4]),
+            // duplicates: each index appears once, in declaration order
+            (vec![0, 0, 2, 2, 4, 4], vec![0, 2, 4]),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+        ];
+
+        for (indices, expected) in cases {
+            let result = gate_pair_indices(&indices);
+            assert_eq!(result, expected, "indices: {indices:?}");
+
+            // Exact composition: the result is the first component of every
+            // gate_label_pairs pair, in the same order.
+            let from_pairs: Vec<usize> = gate_label_pairs(&indices)
+                .into_iter()
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(result, from_pairs, "indices: {indices:?}");
+
+            // Every returned index is in range, distinct and declaration-
+            // ordered; no index can be invented.
+            let mut seen = std::collections::HashSet::new();
+            for index in &result {
+                assert!(gate_label(*index).is_some(), "invented index: {index}");
+                assert!(seen.insert(*index), "duplicate index: {index}");
+            }
+            assert!(
+                result.windows(2).all(|pair| pair[0] < pair[1]),
+                "not declaration order: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_pair_indices_agrees_with_gate_label_pairs() {
+        // Composition invariants over representative inputs: the indices are
+        // exactly the first component of every gate_label_pairs pair, position
+        // for position, and the length equals gate_pair_count.
+        for indices in [
+            vec![],
+            vec![0, 1, 2, 3, 4],
+            vec![4, 3, 2, 1, 0],
+            vec![0, 5, 2, 99, 4],
+            vec![5, 6, 7, usize::MAX],
+            vec![0, 0, 2, 2, 4, 4],
+            vec![4, 2, 0, 4, 2, 0, 3, 1],
+        ] {
+            let result = gate_pair_indices(&indices);
+            let pairs = gate_label_pairs(&indices);
+            assert_eq!(result.len(), pairs.len(), "indices: {indices:?}");
+            for (index, (pair_index, label)) in result.iter().zip(pairs.iter()) {
+                assert_eq!(*index, *pair_index, "indices: {indices:?}");
+                assert_eq!(gate_label(*index), Some(*label), "invented index: {index}");
+            }
+            assert_eq!(
+                result.len(),
+                gate_pair_count(&indices),
+                "indices: {indices:?}"
+            );
+        }
+
+        // Fresh vector each call: mutating one result leaves a later call
+        // untouched.
+        let first = gate_pair_indices(&[3, 1, 3, 4, 1]);
+        let second = gate_pair_indices(&[3, 1, 3, 4, 1]);
+        assert_eq!(first, second);
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        let mut mutated = first;
+        mutated[0] = usize::MAX;
+        assert_eq!(second[0], 1);
+        assert_eq!(gate_pair_indices(&[3, 1, 3, 4, 1])[0], 1);
     }
 }

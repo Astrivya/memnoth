@@ -530,6 +530,20 @@ pub fn visible_first_pair(tools: &[String]) -> Option<(usize, &str)> {
     visible_tool_pairs(tools).into_iter().next()
 }
 
+/// The last `(index, name)` pair from [`visible_tool_pairs`], or `None` when
+/// `tools` is empty.
+///
+/// The pair is the element at position `len - 1`: the index is `len - 1` and the
+/// name borrows that last element byte-for-byte. Nothing is filtered, trimmed,
+/// case folded, Unicode-normalized, de-duplicated or reordered — a blank is a
+/// real name at the last position, a whitespace-only string is a name in its own
+/// right, and a repeat is just its last occurrence. Pure composition over
+/// `tools`: no I/O, no clock, no invented placeholders.
+#[allow(dead_code)] // `pub` in a private module, exercised by the table tests below
+pub fn visible_last_pair(tools: &[String]) -> Option<(usize, &str)> {
+    visible_tool_pairs(tools).into_iter().next_back()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2231,6 +2245,83 @@ mod tests {
                 Some((index, name)) => {
                     assert_eq!(index, 0, "{label}: index is zero");
                     assert_eq!(name, tools[0].as_str(), "{label}: borrowed");
+                    assert!(!tools.is_empty(), "{label}: non-empty");
+                }
+                None => assert!(tools.is_empty(), "{label}: empty"),
+            }
+        }
+    }
+
+    #[test]
+    fn visible_last_pair_is_the_last_pair_from_visible_tool_pairs() {
+        // (label, input, expected) — the last (index, name) pair: None for an
+        // empty slice, otherwise Some((len - 1, tools[len - 1])) with the name
+        // borrowed byte-for-byte. Nothing is filtered, trimmed, case folded,
+        // Unicode-normalized, de-duplicated or reordered — blanks, whitespace
+        // and repeats are treated exactly like any other last element.
+        let cases: &[(&str, Vec<String>, Option<(usize, &str)>)] = &[
+            ("empty literal", vec![], None),
+            ("empty owned", Vec::new(), None),
+            ("single", vec!["only".into()], Some((0, "only"))),
+            (
+                "mixed",
+                vec!["kg_search".into(), "now".into(), "vault_search".into()],
+                Some((2, "vault_search")),
+            ),
+            (
+                "duplicates",
+                vec!["x".into(), "x".into(), "x".into()],
+                Some((2, "x")),
+            ),
+            (
+                "duplicates interleaved",
+                vec!["a".into(), "b".into(), "a".into(), "c".into(), "b".into()],
+                Some((4, "b")),
+            ),
+            (
+                "blank last is a real name",
+                vec!["a".into(), "".into(), "b".into(), "".into()],
+                Some((3, "")),
+            ),
+            ("all blanks", vec!["".into(), "".into()], Some((1, ""))),
+            (
+                "whitespace is a name, not a blank (no trim)",
+                vec![" ".into(), "a".into(), "\t".into()],
+                Some((2, "\t")),
+            ),
+            (
+                "unicode byte-for-byte",
+                vec!["café".into(), "工具".into(), "κόσμος".into()],
+                Some((2, "κόσμος")),
+            ),
+            (
+                "unicode duplicates keep the last position",
+                vec!["工具".into(), "a".into(), "工具".into()],
+                Some((2, "工具")),
+            ),
+        ];
+        for (label, tools, expected) in cases {
+            let got = visible_last_pair(tools);
+            assert_eq!(got, *expected, "{label}");
+            // Composition invariant: this is exactly the last pair of
+            // visible_tool_pairs, so it agrees with the last name of the tail
+            // projection. A Some pair has index len - 1 and borrows the last
+            // element; None means the slice is empty — nothing is invented,
+            // trimmed, reordered or deduplicated.
+            assert_eq!(
+                got,
+                visible_tool_pairs(tools).into_iter().next_back(),
+                "{label}: composition invariant"
+            );
+            assert_eq!(
+                got.map(|(_, name)| name),
+                last_visible_names(tools, 1).first().copied(),
+                "{label}: tail projection parity"
+            );
+            match got {
+                Some((index, name)) => {
+                    assert_eq!(index, tools.len() - 1, "{label}: index is len - 1");
+                    assert_eq!(name, tools[tools.len() - 1].as_str(), "{label}: borrowed");
                     assert!(!tools.is_empty(), "{label}: non-empty");
                 }
                 None => assert!(tools.is_empty(), "{label}: empty"),
