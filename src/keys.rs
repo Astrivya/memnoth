@@ -12,6 +12,8 @@
 //! they are rendered under their own heading rather than dropped or counted as
 //! live.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use memnoth_cloud_client::{ApiKeyInfo, CreateKeyRequest, CreateKeyResponse};
 use serde_json::{Value, json};
@@ -323,6 +325,24 @@ pub fn render_key_inventory(names: &[String]) -> String {
     out
 }
 
+/// Unique name prefixes, sorted ascending: each name is cut at its first
+/// `separator` (or used whole when the separator is absent). Only the supplied
+/// names are read — no id, token or other secret value can reach this view — and
+/// empty names are skipped. A `BTreeSet` gives uniqueness and ordering in one
+/// pass, so the result is deterministic and safe to log.
+pub fn key_prefixes(names: &[String], separator: char) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| match name.find(separator) {
+            Some(index) => name[..index].to_string(),
+            None => name.clone(),
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +461,50 @@ mod tests {
     #[test]
     fn an_empty_key_inventory_renders_only_the_zero_count() {
         assert_eq!(render_key_inventory(&[]), "keys=0\n");
+    }
+
+    #[test]
+    fn key_prefixes_is_unique_sorted_and_secret_free() {
+        // (label, names, separator, expected prefixes)
+        let cases: &[(&str, &[&str], char, &[&str])] = &[
+            ("empty", &[], '-', &[]),
+            (
+                "mixed",
+                &["ci-linux", "laptop", "ci-macos", "backup"],
+                '-',
+                &["backup", "ci", "laptop"],
+            ),
+            (
+                "duplicates",
+                &["ci-1", "ci-2", "ci-3", "ops-a", "ops-b"],
+                '-',
+                &["ci", "ops"],
+            ),
+            (
+                "no-separator",
+                &["laptop", "backup", "ci"],
+                '-',
+                &["backup", "ci", "laptop"],
+            ),
+            (
+                "unicode-separator",
+                &["服务·生产", "服务·测试", "笔记本"],
+                '·',
+                &["服务", "笔记本"],
+            ),
+            (
+                "no-secret-suffix",
+                &["mn_live_secretA", "mn_live_secretB"],
+                '_',
+                &["mn"],
+            ),
+        ];
+
+        for (label, names, separator, expected) in cases {
+            let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+            let got = key_prefixes(&owned, *separator);
+            let want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            assert_eq!(got, want, "case: {label}");
+        }
     }
 }

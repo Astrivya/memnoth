@@ -497,6 +497,31 @@ pub fn decide(tier: Tier, mode: ModeInput, autonomy: AutonomyInput) -> Decision 
     }
 }
 
+/// Render one decision as a single line: the outcome (`allow`, `ask`, or
+/// `deny`), the tier label (`T0`..`T3`), then a literal ` reason=` and either
+/// the caller's reason or `none` when it is absent or blank. A reason that
+/// slips in a line break is folded to a space so the result stays a single
+/// line.
+///
+/// Pure and deterministic: no I/O, no clock, no state, and no label invented
+/// here — the verdict and tier come from [`DecisionOutcome::as_str`] and
+/// [`Tier::as_str`].
+pub fn render_policy_decision(
+    outcome: DecisionOutcome,
+    tier: Tier,
+    reason: Option<&str>,
+) -> String {
+    let reason = match reason.map(str::trim) {
+        Some(reason) if !reason.is_empty() => reason,
+        _ => "none",
+    };
+    let reason: String = reason
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    format!("{} {} reason={}", outcome.as_str(), tier.as_str(), reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +748,97 @@ mod tests {
         let decision = decide(floor, ModeInput::Build, AutonomyInput::Auto);
         assert_eq!(decision.tier, Tier::T3);
         assert!(decision.asks(), "T3 stays gated even at Auto");
+    }
+
+    #[test]
+    fn render_policy_decision_uses_existing_labels_for_allow_deny_and_ask() {
+        let cases: [(DecisionOutcome, Tier, Option<&str>, &str); 12] = [
+            (
+                DecisionOutcome::Allow,
+                Tier::T1,
+                Some("floor:t1-allow"),
+                "allow T1 reason=floor:t1-allow",
+            ),
+            (
+                DecisionOutcome::Allow,
+                Tier::T2,
+                Some("autonomy:auto"),
+                "allow T2 reason=autonomy:auto",
+            ),
+            (
+                DecisionOutcome::Deny,
+                Tier::T0,
+                Some("tier:t0-deny"),
+                "deny T0 reason=tier:t0-deny",
+            ),
+            (
+                DecisionOutcome::Deny,
+                Tier::T2,
+                Some("mode:ask-read-only"),
+                "deny T2 reason=mode:ask-read-only",
+            ),
+            (
+                DecisionOutcome::Ask,
+                Tier::T2,
+                Some("tier:t2-ask"),
+                "ask T2 reason=tier:t2-ask",
+            ),
+            (
+                DecisionOutcome::Ask,
+                Tier::T3,
+                Some("tier:t3-gated"),
+                "ask T3 reason=tier:t3-gated",
+            ),
+            (
+                DecisionOutcome::Ask,
+                Tier::T3,
+                Some("mode:review-prompt"),
+                "ask T3 reason=mode:review-prompt",
+            ),
+            (
+                DecisionOutcome::Allow,
+                Tier::T1,
+                Some(""),
+                "allow T1 reason=none",
+            ),
+            (
+                DecisionOutcome::Deny,
+                Tier::T0,
+                Some("  \t "),
+                "deny T0 reason=none",
+            ),
+            (
+                DecisionOutcome::Ask,
+                Tier::T2,
+                Some("\n"),
+                "ask T2 reason=none",
+            ),
+            (
+                DecisionOutcome::Allow,
+                Tier::T1,
+                None,
+                "allow T1 reason=none",
+            ),
+            (DecisionOutcome::Deny, Tier::T0, None, "deny T0 reason=none"),
+        ];
+        for (outcome, tier, reason, expected) in cases {
+            assert_eq!(
+                render_policy_decision(outcome, tier, reason),
+                expected,
+                "{outcome:?}/{tier:?}/{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_policy_decision_is_one_line_folds_breaks_and_is_pure() {
+        let rendered = render_policy_decision(DecisionOutcome::Ask, Tier::T3, Some("no\napprover"));
+        assert_eq!(rendered, "ask T3 reason=no approver");
+        assert!(!rendered.contains('\n'));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(
+            rendered,
+            render_policy_decision(DecisionOutcome::Ask, Tier::T3, Some("no\napprover"))
+        );
     }
 }

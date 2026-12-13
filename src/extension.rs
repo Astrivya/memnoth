@@ -191,6 +191,39 @@ pub fn render_extension_list(names: &[String]) -> String {
     names.join("\n")
 }
 
+/// Counts describing a list of extension names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionStats {
+    /// Number of entries, including blanks and duplicates.
+    pub total: usize,
+    /// Distinct exact non-blank names; duplicates collapse to one.
+    pub unique: usize,
+    /// Entries that are empty or whitespace-only.
+    pub blank: usize,
+}
+
+/// Summarize extension names. Pure — it only reads its input, with no store
+/// access and no I/O. Every entry counts toward `total`; whitespace-only
+/// entries also count toward `blank`; and only distinct, exact, non-blank
+/// names count toward `unique` (duplicates count toward `total` but not
+/// `unique`).
+pub fn extension_stats(names: &[String]) -> ExtensionStats {
+    let mut unique = std::collections::HashSet::new();
+    let mut blank = 0usize;
+    for name in names {
+        if name.trim().is_empty() {
+            blank += 1;
+        } else {
+            unique.insert(name.as_str());
+        }
+    }
+    ExtensionStats {
+        total: names.len(),
+        unique: unique.len(),
+        blank,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +237,64 @@ mod tests {
     #[test]
     fn render_extension_list_is_exact_for_empty_names() {
         assert_eq!(render_extension_list(&[]), "no extensions");
+    }
+
+    #[test]
+    fn extension_stats_table_driven() {
+        let cases: Vec<(&str, Vec<String>, ExtensionStats)> = vec![
+            (
+                "empty",
+                vec![],
+                ExtensionStats {
+                    total: 0,
+                    unique: 0,
+                    blank: 0,
+                },
+            ),
+            (
+                "mixed",
+                vec!["zeta".into(), "alpha".into(), "mid".into()],
+                ExtensionStats {
+                    total: 3,
+                    unique: 3,
+                    blank: 0,
+                },
+            ),
+            (
+                "duplicate",
+                vec!["alpha".into(), "alpha".into(), "beta".into()],
+                ExtensionStats {
+                    total: 3,
+                    unique: 2,
+                    blank: 0,
+                },
+            ),
+            (
+                "blank",
+                vec!["alpha".into(), "".into(), "   ".into(), "   ".into()],
+                ExtensionStats {
+                    total: 4,
+                    unique: 1,
+                    blank: 3,
+                },
+            ),
+            (
+                "unicode",
+                vec![
+                    "café".into(),
+                    "café".into(),
+                    "\u{2003}".into(),
+                    "日本語".into(),
+                ],
+                ExtensionStats {
+                    total: 4,
+                    unique: 2,
+                    blank: 1,
+                },
+            ),
+        ];
+        for (label, names, expected) in cases {
+            assert_eq!(extension_stats(&names), expected, "case: {label}");
+        }
     }
 }
