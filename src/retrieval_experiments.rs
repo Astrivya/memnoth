@@ -800,6 +800,18 @@ pub fn precision_labels() -> Vec<&'static str> {
     Arm::ALL.iter().map(|&arm| arm.as_str()).collect()
 }
 
+/// Exact, case-sensitive membership test against the module's real precision
+/// labels (see [`precision_labels`]).
+///
+/// Pure and deterministic: the only source is [`precision_labels`], so a label
+/// qualifies only when it is byte-for-byte one of the arms declared in this
+/// module — no I/O, no clock, no model, no case folding and no invented label.
+pub fn has_arm(label: &str) -> bool {
+    precision_labels()
+        .iter()
+        .any(|&candidate| candidate == label)
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1596,5 +1608,36 @@ mod tests {
         // caller mutating one result cannot corrupt a later one.
         let third = precision_labels();
         assert_ne!(first.as_ptr(), third.as_ptr(), "must be a fresh vector");
+    }
+
+    #[test]
+    fn has_arm_is_case_sensitive_exact_membership() {
+        // Table-driven: only the four real precision labels are accepted. Every
+        // other spelling — unknown text, blank/whitespace, case variants and
+        // near-misses — is rejected. Membership comes from precision_labels(),
+        // the module's own declared source, with no normalization, I/O or clock.
+        let cases: Vec<(&str, bool)> = vec![
+            ("bm25", true),
+            ("rrf", true),
+            ("weighted-calibrated-fusion", true),
+            ("graph", true),
+            ("unknown", false),
+            ("", false),
+            (" ", false),
+            ("BM25", false),
+            ("RRF", false),
+            ("Weighted-Calibrated-Fusion", false),
+            ("Graph", false),
+            ("bm25 ", false),
+            (" bm25", false),
+        ];
+        for &(label, expected) in &cases {
+            assert_eq!(has_arm(label), expected, "label {label:?}");
+        }
+        // Cross-check every real label against the declared source so the table
+        // cannot silently drift from precision_labels().
+        for label in precision_labels() {
+            assert!(has_arm(label), "real label {label} must be accepted");
+        }
     }
 }

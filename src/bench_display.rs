@@ -360,6 +360,22 @@ pub fn total_attempted(observations: &[Observation]) -> usize {
     total_cases(observations)
 }
 
+/// The integer mean attempted-trial count across every observation.
+///
+/// Pure and deterministic: the numerator is exactly [`total_attempted`] — no
+/// second summation, no I/O, clock, global state or floating-point arithmetic —
+/// divided by the number of observations with integer (truncating) division. An
+/// empty slice has no mean and yields zero instead of dividing by zero. Because
+/// the numerator saturates at [`usize::MAX`] in [`total_attempted`], an
+/// overflowing sum reports the mean of that saturated count rather than a
+/// wrapped or invented one.
+pub fn average_attempted(observations: &[Observation]) -> usize {
+    if observations.is_empty() {
+        return 0;
+    }
+    total_attempted(observations) / observations.len()
+}
+
 /// Format a float without trailing zeroes so a CI reads like a measurement.
 fn format_number(value: f64) -> String {
     let text = format!("{value:.4}");
@@ -904,5 +920,88 @@ mod total_attempted_tests {
                 "totals={totals:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod average_attempted_tests {
+    use super::*;
+
+    fn observation(total: usize) -> Observation {
+        Observation {
+            solved: 0,
+            total,
+            ci: Some((0.0, 1.0)),
+            ci_method: "bootstrap percentile, 95%",
+            dataset: "suite v1 (100q)".to_owned(),
+            scorer: "judge-v3".to_owned(),
+            provenance: "self-measured".to_owned(),
+            seed: Some(7),
+            observed_at: "2026-12-13".to_owned(),
+            metric: "strict exact match".to_owned(),
+        }
+    }
+
+    #[test]
+    fn exact_averages_for_empty_single_mixed_truncating_and_overflow() {
+        // (totals, expected integer mean) — `total_attempted(...) / len`.
+        let cases: [(&[usize], usize); 7] = [
+            (&[], 0),                                       // empty slice: zero, never a divide-by-zero
+            (&[500], 500),                                  // single observation
+            (&[47, 500, 1, 0], 137),                        // mixed: 548 / 4 = 137
+            (&[10, 11], 10), // integer division truncates: 21 / 2 = 10
+            (&[usize::MAX - 1, 1], usize::MAX / 2), // exactly max, no saturation
+            (&[u64::MAX as usize, 1], usize::MAX / 2), // u64/usize max saturates: MAX / 2
+            (&[usize::MAX, usize::MAX, 1], usize::MAX / 3), // repeated overflow: MAX / 3
+        ];
+
+        for (totals, expected) in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            assert_eq!(
+                average_attempted(&observations),
+                expected,
+                "totals={totals:?}"
+            );
+            // Deterministic: the same slice gives the same mean.
+            assert_eq!(
+                average_attempted(&observations),
+                average_attempted(&observations)
+            );
+        }
+    }
+
+    #[test]
+    fn is_total_attempted_over_len_and_uses_only_the_total_field() {
+        // Pure composition: the mean is exactly `total_attempted / len`, with no
+        // other field (or a malformed row) contributing to the numerator.
+        let cases: [&[usize]; 6] = [
+            &[],
+            &[500],
+            &[47, 500, 1, 0],
+            &[usize::MAX - 1, 1],
+            &[u64::MAX as usize, 1],
+            &[usize::MAX, usize::MAX, 1],
+        ];
+
+        for totals in cases {
+            let observations: Vec<Observation> = totals.iter().copied().map(observation).collect();
+            let expected = if observations.is_empty() {
+                0
+            } else {
+                total_attempted(&observations) / observations.len()
+            };
+            assert_eq!(
+                average_attempted(&observations),
+                expected,
+                "totals={totals:?}"
+            );
+        }
+
+        let mut obs = observation(500);
+        obs.solved = usize::MAX;
+        obs.seed = Some(u64::MAX);
+        obs.dataset.clear();
+        obs.ci_method = "";
+        assert_eq!(average_attempted(&[obs]), 500);
     }
 }

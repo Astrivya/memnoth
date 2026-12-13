@@ -212,6 +212,22 @@ pub fn declared_names() -> Vec<String> {
     names
 }
 
+/// Render a visible-tool list as a deterministic, line-oriented block.
+///
+/// The first line is the count, so a reader can size the surface at a glance;
+/// the remaining lines are the tool names in input order (callers pass the
+/// profile's visible names, already sorted for a stable prompt-cache prefix).
+/// An empty list renders as just the zero count — no trailing newline, no blank
+/// lines — so the output is stable for diffs and exact comparisons.
+pub fn render_visible_tools(tools: &[String]) -> String {
+    let mut out = format!("visible={}", tools.len());
+    for tool in tools {
+        out.push('\n');
+        out.push_str(tool);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +289,30 @@ mod tests {
             full.iter().filter(|name| name.starts_with("kg_")).count() <= 12,
             "{full:?}"
         );
+    }
+
+    #[test]
+    fn render_visible_tools_is_exact_for_a_mixed_list_and_preserves_order() {
+        let tools = vec![
+            "kg_search".to_string(),
+            "now".to_string(),
+            "vault_search".to_string(),
+        ];
+        assert_eq!(
+            render_visible_tools(&tools),
+            "visible=3\nkg_search\nnow\nvault_search"
+        );
+        // Input order is kept verbatim — nothing is sorted or deduplicated.
+        assert_eq!(
+            render_visible_tools(&["z".into(), "a".into(), "z".into()]),
+            "visible=3\nz\na\nz"
+        );
+    }
+
+    #[test]
+    fn render_visible_tools_empty_is_exactly_the_zero_count() {
+        assert_eq!(render_visible_tools(&[]), "visible=0");
+        let none: Vec<String> = Vec::new();
+        assert_eq!(render_visible_tools(&none), "visible=0");
     }
 }
