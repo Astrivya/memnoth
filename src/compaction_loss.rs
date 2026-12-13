@@ -369,6 +369,24 @@ pub fn manual_share(counts: &LossPathCounts) -> u32 {
     percent.min(100) as u32
 }
 
+/// Selection records as an integer percentage of the two named compaction paths.
+///
+/// Pure: reads only the [`LossPathCounts`] fields, composing the denominator
+/// through [`loss_total`] — with no I/O and no clock access. Using
+/// [`loss_total`] rather than [`LossPathCounts::total`] means a record outside
+/// the two paths (e.g. [`CompactionTrigger::Auto`]) does not dilute the ratio.
+/// The product is computed in `u128` so a `usize::MAX` count cannot overflow
+/// before the division. The result is `0` when the denominator is `0`, and is
+/// clamped to `100`.
+pub fn selection_share(counts: &LossPathCounts) -> u32 {
+    let total = loss_total(counts);
+    if total == 0 {
+        return 0;
+    }
+    let percent = (counts.selection as u128 * 100) / (total as u128);
+    percent.min(100) as u32
+}
+
 /// The speaker-role → fact-kind map shared by both compaction paths.
 /// Coarse by construction (classification by speaker, not content); entries
 /// carry [`KIND_SOURCE_ROLE_MAP`] so that stays visible.
@@ -1295,6 +1313,80 @@ mod tests {
         ];
         for (name, counts, expected) in cases {
             assert_eq!(manual_share(counts), *expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn selection_share_is_integer_percent_of_loss_total() {
+        let large = usize::MAX / 100 + 1;
+        let cases: &[(&str, LossPathCounts, u32)] = &[
+            ("empty", LossPathCounts::default(), 0),
+            (
+                "selection-only",
+                LossPathCounts {
+                    selection: 3,
+                    manual: 0,
+                    total: 3,
+                },
+                100,
+            ),
+            (
+                "manual-only",
+                LossPathCounts {
+                    selection: 0,
+                    manual: 2,
+                    total: 2,
+                },
+                0,
+            ),
+            (
+                "mixed",
+                LossPathCounts {
+                    selection: 4,
+                    manual: 1,
+                    total: 5,
+                },
+                80,
+            ),
+            (
+                "truncates-to-integer",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 3,
+                },
+                66,
+            ),
+            (
+                "total-includes-other-triggers",
+                LossPathCounts {
+                    selection: 2,
+                    manual: 1,
+                    total: 4,
+                },
+                66,
+            ),
+            (
+                "u128-overflow",
+                LossPathCounts {
+                    selection: usize::MAX,
+                    manual: usize::MAX,
+                    total: usize::MAX,
+                },
+                100,
+            ),
+            (
+                "large-values-half",
+                LossPathCounts {
+                    selection: large,
+                    manual: large,
+                    total: large.saturating_mul(2),
+                },
+                50,
+            ),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(selection_share(counts), *expected, "case: {name}");
         }
     }
 }

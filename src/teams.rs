@@ -693,6 +693,24 @@ pub fn state_total(counts: &StateCounts) -> usize {
         .saturating_add(counts.active)
 }
 
+/// The empty share of a [`StateCounts`] tally, as an integer percentage.
+///
+/// Pure: no I/O, no clock, no state. The percentage is `empty * 100 / total`,
+/// where `total` is [`state_total`] of the four disjoint fields — the only way
+/// the total is derived here. The multiply and divide run through a `u128` so
+/// `empty * 100` cannot overflow even at `usize::MAX`. An empty tally
+/// (`total == 0`) is defined as zero rather than a divide-by-zero, and the
+/// result is clamped to 100 so it never exceeds the whole even if the fields
+/// are inconsistent.
+pub fn empty_share(counts: &StateCounts) -> u32 {
+    let total = state_total(counts);
+    if total == 0 {
+        return 0;
+    }
+    let percent = (counts.empty as u128) * 100 / (total as u128);
+    percent.min(100) as u32
+}
+
 /// The blocked share of a [`StateCounts`] tally, as an integer percentage.
 ///
 /// Pure: no I/O, no clock, no state. The percentage is `blocked * 100 / total`,
@@ -725,6 +743,24 @@ pub fn ready_share(counts: &StateCounts) -> u32 {
         return 0;
     }
     let percent = (counts.ready as u128) * 100 / (total as u128);
+    percent.min(100) as u32
+}
+
+/// The active share of a [`StateCounts`] tally, as an integer percentage.
+///
+/// Pure: no I/O, no clock, no state. The percentage is `active * 100 / total`,
+/// where `total` is [`state_total`] of the four disjoint fields — the only way
+/// the total is derived here. The multiply and divide run through a `u128` so
+/// `active * 100` cannot overflow even at `usize::MAX`. An empty tally
+/// (`total == 0`) is defined as zero rather than a divide-by-zero, and the
+/// result is clamped to 100 so it never exceeds the whole even if the fields
+/// are inconsistent.
+pub fn active_share(counts: &StateCounts) -> u32 {
+    let total = state_total(counts);
+    if total == 0 {
+        return 0;
+    }
+    let percent = (counts.active as u128) * 100 / (total as u128);
     percent.min(100) as u32
 }
 
@@ -1512,6 +1548,94 @@ mod tests {
     }
 
     #[test]
+    fn empty_share_is_an_exact_integer_percent() {
+        // (counts, expected percent) — truncation, not rounding. `total` is
+        // the saturated sum of the four disjoint fields; an empty tally is 0.
+        let cases: [(StateCounts, u32); 7] = [
+            (StateCounts::default(), 0), // empty tally: no divide-by-zero
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 1,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ), // one row, none empty
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                22,
+            ), // mixed: 2/9 truncates to 22
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 1,
+                    ready: 1,
+                    active: 7,
+                },
+                10,
+            ), // 1/10 is exactly 10
+            (
+                StateCounts {
+                    empty: 5,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                100,
+            ), // all empty
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: usize::MAX,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ), // one of a saturated max: u128 avoids overflow, truncates to 0
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                100,
+            ), // usize::MAX fields: u128 avoids overflow, total saturates
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(empty_share(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn empty_share_composes_state_total_and_empty_field() {
+        // The share adds no arithmetic of its own: for every real tally it is
+        // the empty field over that tally's state_total, truncated and clamped,
+        // with the empty total defined as zero.
+        let cases: [&[(usize, usize)]; 3] = [
+            &[],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let total = state_total(&counts);
+            let expected = if total == 0 {
+                0
+            } else {
+                ((counts.empty as u128) * 100 / (total as u128)).min(100) as u32
+            };
+            assert_eq!(empty_share(&counts), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
     fn blocked_share_is_an_exact_integer_percent() {
         // (counts, expected percent) — truncation, not rounding. `total` is
         // the saturated sum of the four disjoint fields; an empty tally is 0.
@@ -1684,6 +1808,94 @@ mod tests {
                 ((counts.ready as u128) * 100 / (total as u128)).min(100) as u32
             };
             assert_eq!(ready_share(&counts), expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn active_share_is_an_exact_integer_percent() {
+        // (counts, expected percent) — truncation, not rounding. `total` is
+        // the saturated sum of the four disjoint fields; an empty tally is 0.
+        let cases: [(StateCounts, u32); 7] = [
+            (StateCounts::default(), 0), // empty tally: no divide-by-zero
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 0,
+                    ready: 0,
+                    active: 0,
+                },
+                0,
+            ), // one row, none active
+            (
+                StateCounts {
+                    empty: 2,
+                    blocked: 3,
+                    ready: 2,
+                    active: 2,
+                },
+                22,
+            ), // mixed: 2/9 truncates to 22
+            (
+                StateCounts {
+                    empty: 1,
+                    blocked: 1,
+                    ready: 7,
+                    active: 1,
+                },
+                10,
+            ), // 1/10 is exactly 10
+            (
+                StateCounts {
+                    empty: 0,
+                    blocked: 0,
+                    ready: 0,
+                    active: 5,
+                },
+                100,
+            ), // all active
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: 0,
+                    ready: 0,
+                    active: 1,
+                },
+                0,
+            ), // one of a saturated max: u128 avoids overflow, truncates to 0
+            (
+                StateCounts {
+                    empty: usize::MAX,
+                    blocked: usize::MAX,
+                    ready: usize::MAX,
+                    active: usize::MAX,
+                },
+                100,
+            ), // usize::MAX fields: u128 avoids overflow, total saturates
+        ];
+        for (counts, expected) in cases {
+            assert_eq!(active_share(&counts), expected, "counts={counts:?}");
+        }
+    }
+
+    #[test]
+    fn active_share_composes_state_total_and_active_field() {
+        // The share adds no arithmetic of its own: for every real tally it is
+        // the active field over that tally's state_total, truncated and clamped,
+        // with the empty total defined as zero.
+        let cases: [&[(usize, usize)]; 3] = [
+            &[],
+            &[(5, 5), (1, 0), (5, 2), (0, 7), (5, 6)],
+            &[(usize::MAX, usize::MAX)],
+        ];
+        for rows in cases {
+            let counts = state_counts(rows);
+            let total = state_total(&counts);
+            let expected = if total == 0 {
+                0
+            } else {
+                ((counts.active as u128) * 100 / (total as u128)).min(100) as u32
+            };
+            assert_eq!(active_share(&counts), expected, "rows={rows:?}");
         }
     }
 
