@@ -15,6 +15,9 @@
 //! * Removal is tombstone-only — there is deliberately no delete action —
 //!   and a tombstone requires both independent scans absent plus an
 //!   explicit prune policy.
+//! * Execution applies demote/quarantine/tombstone ops only, re-checks
+//!   the prune gate, and never inserts a re-extracted edge: re-derivation
+//!   surfaces as a candidate for a separate ingest step.
 //! * Every stored row lands in exactly one receipt bucket, so the counts
 //!   reconcile by construction.
 //! * Input order never changes the plan: stored rows, observations, and
@@ -773,6 +776,10 @@ pub struct HealPlan {
     /// what a caller must surface instead of trusting the declared
     /// count.
     pub count_incoherent: bool,
+    /// Policy the plan was built under. Execution re-reads the prune
+    /// flag from here, so a stale or hand-built plan cannot tombstone
+    /// a sole edge under a prune-off policy.
+    pub policy: HealPolicy,
     /// Bucket counts for the sweep.
     pub receipt: HealReceipt,
 }
@@ -788,6 +795,219 @@ impl HealPlan {
     pub fn suspect_count(&self) -> usize {
         self.suspects.len()
     }
+}
+
+/// Destination for executed heal repairs.
+///
+/// Execution is a translation from a [`HealPlan`] to these three ops
+/// plus state queries; there is deliberately no insert or upsert op,
+/// so a re-extracted edge can never enter the store through execution
+/// — [`execute_plan`] reports it as a [`ReextractCandidate`] instead.
+/// Ops are keyed by edge identity, not by stored row.
+///
+/// No store adapter exists yet: implementing this trait over the
+/// durable store (transactional demote/quarantine/tombstone plus the
+/// state queries below) is the follow-up that wires execution to
+/// storage. Until then a sink is an in-memory translation target.
+///
+/// Methods take `&self` so the trait is usable as `&dyn EdgeSink`;
+/// implementations need interior mutability or locking. A mutator
+/// returns `false` when it could not apply the op (for example the
+/// edge is absent), which the report records as failed rather than
+/// applied. The `is_*` queries default to `false`: a sink that does
+/// not answer them gets no executor-level idempotency, so its
+/// mutators must themselves tolerate re-application.
+pub trait EdgeSink {
+    /// Lower an edge's stamp to the given targets. Never called with
+    /// a target above the `from` stamp: [`execute_plan`] rejects an
+    /// upgrade-shaped demote before calling.
+    fn demote(
+        &self,
+        edge: &EdgeIdentity,
+        reason: SuspectReason,
+        from_tier: HealPrecision,
+        to_tier: HealPrecision,
+        from_resolution: HealResolution,
+        to_resolution: HealResolution,
+    ) -> bool;
+
+    /// Quarantine an edge under the given reason.
+    fn quarantine(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool;
+
+    /// Retire an edge as a tombstone under the given reason. The row
+    /// survives; there is no delete op.
+    fn tombstone(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool;
+
+    /// Whether this exact demotion is already in effect.
+    fn is_demoted(
+        &self,
+        _edge: &EdgeIdentity,
+        _to_tier: HealPrecision,
+        _to_resolution: HealResolution,
+    ) -> bool {
+        false
+    }
+
+    /// Whether this edge is already quarantined under this reason.
+    fn is_quarantined(&self, _edge: &EdgeIdentity, _reason: SuspectReason) -> bool {
+        false
+    }
+
+    /// Whether this edge is already tombstoned under this reason.
+    fn is_tombstoned(&self, _edge: &EdgeIdentity, _reason: SuspectReason) -> bool {
+        false
+    }
+}
+
+/// An edge the plan sent for re-extraction, reported for a separate
+/// ingest step. Execution never inserts it: the candidate carries the
+/// capped stamp it may be stored at once a caller actually extracts
+/// and admits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReextractCandidate {
+    /// Edge awaiting re-extraction.
+    pub edge: EdgeIdentity,
+    /// Why the edge was sent for re-extraction.
+    pub reason: SuspectReason,
+    /// Capped stamp the re-extracted edge may carry.
+    pub stamp: CappedStamp,
+}
+
+/// Outcome of one [`execute_plan`] run. Every action in the plan is
+/// accounted exactly once across the applied counts,
+/// `already_applied`, `blocked_tombstones`, `failed`, and
+/// `reextract_candidates`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HealReport {
+    /// Edges demoted by this run.
+    pub demoted: usize,
+    /// Edges quarantined by this run.
+    pub quarantined: usize,
+    /// Edges tombstoned by this run.
+    pub tombstoned: usize,
+    /// Actions already in effect in the sink; the mutating op was
+    /// not called again.
+    pub already_applied: usize,
+    /// Sole-edge tombstones refused because the plan's policy has
+    /// pruning off. Duplicate-copy tombstones are not prunes and are
+    /// never blocked here.
+    pub blocked_tombstones: Vec<RepairAction>,
+    /// Actions the sink could not apply, plus upgrade-shaped demotes
+    /// refused before the sink was called.
+    pub failed: Vec<RepairAction>,
+    /// Re-extraction candidates, reported separately and never
+    /// inserted by execution.
+    pub reextract_candidates: Vec<ReextractCandidate>,
+}
+
+impl HealReport {
+    /// Mutating ops applied by this run.
+    pub fn applied(&self) -> usize {
+        self.demoted + self.quarantined + self.tombstoned
+    }
+
+    /// Actions accounted for in any bucket, candidates included.
+    pub fn accounted(&self) -> usize {
+        self.applied()
+            + self.already_applied
+            + self.blocked_tombstones.len()
+            + self.failed.len()
+            + self.reextract_candidates.len()
+    }
+
+    /// Whether every planned action is accounted for exactly once.
+    pub fn reconciles(&self, plan: &HealPlan) -> bool {
+        self.accounted() == plan.actions.len()
+    }
+}
+
+/// Apply a plan to a sink, in plan order, and report what happened.
+///
+/// Only demote, quarantine, and tombstone ops reach the sink.
+/// A `Reextract` action becomes a [`ReextractCandidate`] in the
+/// report and is never inserted — the trait has no insert op, so
+/// execution structurally cannot admit a re-derived edge; a caller
+/// that actually re-extracts owns that separate ingest step, at the
+/// candidate's capped stamp.
+///
+/// A sole-edge tombstone is a prune and is re-gated here against
+/// `plan.policy`: under a prune-off policy it is recorded in
+/// `blocked_tombstones` and the sink is not called. A tombstone for
+/// a redundant duplicate copy is not a prune — the canonical row
+/// survives — so it executes under either policy, matching the
+/// planner. An upgrade-shaped demote (a target stamp above its
+/// `from` stamp, only reachable via a hand-built action) is refused
+/// the same way and lands in `failed`.
+///
+/// Re-applying the same plan to the same sink is idempotent when the
+/// sink answers the `is_*` state queries: the second report counts
+/// every applicable op as `already_applied` and calls no mutator.
+/// Reextract candidates are re-reported on every run — they are
+/// never applied, so there is nothing to deduplicate against.
+pub fn execute_plan(plan: &HealPlan, sink: &dyn EdgeSink) -> HealReport {
+    let mut report = HealReport::default();
+    for action in &plan.actions {
+        match action {
+            RepairAction::Demote {
+                edge,
+                reason,
+                from_tier,
+                to_tier,
+                from_resolution,
+                to_resolution,
+            } => {
+                if *to_tier > *from_tier || *to_resolution > *from_resolution {
+                    report.failed.push(action.clone());
+                } else if sink.is_demoted(edge, *to_tier, *to_resolution) {
+                    report.already_applied += 1;
+                } else if sink.demote(
+                    edge,
+                    *reason,
+                    *from_tier,
+                    *to_tier,
+                    *from_resolution,
+                    *to_resolution,
+                ) {
+                    report.demoted += 1;
+                } else {
+                    report.failed.push(action.clone());
+                }
+            }
+            RepairAction::Quarantine { edge, reason } => {
+                if sink.is_quarantined(edge, *reason) {
+                    report.already_applied += 1;
+                } else if sink.quarantine(edge, *reason) {
+                    report.quarantined += 1;
+                } else {
+                    report.failed.push(action.clone());
+                }
+            }
+            RepairAction::Reextract {
+                edge,
+                reason,
+                stamp,
+            } => {
+                report.reextract_candidates.push(ReextractCandidate {
+                    edge: edge.clone(),
+                    reason: *reason,
+                    stamp: *stamp,
+                });
+            }
+            RepairAction::Tombstone { edge, reason } => {
+                let is_prune = *reason != SuspectReason::Duplicate;
+                if is_prune && !plan.policy.prune_with_tombstone {
+                    report.blocked_tombstones.push(action.clone());
+                } else if sink.is_tombstoned(edge, *reason) {
+                    report.already_applied += 1;
+                } else if sink.tombstone(edge, *reason) {
+                    report.tombstoned += 1;
+                } else {
+                    report.failed.push(action.clone());
+                }
+            }
+        }
+    }
+    report
 }
 
 /// What one canonical edge needs, before receipt accounting.
@@ -1124,6 +1344,7 @@ pub fn heal_plan(
         clean,
         carried_over,
         count_incoherent,
+        policy,
         receipt,
     }
 }
@@ -1131,6 +1352,8 @@ pub fn heal_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
 
     fn identity(source: &str, target: &str) -> EdgeIdentity {
         EdgeIdentity::new(source, target, "calls")
@@ -1665,5 +1888,372 @@ mod tests {
         assert!(!plan.count_incoherent);
         assert!(plan.suspects.is_empty());
         assert!(plan.actions.is_empty());
+    }
+
+    /// In-memory `EdgeSink` seeded with the edges that exist.
+    /// Mutators record state, refuse unknown edges, and count calls
+    /// so tests can prove a re-run made no further mutations.
+    #[derive(Default)]
+    struct MemorySink {
+        present: RefCell<BTreeSet<EdgeIdentity>>,
+        demoted: RefCell<BTreeMap<EdgeIdentity, (HealPrecision, HealResolution, SuspectReason)>>,
+        quarantined: RefCell<BTreeMap<EdgeIdentity, SuspectReason>>,
+        tombstoned: RefCell<BTreeSet<(EdgeIdentity, SuspectReason)>>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl MemorySink {
+        fn seeded(edges: &[EdgeIdentity]) -> Self {
+            Self {
+                present: RefCell::new(edges.iter().cloned().collect()),
+                ..Self::default()
+            }
+        }
+
+        fn present_count(&self) -> usize {
+            self.present.borrow().len()
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+    }
+
+    impl EdgeSink for MemorySink {
+        fn demote(
+            &self,
+            edge: &EdgeIdentity,
+            reason: SuspectReason,
+            _from_tier: HealPrecision,
+            to_tier: HealPrecision,
+            _from_resolution: HealResolution,
+            to_resolution: HealResolution,
+        ) -> bool {
+            self.calls.borrow_mut().push("demote");
+            if !self.present.borrow().contains(edge) {
+                return false;
+            }
+            self.demoted
+                .borrow_mut()
+                .insert(edge.clone(), (to_tier, to_resolution, reason));
+            true
+        }
+
+        fn quarantine(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool {
+            self.calls.borrow_mut().push("quarantine");
+            if !self.present.borrow().contains(edge) {
+                return false;
+            }
+            self.quarantined.borrow_mut().insert(edge.clone(), reason);
+            true
+        }
+
+        fn tombstone(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool {
+            self.calls.borrow_mut().push("tombstone");
+            if !self.present.borrow().contains(edge) {
+                return false;
+            }
+            self.tombstoned.borrow_mut().insert((edge.clone(), reason));
+            true
+        }
+
+        fn is_demoted(
+            &self,
+            edge: &EdgeIdentity,
+            to_tier: HealPrecision,
+            to_resolution: HealResolution,
+        ) -> bool {
+            self.demoted
+                .borrow()
+                .get(edge)
+                .is_some_and(|(tier, resolution, _)| {
+                    *tier == to_tier && *resolution == to_resolution
+                })
+        }
+
+        fn is_quarantined(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool {
+            self.quarantined.borrow().get(edge) == Some(&reason)
+        }
+
+        fn is_tombstoned(&self, edge: &EdgeIdentity, reason: SuspectReason) -> bool {
+            self.tombstoned.borrow().contains(&(edge.clone(), reason))
+        }
+    }
+
+    #[test]
+    fn execute_plan_applies_each_op_kind_and_counts_it() {
+        let ghost = StoredEdge::new(proof(
+            "ghost",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let unreadable = StoredEdge::new(proof(
+            "unreadable",
+            "x",
+            HealPrecision::Lexical,
+            HealResolution::Likely,
+        ));
+        let pruned = StoredEdge::new(proof(
+            "pruned",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let strong = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Likely,
+        ));
+        let weak_duplicate = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::Lexical,
+            HealResolution::Candidate,
+        ));
+        let stored = vec![
+            ghost.clone(),
+            unreadable.clone(),
+            pruned.clone(),
+            strong.clone(),
+            weak_duplicate,
+        ];
+        let observations = vec![
+            clean_observation(&ghost).with_target_declared(false),
+            EdgeObservation::new(unreadable.proof.identity.clone()).mark_unreadable(),
+            clean_observation(&pruned)
+                .with_parser_found(false)
+                .with_token_found(false),
+            clean_observation(&strong),
+        ];
+        let plan = heal_plan(&stored, &observations, None, HealPolicy::with_prune());
+        let sink = MemorySink::seeded(&[
+            ghost.proof.identity.clone(),
+            unreadable.proof.identity.clone(),
+            pruned.proof.identity.clone(),
+            identity("dup", "x"),
+        ]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(report.demoted, 1);
+        assert_eq!(report.quarantined, 1);
+        assert_eq!(report.tombstoned, 2);
+        assert_eq!(report.already_applied, 0);
+        assert!(report.blocked_tombstones.is_empty());
+        assert!(report.failed.is_empty());
+        assert!(report.reextract_candidates.is_empty());
+        assert!(report.reconciles(&plan), "{:?}", report);
+        assert_eq!(
+            sink.demoted.borrow().get(&identity("ghost", "x")),
+            Some(&(
+                HealPrecision::TreeSitter,
+                HealResolution::Likely,
+                SuspectReason::MissingDefinition,
+            ))
+        );
+        assert_eq!(
+            sink.quarantined.borrow().get(&identity("unreadable", "x")),
+            Some(&SuspectReason::UnreadableSource)
+        );
+        assert!(
+            sink.tombstoned
+                .borrow()
+                .contains(&(identity("pruned", "x"), SuspectReason::Unreproducible))
+        );
+        assert!(
+            sink.tombstoned
+                .borrow()
+                .contains(&(identity("dup", "x"), SuspectReason::Duplicate))
+        );
+        assert_eq!(sink.call_count(), 4);
+    }
+
+    #[test]
+    fn prune_off_policy_blocks_sole_tombstone_at_execution_not_duplicate_copy() {
+        let pruned = StoredEdge::new(proof(
+            "pruned",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let strong = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Likely,
+        ));
+        let weak_duplicate = StoredEdge::new(proof(
+            "dup",
+            "x",
+            HealPrecision::Lexical,
+            HealResolution::Candidate,
+        ));
+        let observations = vec![
+            clean_observation(&pruned)
+                .with_parser_found(false)
+                .with_token_found(false),
+            clean_observation(&strong),
+        ];
+        let mut plan = heal_plan(
+            &[pruned.clone(), strong, weak_duplicate],
+            &observations,
+            None,
+            HealPolicy::with_prune(),
+        );
+        assert_eq!(plan.receipt.tombstoned, 2);
+        // Policy revoked between planning and execution, as with a
+        // stale or hand-built plan: the sole-edge prune is refused,
+        // the duplicate copy still retires.
+        plan.policy = HealPolicy::detect_only();
+        let sink = MemorySink::seeded(&[pruned.proof.identity.clone(), identity("dup", "x")]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(report.tombstoned, 1);
+        assert_eq!(report.blocked_tombstones.len(), 1);
+        assert!(report.blocked_tombstones[0].is_tombstone());
+        assert_eq!(
+            report.blocked_tombstones[0].edge(),
+            &identity("pruned", "x")
+        );
+        assert!(report.reconciles(&plan), "{:?}", report);
+        assert!(
+            sink.tombstoned
+                .borrow()
+                .contains(&(identity("dup", "x"), SuspectReason::Duplicate))
+        );
+        assert!(
+            !sink
+                .tombstoned
+                .borrow()
+                .iter()
+                .any(|(edge, _)| edge == &identity("pruned", "x"))
+        );
+    }
+
+    #[test]
+    fn reextract_candidates_are_reported_never_inserted() {
+        let row = StoredEdge::new(proof(
+            "a",
+            "b",
+            HealPrecision::Lexical,
+            HealResolution::Likely,
+        ));
+        let observation = EdgeObservation::new(row.proof.identity.clone())
+            .with_hashes("src-changed", "tgt-b")
+            .with_derived(derived(HealPrecision::Scip, HealResolution::Resolved));
+        let plan = heal_plan(&[row], &[observation], None, HealPolicy::default());
+        let sink = MemorySink::seeded(&[identity("a", "b")]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(report.applied(), 0);
+        assert_eq!(report.already_applied, 0);
+        assert_eq!(report.reextract_candidates.len(), 1);
+        let candidate = &report.reextract_candidates[0];
+        assert_eq!(candidate.edge, identity("a", "b"));
+        assert_eq!(candidate.reason, SuspectReason::StaleLeaf);
+        assert_eq!(candidate.stamp.tier(), HealPrecision::Lexical);
+        assert_eq!(candidate.stamp.resolution(), HealResolution::Likely);
+        assert!(report.reconciles(&plan), "{:?}", report);
+        // Nothing reached the sink: no mutator ran, no edge was
+        // inserted, and the seeded edge set is unchanged.
+        assert_eq!(sink.call_count(), 0);
+        assert_eq!(sink.present_count(), 1);
+        assert!(sink.demoted.borrow().is_empty());
+        assert!(sink.quarantined.borrow().is_empty());
+        assert!(sink.tombstoned.borrow().is_empty());
+
+        // A second run re-reports the candidate and still inserts
+        // nothing — candidates are never applied, so there is no
+        // already-applied state to reconcile them against.
+        let second = execute_plan(&plan, &sink);
+        assert_eq!(second.reextract_candidates.len(), 1);
+        assert_eq!(second.applied(), 0);
+        assert_eq!(second.already_applied, 0);
+        assert_eq!(sink.call_count(), 0);
+        assert_eq!(sink.present_count(), 1);
+    }
+
+    #[test]
+    fn execute_plan_second_run_is_all_already_applied() {
+        let ghost = StoredEdge::new(proof(
+            "ghost",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let unreadable = StoredEdge::new(proof(
+            "unreadable",
+            "x",
+            HealPrecision::Lexical,
+            HealResolution::Likely,
+        ));
+        let pruned = StoredEdge::new(proof(
+            "pruned",
+            "x",
+            HealPrecision::TreeSitter,
+            HealResolution::Resolved,
+        ));
+        let stored = vec![ghost.clone(), unreadable.clone(), pruned.clone()];
+        let observations = vec![
+            clean_observation(&ghost).with_target_declared(false),
+            EdgeObservation::new(unreadable.proof.identity.clone()).mark_unreadable(),
+            clean_observation(&pruned)
+                .with_parser_found(false)
+                .with_token_found(false),
+        ];
+        let plan = heal_plan(&stored, &observations, None, HealPolicy::with_prune());
+        let sink = MemorySink::seeded(&[
+            ghost.proof.identity.clone(),
+            unreadable.proof.identity.clone(),
+            pruned.proof.identity.clone(),
+        ]);
+
+        let first = execute_plan(&plan, &sink);
+        assert_eq!(first.demoted, 1);
+        assert_eq!(first.quarantined, 1);
+        assert_eq!(first.tombstoned, 1);
+        assert_eq!(first.already_applied, 0);
+        assert!(first.reconciles(&plan), "{:?}", first);
+        assert_eq!(sink.call_count(), 3);
+
+        let second = execute_plan(&plan, &sink);
+        assert_eq!(second.applied(), 0);
+        assert_eq!(second.demoted, 0);
+        assert_eq!(second.quarantined, 0);
+        assert_eq!(second.tombstoned, 0);
+        assert_eq!(second.already_applied, 3);
+        assert!(second.blocked_tombstones.is_empty());
+        assert!(second.failed.is_empty());
+        assert!(second.reconciles(&plan), "{:?}", second);
+        // No mutator ran on the second pass.
+        assert_eq!(sink.call_count(), 3);
+    }
+
+    #[test]
+    fn execute_plan_refuses_an_upgrade_shaped_demote() {
+        // Hand-built past the `RepairAction::demote` constructor: the
+        // executor still refuses to call the sink with a stamp above
+        // the `from` stamps.
+        let plan = HealPlan {
+            suspects: Vec::new(),
+            actions: vec![RepairAction::Demote {
+                edge: identity("a", "b"),
+                reason: SuspectReason::TierOverclaim,
+                from_tier: HealPrecision::Lexical,
+                to_tier: HealPrecision::Scip,
+                from_resolution: HealResolution::Likely,
+                to_resolution: HealResolution::Resolved,
+            }],
+            clean: Vec::new(),
+            carried_over: Vec::new(),
+            count_incoherent: false,
+            policy: HealPolicy::default(),
+            receipt: HealReceipt::default(),
+        };
+        let sink = MemorySink::seeded(&[identity("a", "b")]);
+        let report = execute_plan(&plan, &sink);
+        assert_eq!(report.demoted, 0);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.reconciles(&plan), "{:?}", report);
+        assert_eq!(sink.call_count(), 0);
+        assert!(sink.demoted.borrow().is_empty());
     }
 }

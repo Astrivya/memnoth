@@ -24,8 +24,13 @@
 //! client name, an internal-only stamp); this module only defines the
 //! matching rule — trimmed, case-insensitive substring over the record's
 //! identity, content, subject, provenance, and extensions.
+//!
+//! Capability negotiation is a pure intersection: [`negotiate`] takes the
+//! local and remote [`Cap`] lists and returns the local capabilities the
+//! remote side also advertises (agreed) and those it does not (refused),
+//! each in local order with duplicates removed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -717,6 +722,94 @@ pub fn publish_exclusion(
         })
 }
 
+/// One named capability a peer advertises. The name is opaque and stored
+/// verbatim: matching is exact and case-sensitive, with no trimming or
+/// other normalisation, so two peers agree on a capability only when they
+/// spell it identically.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Cap(
+    /// The capability name, exactly as advertised.
+    pub String,
+);
+
+impl Cap {
+    /// Build a capability from an advertised name, stored verbatim.
+    pub fn new(name: &str) -> Self {
+        Cap(name.to_string())
+    }
+
+    /// The advertised name, exactly as stored.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Cap {
+    fn from(name: &str) -> Self {
+        Cap::new(name)
+    }
+}
+
+impl From<String> for Cap {
+    fn from(name: String) -> Self {
+        Cap(name)
+    }
+}
+
+impl From<&String> for Cap {
+    fn from(name: &String) -> Self {
+        Cap(name.clone())
+    }
+}
+
+impl fmt::Display for Cap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The outcome of [`negotiate`]: the local capabilities the remote side
+/// also advertises, and the local capabilities it does not. Capabilities
+/// the remote side advertises that the local side did not offer appear in
+/// neither list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NegotiationResult {
+    /// Local capabilities the remote side also advertises, in local order
+    /// with duplicates removed.
+    pub agreed: Vec<Cap>,
+    /// Local capabilities the remote side does not advertise, in local
+    /// order with duplicates removed.
+    pub refused: Vec<Cap>,
+}
+
+/// Negotiate capabilities between a local and a remote peer by pure
+/// intersection. A local capability is agreed when the remote list
+/// advertises the same name (exact, case-sensitive match — see [`Cap`]);
+/// otherwise it is refused. Both lists preserve local order and keep only
+/// the first occurrence of a duplicated local capability, so the result
+/// is deterministic for duplicated inputs on either side. Remote-only
+/// capabilities are not reported: they were never offered locally.
+///
+/// An empty local list agrees and refuses nothing; an empty remote list
+/// refuses every (deduplicated) local capability.
+pub fn negotiate(local_caps: &[Cap], remote_caps: &[Cap]) -> NegotiationResult {
+    let remote: HashSet<&str> = remote_caps.iter().map(|cap| cap.as_str()).collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut result = NegotiationResult::default();
+    for cap in local_caps {
+        if !seen.insert(cap.as_str()) {
+            continue;
+        }
+        if remote.contains(cap.as_str()) {
+            result.agreed.push(cap.clone());
+        } else {
+            result.refused.push(cap.clone());
+        }
+    }
+    result
+}
+
 fn valid_confidence(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
@@ -1159,5 +1252,63 @@ mod tests {
             InterchangeKind::Fact,
             "known names match case-insensitively"
         );
+    }
+
+    fn caps(names: &[&str]) -> Vec<Cap> {
+        names.iter().map(|name| Cap::new(name)).collect()
+    }
+
+    #[test]
+    fn negotiate_full_overlap_agrees_in_local_order() {
+        let result = negotiate(
+            &caps(&["kv", "sync", "search"]),
+            &caps(&["search", "kv", "sync"]),
+        );
+        assert_eq!(result.agreed, caps(&["kv", "sync", "search"]));
+        assert_eq!(result.refused, Vec::<Cap>::new());
+    }
+
+    #[test]
+    fn negotiate_partial_overlap_splits_in_local_order() {
+        let result = negotiate(
+            &caps(&["kv", "sync", "search", "presence"]),
+            &caps(&["presence", "sync", "telemetry"]),
+        );
+        assert_eq!(result.agreed, caps(&["sync", "presence"]));
+        // `telemetry` is advertised only remotely: never offered locally,
+        // so it lands in neither result list.
+        assert_eq!(result.refused, caps(&["kv", "search"]));
+    }
+
+    #[test]
+    fn negotiate_disjoint_refuses_everything_local() {
+        let result = negotiate(&caps(&["kv", "sync"]), &caps(&["search"]));
+        assert_eq!(result.agreed, Vec::<Cap>::new());
+        assert_eq!(result.refused, caps(&["kv", "sync"]));
+    }
+
+    #[test]
+    fn negotiate_dedupes_both_sides_keeping_first_occurrence() {
+        let result = negotiate(
+            &caps(&["kv", "sync", "kv", "search", "sync"]),
+            &caps(&["sync", "kv", "sync"]),
+        );
+        assert_eq!(result.agreed, caps(&["kv", "sync"]));
+        assert_eq!(result.refused, caps(&["search"]));
+    }
+
+    #[test]
+    fn negotiate_empty_sides_and_exact_name_matching() {
+        let nothing_local = negotiate(&[], &caps(&["kv"]));
+        assert_eq!(nothing_local, NegotiationResult::default());
+
+        let nothing_remote = negotiate(&caps(&["kv", "kv"]), &[]);
+        assert_eq!(nothing_remote.refused, caps(&["kv"]));
+
+        // Names match exactly: the case differs, so the remote side does
+        // not advertise this capability.
+        let cased = negotiate(&caps(&["Kv"]), &caps(&["kv"]));
+        assert_eq!(cased.agreed, Vec::<Cap>::new());
+        assert_eq!(cased.refused, caps(&["Kv"]));
     }
 }
