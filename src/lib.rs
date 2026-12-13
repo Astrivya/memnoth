@@ -52,6 +52,7 @@ pub mod cd;
 pub mod checkpoint;
 pub mod cloud;
 pub mod commands;
+pub mod commit_msg;
 pub mod completion;
 pub mod components;
 pub mod confidence_calibration;

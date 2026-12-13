@@ -104,6 +104,20 @@ temp file was renamed before the length check. Check first, then swap.
 Prefixes in use: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `chore`.
 Scope is the module or command (`kg`, `vault`, `tui`, `update`, `mcp`).
 
+### No AI attribution
+
+A commit must not credit an AI tool, model or assistant. Do not add a
+`Co-Authored-By` trailer naming one, a `🤖 Generated with …` signature, or a
+vendor name in the subject or body. Attribute the work to the person committing
+it, or to nobody.
+
+`mn automation hooks install` installs a Git `commit-msg` hook that removes such
+attribution before the commit is recorded. It keeps human co-authors,
+`Signed-off-by` and other valid trailers, never touches author or committer
+identity, and reports a non-Conventional subject as an advisory rather than
+refusing the commit. `git commit --no-verify` bypasses the hook; the policy still
+applies.
+
 ## Pull request checklist
 
 - [ ] The gate passes locally (`test`, `fmt`, `clippy`).

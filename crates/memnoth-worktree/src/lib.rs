@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+pub mod commit_policy;
 pub mod hygiene;
 
 /// Result of a worktree operation.

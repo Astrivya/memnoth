@@ -3530,6 +3530,48 @@ pub fn build_p0_registry() -> RegistryBuilder {
         })
         .unwrap();
 
+    // The entry point the installed `commit-msg` hook calls. Hidden because it
+    // is a Git boundary, not something a person types; it is documented so the
+    // hook's behaviour is discoverable instead of folklore.
+    builder = builder
+        .command(CommandSpec {
+            id: "commit-msg".into(),
+            cli_path: vec!["commit-msg".into()],
+            slash: SlashSpec {
+                name: "commit-msg".into(),
+                palette: None,
+                description: "Remove AI attribution from one commit message file".into(),
+                long_description: Some(
+                    "Installed as the Git `commit-msg` hook by `mn automation hooks install`. Removes AI \
+                     co-author trailers and generated-with signatures, keeps human co-authors, \
+                     DCO sign-offs and other trailers, and prints an advisory Conventional \
+                     Commits note. Author and committer identity are never touched."
+                        .into(),
+                ),
+                params: vec![
+                    ParamSpec::string("file", "Commit message file Git passed to the hook"),
+                    ParamSpec::bool("strict", "Refuse the commit instead of rewriting the file"),
+                ],
+                overlay: OverlayType::None,
+                danger: DangerLevel::LocalWrite,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["automation".into()],
+                aliases: vec![],
+                hidden: true,
+                deprecated: None,
+                examples: vec!["commit-msg --file .git/COMMIT_EDITMSG".into()],
+            },
+            handler: "commit_msg".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["automation".into(), "git".into()],
+            related: vec!["automation.hooks.install".into()],
+        })
+        .unwrap();
+
     builder = builder
         .command(CommandSpec {
             id: "automation.action.init".into(),

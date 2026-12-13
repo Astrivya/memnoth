@@ -231,6 +231,30 @@ memnoth automation hooks install
 
 ---
 
+### `memnoth commit-msg`
+
+Remove AI attribution from one commit message file
+
+Installed as the Git `commit-msg` hook by `mn automation hooks install`. Removes AI co-author trailers and generated-with signatures, keeps human co-authors, DCO sign-offs and other trailers, and prints an advisory Conventional Commits note. Author and committer identity are never touched.
+
+**Examples:**
+
+```bash
+memnoth commit-msg --file .git/COMMIT_EDITMSG
+```
+
+**Required arguments:**
+
+- `--file` (string) — Commit message file Git passed to the hook
+
+**Optional arguments:**
+
+- `--strict` (bool) — Refuse the commit instead of rewriting the file (default: false)
+
+**Overlay:** `None` | **Danger:** `LocalWrite` | **Auth:** `None`
+
+---
+
 ### `memnoth automation action init`
 
 Generate GitHub Actions workflow for CI
