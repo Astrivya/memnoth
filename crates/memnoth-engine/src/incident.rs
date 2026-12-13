@@ -1246,6 +1246,166 @@ pub fn compute_content_hash(packet: &IncidentPacket) -> String {
     sha256_hex(&canonical_json(&preimage))
 }
 
+/// Counts over one incident packet: actions by lifecycle state, actions
+/// by write class, and the earliest live approval expiry. Produced by
+/// [`packet_summary`]; rendering layers read this instead of recounting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketSummary {
+    /// Incident packet identifier the counts were taken from.
+    pub incident_id: String,
+    /// Hypothesis refs carried by the packet.
+    pub hypothesis_count: usize,
+    /// Proposed actions carried by the packet.
+    pub action_count: usize,
+    /// Actions still in `Draft`, awaiting approval.
+    pub draft_count: usize,
+    /// Actions in `Approved`, holding a live capability.
+    pub approved_count: usize,
+    /// Actions in `Executed`; their capabilities are spent.
+    pub executed_count: usize,
+    /// Actions in `Refused`, a terminal state.
+    pub refused_count: usize,
+    /// W1 pull-request drafts.
+    pub w1_count: usize,
+    /// W2 command drafts.
+    pub w2_count: usize,
+    /// W3 comms drafts.
+    pub w3_count: usize,
+    /// W4 hypothesis-accepts.
+    pub w4_count: usize,
+    /// Earliest approval expiry among approved actions, in milliseconds
+    /// since the epoch; `None` when no action is approved.
+    pub oldest_expiry_ms: Option<i64>,
+}
+
+/// Build an incident packet from its bundle pin, hypothesis refs, and
+/// proposed actions, authored by `author`, and seal it.
+///
+/// Role rules follow [`ActionPacket::validate`]: a W1 pull-request draft
+/// must be proposed by the fixer role, a W3 comms draft by the comms
+/// role, and a W4 hypothesis-accept by an investigator; a W2 command
+/// draft may be proposed by any role, provided the author principal is
+/// named. Every action is checked against the same single author, so a
+/// mixed-class packet needs an author whose role satisfies each class it
+/// carries. All actions start in `Draft` with `proposed_by` set to
+/// `author`, and the packet is sealed through
+/// [`IncidentPacket::mint`]'s content hash ([`compute_content_hash`]).
+///
+/// [`ProposedAction`] carries no ids, evidence, or rollback, so the
+/// builder derives them deterministically: the packet id is the bundle
+/// id, action ids are `<bundle_id>-act-<n>-<class>` in input order,
+/// evidence and blast-radius lists start empty, verification starts
+/// absent, and the rollback for W1/W2 (where slice 1 requires one) is
+/// stamped from the action's own identifiers — reverting the W1 diff,
+/// reversing the W2 command on its target. Callers with concrete
+/// evidence anchors or an explicit rollback plan should draft each
+/// action with [`ActionPacket::draft`] and mint with
+/// [`IncidentPacket::mint`] instead of using this shorthand.
+pub fn build_packet(
+    bundle_ref: BundleRef,
+    hypotheses: Vec<HypothesisRef>,
+    actions: Vec<ProposedAction>,
+    author: ActorRef,
+) -> Result<IncidentPacket, IncidentError> {
+    bundle_ref.validate()?;
+    require_non_empty("author principal_id", &author.principal_id)?;
+    for hypothesis in &hypotheses {
+        hypothesis.validate()?;
+    }
+    let incident_id = bundle_ref.bundle_id.clone();
+    let mut packets = Vec::with_capacity(actions.len());
+    for (index, action) in actions.into_iter().enumerate() {
+        action.validate()?;
+        match action.write_class() {
+            WriteClass::PullRequest => require_role(
+                &author,
+                CommanderRole::Fixer,
+                "fixer for a W1 pull-request draft",
+            )?,
+            WriteClass::CommandDraft => {}
+            WriteClass::CommsDraft => {
+                require_role(&author, CommanderRole::Comms, "comms for a W3 comms draft")?
+            }
+            WriteClass::HypothesisAccept => require_role(
+                &author,
+                CommanderRole::Investigator,
+                "investigator for a W4 hypothesis-accept",
+            )?,
+        }
+        let rollback = match &action {
+            ProposedAction::PullRequestDraft {
+                branch, diff_hash, ..
+            } => format!("revert {diff_hash} (branch {branch})"),
+            ProposedAction::CommandDraft {
+                command, target, ..
+            } => {
+                format!("reverse `{command}` on {target}")
+            }
+            ProposedAction::CommsDraft { .. } | ProposedAction::HypothesisAccept { .. } => {
+                String::new()
+            }
+        };
+        packets.push(ActionPacket::draft(ActionPacketDraft {
+            id: format!(
+                "{incident_id}-act-{}-{}",
+                index + 1,
+                action.write_class().as_str().to_ascii_lowercase()
+            ),
+            incident_id: incident_id.clone(),
+            bundle_ref: bundle_ref.clone(),
+            action,
+            evidence_refs: Vec::new(),
+            blast_radius_symbols: Vec::new(),
+            verify: None,
+            rollback,
+            proposed_by: author.clone(),
+        })?);
+    }
+    IncidentPacket::mint(incident_id, bundle_ref, hypotheses, packets)
+}
+
+/// Count an incident packet by lifecycle state and write class, and
+/// find the earliest live approval expiry. Pure counting over the
+/// packet as-is: it does not verify hashes, so verify first when
+/// integrity matters.
+pub fn packet_summary(packet: &IncidentPacket) -> PacketSummary {
+    let mut summary = PacketSummary {
+        incident_id: packet.id.clone(),
+        hypothesis_count: packet.hypothesis_refs.len(),
+        action_count: packet.actions.len(),
+        draft_count: 0,
+        approved_count: 0,
+        executed_count: 0,
+        refused_count: 0,
+        w1_count: 0,
+        w2_count: 0,
+        w3_count: 0,
+        w4_count: 0,
+        oldest_expiry_ms: None,
+    };
+    for action in &packet.actions {
+        match &action.state {
+            ActionState::Draft => summary.draft_count += 1,
+            ActionState::Approved { expires_at_ms, .. } => {
+                summary.approved_count += 1;
+                summary.oldest_expiry_ms = Some(match summary.oldest_expiry_ms {
+                    Some(oldest) => oldest.min(*expires_at_ms),
+                    None => *expires_at_ms,
+                });
+            }
+            ActionState::Executed { .. } => summary.executed_count += 1,
+            ActionState::Refused { .. } => summary.refused_count += 1,
+        }
+        match action.action.write_class() {
+            WriteClass::PullRequest => summary.w1_count += 1,
+            WriteClass::CommandDraft => summary.w2_count += 1,
+            WriteClass::CommsDraft => summary.w3_count += 1,
+            WriteClass::HypothesisAccept => summary.w4_count += 1,
+        }
+    }
+    summary
+}
+
 fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
@@ -1359,6 +1519,22 @@ mod tests {
         let mut packet = ActionPacket::draft(w1_draft()).unwrap();
         packet.approve(commander(), NOW, EXPIRY).unwrap();
         packet
+    }
+
+    fn w1_proposed() -> ProposedAction {
+        ProposedAction::PullRequestDraft {
+            branch: "fix/charge-retry".to_string(),
+            diff_hash: "diffhash".to_string(),
+            target: "payments/main".to_string(),
+        }
+    }
+
+    fn w2_proposed() -> ProposedAction {
+        ProposedAction::CommandDraft {
+            command: "deploy revert payments@a1b2c3".to_string(),
+            target: "payments-service".to_string(),
+            dry_run_preview: Some("would roll back 1 release".to_string()),
+        }
     }
 
     #[test]
@@ -1797,5 +1973,154 @@ mod tests {
         assert_eq!(CommanderRole::Comms.to_string(), "comms");
         assert!("nope".parse::<WriteClass>().is_err());
         assert!("nope".parse::<CommanderRole>().is_err());
+    }
+
+    #[test]
+    fn build_packet_seals_hash_and_starts_every_action_draft() {
+        let packet = build_packet(
+            bundle(),
+            vec![hypothesis()],
+            vec![w1_proposed(), w2_proposed()],
+            fixer(),
+        )
+        .unwrap();
+        assert_eq!(packet.format, INCIDENT_PACKET_FORMAT);
+        assert_eq!(packet.id, "payments-incident");
+        assert_eq!(packet.bundle_ref, bundle());
+        assert_eq!(packet.hypothesis_refs, vec![hypothesis()]);
+        // Sealed with the existing content-hash function, and verifiable.
+        assert_eq!(packet.content_hash.len(), 64);
+        assert_eq!(packet.content_hash, compute_content_hash(&packet));
+        assert!(packet.content_hash_matches());
+        packet.verify().unwrap();
+        assert_eq!(packet.actions.len(), 2);
+        assert_eq!(packet.actions[0].id, "payments-incident-act-1-w1");
+        assert_eq!(packet.actions[1].id, "payments-incident-act-2-w2");
+        for action in &packet.actions {
+            assert_eq!(action.state, ActionState::Draft);
+            assert_eq!(action.incident_id, packet.id);
+            assert_eq!(action.proposed_by, fixer());
+            assert!(action.packet_hash_matches());
+        }
+        // Rollback is stamped from each action's own identifiers (W1/W2).
+        assert_eq!(
+            packet.actions[0].rollback,
+            "revert diffhash (branch fix/charge-retry)"
+        );
+        assert_eq!(
+            packet.actions[1].rollback,
+            "reverse `deploy revert payments@a1b2c3` on payments-service"
+        );
+        // Deterministic: rebuilding the same inputs seals identically.
+        let again = build_packet(
+            bundle(),
+            vec![hypothesis()],
+            vec![w1_proposed(), w2_proposed()],
+            fixer(),
+        )
+        .unwrap();
+        assert_eq!(again, packet);
+    }
+
+    #[test]
+    fn build_packet_refuses_wrong_role_author() {
+        // W1 must be proposed by the fixer role.
+        let err = build_packet(bundle(), vec![], vec![w1_proposed()], investigator()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                IncidentError::RoleMismatch {
+                    found: CommanderRole::Investigator,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // W3 must be proposed by the comms role.
+        let w3 = ProposedAction::CommsDraft {
+            channel: "status-page".to_string(),
+            draft_text: "Investigating elevated charge failures.".to_string(),
+        };
+        assert!(matches!(
+            build_packet(bundle(), vec![], vec![w3.clone()], fixer()),
+            Err(IncidentError::RoleMismatch {
+                found: CommanderRole::Fixer,
+                ..
+            })
+        ));
+
+        // W4 must be proposed by an investigator.
+        let w4 = ProposedAction::HypothesisAccept {
+            hypothesis: hypothesis(),
+        };
+        assert!(matches!(
+            build_packet(bundle(), vec![hypothesis()], vec![w4], fixer()),
+            Err(IncidentError::RoleMismatch {
+                found: CommanderRole::Fixer,
+                ..
+            })
+        ));
+
+        // W2 may be proposed by any role, comms included...
+        let packet = build_packet(bundle(), vec![], vec![w2_proposed()], comms()).unwrap();
+        assert_eq!(packet.actions.len(), 1);
+        assert_eq!(packet.actions[0].state, ActionState::Draft);
+        packet.verify().unwrap();
+
+        // ...but "any role" still requires a named principal.
+        let anonymous = ActorRef::new("", CommanderRole::Fixer, "sess-anon");
+        assert!(matches!(
+            build_packet(bundle(), vec![], vec![w3], anonymous),
+            Err(IncidentError::EmptyField { .. })
+        ));
+    }
+
+    #[test]
+    fn packet_summary_counts_by_state_and_class_and_finds_oldest_expiry() {
+        let mut packet =
+            IncidentPacket::mint("inc-1", bundle(), vec![hypothesis()], all_class_actions())
+                .unwrap();
+        packet.actions[0].approve(commander(), NOW, EXPIRY).unwrap();
+        packet.actions[1]
+            .approve(commander(), NOW, EXPIRY + 500_000)
+            .unwrap();
+        let capability = packet.actions[1].state.capability().unwrap().clone();
+        packet.actions[1]
+            .consume_capability(&capability.packet_hash, &capability.scope, NOW + 1)
+            .unwrap();
+        packet.actions[2]
+            .refuse(RefusalReason::RejectedByCommander, "wording", NOW)
+            .unwrap();
+        // act-w4 stays Draft.
+
+        let summary = packet_summary(&packet);
+        assert_eq!(summary.incident_id, "inc-1");
+        assert_eq!(summary.hypothesis_count, 1);
+        assert_eq!(summary.action_count, 4);
+        assert_eq!(summary.draft_count, 1);
+        assert_eq!(summary.approved_count, 1);
+        assert_eq!(summary.executed_count, 1);
+        assert_eq!(summary.refused_count, 1);
+        assert_eq!(summary.w1_count, 1);
+        assert_eq!(summary.w2_count, 1);
+        assert_eq!(summary.w3_count, 1);
+        assert_eq!(summary.w4_count, 1);
+        assert_eq!(summary.oldest_expiry_ms, Some(EXPIRY));
+
+        // A fresh build is all Draft with no live expiry; an empty
+        // packet counts zero everywhere.
+        let built = build_packet(bundle(), vec![], vec![w1_proposed()], fixer()).unwrap();
+        let summary = packet_summary(&built);
+        assert_eq!(summary.draft_count, 1);
+        assert_eq!(summary.w1_count, 1);
+        assert_eq!(summary.oldest_expiry_ms, None);
+
+        let empty = IncidentPacket::mint("inc-empty", bundle(), vec![], vec![]).unwrap();
+        let summary = packet_summary(&empty);
+        assert_eq!(summary.action_count, 0);
+        assert_eq!(summary.draft_count + summary.approved_count, 0);
+        assert_eq!(summary.executed_count + summary.refused_count, 0);
+        assert_eq!(summary.oldest_expiry_ms, None);
     }
 }
