@@ -19,8 +19,8 @@
 //!
 //! # Overview
 //!
-//! Drop-in memory + coordination layer for any MCP client (Claude Code,
-//! Cursor, Codex, opencode, ...). Newline-delimited JSON-RPC 2.0 over stdio.
+//! Drop-in memory + coordination layer for any MCP client. Newline-delimited
+//! JSON-RPC 2.0 over stdio.
 //!
 //! # Tool Profiles
 //!
@@ -165,7 +165,7 @@ use memnoth_engine::{Entity, EntityKind, MemoryEngine};
 /// (SEP-2575, the 2026-07-28 revision).
 const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
 /// The lifecycle-era protocol supported for hosts that still default to
-/// `initialize` (including OpenCode's default protocol mode).
+/// `initialize` (including the legacy default protocol mode).
 const LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// Revisions a stateless request may declare. Anything else is refused with
@@ -4320,8 +4320,8 @@ const TEMPORAL_DATE_BOOST: f64 = 1.5;
 /// ordering, and so it can be tested. The contract is **selection can never block
 /// recall**: however many tokens are skipped as ubiquitous or unlexable, the
 /// rarest one is always searched, so a query can be made slow by its own filters
-/// but never empty. hindsight documents the same rule after a term-selection bug
-/// hung production for 60 seconds; here it is stated where a test can force it.
+/// but never empty. A prior term-selection bug once hung production for 60
+/// seconds; here the rule is stated where a test can force it.
 fn select_searchable_tokens(probed: &[(String, f64, bool)], total_docs: f64) -> Vec<usize> {
     let mut chosen: Vec<usize> = Vec::new();
     for (index, (_, df, df_capped)) in probed.iter().enumerate() {
@@ -4656,9 +4656,10 @@ pub(crate) enum Fusion {
     /// RRF's own dynamic range.
     ///
     /// We recorded `rrf_idf_norm` as 82.1% → 53.6% and refused it, without a
-    /// diagnosis. hindsight's `recall_boost.py` documents the same shape as a
-    /// measured defect: an adjustment whose range exceeds the flat rank fusion's
-    /// span does not reorder, it *replaces* the ordering, and the adjusted arm then
+    /// diagnosis. A published recall-boost implementation documents the same
+    /// shape as a measured defect: an adjustment whose range exceeds the flat
+    /// rank fusion's span does not reorder, it *replaces* the ordering, and the
+    /// adjusted arm then
     /// fills the candidate cap. `sqrt(150) = 12.2×` exceeds RRF's 5.9×, so the
     /// unbounded divide is a candidate cause — and the only way to tell a real
     /// effect from a cap interaction is to measure both side by side.
@@ -4681,7 +4682,7 @@ pub(crate) enum Fusion {
     /// equal-weight rank fusion is an assumption and the synthetic run suggests it
     /// is the wrong one. `MEMNOTH_DENSE_WEIGHT` sets the share (default 0.5, i.e.
     /// dense outranks lexical only when it is more than twice as confident). This is
-    /// hindsight's documented fix — weight in *rank* space, never by multiplying
+    /// the documented fix — weight in *rank* space, never by multiplying
     /// scores — applied to the arm that regressed.
     DenseWeighted,
     /// **Pseudo-relevance feedback — the model-free ceiling lever.**
@@ -6181,7 +6182,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Rerank a fused candidate list with vault-native signals — the pass between
-/// RRF fusion and the answer that mem0/hindsight/graphiti all perform and we
+/// RRF fusion and the answer that other retrieval systems perform and we
 /// used to skip.
 ///
 /// Where the cross-encoder lives, if it is installed.
@@ -7815,7 +7816,7 @@ fn prompts_get(params: &Value, profile: Profile) -> std::result::Result<Value, V
             format!(
                 "Load the registry skill named: {name}\n\n\
                  1. Read the skill definition from ~/.memnoth/skills/{name}/SKILL.md, then from \
-                 any Claude Code plugin skills directories (~/.claude/plugins) that provide a \
+                 any plugin skills directories (~/.claude/plugins) that provide a \
                  skills/{name}/SKILL.md entry.\n\
                  2. If no definition exists under that name, say so explicitly and list the \
                  closest names you can find — never invent skill content.\n\
