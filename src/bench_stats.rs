@@ -370,6 +370,40 @@ pub fn compare(bench: &PairedBench) -> Result<Report, Refusal> {
     })
 }
 
+/// Format one statistic with the module's fixed four-decimal style, or `n/a`
+/// when the value is not finite. `signed` prefixes `+` to positive values,
+/// matching the mean-difference formatting in [`compare`].
+fn format_statistic(value: f64, signed: bool) -> String {
+    if !value.is_finite() {
+        return "n/a".to_string();
+    }
+    if signed {
+        format!("{value:+.4}")
+    } else {
+        format!("{value:.4}")
+    }
+}
+
+/// Render a compact, single-line summary of a [`Report`] for display.
+///
+/// Pure and deterministic: the text is derived only from the report's own
+/// fields, with no clock, randomness or I/O. A non-finite mean or CI bound
+/// renders as `n/a`, so `NaN` and infinity never leak into user-facing text.
+/// Counts are plain base-10 integers and floats keep the fixed four-decimal
+/// style used by [`compare`].
+pub fn render_report_summary(report: &Report) -> String {
+    format!(
+        "{} vs {}: mean {}, CI [{}, {}], n={}, {}",
+        report.candidate,
+        report.baseline,
+        format_statistic(report.mean_difference, true),
+        format_statistic(report.ci.lower, false),
+        format_statistic(report.ci.upper, false),
+        report.denominator,
+        report.verdict,
+    )
+}
+
 /// Convert one side's scores to a task-id -> score map, refusing missing data.
 fn to_map(scores: &[TaskScore], side: &str, run: usize) -> Result<HashMap<String, f64>, Refusal> {
     let mut map = HashMap::with_capacity(scores.len());
@@ -426,5 +460,125 @@ impl XorShift64 {
         x ^= x << 17;
         self.0 = x;
         x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> Report {
+        Report {
+            candidate: "candidate".to_string(),
+            baseline: "baseline".to_string(),
+            method: "paired, held-out".to_string(),
+            n_runs: 3,
+            runs_complete: true,
+            label: "paired, held-out, complete".to_string(),
+            denominator: 5,
+            tasks_per_run: 3,
+            expected_tasks_per_run: 3,
+            mean_difference: 1.0,
+            ci: ConfidenceInterval {
+                level: DEFAULT_CI_LEVEL,
+                lower: 0.8,
+                upper: 3.2,
+            },
+            baseline_matched: true,
+            verdict: Verdict::Win,
+            summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn render_report_summary_exact_strings() {
+        let base = sample_report();
+        let zero_samples = Report {
+            denominator: 0,
+            ..base.clone()
+        };
+        let large_samples = Report {
+            denominator: 12_345_678,
+            ..base.clone()
+        };
+        let nan_mean = Report {
+            mean_difference: f64::NAN,
+            ..base.clone()
+        };
+        let inf_mean = Report {
+            mean_difference: f64::INFINITY,
+            ..base.clone()
+        };
+        let inf_bounds = Report {
+            ci: ConfidenceInterval {
+                lower: f64::INFINITY,
+                upper: f64::NEG_INFINITY,
+                ..base.ci
+            },
+            ..base.clone()
+        };
+        let negative_mean = Report {
+            mean_difference: -0.5,
+            verdict: Verdict::NoWin,
+            ..base.clone()
+        };
+
+        let cases: &[(&str, &Report, &str)] = &[
+            (
+                "finite values",
+                &base,
+                "candidate vs baseline: mean +1.0000, CI [0.8000, 3.2000], n=5, win",
+            ),
+            (
+                "zero samples",
+                &zero_samples,
+                "candidate vs baseline: mean +1.0000, CI [0.8000, 3.2000], n=0, win",
+            ),
+            (
+                "large sample count is a plain integer",
+                &large_samples,
+                "candidate vs baseline: mean +1.0000, CI [0.8000, 3.2000], n=12345678, win",
+            ),
+            (
+                "NaN mean renders n/a",
+                &nan_mean,
+                "candidate vs baseline: mean n/a, CI [0.8000, 3.2000], n=5, win",
+            ),
+            (
+                "infinite mean renders n/a",
+                &inf_mean,
+                "candidate vs baseline: mean n/a, CI [0.8000, 3.2000], n=5, win",
+            ),
+            (
+                "infinite CI bounds render n/a",
+                &inf_bounds,
+                "candidate vs baseline: mean +1.0000, CI [n/a, n/a], n=5, win",
+            ),
+            (
+                "negative mean keeps its sign",
+                &negative_mean,
+                "candidate vs baseline: mean -0.5000, CI [0.8000, 3.2000], n=5, no-win",
+            ),
+        ];
+
+        for (name, report, expected) in cases {
+            assert_eq!(
+                render_report_summary(*report),
+                *expected,
+                "case '{name}' rendered differently"
+            );
+        }
+    }
+
+    #[test]
+    fn render_report_summary_never_leaks_nan_or_inf() {
+        let mut report = sample_report();
+        report.mean_difference = f64::NAN;
+        report.ci.lower = f64::INFINITY;
+        report.ci.upper = f64::NEG_INFINITY;
+        let out = render_report_summary(&report);
+        assert!(!out.contains("NaN"), "{out}");
+        assert!(!out.contains("inf"), "{out}");
+        assert!(out.contains("n/a"), "{out}");
     }
 }

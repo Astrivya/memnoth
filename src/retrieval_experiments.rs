@@ -677,6 +677,37 @@ pub fn count_summary_line(parts: &[(&str, usize)]) -> String {
     format!("{} runs [{}]", total, rendered.join(" "))
 }
 
+/// Saturating sum of one arm's per-experiment run counts. Kept as its own
+/// reduction so the overflow behaviour is directly testable: an impossible
+/// count must not wrap into a small, plausible-looking total.
+fn saturating_total(counts: &[usize]) -> usize {
+    counts
+        .iter()
+        .fold(0usize, |sum, &count| sum.saturating_add(count))
+}
+
+/// Total run counts per real [`Arm`] label across several experiments.
+///
+/// Pure and deterministic: labels come only from [`Arm::ALL`] / [`Arm::as_str`]
+/// and counts come only from stored [`QueryRun::arm`] fields — no I/O, no clock,
+/// no model and no invented label. Arms with a zero total are omitted; the
+/// remaining rows follow [`Arm::ALL`] declaration order. Addition saturates via
+/// [`saturating_total`], so a corrupt count cannot wrap into a small,
+/// plausible-looking value.
+pub fn arm_totals(experiments: &[Experiment]) -> Vec<(&'static str, usize)> {
+    Arm::ALL
+        .iter()
+        .filter_map(|&arm| {
+            let counts: Vec<usize> = experiments
+                .iter()
+                .map(|experiment| experiment.runs.iter().filter(|run| run.arm == arm).count())
+                .collect();
+            let total = saturating_total(&counts);
+            (total > 0).then(|| (arm.as_str(), total))
+        })
+        .collect()
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1115,5 +1146,81 @@ mod tests {
             "24 runs [bm25=6 rrf=6 weighted-calibrated-fusion=6 graph=6]"
         );
         assert_eq!(experiment.summary_line(), experiment.summary_line());
+    }
+
+    #[test]
+    fn arm_totals_are_exact_for_empty_single_and_mixed_experiments() {
+        let full = run_experiment(&fixture(), &Budget::default());
+
+        // Clone a stored run per chosen arm so a synthetic experiment carries
+        // only those arms: zero omission and declaration order are checked,
+        // not just the arithmetic.
+        fn only_arms(template: &Experiment, arms: &[Arm]) -> Experiment {
+            let runs = arms
+                .iter()
+                .map(|&arm| {
+                    let mut run = template.runs[0].clone();
+                    run.arm = arm;
+                    run
+                })
+                .collect();
+            Experiment {
+                runs,
+                ..template.clone()
+            }
+        }
+
+        let cases: Vec<(&str, Vec<Experiment>, Vec<(&'static str, usize)>)> = vec![
+            ("empty", Vec::new(), Vec::new()),
+            (
+                "single",
+                vec![full.clone()],
+                vec![
+                    ("bm25", 6),
+                    ("rrf", 6),
+                    ("weighted-calibrated-fusion", 6),
+                    ("graph", 6),
+                ],
+            ),
+            (
+                "mixed",
+                vec![
+                    only_arms(&full, &[Arm::Bm25, Arm::Rrf, Arm::Graph]),
+                    only_arms(&full, &[Arm::Rrf, Arm::WeightedFusion, Arm::WeightedFusion]),
+                ],
+                vec![
+                    ("bm25", 1),
+                    ("rrf", 2),
+                    ("weighted-calibrated-fusion", 2),
+                    ("graph", 1),
+                ],
+            ),
+        ];
+        for (name, experiments, expected) in cases {
+            let totals = arm_totals(&experiments);
+            assert_eq!(totals, expected, "{name}");
+            // Labels are real arm labels, never invented and never repeated.
+            let distinct: BTreeSet<&str> = totals.iter().map(|&(label, _)| label).collect();
+            assert_eq!(distinct.len(), totals.len(), "{name}: duplicate label");
+            for &(label, _) in &totals {
+                assert!(
+                    Arm::ALL.iter().any(|arm| arm.as_str() == label),
+                    "{name}: invented label {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arm_totals_reduction_saturates_instead_of_wrapping() {
+        let max = usize::MAX;
+        let cases: Vec<(&str, Vec<usize>, usize)> = vec![
+            ("exact", vec![1, 2, 3], 6),
+            ("equal-to-max", vec![max - 1, 1], max),
+            ("overflow", vec![max, max, 1], max),
+        ];
+        for (name, counts, expected) in cases {
+            assert_eq!(saturating_total(&counts), expected, "{name}");
+        }
     }
 }
