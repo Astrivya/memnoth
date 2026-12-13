@@ -119,6 +119,15 @@ pub fn canonical_count() -> usize {
     native_targets().len()
 }
 
+/// The declaration index of an exact native target label in `native_targets()` —
+/// `Some(index)` for a declared label, `None` otherwise. Matching is exact and
+/// case-sensitive, and the index is the position in the live `native_targets()`
+/// vector (composed from it, not re-derived from `NATIVE_TARGETS`), so it cannot
+/// drift from the order that vector declares. No I/O, no clock.
+pub fn native_index(target: &str) -> Option<usize> {
+    native_targets().iter().position(|label| *label == target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +516,71 @@ mod tests {
         }
         // The summary must also report the exact pinned number.
         assert!(render_alias_summary().contains("targets=3"));
+    }
+
+    #[test]
+    fn native_index_pins_all_current_labels_in_declaration_order() {
+        // (exact native label, declaration index) — one row per declared target.
+        let cases: [(&str, usize); 3] = [("mem_ingest", 0), ("mem_search", 1), ("mem_add_fact", 2)];
+        for (label, index) in cases {
+            assert_eq!(
+                native_index(label),
+                Some(index),
+                "native_index({label}) is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn native_index_rejects_unknown_blank_and_case_variants() {
+        // Every one of these must be None: no invented label, no fuzzy match.
+        let cases: [&str; 10] = [
+            "",                  // blank
+            "   ",               // whitespace-only is not a label
+            "forget_everything", // unknown rival name
+            "kg_index",          // unknown tool name
+            "retain",            // a compat alias, not a native target
+            "recall",            // a compat alias, not a native target
+            "MEM_INGEST",        // case variant
+            "Mem_Search",        // case variant
+            "MEM_ADD_FACT",      // case variant
+            "mem_Ingest",        // case variant
+        ];
+        for label in cases {
+            assert_eq!(
+                native_index(label),
+                None,
+                "native_index({label:?}) must be None"
+            );
+        }
+    }
+
+    #[test]
+    fn native_index_agrees_with_native_targets_and_canonical_count() {
+        let targets = native_targets();
+        // Every declared label maps to its own enumeration index, and that index
+        // points back to the same label — no gaps, duplicates or drift.
+        for (index, label) in targets.iter().enumerate() {
+            assert_eq!(
+                native_index(label),
+                Some(index),
+                "native_index({label}) disagrees with native_targets order"
+            );
+            assert_eq!(
+                native_index(label).map(|i| targets[i]),
+                Some(*label),
+                "index for {label} does not point back to it"
+            );
+        }
+        // The count of labels that resolve must equal the canonical count, and
+        // every returned index stays inside 0..canonical_count().
+        let resolved: Vec<usize> = targets
+            .iter()
+            .filter_map(|label| native_index(label))
+            .collect();
+        assert_eq!(resolved.len(), canonical_count());
+        for index in resolved {
+            assert!(index < canonical_count(), "index {index} is out of range");
+        }
     }
 }

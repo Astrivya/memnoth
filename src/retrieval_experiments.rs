@@ -812,6 +812,19 @@ pub fn has_arm(label: &str) -> bool {
         .any(|&candidate| candidate == label)
 }
 
+/// Declaration index of an exact, case-sensitive precision label.
+///
+/// Pure and deterministic: returns the position of `label` in [`precision_labels`]
+/// when it is byte-for-byte one of the arms declared in this module, otherwise
+/// `None`. No I/O, no clock, no model, no case folding and no invented label.
+/// The labels are distinct, so a match maps to exactly one index. Agreement
+/// with [`has_arm`] is exact: `arm_index(l).is_some() == has_arm(l)`.
+pub fn arm_index(label: &str) -> Option<usize> {
+    precision_labels()
+        .iter()
+        .position(|&candidate| candidate == label)
+}
+
 impl Experiment {
     /// One-line summary built only from this experiment's stored runs: one
     /// count per real [`Arm`] label. Same purity contract as
@@ -1639,5 +1652,68 @@ mod tests {
         for label in precision_labels() {
             assert!(has_arm(label), "real label {label} must be accepted");
         }
+    }
+
+    #[test]
+    fn arm_index_is_exact_case_sensitive_declaration_index() {
+        // Table-driven: the four real precision labels map to their declaration
+        // index in precision_labels(); every other spelling — unknown text,
+        // blank/whitespace, case variants and near-misses — maps to None. The
+        // index comes only from precision_labels(), the module's own declared
+        // source, with no normalization, I/O or clock.
+        let cases: Vec<(&str, Option<usize>)> = vec![
+            ("bm25", Some(0)),
+            ("rrf", Some(1)),
+            ("weighted-calibrated-fusion", Some(2)),
+            ("graph", Some(3)),
+            ("unknown", None),
+            ("", None),
+            (" ", None),
+            ("   ", None),
+            ("BM25", None),
+            ("RRF", None),
+            ("Weighted-Calibrated-Fusion", None),
+            ("Graph", None),
+            ("bm25 ", None),
+            (" bm25", None),
+        ];
+        for &(label, expected) in &cases {
+            assert_eq!(arm_index(label), expected, "label {label:?}");
+        }
+    }
+
+    #[test]
+    fn arm_index_agrees_with_has_arm() {
+        // A label has an index exactly when has_arm accepts it; the two helpers
+        // are two views of the same declared source.
+        let cases: Vec<&str> = vec![
+            "bm25",
+            "rrf",
+            "weighted-calibrated-fusion",
+            "graph",
+            "unknown",
+            "",
+            " ",
+            "BM25",
+            "RRF",
+            "Graph",
+            "bm25 ",
+        ];
+        for label in cases {
+            assert_eq!(
+                arm_index(label).is_some(),
+                has_arm(label),
+                "label {label:?}"
+            );
+        }
+        // Every real label resolves to its own declaration index, and the
+        // indices are exactly the declared positions 0..labels.len().
+        let labels = precision_labels();
+        let mut indices: Vec<usize> = labels
+            .iter()
+            .map(|&label| arm_index(label).expect("real label must have an index"))
+            .collect();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..labels.len()).collect::<Vec<_>>());
     }
 }
