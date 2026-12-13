@@ -812,12 +812,26 @@ pub fn delta_summary(added: usize, removed: usize) -> String {
     )
 }
 
+/// Count `(added, removed)` pairs whose two sides are equal: `added == removed`.
+///
+/// Pure arithmetic: no state, no I/O, no clock. Each pair is a reconcile delta
+/// compressed to the `added` and `removed` lengths of a [`ReconcileReport`]; a
+/// pair contributes to the count only when the two counts match exactly. An
+/// empty slice yields zero, and the comparison is exact even at
+/// [`usize::MAX`] because it never subtracts or converts the operands.
+pub fn equal_delta_count(pairs: &[(usize, usize)]) -> usize {
+    pairs
+        .iter()
+        .filter(|&&(added, removed)| added == removed)
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        delta_magnitude, delta_sign, delta_summary, index_delta_label, index_delta_signed,
-        index_delta_total, render_delta_label, render_delta_magnitude, render_index_delta,
-        signed_label,
+        delta_magnitude, delta_sign, delta_summary, equal_delta_count, index_delta_label,
+        index_delta_signed, index_delta_total, render_delta_label, render_delta_magnitude,
+        render_index_delta, signed_label,
     };
 
     #[test]
@@ -1076,6 +1090,25 @@ mod tests {
                 delta_summary(added, removed),
                 *expected,
                 "delta_summary({added}, {removed})"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_delta_count_table_driven() {
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                         // empty
+            (&[(5, 0), (3, 8), (4, 4)], 1),                   // mixed
+            (&[(2, 2), (7, 7), (0, 0)], 3),                   // all equal
+            (&[(usize::MAX, usize::MAX)], 1),                 // usize::MAX equal
+            (&[(usize::MAX, 0), (0, usize::MAX)], 0),         // usize::MAX unequal
+            (&[(1, 1), (usize::MAX, usize::MAX), (1, 0)], 2), // mixed with MAX
+        ];
+        for &(pairs, expected) in cases {
+            assert_eq!(
+                equal_delta_count(pairs),
+                expected,
+                "equal_delta_count({pairs:?})"
             );
         }
     }

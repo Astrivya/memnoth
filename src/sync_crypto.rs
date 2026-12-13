@@ -345,6 +345,24 @@ pub fn neither_encrypted(a: bool, b: bool) -> bool {
     !either_encrypted(a, b)
 }
 
+/// Classify a pair of encryption-state booleans into one of three modes.
+///
+/// Pure and display-only: it takes two `bool` values — never key bytes or a
+/// recovery phrase — performs no I/O and reads no clock. `both` means both
+/// inputs are encrypted ([`both_encrypted`]), `either` means exactly one is
+/// ([`either_encrypted`] but not [`both_encrypted`]), and `none` means neither
+/// is ([`neither_encrypted`], the fallback). These are the only three labels it
+/// can return; no new labels are introduced.
+pub fn encryption_mode(a: bool, b: bool) -> &'static str {
+    if both_encrypted(a, b) {
+        "both"
+    } else if either_encrypted(a, b) {
+        "either"
+    } else {
+        "none"
+    }
+}
+
 /// One encrypted object named in a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBlob {
@@ -1121,6 +1139,50 @@ mod tests {
             // NOR true means both AND and OR are false.
             assert!(!(neither && either), "a={a}, b={b}");
             assert!(!(neither && both), "a={a}, b={b}");
+        }
+    }
+
+    /// Exact, table-driven semantics for `encryption_mode`: `both` when both
+    /// inputs are true, `either` when exactly one is, `none` when neither is,
+    /// over all four boolean combinations. No I/O, clock or key material.
+    #[test]
+    fn encryption_mode_exact_cases() {
+        // (a, b, expected mode).
+        let cases: &[(bool, bool, &str)] = &[
+            (false, false, "none"),
+            (false, true, "either"),
+            (true, false, "either"),
+            (true, true, "both"),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(encryption_mode(*a, *b), *expected, "a={a}, b={b}");
+        }
+    }
+
+    /// `encryption_mode` derives from the three existing boolean helpers:
+    /// `both` iff `both_encrypted`, `either` iff `either_encrypted` and not
+    /// `both_encrypted`, `none` iff `neither_encrypted`. Expected values use an
+    /// independent hard-coded oracle, not the function under test.
+    #[test]
+    fn encryption_mode_agrees_with_boolean_helpers() {
+        let cases: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+        for (a, b) in cases {
+            let mode = encryption_mode(*a, *b);
+            let both = both_encrypted(*a, *b);
+            let either = either_encrypted(*a, *b);
+            let neither = neither_encrypted(*a, *b);
+            // Independent oracle from the raw inputs.
+            let expected = if *a && *b {
+                "both"
+            } else if *a || *b {
+                "either"
+            } else {
+                "none"
+            };
+            assert_eq!(mode, expected, "a={a}, b={b}");
+            assert_eq!(both, *a && *b, "a={a}, b={b}");
+            assert_eq!(either, *a || *b, "a={a}, b={b}");
+            assert_eq!(neither, !(*a || *b), "a={a}, b={b}");
         }
     }
 }

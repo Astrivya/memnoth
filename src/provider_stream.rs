@@ -110,6 +110,17 @@ pub fn max_bytes(rows: &[(usize, usize)]) -> usize {
         .unwrap_or(0)
 }
 
+/// Smallest byte count across stream rows, where each row is `(chunks, bytes)`.
+/// Pure: it reads only each row's byte half and ignores every chunk value, so
+/// the same slice always yields the same minimum without touching the wire or
+/// the clock. An empty slice has no bytes, so it is defined to be zero.
+pub fn min_bytes(rows: &[(usize, usize)]) -> usize {
+    rows.iter()
+        .map(|&(_chunks, bytes)| bytes)
+        .min()
+        .unwrap_or(0)
+}
+
 /// Difference between the largest and smallest byte count across stream
 /// rows, where each row is `(chunks, bytes)`. Pure: it reads only each row's
 /// byte half and ignores every chunk value, so the same slice always yields
@@ -1123,6 +1134,27 @@ mod tests {
         ];
         for (rows, expected) in cases {
             assert_eq!(max_bytes(rows), *expected, "rows={rows:?}");
+        }
+    }
+
+    #[test]
+    fn min_bytes_is_exact_for_empty_mixed_duplicates_and_limits() {
+        // (rows of (chunks, bytes), expected smallest byte count) — only the
+        // byte half of each row contributes; the chunk half is ignored. An
+        // empty slice has no bytes, so it is defined to be zero.
+        let cases: &[(&[(usize, usize)], usize)] = &[
+            (&[], 0),                                          // empty: defined as zero
+            (&[(3, 10)], 10),                                  // single row
+            (&[(3, 10), (2, 5), (0, 20)], 5), // mixed: smallest byte wins, not the last row
+            (&[(100, 1), (4, 7), (2, 0)], 0), // biggest chunk has one byte, smallest byte is zero
+            (&[(0, 5), (9, 5), (1, 5)], 5),   // duplicates: repeated min, differing chunks
+            (&[(0, 0), (0, 0)], 0),           // all zero bytes
+            (&[(0, usize::MAX)], usize::MAX), // single largest byte count
+            (&[(1, usize::MAX), (2, usize::MAX)], usize::MAX), // repeated max, differing chunks
+            (&[(0, usize::MAX), (1, 0)], 0),  // largest alongside a small row
+        ];
+        for (rows, expected) in cases {
+            assert_eq!(min_bytes(rows), *expected, "rows={rows:?}");
         }
     }
 
