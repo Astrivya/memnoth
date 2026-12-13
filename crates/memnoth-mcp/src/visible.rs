@@ -1190,7 +1190,7 @@ mod tests {
             let len = tools.len();
             let s = (*start).min(len);
             let e = (*end).min(len);
-            assert_eq!(got.len(), if s < e { e - s } else { 0 }, "{label}: width");
+            assert_eq!(got.len(), e.saturating_sub(s), "{label}: width");
             for (offset, name) in got.iter().enumerate() {
                 assert_eq!(*name, tools[s + offset].as_str(), "{label}: borrowed");
             }

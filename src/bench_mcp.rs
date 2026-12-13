@@ -781,7 +781,7 @@ pub fn all_gates_passed(summary: &GateSummary) -> bool {
 /// unknown names are all rejected. The canonical gate set lives in exactly one
 /// place, so this membership test can never drift from [`GATE_NAMES`].
 pub fn has_gate(name: &str) -> bool {
-    gate_names().iter().any(|candidate| *candidate == name)
+    gate_names().contains(&name)
 }
 
 /// Declaration index of `name` in [`gate_names`], or `None` when it is not an
@@ -1521,7 +1521,7 @@ mod tests {
             // in gate_names(), and every true case is a real GATE_NAMES entry.
             assert_eq!(
                 has_gate(name),
-                gate_names().iter().any(|real| *real == name)
+                gate_names().contains(&name)
             );
             assert_eq!(has_gate(name), GATE_NAMES.contains(&name));
         }

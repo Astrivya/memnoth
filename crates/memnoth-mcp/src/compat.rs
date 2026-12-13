@@ -212,7 +212,7 @@ pub fn native_label_set() -> Vec<&'static str> {
 /// table to drift. Unknown names, blank input, case variants and compat alias
 /// names are all `false`. No I/O, no clock.
 pub fn is_native_target(target: &str) -> bool {
-    native_targets().iter().any(|label| *label == target)
+    native_targets().contains(&target)
 }
 
 /// Whether `prefix` is an exact, case-sensitive member of `alias_prefixes()` —
@@ -222,9 +222,7 @@ pub fn is_native_target(target: &str) -> bool {
 /// variants and full alias keys (which contain `_`) are all `false`. No I/O,
 /// no clock.
 pub fn has_alias_prefix(prefix: &str) -> bool {
-    alias_prefixes()
-        .iter()
-        .any(|candidate| *candidate == prefix)
+    alias_prefixes().contains(&prefix)
 }
 
 /// The number of distinct leading-segment prefixes of the alias keys, composed
