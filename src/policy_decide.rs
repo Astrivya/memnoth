@@ -869,6 +869,31 @@ pub fn strictest_tier() -> &'static str {
     default_tier()
 }
 
+/// Render several tiers as one `<tier>: <outcome>` line per tier, in input
+/// order, joined by `\n`.
+///
+/// Each line echoes the caller's tier label verbatim on the left and appends
+/// the outcome projected by [`outcome_for_tier`] on the right. A tier that is
+/// unknown, blank, padded or of the wrong case is not refused: it still gets a
+/// line whose outcome fails closed to `deny` through [`outcome_for_tier`], so a
+/// caller can never turn a guess into an allowing outcome. An empty batch
+/// renders the stable sentinel `no outcomes`.
+///
+/// Duplicates are kept — one line per input tier, in arrival order — so each
+/// outcome maps back to its tier by index. Pure and deterministic: no I/O, no
+/// clock, no state, and no label invented here — every outcome word comes from
+/// [`outcome_for_tier`] and every tier word is echoed from the caller.
+pub fn render_outcome_batch(tiers: &[&str]) -> String {
+    if tiers.is_empty() {
+        return "no outcomes".to_string();
+    }
+    let mut lines = Vec::with_capacity(tiers.len());
+    for &tier in tiers {
+        lines.push(format!("{tier}: {}", outcome_for_tier(tier)));
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2113,5 +2138,90 @@ mod tests {
         // the same bytes on every call and identical to default_tier().
         assert_eq!(strictest_tier(), strictest_tier());
         assert_eq!(strictest_tier(), default_tier());
+    }
+
+    #[test]
+    fn render_outcome_batch_empty_is_the_stable_sentinel() {
+        assert_eq!(render_outcome_batch(&[]), "no outcomes");
+    }
+
+    #[test]
+    fn render_outcome_batch_single_real_tiers_use_exact_outcomes() {
+        // T0 denies, T1/T2 ask, T3 allows — the same projection as
+        // outcome_for_tier, echoed with the tier label on the left.
+        let cases: [(&str, &str); 4] = [
+            ("T0", "T0: deny"),
+            ("T1", "T1: ask"),
+            ("T2", "T2: ask"),
+            ("T3", "T3: allow"),
+        ];
+        for (tier, expected) in cases {
+            assert_eq!(render_outcome_batch(&[tier]), expected, "tier={tier:?}");
+        }
+    }
+
+    #[test]
+    fn render_outcome_batch_unknown_and_blank_tiers_fall_back_to_deny() {
+        // Every label outside the four exact words fails closed to deny, but
+        // the caller's label is still echoed verbatim on the left.
+        let inputs = [
+            "T4", "T9", "T", "", " ", "  ", "\t", "\n", " \t ", "t0", "t1", "t2", "t3", "T0 ",
+            " T0", "T0\n", "deny", "allow", "ask", "gated",
+        ];
+        for tier in inputs {
+            assert_eq!(
+                render_outcome_batch(&[tier]),
+                format!("{tier}: deny"),
+                "tier={tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_outcome_batch_mixed_tiers_keep_input_order() {
+        let cases: [(&[&str], &str); 3] = [
+            (&["T0", "T3", "T1"], "T0: deny\nT3: allow\nT1: ask"),
+            (
+                &["T2", "", "T4", "T3"],
+                "T2: ask\n: deny\nT4: deny\nT3: allow",
+            ),
+            (
+                &["T3", "T2", "T1", "T0", "bogus"],
+                "T3: allow\nT2: ask\nT1: ask\nT0: deny\nbogus: deny",
+            ),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(render_outcome_batch(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn render_outcome_batch_keeps_duplicates_one_line_per_occurrence() {
+        let cases: [(&[&str], &str); 3] = [
+            (&["T1", "T1"], "T1: ask\nT1: ask"),
+            (&["T3", "T3", "T3"], "T3: allow\nT3: allow\nT3: allow"),
+            (
+                &["T4", "T4", "", "T0"],
+                "T4: deny\nT4: deny\n: deny\nT0: deny",
+            ),
+        ];
+        for (tiers, expected) in cases {
+            assert_eq!(render_outcome_batch(tiers), expected, "tiers={tiers:?}");
+        }
+    }
+
+    #[test]
+    fn render_outcome_batch_lines_match_outcome_for_tier_and_are_pure() {
+        // Every line's right side is exactly outcome_for_tier for that tier,
+        // and a second call returns the same bytes: no I/O, clock, or state.
+        let tiers = ["T0", "T1", "T2", "T3", "T4", "", "t0", "deny", "T0 "];
+        let rendered = render_outcome_batch(&tiers);
+        let expected = tiers
+            .iter()
+            .map(|tier| format!("{tier}: {}", outcome_for_tier(tier)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered, expected);
+        assert_eq!(rendered, render_outcome_batch(&tiers));
     }
 }

@@ -824,6 +824,22 @@ pub fn gate_sequence(indices: &[usize]) -> Vec<&'static str> {
         .collect()
 }
 
+/// Each in-range index zipped with its real gate label, in input order.
+///
+/// Pure: maps each in-range index through [`gate_label`] into an `(index, label)`
+/// pair and skips any index that is out of range — no I/O, no clock, no invented
+/// strings. Input order is preserved and duplicates are kept (each occurrence
+/// yields its own pair), so the result length is at most the input length. Every
+/// label comes from the real [`GATE_NAMES`] constant via [`gate_label`], and the
+/// index in each pair is exactly the index that produced its label. An empty
+/// input yields an empty vector; all-out-of-range indices yield an empty vector.
+pub fn gate_pairs(indices: &[usize]) -> Vec<(usize, &'static str)> {
+    indices
+        .iter()
+        .filter_map(|index| gate_label(*index).map(|label| (*index, label)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,5 +1423,75 @@ mod tests {
         // Repeating an index repeats exactly its label, input order intact.
         let repeated = gate_sequence(&[2, 2, 2]);
         assert_eq!(repeated, vec![GATE_NAMES[2], GATE_NAMES[2], GATE_NAMES[2]]);
+    }
+
+    #[test]
+    fn gate_pairs_matches_exact_table() {
+        // Table-driven exact expectations: each in-range index is zipped with
+        // exactly its gate_label, in input order, while out-of-range indices are
+        // skipped and duplicates are preserved as separate pairs.
+        let cases: Vec<(Vec<usize>, Vec<(usize, &'static str)>)> = vec![
+            // empty: no indices, no pairs
+            (vec![], vec![]),
+            // valid: every real index, in declaration order
+            (
+                vec![0, 1, 2, 3, 4],
+                vec![
+                    (0, "handshake"),
+                    (1, "tools_list_stability"),
+                    (2, "call_latency"),
+                    (3, "read_only_denial"),
+                    (4, "config_parity"),
+                ],
+            ),
+            // valid but reversed: output follows input order, not declaration order
+            (
+                vec![4, 3, 2, 1, 0],
+                vec![
+                    (4, "config_parity"),
+                    (3, "read_only_denial"),
+                    (2, "call_latency"),
+                    (1, "tools_list_stability"),
+                    (0, "handshake"),
+                ],
+            ),
+            // mixed valid/invalid: out-of-range skipped, survivors keep their order
+            (
+                vec![0, 5, 2, 99, 4],
+                vec![(0, "handshake"), (2, "call_latency"), (4, "config_parity")],
+            ),
+            // all invalid: nothing survives
+            (vec![5, 6, 7, usize::MAX], vec![]),
+            // duplicates: each occurrence yields its own pair, order preserved
+            (
+                vec![0, 0, 2, 2, 4, 4],
+                vec![
+                    (0, "handshake"),
+                    (0, "handshake"),
+                    (2, "call_latency"),
+                    (2, "call_latency"),
+                    (4, "config_parity"),
+                    (4, "config_parity"),
+                ],
+            ),
+        ];
+
+        for (indices, expected) in cases {
+            let pairs = gate_pairs(&indices);
+            assert_eq!(pairs, expected, "indices: {indices:?}");
+            assert!(
+                pairs.len() <= indices.len(),
+                "more pairs than indices: {indices:?}"
+            );
+            // No invented label, and the stored index really produces its label.
+            for (index, label) in &pairs {
+                assert!(GATE_NAMES.contains(label), "invented label: {label}");
+                assert_eq!(gate_label(*index), Some(*label));
+            }
+            // Composition invariant: the labels are exactly gate_sequence, and
+            // each pair's index is the one that produced its label.
+            let labels: Vec<&'static str> = pairs.iter().map(|(_, label)| *label).collect();
+            assert_eq!(labels, gate_sequence(&indices), "indices: {indices:?}");
+        }
     }
 }
