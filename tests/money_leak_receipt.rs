@@ -13,7 +13,7 @@
 #[path = "../src/money_leak_receipt.rs"]
 mod money_leak_receipt;
 
-use money_leak_receipt::{run, Value, SCHEMA};
+use money_leak_receipt::{SCHEMA, Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     match value {

@@ -13,7 +13,7 @@
 #[path = "../src/paid_window_receipt.rs"]
 mod paid_window_receipt;
 
-use paid_window_receipt::{run, Value, SCHEMA};
+use paid_window_receipt::{SCHEMA, Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     match value {

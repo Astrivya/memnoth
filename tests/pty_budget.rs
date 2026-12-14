@@ -11,7 +11,7 @@ mod pty_budget;
 
 use std::collections::BTreeMap;
 
-use pty_budget::{await_stable, run, Value, Wait, SCHEMA};
+use pty_budget::{SCHEMA, Value, Wait, await_stable, run};
 
 fn waits(entries: &[(&str, u64)]) -> Vec<Wait> {
     entries
