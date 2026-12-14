@@ -1,4 +1,4 @@
-//! F80 — buyer evidence room: claims resolve to artefacts, stale ones demote.
+//! Wave-6 F80 — buyer evidence room: claims resolve to artefacts, stale ones demote.
 //!
 //! A buyer needs to know which claims in an evidence room are backed by a real
 //! artefact *right now*. This module answers that question from values only:

@@ -1,4 +1,4 @@
-//! MC-59 — sync failure-recovery idempotency core.
+//! Wave-6 MC-59 — sync failure-recovery idempotency core.
 //!
 //! A sync call can fail ambiguously: the request may have been applied
 //! before the failure reached the caller, so retrying it blindly can

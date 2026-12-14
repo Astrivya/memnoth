@@ -1,4 +1,4 @@
-//! F31 - fleet OS kernel: a worker is integrated only after verification.
+//! Wave-6 F31 - fleet OS kernel: a worker is integrated only after verification.
 //!
 //! The kernel's one gate is "verify before integrate": a worker spawned from a
 //! spec carries a named spawn receipt, and that worker may be folded into the
