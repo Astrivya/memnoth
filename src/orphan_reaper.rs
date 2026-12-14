@@ -1,4 +1,4 @@
-//! MC-56 orphan reaper core: ownership files plus the tree-kill decision,
+//! Wave-6 MC-56 orphan reaper core: ownership files plus the tree-kill decision,
 //! so no server is left orphaned after its host exits.
 //!
 //! The caller supplies the processes recorded in ownership files and the

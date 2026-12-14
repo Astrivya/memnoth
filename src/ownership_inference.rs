@@ -1,4 +1,4 @@
-//! F18 — ownership inference from explicit attestations only.
+//! Wave-6 F18 — ownership inference from explicit attestations only.
 //!
 //! This is a pure core. It answers one narrow question: for each supplied path,
 //! is there an explicit owner attestation, and if so which owner? An attestation

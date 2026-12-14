@@ -1,4 +1,4 @@
-//! F33 — overnight agent shifts: a brief gates the morning decision, and no
+//! Wave-6 F33 — overnight agent shifts: a brief gates the morning decision, and no
 //! merge is ever performed overnight.
 //!
 //! A shift is one human-approved night of work whose single deliverable is a
