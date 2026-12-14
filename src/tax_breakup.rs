@@ -1,4 +1,4 @@
-//! Tax-inclusive display breakup: the shown lines must sum to the shown
+//! Wave-6 F164 — Tax-inclusive display breakup: the shown lines must sum to the shown
 //! total, exactly (F164).
 //!
 //! A tax-inclusive display shows a breakup — a base amount and a tax amount

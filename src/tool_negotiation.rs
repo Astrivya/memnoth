@@ -1,4 +1,4 @@
-//! Agent-tool negotiation for the F24 capability-lease tranche.
+//! Wave-6 F24 — Agent-tool negotiation for the F24 capability-lease tranche.
 //!
 //! An agent asks to lease a tool at a tier it needs. This module is the single,
 //! pure source of truth for how that ask is answered: no files, no network, no

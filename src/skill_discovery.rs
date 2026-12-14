@@ -1,4 +1,4 @@
-//! Skill discovery: one manifest format, and preview is the loader (HA-53).
+//! Wave-6 HA-53 — Skill discovery: one manifest format, and preview is the loader.
 //!
 //! A discovered skill file is loadable only when it is both valid and
 //! trusted. [`preview`] reports the loadable paths a caller would get;
