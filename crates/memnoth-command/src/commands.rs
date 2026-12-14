@@ -1788,6 +1788,165 @@ pub fn build_p0_registry() -> RegistryBuilder {
         })
         .unwrap();
 
+    // Wave-6 tranche real wiring (F109/F112/F114/F116): bounded, I/O-free
+    // receipt cores. Hidden because they are proof surfaces, not daily verbs.
+    builder = builder
+        .command(CommandSpec {
+            id: "approval-tiers-core".into(),
+            cli_path: vec!["approval-tiers-core".into()],
+            slash: SlashSpec {
+                name: "approval-tiers-core".into(),
+                palette: None,
+                description: "Resolve one governed approval tier across every surface".into(),
+                long_description: Some(
+                    "Reads one caller-supplied defaults table and resolves a T0..T3 tier to one \
+                     verdict (deny/allow/ask/gated) on every named surface. An undeclared tier \
+                     has no verdict; a drifted word is a named refusal. Writes nothing."
+                        .into(),
+                ),
+                params: vec![ParamSpec::json_opt(
+                    "input",
+                    "JSON object with a tier, optional defaults and optional surfaces",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["approval-tiers-core".into()],
+                aliases: vec![],
+                hidden: true,
+                deprecated: None,
+                examples: vec![
+                    "approval-tiers-core '{\"tier\":\"T2\",\"defaults\":{\"T2\":\"ask\"}}'".into(),
+                ],
+            },
+            handler: "approval_tiers_core".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["approval-tiers-core".into()],
+            related: vec![],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "oauth-grant-core".into(),
+            cli_path: vec!["oauth-grant-core".into()],
+            slash: SlashSpec {
+                name: "oauth-grant-core".into(),
+                palette: None,
+                description: "Receipt one OAuth grant custody action (digest-only)".into(),
+                long_description: Some(
+                    "Enrol, refresh, step_up or inspect one grant. Only a digest is held; refresh \
+                     replaces it and increments a count, step_up raises a flag, and no secret is \
+                     accepted, emitted or persisted by this core. Writes nothing."
+                        .into(),
+                ),
+                params: vec![ParamSpec::json_opt(
+                    "input",
+                    "JSON object with an action, digest-only id/hash and caller-held state",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["oauth-grant-core".into()],
+                aliases: vec![],
+                hidden: true,
+                deprecated: None,
+                examples: vec!["oauth-grant-core '{\"action\":\"inspect\"}'".into()],
+            },
+            handler: "oauth_grant_core".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["oauth-grant-core".into()],
+            related: vec![],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "hook-scrub-core".into(),
+            cli_path: vec!["hook-scrub-core".into()],
+            slash: SlashSpec {
+                name: "hook-scrub-core".into(),
+                palette: None,
+                description: "Verify one hardened hook request without executing it".into(),
+                long_description: Some(
+                    "Checks a scrubbed environment against an allowlist, requires a positive \
+                     timeout, and compares the payload digest with the caller's hash. No process \
+                     is started: executed is always false and tree-kill is stated as an obligation."
+                        .into(),
+                ),
+                params: vec![ParamSpec::json_opt(
+                    "input",
+                    "JSON object with timeout_ms, env, payload and expected hash",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["hook-scrub-core".into()],
+                aliases: vec![],
+                hidden: true,
+                deprecated: None,
+                examples: vec!["hook-scrub-core '{\"timeout_ms\":1000}'".into()],
+            },
+            handler: "hook_scrub_core".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["hook-scrub-core".into()],
+            related: vec![],
+        })
+        .unwrap();
+
+    builder = builder
+        .command(CommandSpec {
+            id: "profile-caps-core".into(),
+            cli_path: vec!["profile-caps-core".into()],
+            slash: SlashSpec {
+                name: "profile-caps-core".into(),
+                palette: None,
+                description: "Resolve one model profile with bounded capability caps".into(),
+                long_description: Some(
+                    "Matches a model exactly against a caller-supplied profile list. An unknown, \
+                     blank or duplicated model is a named refusal; offers above a declared cap are \
+                     clamped and named. Price labels are relayed, never computed. Writes nothing."
+                        .into(),
+                ),
+                params: vec![ParamSpec::json_opt(
+                    "input",
+                    "JSON object with a model, profiles array and optional offered caps",
+                )],
+                overlay: OverlayType::None,
+                danger: DangerLevel::Safe,
+                auth: AuthLevel::None,
+                profile: None,
+                categories: vec!["profile-caps-core".into()],
+                aliases: vec![],
+                hidden: true,
+                deprecated: None,
+                examples: vec![
+                    "profile-caps-core '{\"model\":\"m1\",\"profiles\":[{\"model\":\"m1\"}]}'"
+                        .into(),
+                ],
+            },
+            handler: "profile_caps_core".into(),
+            json_output: true,
+            streaming: false,
+            timeout_secs: None,
+            min_version: None,
+            tags: vec!["profile-caps-core".into()],
+            related: vec![],
+        })
+        .unwrap();
+
     builder = builder
         .command(CommandSpec {
             id: "audit-export".into(),
@@ -6783,6 +6942,78 @@ pub fn build_p0_registry() -> RegistryBuilder {
         },
         {
             let mut spec = cloud_spec(
+                "host-templates",
+                &["host-templates"],
+                "Emit the canonical host-client config type matrix from one JSON argument: one kind or a reconciled matrix, with credential references only",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with action (template or matrix), a kind for one template or a kinds array for a matrix",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "host-templates '{\"action\":\"matrix\"}'",
+                &["host-recipe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "host-discovery",
+                &["host-discovery"],
+                "Classify host candidates into Confirmed/Likely/Possible/Unknown from supplied evidence: no probing, every tier traced to named signals",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with candidates array (or the array itself); each candidate has a non-blank path and boolean exists, version_ok and env_named signals",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "host-discovery '{\"candidates\":[{\"path\":\"/opt/host\",\"exists\":true,\"version_ok\":true,\"env_named\":false}]}'",
+                &["host-recipe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "headless-registration",
+                &["headless-registration"],
+                "Apply idempotent headless registration intent from one JSON argument: no prompt, no terminal, conflicts named and never overwritten",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with desired entries and optional existing entries, each with a host and argv array of strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "headless-registration '{\"desired\":[{\"host\":\"ci-host\",\"argv\":[\"mn\",\"mcp\",\"serve\"]}]}'",
+                &["host-recipe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "windows-quoting",
+                &["windows-quoting"],
+                "Quote a Windows command line and check its positional round trip from one JSON argument: paths with spaces survive quoting and splitting",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with action (quote or roundtrip) and args, an array of strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "windows-quoting '{\"action\":\"quote\",\"args\":[\"path with space\"]}'",
+                &["host-recipe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
                 "local-mcp-scan",
                 &["local-mcp-scan"],
                 "Score a local MCP fleet from one JSON argument: names, schema_bytes and canary; offline, deterministic, an unobserved canary is never clean",
@@ -6894,6 +7125,92 @@ pub fn build_p0_registry() -> RegistryBuilder {
         },
         {
             let mut spec = cloud_spec(
+                "env-contract",
+                &["env-contract"],
+                "Host env contract over one JSON argument: merge updates into \
+                 the existing env, refuse literal secrets by name",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: optional existing and updates, each an \
+                     object of string values or an array of [key, value] pairs",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "env-contract '{\"existing\":{\"PATH\":\"/bin\"},\"updates\":{\"TRACE\":\"debug\"}}'",
+                &["env"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "workspace-resolver",
+                &["workspace-resolver"],
+                "Resolve one host workspace root by fixed precedence over a JSON argument",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: optional pin, project_dir, workspace_folder, \
+                     roots and cwd signals",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "workspace-resolver '{\"pin\":\"/repo\",\"cwd\":\"/elsewhere\"}'",
+                &["workspace"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tool-filtering",
+                &["tool-filtering"],
+                "Filter host tools by intersection only over one JSON argument: \
+                 admitted and profile narrow, deny removes, widening refused",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: admitted, profile, deny and requested string lists",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tool-filtering '{\"admitted\":[\"a\",\"b\"],\"profile\":[\"a\"],\"deny\":[],\"requested\":[\"b\"]}'",
+                &["tools"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "version-skew",
+                &["version-skew"],
+                "Re-verify host registrations against current version and schema \
+                 hashes over one JSON argument",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: optional registrations and current arrays of \
+                     {host, version, schema_hash} objects or [host, version, schema_hash] arrays",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "version-skew '{\"registrations\":[[\"claude\",\"1.0\",\"abc\"]],\"current\":[[\"claude\",\"1.0\",\"abc\"]]}'",
+                &["version"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
                 "mcp-firewall",
                 &["mcp-firewall"],
                 "MCP firewall over one JSON argument: admit or refuse one tool \
@@ -6954,6 +7271,444 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 AuthLevel::None,
                 "self-healing-graph '[[\"a\",\"b\",\"tree-sitter\"],[\"a\",\"c\",\"placeholder\"]]'",
                 &["provenance-chain"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "allowlist-export",
+                &["allowlist-export"],
+                "Policy allowlist export over one tools JSON argument: only \
+                 non-destructive tools are exported as safe with their hints \
+                 pinned, destructive tools are excluded and named, never \
+                 exported as safe whatever their hint says",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a tools array of {name, destructive, hint} \
+                         objects, or the bare tools array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "allowlist-export '{\"tools\":[{\"name\":\"read-file\",\"destructive\":false,\"hint\":\"readOnlyHint=true\"},{\"name\":\"wipe-cache\",\"destructive\":true,\"hint\":\"readOnlyHint=true\"}]}'",
+                &["custody-badges"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "custody-badges",
+                &["custody-badges"],
+                "Custody badges over one entries JSON argument: a slot badges \
+                 keyed only when keyed with a non-blank env var name, otherwise \
+                 blocked-until-keyed under its name; names only, never values",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an entries array of {name, env_key, keyed} \
+                         objects, or one entry shape the core accepts",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "custody-badges '{\"entries\":[{\"name\":\"service-api-key\",\"env_key\":\"SERVICE_API_KEY\",\"keyed\":true}]}'",
+                &["capability-receipt"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "capability-receipt",
+                &["capability-receipt"],
+                "Hosted capability receipt over one scopes/meter/charged JSON \
+                 argument: capability holds only when scopes are present and \
+                 the charged amount equals the meter definition; any \
+                 token-secret field is ignored and never echoed",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with token_scopes (or scopes), per_call_micros, \
+                         unit and charged_micros, flat or nested under meter; a \
+                         token_secret field is ignored",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "capability-receipt '{\"token_scopes\":[\"hosted:call\"],\"per_call_micros\":41,\"unit\":\"micros_per_call\",\"charged_micros\":41}'",
+                &["allowlist-export"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "revision-guard",
+                &["revision-guard"],
+                "Revision-token concurrent-write gate over one JSON argument: \
+                 a write applies only while the presented token still matches \
+                 the document checksum; a stale token is refused with both \
+                 checksums named, and a read-only document refuses before the \
+                 token is compared",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with the document's current checksum, the \
+                     writer's expected_checksum, the replacement new_content \
+                     and an optional read_only flag",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "revision-guard '{\"checksum\":\"cbf29ce484222325\",\"expected_checksum\":\"cbf29ce484222325\",\"new_content\":\"v2\"}'",
+                &["session-lease"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "session-lease",
+                &["session-lease"],
+                "Session-lease fenced claim over current/req JSON: a newer \
+                 generation fences the holder out, an equal one held by \
+                 another session needs a fork, and a redelivered idempotency \
+                 key is already-applied; the receipt names the lease in effect",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an optional current lease (or null) and \
+                     a req lease of {session, generation, idem_key}",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "session-lease '{\"req\":{\"session\":\"s1\",\"generation\":2,\"idem_key\":\"k1\"}}'",
+                &["revision-guard"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "migration-provenance",
+                &["migration-provenance"],
+                "Migration provenance over records JSON: records with an id \
+                 and origin are carried forward verbatim in input order, a \
+                 missing field is named as dropped, and the receipt reconciles \
+                 offered = preserved + dropped",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a records array of {id, origin, at_ms} rows",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "migration-provenance '{\"records\":[{\"id\":\"r1\",\"origin\":\"vault\",\"at_ms\":1}]}'",
+                &["session-lease"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "observability",
+                &["observability"],
+                "SLO error-budget receipt from counts JSON: error rate over the \
+                 supplied total, budget remaining, and an explicit rate-limit \
+                 pair stated as given; no denominator means unknown, never invented",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "Counts JSON object: total, failures, optional \
+                             slo_target_error_rate, and requests together with rate_limit",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        name: "total".into(),
+                        description: "Total requests counted over; absent means \
+                                      unknown denominator"
+                            .into(),
+                        param_type: ParamType::Integer {
+                            min: None,
+                            max: None,
+                        },
+                        required: false,
+                        default: None,
+                        short: None,
+                        long: None,
+                        env: None,
+                        positional: false,
+                        position: None,
+                        hidden: false,
+                        deprecated: None,
+                    },
+                    ParamSpec {
+                        name: "failures".into(),
+                        description: "Requests that failed".into(),
+                        param_type: ParamType::Integer {
+                            min: None,
+                            max: None,
+                        },
+                        required: false,
+                        default: None,
+                        short: None,
+                        long: None,
+                        env: None,
+                        positional: false,
+                        position: None,
+                        hidden: false,
+                        deprecated: None,
+                    },
+                    ParamSpec {
+                        name: "requests".into(),
+                        description: "Requests in the rate-limit window; given \
+                                      with rate-limit only"
+                            .into(),
+                        param_type: ParamType::Integer {
+                            min: None,
+                            max: None,
+                        },
+                        required: false,
+                        default: None,
+                        short: None,
+                        long: None,
+                        env: None,
+                        positional: false,
+                        position: None,
+                        hidden: false,
+                        deprecated: None,
+                    },
+                    ParamSpec {
+                        name: "rate_limit".into(),
+                        description: "Maximum requests allowed in the window; \
+                                      given with requests only"
+                            .into(),
+                        param_type: ParamType::Integer {
+                            min: None,
+                            max: None,
+                        },
+                        required: false,
+                        default: None,
+                        short: None,
+                        long: None,
+                        env: None,
+                        positional: false,
+                        position: None,
+                        hidden: false,
+                        deprecated: None,
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "observability --total 1000 --failures 5",
+                &["contradictions"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "contradictions",
+                &["contradictions"],
+                "Surface contradictory claims by negation from claims JSON: both \
+                 sides named verbatim and left unmerged until a human resolution \
+                 records kept and dropped ids",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "Claims JSON: bare array of {id, text} objects, or an \
+                             object with a claims array plus optional keep_id and drop_id",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "claims",
+                            "Claims JSON as an alternative to the positional argument; \
+                             explicit claims wins",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "contradictions '{\"claims\":[{\"id\":\"c1\",\"text\":\"the service is up\"},{\"id\":\"c2\",\"text\":\"the service is not up\"}]}'",
+                &["integrations"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "integrations",
+                &["integrations"],
+                "Connector importer dry run from connector and items JSON: offered \
+                 partitions into imported, quarantined and skipped; an unsupported \
+                 connector states NOT_SUPPORTED and imports nothing",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object: connector {name, supported} plus items array, \
+                             or a connectors array for several connectors",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "connector",
+                            "Connector as JSON: a name string or a {name, supported} object",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json("items", "Offered items as a JSON array of strings")
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "integrations '{\"connector\":{\"name\":\"source-a\",\"supported\":true},\"items\":[\"alpha\",\"beta\"]}'",
+                &["observability"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "dual-harness",
+                &["dual-harness"],
+                "Dual-harness receipt over harnesses JSON: both harnesses must list the server and every env value must be an env reference, never a literal",
+                vec![
+                    ParamSpec::json(
+                        "harnesses",
+                        "Harnesses JSON array of {kind, listed, env} entries, or an object with a harnesses array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "dual-harness '[{\"kind\":\"terminal\",\"listed\":true,\"env\":{\"API_KEY\":\"{env:MN_API_KEY}\"}},{\"kind\":\"editor\",\"listed\":true,\"env\":{}}]'",
+                &["self-healing-graph"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "enabled-emission",
+                &["enabled-emission"],
+                "Enabled/timeout emission over one JSON object: enabled and timeout honoured exactly as given, snippet-only kinds labelled on every line",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with kind, enabled, timeout_ms (alias timeout) and direct; explicit flags win",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("kind", "The kind being emitted")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::bool("enabled", "Whether the kind is enabled, emitted as given")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("timeout_ms", "Timeout in milliseconds, emitted exactly as given including 0")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::bool("direct", "Whether the kind registers directly; omitted reads as snippet-only")
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "enabled-emission '{\"kind\":\"local\",\"enabled\":false,\"timeout_ms\":1500,\"direct\":true}'",
+                &["dual-harness"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "v2-fields",
+                &["v2-fields"],
+                "Post-write V2 fields over one fields JSON object: timeout, protocol, cwd, disabled and env refs as key=value lines; secret-looking env keys must carry env refs",
+                vec![
+                    ParamSpec::json(
+                        "fields",
+                        "Fields JSON object with timeout_ms, protocol, cwd, disabled array and env_refs",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "v2-fields '{\"timeout_ms\":1500,\"protocol\":\"stdio\",\"cwd\":\"/work\",\"env_refs\":[\"API_KEY={env:MN_API_KEY}\"]}'",
+                &["enabled-emission"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "timeout-policy",
+                &["timeout-policy"],
+                "Timeout policy over one JSON object: startup and call timeouts refused at zero, read-only disables the mutating list, writable needs explicit approval",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with startup_timeout_ms, call_timeout_ms, read_only, mutating and approval; explicit flags win",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("startup_timeout_ms", "Startup timeout in milliseconds; refused when zero")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("call_timeout_ms", "Per-call timeout in milliseconds; refused when zero")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::bool("read_only", "Read-only mode; omitted defaults to read-only")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json("mutating", "Mutating tool names as a JSON array of strings")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("approval", "Approval: read-only or writes; required for a writable policy")
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "timeout-policy '{\"startup_timeout_ms\":30000,\"call_timeout_ms\":300000,\"read_only\":true,\"mutating\":[\"write-file\"]}'",
+                &["v2-fields"],
             );
             spec.slash.hidden = true;
             spec
@@ -7150,6 +7905,4727 @@ pub fn build_p0_registry() -> RegistryBuilder {
                 AuthLevel::None,
                 "parcel-shipping '{\"paths\":[[\"shard-a\",\"hello world\"]]}'",
                 &["ownership-inference"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sampling-gate",
+                &["sampling-gate"],
+                "Sampling, roots and elicitation gate over one JSON argument: \
+                 admitted only when granted and eliciting, refused by name \
+                 otherwise; ordinary requests pass through",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: kind (also method, request or type), \
+                     granted and elicits booleans; absent flags read as false",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sampling-gate '{\"kind\":\"sampling/createMessage\",\"granted\":true,\"elicits\":true}'",
+                &["routing-headers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "routing-headers",
+                &["routing-headers"],
+                "Routing-header decode over one JSON argument: Mcp-Method and \
+                 Mcp-Name are both required and the method must match the \
+                 expected method; missing or mismatched is refused by name",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: headers as {name, value} pairs, [name, value] \
+                     rows, a name-to-value map or flat beside expected_method, \
+                     plus expected_method",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "routing-headers '{\"headers\":{\"Mcp-Method\":\"tools/call\",\"Mcp-Name\":\"mem_search\"},\"expected_method\":\"tools/call\"}'",
+                &["origin-validation"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "origin-validation",
+                &["origin-validation"],
+                "Origin validation over one JSON argument: the origin must \
+                 equal one allowed entry byte for byte; missing or foreign \
+                 is refused by name in the receipt",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: origin string (or null/missing) and optional \
+                     allowed array of exact origin strings; absent allowed \
+                     means the default loopback origins",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "origin-validation '{\"origin\":\"http://127.0.0.1:8788\",\"allowed\":[\"http://127.0.0.1:8788\"]}'",
+                &["parcel-shipping"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "http-fallback",
+                &["http-fallback"],
+                "HTTP fallback typing over one JSON argument: type one entry \
+                 from its transport and resolve its scope; stdio and http are \
+                 accepted, any other transport or scope is refused by name",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with kind, transport and scope strings; \
+                     transport must be stdio or http and scope local, project or user",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "http-fallback '{\"kind\":\"example-server\",\"transport\":\"stdio\",\"scope\":\"local\"}'",
+                &["stdio-only"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "stdio-only",
+                &["stdio-only"],
+                "Stdio-only refusal over one JSON argument: only the stdio \
+                 transport is admitted, http is refused as http-not-supported, \
+                 other transports are refused by name, and trust is never granted",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a transport string and an optional \
+                     trust_flag boolean; the flag never grants trust",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "stdio-only '{\"transport\":\"stdio\",\"trust_flag\":false}'",
+                &["http-fallback"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "project-template",
+                &["project-template"],
+                "Project-scope template over one JSON argument: build one \
+                 project or global MCP server entry from scope, server and \
+                 argv, or report whether a project entry shadows a global one",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with scope (project or global), server and \
+                     argv array for a template, or project and global booleans \
+                     for a shadow check",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "project-template '{\"scope\":\"project\",\"server\":\"memnoth\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"]}'",
+                &["parcel-shipping"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "metrics-programme",
+                &["metrics-programme"],
+                "Metrics programme payback over one cohort JSON argument: the \
+                 payback multiple comes from the cohort's own totals only, and \
+                 an empty cohort or a zero acquisition denominator is refused \
+                 with a null multiple, never a borrowed rate",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with cac_micros, ltv_micros and customers integers",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "metrics-programme '{\"cac_micros\":1000,\"ltv_micros\":3000,\"customers\":2}'",
+                &["pilot-programme"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pilot-programme",
+                &["pilot-programme"],
+                "Pilot programme receipt over one pilots JSON argument: only \
+                 qualified pilots enter the denominator, unqualified pilots \
+                 are excluded by name, and with no qualified pilot the success \
+                 rate is null rather than assumed",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a pilots array of {id, qualified, \
+                         succeeded} objects, or a bare array of [id, qualified, \
+                         succeeded] triples",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pilot-programme '{\"pilots\":[{\"id\":\"alpha\",\"qualified\":true,\"succeeded\":true}]}'",
+                &["metrics-programme", "services-delivery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "services-delivery",
+                &["services-delivery"],
+                "Services delivery report over one engagements JSON argument: \
+                 tracked hours are summed and conversion to a subscription is \
+                 stated beside its denominator, so with no engagements the \
+                 conversion rate is null rather than a fabricated zero",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an engagements array of {client, \
+                         hours, converted} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "services-delivery '{\"engagements\":[{\"client\":\"acme\",\"hours\":10,\"converted\":true}]}'",
+                &["pilot-programme"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "permission-retrieval",
+                &["permission-retrieval"],
+                "Permission-aware retrieval over one JSON argument (F140): \
+                 allowed owners' docs reach hits and embeddings, denied docs \
+                 are counted only in excluded_count and named nowhere",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a docs array of {id, owner, embedding} \
+                     objects and an allowed_owners array of owner strings; an \
+                     omitted allowlist allows nobody",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "permission-retrieval '{\"docs\":[{\"id\":\"doc-a\",\"owner\":\"alice\",\"embedding\":[0.1,0.2]}],\"allowed_owners\":[\"alice\"]}'",
+                &["docker-import-plan"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "zk-lane-matrix",
+                &["zk-lane-matrix"],
+                "Zero-knowledge lane claim matrix over one lanes JSON argument \
+                 (F61): a claimed-private lane in plaintext fails the claim \
+                 and is named; unclaimed plaintext lanes do not vote",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a lanes array of {name, plaintext, \
+                     claimed_private} objects, or the bare lanes array; both \
+                     booleans are required on every lane",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "zk-lane-matrix '{\"lanes\":[{\"name\":\"vault\",\"plaintext\":false,\"claimed_private\":true}]}'",
+                &["permission-retrieval"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "catalogue-probe",
+                &["catalogue-probe"],
+                "Signed catalogue feed probe over one feed JSON argument: a feed \
+                 is live only when signed, reachable and carrying entries; \
+                 anything else is refused by its named kill criterion",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: signed and reachable booleans plus a \
+                         non-negative integer entries count",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "catalogue-probe '{\"signed\":true,\"reachable\":true,\"entries\":3}'",
+                &["pin-hash"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "catalogue-entry",
+                &["catalogue-entry"],
+                "Catalogue entry translation over one JSON argument: an npm \
+                 entry is accepted only when pinned to an exact version, an \
+                 http entry passes through as-is, and every other transport \
+                 is refused by name",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with name and transport strings and an \
+                         optional pinned boolean (defaults to false)",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "catalogue-entry '{\"name\":\"docs@1.2.3\",\"transport\":\"npm\",\"pinned\":true}'",
+                &["catalogue-probe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cliff-identity-probe",
+                &["cliff-identity-probe"],
+                "Cliff identity probe over one probes/deadline JSON argument: \
+                 identity holds only when a repo re-resolved to the same vault \
+                 at two distinct times at or before the cliff deadline",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with deadline_ms and a probes array of \
+                         {repo, vault, at_ms} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cliff-identity-probe '{\"deadline_ms\":100,\"probes\":[{\"repo\":\"r\",\"vault\":\"v\",\"at_ms\":10},{\"repo\":\"r\",\"vault\":\"v\",\"at_ms\":20}]}'",
+                &["catalogue-entry"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "audience-kid",
+                &["audience-kid"],
+                "Audience and kid admission over one token JSON argument: a \
+                 token is admitted only when aud matches exactly, kid is known \
+                 and the sequence is not revoked; every failure is named",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with aud, kid and revoked_seq (flat or \
+                         nested under token), expected_aud, optional \
+                         known_kids and optional revoked_seqs",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "audience-kid '{\"aud\":\"mcp://local\",\"kid\":\"k1\",\"revoked_seq\":7,\"expected_aud\":\"mcp://local\",\"known_kids\":[\"k1\"]}'",
+                &["cliff-identity-probe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pin-hash",
+                &["pin-hash"],
+                "Sync-schema pin hash over one JSON argument: canonical hash \
+                 of name, schema and annotations; a supplied pinned hash \
+                 that differs is drift and blocks at publish",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: name and schema strings, optional \
+                         annotations, plus an optional pinned hash to gate \
+                         against",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pin-hash '{\"name\":\"notes\",\"schema\":\"{...}\"}'",
+                &["schema-tax"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "schema-tax",
+                &["schema-tax"],
+                "Host schema tax over one tools JSON argument: loaded schema \
+                 bytes are the tax, deferred schemas cost 0 while deferred \
+                 under discovery-first loading",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a tools array of {host, \
+                         schema_bytes, loaded} objects, or the bare tools \
+                         array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "schema-tax '{\"tools\":[{\"host\":\"local\",\"schema_bytes\":120,\"loaded\":true}]}'",
+                &["catalogue-probe"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "mcps-frame",
+                &["mcps-frame"],
+                "MCP picker first frame over one JSON argument: checkbox state \
+                 is shown before any probe, and only checked hosts become write \
+                 targets; an empty set names the absence",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an optional rows array of {host, \
+                         checked, probed} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "mcps-frame '{\"rows\":[{\"host\":\"local\",\"checked\":true}]}'",
+                &["schema-tax"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "protocol-negotiation",
+                &["protocol-negotiation"],
+                "Protocol version negotiation over one JSON argument: the \
+                 newest mutual version is selected, fail-closed when none \
+                 matches; the discover fields travel with the receipt",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "A bare array of version strings, or an object with \
+                         the offer under clientVersions, client_versions, \
+                         supportedVersions, protocolVersions, or a single \
+                         clientVersion / protocolVersion",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "protocol-negotiation '{\"clientVersions\":[\"2026-07-28\"]}'",
+                &["mcp"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "prompt-gating",
+                &["prompt-gating"],
+                "Prompts/resources profile gating over one JSON argument: \
+                 instruction-bearing surfaces are exposed only on an exact \
+                 profile match; withheld surfaces contribute a count, never a body",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an optional profile string and a \
+                         surfaces array of {kind, profile, body} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "prompt-gating '{\"profile\":\"full\",\"surfaces\":[{\"kind\":\"prompt\",\"profile\":\"full\",\"body\":\"hi\"}]}'",
+                &["mcp"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "schema-lint",
+                &["schema-lint"],
+                "Tools-schema lint over one JSON argument: named failures \
+                 across profiles with no green claim behind an empty input; \
+                 only the checks the core enforces are claimed",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an optional profiles array of \
+                         {name, tools} objects and an optional destructive \
+                         array of honestly destructive tool names",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "schema-lint '{\"profiles\":[{\"name\":\"full\",\"tools\":[]}]}'",
+                &["schema-tax"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "governed-defaults",
+                &["governed-defaults"],
+                "Governed-defaults equality over one JSON argument: the advertised \
+                 set must equal the callable set as sets, with no repeats on \
+                 either side; a mismatch names both sides",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with advertised and callable arrays of default names",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "governed-defaults '{\"advertised\":[\"alpha\",\"beta\"],\"callable\":[\"alpha\",\"beta\"]}'",
+                &["health-tiers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "health-tiers",
+                &["health-tiers"],
+                "MCP server health tier over one probe JSON argument plus now_ms: \
+                 the deepest tier the evidence proves, from unregistered to a \
+                 successful call listing at least one tool",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with probe fields (registered, server_up, launched, call_ok, tools, at_ms) plus now_ms, or a nested probe object",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "health-tiers '{\"registered\":true,\"server_up\":true,\"launched\":true,\"call_ok\":true,\"tools\":3,\"at_ms\":1000,\"now_ms\":1500}'",
+                &["tool-browser"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tool-browser",
+                &["tool-browser"],
+                "Tool-browser completeness over one tools JSON argument: a tool is \
+                 callable only when advertised and complete (title, output \
+                 schema, at least four hints); spawning a hidden tool is a violation",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tools array of {name, title, has_output_schema, hints, advertised, spawned} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tool-browser '{\"tools\":[{\"name\":\"search\",\"title\":\"Search\",\"has_output_schema\":true,\"hints\":[\"a\",\"b\",\"c\",\"d\"],\"advertised\":true,\"spawned\":false}]}'",
+                &["governed-defaults"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "mission-board",
+                &["mission-board"],
+                "Mission board over items JSON: work items partitioned into running, \
+                 queued and needs-you lanes; an item needing a human is always in \
+                 needs-you, and the lane counts reconcile to the total",
+                vec![ParamSpec::json(
+                    "input",
+                    "Items JSON: an array of {id, state, needs_human} objects, or an object with an items array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "mission-board '{\"items\":[{\"id\":\"w1\",\"state\":\"running\",\"needs_human\":true},{\"id\":\"w2\",\"state\":\"queued\",\"needs_human\":false}]}'",
+                &["pinned-packs"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pinned-packs",
+                &["pinned-packs"],
+                "Pinned context packs over pin, items and trimmed JSON: kept entries are \
+                 published only under a non-blank pin, and every trimmed entry is named \
+                 in the receipt with its reason",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pin string, an items array of strings, and a trimmed array of strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pinned-packs '{\"pin\":\"pack-1\",\"items\":[\"alpha\"],\"trimmed\":[\"stale\"]}'",
+                &["performance-leagues"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "performance-leagues",
+                &["performance-leagues"],
+                "Agent performance-league admission over entrants JSON: at least three \
+                 entrants and a present report hash is live, anything else is killed \
+                 with its reason named in the receipt",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an entrants unsigned-integer count and a report_hash string, or an entries array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "performance-leagues '{\"entrants\":3,\"report_hash\":\"abc\"}'",
+                &["mission-board"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "gtm-programmes",
+                &["gtm-programmes"],
+                "GTM programmes readiness over programmes plus now_ms JSON: a programme \
+                 counts only when it names a shipped proof artefact, gaps and overdue \
+                 programmes are named by id, and an empty set is a gap, not a pass",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a programmes array of {id, artefact, cadence_days, last_run_ms} rows plus optional now_ms; explicit --programmes/--now-ms win",
+                    )
+                    .positional(0),
+                    ParamSpec::json_opt(
+                        "programmes",
+                        "Programmes as a JSON array of programme rows",
+                    ),
+                    integer_flag("now_ms", "Clock reading in milliseconds to evaluate cadence against"),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "gtm-programmes '{\"programmes\":[{\"id\":\"launch\",\"artefact\":\"proof-a\",\"cadence_days\":7,\"last_run_ms\":1000}],\"now_ms\":2000}'",
+                &["oss-boundary"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "oss-boundary",
+                &["oss-boundary"],
+                "Open-core boundary scan over lines plus forbidden JSON: violations are \
+                 reported by line number only, never line text or matched token, and an \
+                 empty scan is not a pass",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with lines and forbidden string arrays; explicit --lines/--forbidden win",
+                    )
+                    .positional(0),
+                    ParamSpec::json_opt("lines", "Lines to scan as a JSON array of strings"),
+                    ParamSpec::json_opt(
+                        "forbidden",
+                        "Forbidden boundary tokens as a JSON array of strings",
+                    ),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "oss-boundary '{\"lines\":[\"clean line\",\"bad token here\"],\"forbidden\":[\"bad token\"]}'",
+                &["procurement-kit"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "procurement-kit",
+                &["procurement-kit"],
+                "Procurement-kit readiness over one answers JSON argument: an answer \
+                 resolves only when its evidence artefact is present and dated; every \
+                 other answer is named in gaps with its reason",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an answers array of {question, evidence, dated} rows; explicit --answers wins",
+                    )
+                    .positional(0),
+                    ParamSpec::json_opt("answers", "Answers as a JSON array of answer rows"),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "procurement-kit '{\"answers\":[{\"question\":\"encryption?\",\"evidence\":\"audit-2026\",\"dated\":true}]}'",
+                &["gtm-programmes"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "nested-instructions",
+                &["nested-instructions"],
+                "Nested instruction chain over one docs JSON argument: documents ordered \
+                 root first, nearer key=value lines win per key with provenance named, \
+                 and the retained body is capped with truncation reported by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a docs array of {path, body} entries (or [path, body] pairs), plus optional cap_bytes",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "nested-instructions '{\"docs\":[{\"path\":\"AGENTS.md\",\"body\":\"mode=base\"},{\"path\":\"src/AGENTS.md\",\"body\":\"mode=near\"}]}'",
+                &["trust-ops"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "trust-ops",
+                &["trust-ops"],
+                "Trust operations readiness over one controls JSON argument: a control \
+                 is covered only with a non-blank evidence pointer, every gap is \
+                 named by id, and covered + missing always equals the total supplied",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a controls array of {id, evidence, reviewed_at_ms} rows, or the bare controls array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "trust-ops '{\"controls\":[{\"id\":\"soc2-readiness\",\"evidence\":\"evidence/soc2-report\",\"reviewed_at_ms\":1000}]}'",
+                &["review-bots"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "review-bots",
+                &["review-bots"],
+                "Pre-merge review-bot suggestions over one findings JSON argument: a \
+                 suggestion exists only with its trim receipt, a finding without one \
+                 is named as blocked, and the counts always reconcile",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a findings array of {file, claim, trim_receipt} rows, [file, claim, trim_receipt] triples, or [head, trim_receipt] pairs",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "review-bots '{\"findings\":[{\"file\":\"src/pay.rs\",\"claim\":\"retry is unbounded\",\"trim_receipt\":\"trim-1\"}]}'",
+                &["nested-instructions"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "shared-dreaming",
+                &["shared-dreaming"],
+                "Shared dreaming fleet over one JSON argument: proposals with identical content fold into one Proposed entry keeping every origin, and merging never approves",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a proposals array of {id, content, origin} rows (or a bare array)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "shared-dreaming '{\"proposals\":[{\"id\":\"p1\",\"content\":\"daily standup notes\",\"origin\":\"host-a\"},{\"id\":\"p2\",\"content\":\"daily standup notes\",\"origin\":\"host-b\"}]}'",
+                &["vault-inheritance"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "vault-inheritance",
+                &["vault-inheritance"],
+                "Vault inheritance over one JSON argument: a transfer takes effect only after its 30-day grace period and never when vetoed; a refusal is a receipt naming the reason",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a transfer {from, to, at_ms, vetoed} or those fields flat, plus now_ms",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "vault-inheritance '{\"transfer\":{\"from\":\"owner\",\"to\":\"heir\",\"at_ms\":1000,\"vetoed\":false},\"now_ms\":2592001000}'",
+                &["graph-time-machine"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "graph-time-machine",
+                &["graph-time-machine"],
+                "Graph time machine over one JSON argument: the most recent snapshot at or before at_ms, or found:false when every snapshot is still in the future",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with at_ms and a snapshots array of {at_ms, state} rows",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "graph-time-machine '{\"at_ms\":1500,\"snapshots\":[{\"at_ms\":1000,\"state\":{\"node:a\":\"present\"}},{\"at_ms\":2000,\"state\":{\"node:a\":\"renamed\"}}]}'",
+                &["tool-browser"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "team-completeness",
+                &["team-completeness"],
+                "Team completeness over one JSON argument: one trim receipt per \
+                 surface (offered = shown + trimmed), or a conflict pair with \
+                 both sides preserved and no winner picked",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a surfaces array of {surface, shown, trimmed} \
+                     records (or a bare array), or a conflict pair {a, b}",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "team-completeness '{\"surfaces\":[{\"surface\":\"cli\",\"shown\":3,\"trimmed\":1}]}'",
+                &["cost-autopilot"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cost-autopilot",
+                &["cost-autopilot"],
+                "Cost autopilot savings over one tasks JSON argument: pilot \
+                 savings derived from measured baseline and autopilot charges, \
+                 labelled derived with its denominator; nothing forecast",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a tasks array of {task, baseline_micros, \
+                     autopilot_micros} entries, or the bare tasks array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cost-autopilot '{\"tasks\":[{\"task\":\"pilot\",\"baseline_micros\":1000,\"autopilot_micros\":400}]}'",
+                &["team-completeness", "push-approvals"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "push-approvals",
+                &["push-approvals"],
+                "Out-of-band push approval over one JSON argument: admitted only \
+                 when the approved hash equals the packet SHA-256 and the \
+                 decision time is strictly before expiry",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object: {packet: {text, expires_at_ms}, approved_hash, \
+                     now_ms}, or the same fields flat at the top level",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "push-approvals '{\"packet\":{\"text\":\"hello\",\"expires_at_ms\":2000},\"approved_hash\":\"<sha256>\",\"now_ms\":1000}'",
+                &["cost-autopilot"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "auto-review",
+                &["auto-review"],
+                "Classifier auto-review verdict over a changes JSON argument: \
+                 low only when every change is small and none touches \
+                 authentication; anything else routes to a human",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "Changes JSON: an object with a changes array of \
+                             {path, lines, touches_auth} rows, or the bare changes array",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "changes",
+                            "Changes JSON explicitly; wins over the positional argument",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "auto-review '{\"changes\":[{\"path\":\"docs/guide.md\",\"lines\":12,\"touches_auth\":false}]}'",
+                &["leaf-parity"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "leaf-parity",
+                &["leaf-parity"],
+                "Leaf parity over one JSON argument: every clap leaf must \
+                 have a registry row and every registry row must name a \
+                 leaf clap parses; both directions are named",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with leaves and rows arrays of leaf paths",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "leaves",
+                            "Clap leaf paths as a JSON array of strings; wins over input.leaves",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "rows",
+                            "Registry row paths as a JSON array of strings; wins over input.rows",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "leaf-parity '{\"leaves\":[\"kg status\"],\"rows\":[\"kg status\"]}'",
+                &["auto-review", "completion-parity"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "completion-parity",
+                &["completion-parity"],
+                "Completion parity over one JSON argument: a completion \
+                 generated for every expected shell and no extra shell; \
+                 missing and phantom shells are both named",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with generated and expected shell arrays",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "generated",
+                            "Generated shells as a JSON array of strings; wins over input.generated",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "expected",
+                            "Expected shells as a JSON array of strings; wins over input.expected",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "completion-parity '{\"generated\":[\"bash\"],\"expected\":[\"bash\"]}'",
+                &["leaf-parity"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "omp-config",
+                &["omp-config"],
+                "Emit direct-JSON config for one stdio server from server and \
+                 argv JSON: explicit stdio type, env references only, a \
+                 literal env value is refused by key name",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with server, argv and optional env_refs",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("server", "Server name; wins over input.server")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "argv",
+                            "Command and arguments as a JSON array of strings; wins over input.argv",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "env_refs",
+                            "Env references as a JSON array of strings; wins over input.env_refs",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "omp-config '{\"server\":\"memnoth\",\"argv\":[\"memnoth-mcp\",\"serve\"],\"env_refs\":[\"MEMNOTH_TOKEN={env:MEMNOTH_TOKEN}\"]}'",
+                &["cline-writer"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cline-writer",
+                &["cline-writer"],
+                "Merge one server into existing settings JSON text from server \
+                 and argv JSON: flat transport fields on the new entry, every \
+                 other server and setting preserved",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with server, argv and optional existing settings text",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "existing",
+                            "Existing settings JSON text; wins over input.existing",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("server", "Server name; wins over input.server")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "argv",
+                            "Command and arguments as a JSON array of strings; wins over input.argv",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cline-writer '{\"existing\":\"{}\",\"server\":\"memnoth\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"]}'",
+                &["omp-config", "goose-writer"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "goose-writer",
+                &["goose-writer"],
+                "Render and merge one YAML extensions entry from entry and \
+                 existing JSON: existing lines preserved byte for byte, env \
+                 references only, literals refused by name",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with an entry object and optional existing file text, or flat entry fields",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "entry",
+                            "Entry as a JSON object with name, transport, argv and env_refs; wins over input.entry",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "existing",
+                            "Existing file text; wins over input.existing",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("name", "Entry name; wins over the entry name")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "transport",
+                            "Entry transport; wins over the entry transport",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "argv",
+                            "Command and arguments as a JSON array of strings; wins over entry.argv",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "env_refs",
+                            "Env references as a JSON array of strings; wins over entry.env_refs",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "goose-writer '{\"entry\":{\"name\":\"memnoth\",\"transport\":\"stdio\",\"argv\":[\"memnoth\",\"mcp\",\"serve\"],\"env_refs\":[\"MN_API_KEY\"]}}'",
+                &["cline-writer", "continue-block"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "continue-block",
+                &["continue-block"],
+                "Render one standalone YAML server block from server JSON: \
+                 name, command and a per-server working directory line, env \
+                 references only, no existing document touched",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "Server as a JSON object, flat or under a server key, with name, command, optional cwd and env_refs",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "server",
+                            "Server as a JSON object, or a plain server name; wins over input",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("name", "Server name; wins over server.name")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "command",
+                            "Server command; wins over server.command",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "cwd",
+                            "Per-server working directory; wins over server.cwd",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "env_refs",
+                            "Env references as a JSON array of strings; wins over server.env_refs",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "continue-block '{\"server\":{\"name\":\"memnoth\",\"command\":\"memnoth-mcp serve\",\"cwd\":\"/work/project\",\"env_refs\":[\"MEMNOTH_API_KEY\"]}}'",
+                &["goose-writer"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "embed-generator",
+                &["embed-generator"],
+                "Embed generator over one JSON argument: serialise a \
+                 transport, version and pinned flag into an embed config \
+                 with cache always off; an unpinned stdio spec is refused",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with transport and version strings and \
+                     an optional pinned boolean",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "embed-generator '{\"transport\":\"stdio\",\"version\":\"0.2.0\",\"pinned\":true}'",
+                &["governance-addon"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "governance-addon",
+                &["governance-addon"],
+                "Governance add-on attach rate over pilot teams JSON: the \
+                 rate divides exactly the pilot teams supplied, with the \
+                 denominator always reported; no teams means a null rate",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a teams array of {id, attached} \
+                     objects or [id, attached] pairs, or the bare teams array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "governance-addon '{\"teams\":[[\"alpha\",true],[\"beta\",false]]}'",
+                &["embed-generator"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sponsored-packs",
+                &["sponsored-packs"],
+                "Sponsored verified packs gate over cohorts JSON: live only \
+                 with at least one prepaid and settled cohort; a prepaid \
+                 cohort that has not settled does not count",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a cohorts array of {pack, prepaid, \
+                     settled} objects, or the bare cohorts array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sponsored-packs '{\"cohorts\":[{\"pack\":\"alpha-pack\",\"prepaid\":true,\"settled\":true}]}'",
+                &["governance-addon"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "team-routing-check",
+                &["team-routing-check"],
+                "Honest team-routing check over tenant key plus teams JSON \
+                 (P0-09): an org-keyed key reports G8 team-vs-team isolation \
+                 not achievable with the reason named, and an embedded team \
+                 id isolates that team only; never claims isolation it \
+                 cannot show",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a tenant_key string and an optional teams array of strings; --tenant-key and --teams flags win",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "team-routing-check '{\"tenant_key\":\"org:acme+team\",\"teams\":[\"platform\",\"growth\"]}'",
+                &["help-discovery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "help-discovery",
+                &["help-discovery"],
+                "Help discovery over rows, q and all JSON (HA-02): grouped \
+                 and counted rows with shown plus hidden always equalling \
+                 the total, keyword search over verbs and keywords, and \
+                 hidden rows only when asked",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a rows array of {verb, group, hidden, keywords} rows plus optional q and all; --rows, --q and --all flags win",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "help-discovery '{\"rows\":[{\"verb\":\"doctor\",\"group\":\"inspect\",\"hidden\":false,\"keywords\":[\"check\"]}],\"q\":\"check\"}'",
+                &["input-editing"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "input-editing",
+                &["input-editing"],
+                "Line input editing over text and op/ops JSON (HA-08): word \
+                 motions, kill word, yank and undo on one line buffer, \
+                 applied in order with the kill buffer and history in \
+                 the receipt",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a text string, optional cursor and killed, and an op string or ops array; --text, --cursor, --killed, --op and --ops flags win",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "input-editing '{\"text\":\"hello world\",\"op\":\"word_left\"}'",
+                &["team-routing-check"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "presence-verify",
+                &["presence-verify"],
+                "Registry presence verify over listings JSON (MC-49): \
+                 verified only when a listing named memnoth is present \
+                 with a live detail page; missing and dead-detail \
+                 listings are named, dot-form names flagged",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a listings array of {name, detail_live} rows; --listings flag wins",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "presence-verify '{\"listings\":[{\"name\":\"ai.astrivya/memnoth\",\"detail_live\":true}]}'",
+                &["plan-mode"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "plan-mode",
+                &["plan-mode"],
+                "Plan-mode gate over op/mode/approved JSON (HA-21): \
+                 entering Plan is always read-only and chat-only; Plan \
+                 moves to Build only when approved, unknown modes \
+                 fail closed to Plan",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an op/action (enter_plan, transition or may_write), a mode/current string and an approved boolean; --op, --action, --mode, --current and --approved flags win",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "plan-mode '{\"op\":\"transition\",\"mode\":\"plan\",\"approved\":true}'",
+                &["replay-pieces"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "replay-pieces",
+                &["replay-pieces"],
+                "Replay pieces over lines JSON (HA-24): a settled turn \
+                 is re-derived from persisted piece ids in order; a torn \
+                 final line is skipped and counted, a malformed middle \
+                 line fails naming its line number",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a lines array of id|kind|text strings; --lines flag wins",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "replay-pieces '{\"lines\":[\"p-001|user|hello\",\"p-002|assistant|settled\"]}'",
+                &["docker-import-plan"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "docker-import-plan",
+                &["docker-import-plan"],
+                "Docker import plan over image, digest and tools JSON \
+                 (MC-48): planned only with a digest pinned to 64 hex \
+                 characters and at least one tool; unpinned digests are \
+                 refused by name, tools always listed sorted",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with image and digest strings and a \
+                         tools array of strings; digest pinned means \
+                         exactly 64 hex characters, optionally sha256:-prefixed",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "docker-import-plan '{\"image\":\"tools-image\",\"digest\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"tools\":[\"read_file\",\"write_file\"]}'",
+                &["embed-generator"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "streaming-retry",
+                &["streaming-retry"],
+                "Streaming-resilience retry decision over attempt and \
+                 retries_used JSON (HA-28): a retry is advised only \
+                 before the first delta and inside the retry budget; \
+                 auth and post-delta failures always surface",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an attempt string (connect_error, \
+                         auth_error, pre_delta_error, post_delta_error or \
+                         success) and an optional unsigned retries_used",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "streaming-retry '{\"attempt\":\"pre_delta_error\",\"retries_used\":1}'",
+                &["remembered-grants"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "remembered-grants",
+                &["remembered-grants"],
+                "Remembered-grants skip decision over grants, pattern, \
+                 tier and now JSON (HA-38): an exact fresh grant at a \
+                 grantable tier skips the prompt unless a revoked, \
+                 expired or tier-3 exact-match grant vetoes it",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with pattern and tier, a now_ms \
+                         unsigned integer (or its now alias) and a grants \
+                         array of {pattern, tier, expires_at_ms, revoked} \
+                         objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "remembered-grants '{\"pattern\":\"run_command\",\"tier\":2,\"now_ms\":1500,\"grants\":[{\"pattern\":\"run_command\",\"tier\":2,\"expires_at_ms\":2000,\"revoked\":false}]}'",
+                &["proposals-wall"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "proposals-wall",
+                &["proposals-wall"],
+                "Proposals wall over path and facts JSON (HA-32): only \
+                 a proposed write is admitted, deduped expiry-first; \
+                 a direct assert is refused and carries no facts",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a path of direct or proposed \
+                         and a facts array of {text, expiry} objects (or \
+                         [text, expiry] pairs, or bare strings)",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "proposals-wall '{\"path\":\"proposed\",\"facts\":[{\"text\":\"fact-a\",\"expiry\":100},{\"text\":\"fact-a\",\"expiry\":50}]}'",
+                &["frame-scheduling"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "frame-scheduling",
+                &["frame-scheduling"],
+                "Frame scheduling over mark/frame JSON ops (HA-09): dirty \
+                 regions drawn once in first-marked order, duplicate marks \
+                 coalesced; an empty frame is reported empty",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a marks array of region name \
+                         strings (dirty and regions accepted as aliases), \
+                         or the bare marks array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "frame-scheduling '{\"marks\":[\"body\",\"header\",\"body\"]}'",
+                &["plain-mode"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "plain-mode",
+                &["plain-mode"],
+                "Plain-mode sweep over lines and plain JSON (HA-10): in \
+                 plain mode every decorative drawing glyph becomes a \
+                 space, one per glyph, and the rendered lines are \
+                 re-swept and counted fresh",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a required lines array of \
+                         strings and an optional plain boolean, default true",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "plain-mode '{\"lines\":[\"ready\"],\"plain\":true}'",
+                &["embed-generator"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tool-discovery",
+                &["tool-discovery"],
+                "Tool discovery over tools and query JSON (F110): tools \
+                 matching every query term load their schema, the rest \
+                 stay deferred; saved_bytes is the deferred schema \
+                 total computed from the inputs",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a tools array of {name, \
+                         schema_bytes} objects and an optional query \
+                         string; an empty query loads nothing",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tool-discovery '{\"tools\":[{\"name\":\"search_files\",\"schema_bytes\":1200},{\"name\":\"run_command\",\"schema_bytes\":800}],\"query\":\"search\"}'",
+                &["plain-mode"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "price-notice",
+                &["price-notice"],
+                "Pricing policy pack notice over one change JSON argument \
+                 (F163): a change is compliant only with the required notice \
+                 period and grandfathering; each violation is named with its gap",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with announced_at_ms, effective_at_ms and grandfathers_existing, flat or nested under change",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "price-notice '{\"change\":{\"announced_at_ms\":1700000000000,\"effective_at_ms\":1707776000000,\"grandfathers_existing\":true}}'",
+                &["tax-breakup"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tax-breakup",
+                &["tax-breakup"],
+                "Tax-inclusive display breakup over one lines JSON argument \
+                 (F164): the lines must sum exactly to the displayed total; \
+                 a mismatch names the total and its signed delta",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a lines array of {base_micros, tax_micros} rows and displayed_total_micros",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tax-breakup '{\"lines\":[{\"base_micros\":1000,\"tax_micros\":180}],\"displayed_total_micros\":1180}'",
+                &["update-policy"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "update-policy",
+                &["update-policy"],
+                "Release-update policy over one policy and available JSON \
+                 argument (HA-60): a pinned available version installs, \
+                 auto-apply off reports only, otherwise the latest installs",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an available array of version strings, plus optional auto_apply, pinned and channel",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "update-policy '{\"auto_apply\":false,\"pinned\":\"0.2.0\",\"channel\":\"stable\",\"available\":[\"0.2.0\",\"0.3.0\"]}'",
+                &["price-notice"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "token-budget",
+                &["token-budget"],
+                "Token-budget receipt over estimator, text and ceiling JSON \
+                 (HA-27): the one estimator is stamped on every receipt and \
+                 an override may only tighten the ceiling, never raise it",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with estimator_id, text and ceiling, plus optional override_ceiling and env_floor",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "estimator_id",
+                            "Estimator id; wins over input.estimator_id",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("text", "Text to estimate; wins over input.text")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "ceiling",
+                            "Token ceiling; wins over input.ceiling",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "token-budget '{\"estimator_id\":\"chars-div-4-v1\",\"text\":\"abcd\",\"ceiling\":100}'",
+                &["calls-left"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "calls-left",
+                &["calls-left"],
+                "Calls-left receipt over balance, per-call and displayed JSON \
+                 (HA-30): derived by integer division of the ledger balance \
+                 by the caller-supplied per-call charge; a zero charge is 0",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with balance_micros, per_call_micros and optional displayed",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "balance_micros",
+                            "Ledger balance in micros; wins over input.balance_micros",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "per_call_micros",
+                            "Per-call charge in micros; wins over input.per_call_micros",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "displayed",
+                            "Displayed calls-left count to reconcile; wins over input.displayed",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "calls-left '{\"balance_micros\":1000,\"per_call_micros\":250,\"displayed\":4}'",
+                &["token-budget", "egress-redactor"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "telemetry-privacy",
+                &["telemetry-privacy"],
+                "Telemetry privacy over one JSON argument (HA-42): collection \
+                 only with explicit consent and no kill-switch, absolute \
+                 paths redacted to workspace-relative ids, egress endpoints \
+                 listed exactly as declared",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with action (check, redact or inventory), kill_switch and consented booleans, plus path or endpoints",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "telemetry-privacy '{\"action\":\"check\",\"kill_switch\":false,\"consented\":true}'",
+                &["text-geometry"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "text-geometry",
+                &["text-geometry"],
+                "Text geometry over one JSON argument (HA-59): display width \
+                 in terminal cells and single-line ellipsizing that never \
+                 splits a wide character or exceeds the width budget",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a text string and an unsigned max_width in terminal cells",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "text-geometry '{\"text\":\"hello world\",\"max_width\":8}'",
+                &["theme-resolver"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "theme-resolver",
+                &["theme-resolver"],
+                "Theme resolver over one JSON argument (HA-11): environment \
+                 theme beats config theme beats the default, and no_color \
+                 forces the mono theme over every source",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with optional env_theme and config_theme strings and an optional no_color boolean",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "theme-resolver '{\"env_theme\":\"nord\",\"config_theme\":\"cream\",\"no_color\":false}'",
+                &["egress-redactor"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "import-roundtrip",
+                &["import-roundtrip"],
+                "Import round-trip check over before/after id snapshot JSON: \
+                 lost and added ids are named and the counts reconcile",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with before and after id snapshot arrays, plus an optional kind label",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "before",
+                            "Before snapshot as a JSON array of id strings or {id} objects; wins over input.before",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "after",
+                            "After snapshot as a JSON array of id strings or {id} objects; wins over input.after",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "kind",
+                            "Caller-supplied item kind label, echoed verbatim; wins over input.kind",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "import-roundtrip --before '[\"rule-a\",\"rule-b\"]' --after '[\"rule-b\",\"rule-a\"]' --kind rules",
+                &["theme-resolver"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "transcript-find",
+                &["transcript-find"],
+                "Transcript find over lines, needle and seen JSON: every \
+                 matching line by index, the next match wrapping to the \
+                 first, and whether anything sits below the seen mark",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with lines array, needle string, and optional seen and after counts",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "lines",
+                            "Transcript lines as a JSON array of strings; wins over input.lines",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "needle",
+                            "Case-sensitive needle to search the lines for; wins over input.needle",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "seen",
+                            "Lines already seen; omitted defaults to the full line count",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::integer(
+                            "after",
+                            "Line index to step the next match strictly past; wraps to the first match",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "transcript-find --lines '[\"opening line\",\"an alpha hit\"]' --needle alpha --seen 1",
+                &["import-roundtrip"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "key-stack",
+                &["key-stack"],
+                "Keyboard stack over layers and key presses JSON: one press \
+                 peels exactly one layer, and a press on an empty stack is \
+                 the quit signal",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with layers array plus a key string or a presses array",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "layers",
+                            "Starting layers as a JSON array of strings, bottom first; wins over input.layers",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "key",
+                            "One key press to apply: esc or ctrl_c; wins over input.key",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "presses",
+                            "Press sequence as a JSON array of key names, applied in order; wins over input.presses",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "key-stack --layers '[\"session\",\"palette\",\"modal\"]' --key esc",
+                &["transcript-find"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "egress-redactor",
+                &["egress-redactor"],
+                "Egress redaction over text JSON (HA-39): shaped secrets are \
+                 replaced with a fixed placeholder and never echoed in the \
+                 receipt or an error",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with a text string, or a bare JSON string",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("text", "Text to redact; wins over input.text")
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "egress-redactor '{\"text\":\"Authorization: Bearer synthetic-placeholder-value-0001\"}'",
+                &["calls-left"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "legal-brand-ops",
+                &["legal-brand-ops"],
+                "Legal and brand review cadence over one JSON argument: assets \
+                 plus now_ms, overdue assets named, an empty calendar never ready",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object: assets array of {name, review_due_ms, reviewed_at_ms} plus a required now_ms integer",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "legal-brand-ops '{\"assets\":[{\"name\":\"guideline\",\"review_due_ms\":1000,\"reviewed_at_ms\":0}],\"now_ms\":2000}'",
+                &["egress-redactor"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "ops-rota",
+                &["ops-rota"],
+                "Ops-rota readiness over one JSON argument: runbooks plus now_ms, \
+                 stale and never-exercised runbooks are named gaps",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object: runbooks array of {id, exercised_at_ms, steps} plus a required now_ms integer",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "ops-rota '{\"runbooks\":[{\"id\":\"checkout-outage\",\"exercised_at_ms\":1000,\"steps\":12}],\"now_ms\":2000}'",
+                &["legal-brand-ops"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "docs-drift",
+                &["docs-drift"],
+                "Documentation drift over one JSON argument: documented claims \
+                 checked against current code text, every drifted claim named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object: claims array of {path, claim, code_ref} plus code as [code_ref, text] pairs or a code_ref-to-text map",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "docs-drift '{\"claims\":[{\"path\":\"guide.md\",\"claim\":\"fn alpha()\",\"code_ref\":\"alpha\"}],\"code\":[[\"alpha\",\"fn alpha()\"]]}'",
+                &["ops-rota"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "staged-restore",
+                &["staged-restore"],
+                "Stage, verify and swap a restore over one store/live/staged/checksum \
+                 JSON argument (P0-14): live is replaced only after the staged bytes \
+                 checksum-verify; a mismatch or missing live is a refused receipt",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with store (path-to-string map), live, staged and checksum (expected FNV-1a-64 of the staged bytes)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "staged-restore '{\"store\":{\"vault.db\":\"old-bytes\"},\"live\":\"vault.db\",\"staged\":\"new-bytes\",\"checksum\":\"b9b032d087ce84f7\"}'",
+                &["shelf-diff"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "shelf-diff",
+                &["shelf-diff"],
+                "Shelf-vs-wire honesty diff over one shelf/wire JSON argument \
+                 (P0-13): every drifting key is named in sorted order; clean \
+                 only when both sides are identical as (key, value) sets",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with shelf and wire sides, each an array of [key, value] pairs or a key-to-value map",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "shelf-diff '{\"shelf\":{\"alpha\":\"a-1\"},\"wire\":[[\"alpha\",\"a-1\"]]}'",
+                &["corruption-fixture"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "corruption-fixture",
+                &["corruption-fixture"],
+                "Planted-corruption check over one edges JSON argument (P0-15): \
+                 placeholder edges are named by endpoint; a graph carrying one \
+                 must not be answered from",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an edges array of {from, to, kind} objects and an optional plant boolean",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "corruption-fixture '{\"edges\":[{\"from\":\"parser\",\"to\":\"ast\",\"kind\":\"contains\"}]}'",
+                &["staged-restore"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "acp-handshake",
+                &["acp-handshake"],
+                "External-agent handshake over agent, protocol and policy_ok \
+                 JSON (F113): attached only on the supported protocol with a \
+                 passing policy check; every other offer is refused by name",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with agent, protocol and policy_ok, plus an optional policy_receipt_id; explicit flags win",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("agent", "External agent name; wins over input.agent")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "protocol",
+                            "Protocol offered by the agent; wins over input.protocol",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::bool(
+                            "policy_ok",
+                            "The policy check passed; wins over input.policy_ok when present",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "policy_receipt_id",
+                            "Policy receipt id; wins over input.policy_receipt_id",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "acp-handshake '{\"agent\":\"external-agent\",\"protocol\":\"acp/1\",\"policy_ok\":true}'",
+                &["corruption-fixture"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "lsp-tools",
+                &["lsp-tools"],
+                "LSP tools over method, term and rows JSON (HA-52): diagnostics \
+                 are the error rows only, references match a term, definition \
+                 is the first exact-name hit or an honest none",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with method, optional term, and rows and/or symbols; explicit flags win",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "method",
+                            "Method name: diagnostics, references or definition; wins over input.method",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string("term", "Term to match; wins over input.term")
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "rows",
+                            "Rows as a JSON array of strings; wins over input.rows",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "symbols",
+                            "Symbols as a JSON array; wins over input.symbols",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "lsp-tools '{\"method\":\"diagnostics\",\"rows\":[\"error: one\",\"ok\"]}'",
+                &["acp-handshake"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "error-envelope",
+                &["error-envelope"],
+                "Parse-error envelope over text or error JSON (HA-03): a \
+                 missing argument keeps the parser wording, an unknown verb \
+                 is named with a fix, both at the usage exit code",
+                vec![
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::json(
+                            "input",
+                            "JSON object with text or error, or a {code, message, exit_code} error; explicit flags win",
+                        )
+                        .positional(0)
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "text",
+                            "Parser text to classify; wins over input.text",
+                        )
+                    },
+                    ParamSpec {
+                        required: false,
+                        ..ParamSpec::string(
+                            "error",
+                            "Error text or JSON object to envelope; wins over input.error",
+                        )
+                    },
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "error-envelope '{\"text\":\"error: unrecognized subcommand valut\"}'",
+                &["lsp-tools"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "repomap-packing",
+                &["repomap-packing"],
+                "Repomap packing over one syms/budget/map_enabled JSON \
+                 argument (HA-51): mentions rank first, the chat boost \
+                 breaks ties, a common definer goes last, packing is a \
+                 byte-exact prefix, and map-off packs nothing honestly",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a syms (or symbols) array of {name, mentions, in_chat, common_definer, bytes} rows, a budget (or budget_bytes) integer, and optional map_enabled",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "repomap-packing '{\"syms\":[{\"name\":\"alpha\",\"mentions\":9,\"bytes\":4}],\"budget\":100,\"map_enabled\":true}'",
+                &["session-lifecycle"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "session-lifecycle",
+                &["session-lifecycle"],
+                "Session lifecycle over one op/id/lines JSON argument \
+                 (HA-15): continue names the last turn, fork copies \
+                 without mutating the original, a torn tail is skipped \
+                 and counted, and a missing session is refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an op (or action) string, plus a session object (id/name and turns) for continue/fork or a lines array for a lenient load; a flat id with turns is also taken",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "session-lifecycle '{\"op\":\"load_lenient\",\"lines\":[\"{\\\"turn\\\":1}\"]}'",
+                &["steering"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "steering",
+                &["steering"],
+                "Steering interrupts over one ops JSON argument (HA-18): \
+                 a steer raised while busy is enqueued, a mode change \
+                 is staged, and both take effect only at the next tool \
+                 boundary; nothing running is discarded",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with optional current_mode, a pending array of steers to enqueue, a staged array of modes to stage, and a boundary boolean; an ops array of enqueue/stage/boundary entries is also taken",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "steering '{\"pending\":[\"use the second file\"],\"boundary\":false}'",
+                &["repomap-packing"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "comparison-pages",
+                &["comparison-pages"],
+                "Comparison pages over rows JSON (HA-50): dated rows render with their evidence date exactly as given; undated rows are named as gaps with winner, loser and evidence withheld",
+                vec![ParamSpec {
+                    required: false,
+                    ..ParamSpec::json(
+                        "rows",
+                        "Rows as a JSON array of {topic, winner, loser, evidence, dated} objects, or an object with a rows array",
+                    )
+                    .positional(0)
+                }],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "comparison-pages '[{\"topic\":\"retries\",\"winner\":\"capped\",\"loser\":\"unbounded\",\"evidence\":\"2026-09-01\",\"dated\":true}]'",
+                &["temporal-rectangle"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "temporal-rectangle",
+                &["temporal-rectangle"],
+                "Bi-temporal rectangle over op/rect JSON (P0-17): contains answers one (valid, known) point against a rectangle, intersect clamps two rectangles to their overlap or null when they are disjoint on either axis",
+                vec![ParamSpec {
+                    required: false,
+                    ..ParamSpec::json(
+                        "input",
+                        "JSON object with op contains (rect, valid, known) or op intersect (a, b rectangles)",
+                    )
+                    .positional(0)
+                }],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "temporal-rectangle '{\"op\":\"contains\",\"rect\":{\"valid_from\":10,\"valid_to\":20,\"known_from\":0,\"known_to\":5},\"valid\":15,\"known\":3}'",
+                &["shadow-git"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "shadow-git",
+                &["shadow-git"],
+                "Shadow checkpoint over op/files JSON (HA-46): snapshot deep-copies a file map, restore makes the live map byte-identical to the checkpoint and counts changed paths",
+                vec![ParamSpec {
+                    required: false,
+                    ..ParamSpec::json(
+                        "input",
+                        "JSON object with op snapshot (files map) or op restore (checkpoint or files map plus live map)",
+                    )
+                    .positional(0)
+                }],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "shadow-git '{\"op\":\"snapshot\",\"files\":{\"a.txt\":\"hello\"}}'",
+                &["comparison-pages"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "policy-decide",
+                &["policy-decide"],
+                "Policy decision over tier, mode and autonomy JSON: \
+                 allow, ask or deny with the deciding rule id; an unknown \
+                 tier fails closed to T0, an unknown mode or autonomy to \
+                 ask, so nothing is waived on a guess",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with tier (T0..T3 or its wire word), \
+                         mode (ask, plan, build, debug or review) and \
+                         autonomy (ask, accept-edits or auto) strings",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "policy-decide '{\"tier\":\"T2\",\"mode\":\"build\",\"autonomy\":\"ask\"}'",
+                &["shadow-git"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "remedy-table",
+                &["remedy-table"],
+                "Error-recovery remedy table over code/table JSON (HA-55): \
+                 a known code renders its cause, fix and run as one exact \
+                 line; an unknown code is refused by name with no generic \
+                 fallback row",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a code string and a table array of \
+                         {code, cause, fix, run} objects, or a single remedy object",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "remedy-table '{\"code\":\"MN_VAULT_LOCKED\",\"table\":[{\"code\":\"MN_VAULT_LOCKED\",\"cause\":\"vault is locked\",\"fix\":\"close the holding process\",\"run\":\"mn vault status\"}]}'",
+                &["policy-decide"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sandbox-corpus",
+                &["sandbox-corpus"],
+                "Sandboxing corpus audit over spawns JSON (HA-37): every \
+                 unconfined spawn named by index and path, every secret-shaped \
+                 environment value named by key only; values are never echoed",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a spawns array of {path, confined, env} \
+                         objects, or the bare spawns array; a missing confined is refused",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sandbox-corpus '{\"spawns\":[{\"path\":\"tools/helper\",\"confined\":true,\"env\":[\"MODE=release\"]}]}'",
+                &["remedy-table"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "startup-trace",
+                &["startup-trace"],
+                "Startup trace check over segments/budgets JSON (HA-54): \
+                 over-budget and unbudgeted segments are named with their \
+                 measured and budgeted milliseconds; empty evidence is \
+                 unverified, never a pass",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a segments array of {name, ms} objects and \
+                         a budgets array of {name, budget_ms} objects or a name-to-ms object",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "startup-trace '{\"segments\":[{\"name\":\"parse\",\"ms\":40}],\"budgets\":[{\"name\":\"parse\",\"budget_ms\":100}]}'",
+                &["sandbox-corpus"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "worktree-spawn",
+                &["worktree-spawn"],
+                "Fleet worktree spawn over worker, path and create_ok JSON (HA-20): \
+                 a worker is claimed only when its worktree was really created; \
+                 a refused spawn carries no claim id and names the failure",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with worker and path strings and a create_ok boolean; a missing create_ok fails closed to a refusal",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "worktree-spawn '{\"worker\":\"worker-alpha\",\"path\":\".memnoth/worktrees/worker-alpha\",\"create_ok\":true}'",
+                &["policy-decide"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "permission-class",
+                &["permission-class"],
+                "Permission classification over tool or rows JSON (HA-22): \
+                 one table classifies every tool, unknown tools fail closed \
+                 to write, and a screen label that disagrees is flagged by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tool string (optionally a label), or a rows array of [tool, label] pairs",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "permission-class '{\"tool\":\"read_file\"}'",
+                &["worktree-spawn"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "hook-matcher",
+                &["hook-matcher"],
+                "Hook matching over event, payload and hooks JSON (HA-23): \
+                 the first matching hook decides, no match allows by name, \
+                 and a malformed verdict denies fail-closed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with event and payload strings and an optional hooks array of {event, matcher, verdict} objects",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "hook-matcher '{\"event\":\"tool-call\",\"payload\":\"run ls\",\"hooks\":[{\"event\":\"tool-call\",\"matcher\":\"*\",\"verdict\":\"allow\"}]}'",
+                &["permission-class"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tool-class",
+                &["tool-class"],
+                "Tool classification over tool/elevated JSON (HA-41): \
+                 one table decides read, write or destructive, an unlisted \
+                 destructive shape escalates, and a destructive tool is \
+                 unreachable without elevation",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tool string (or tools array, or class string) and an optional elevated boolean",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tool-class '{\"tool\":\"delete_file\",\"elevated\":false}'",
+                &["policy-decide"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "tail-checkpoint",
+                &["tail-checkpoint"],
+                "Signed tail checkpoint over op/events/secret JSON (HA-40): \
+                 seal a list of events, or verify a presented list against \
+                 a checkpoint offline; truncation, forks and reseals \
+                 without the secret are refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with op (checkpoint or verify), an events array of strings, a secret string, and a checkpoint object for verify",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "tail-checkpoint '{\"op\":\"checkpoint\",\"events\":[\"boot\",\"login:alice\"],\"secret\":\"s3cret\"}'",
+                &["tool-class"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "delegation-doors",
+                &["delegation-doors"],
+                "Delegation doors over door/write JSON (HA-19): the model, \
+                 TUI and headless doors all resolve to the one session \
+                 delegator, and delegated memory persists only by \
+                 committing a slice",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a door string (model, tui or headless) and an optional write string",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "delegation-doors '{\"door\":\"model\",\"write\":\"commit_slice\"}'",
+                &["tail-checkpoint"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "focus-contract",
+                &["focus-contract"],
+                "Focus contract over width/footers JSON (HA-07): no \
+                 invisible focus below 88 columns, and a footer that \
+                 advertises a key which does not work is flagged by name",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an unsigned width and an optional \
+                         footers array of {key, label, works} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "focus-contract '{\"width\":88,\"footers\":[{\"key\":\"tab\",\"label\":\"tab pane\",\"works\":true}]}'",
+                &["text-geometry"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pty-budget",
+                &["pty-budget"],
+                "PTY budget over waits/budget JSON (HA-56): typed stable \
+                 waits consumed in order against one cumulative budget \
+                 token; a timeout names the needle that crossed it, and \
+                 silence never passes",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a required unsigned budget_ms and \
+                         a waits array of {needle, appeared_after_ms} objects",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pty-budget '{\"budget_ms\":500,\"waits\":[{\"needle\":\"ready\",\"appeared_after_ms\":120}]}'",
+                &["frame-scheduling"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "logs-pipeline",
+                &["logs-pipeline"],
+                "Logs pipeline over lines JSON (HA-57): one redacting \
+                 pipeline in order — shaped secrets replaced, absolute \
+                 paths relativized, clean lines unchanged",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a lines array of strings (a line \
+                         or text string, a bare array, or a bare string \
+                         are also accepted)",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "logs-pipeline '{\"lines\":[\"token=abcdefgh12345678 ready\"]}'",
+                &["plain-mode"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "provider-plans",
+                &["provider-plans"],
+                "Provider plans over provider/plans JSON (HA-25): \
+                 only the exact provider's plans are returned, with that \
+                 provider's own usage endpoint; an unknown provider yields \
+                 an empty list and a null endpoint, never a substitute",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a provider string and a plans array of {provider, endpoint, allowance_calls} objects",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "provider-plans '{\"provider\":\"provider-a\",\"plans\":[{\"provider\":\"provider-a\",\"endpoint\":\"https://provider-a.example/usage\",\"allowance_calls\":1000}]}'",
+                &["logs-pipeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "model-stamp",
+                &["model-stamp"],
+                "Model stamp over stamped/current JSON (HA-26): an exact \
+                 model and price-pair match passes; any drifted field is \
+                 named in the receipt with a restamp required, and an \
+                 unstamped model switch never passes",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with stamped and current objects, each {model, input_micros, output_micros}",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "model-stamp '{\"stamped\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0},\"current\":{\"model\":\"model-a\",\"input_micros\":0,\"output_micros\":0}}'",
+                &["provider-plans"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "decision-point",
+                &["decision-point"],
+                "Decision point over tier/autonomy JSON (HA-17): deny, \
+                 allow or ask from the consent tier and autonomy level; \
+                 an unknown tier or autonomy word fails closed to deny",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tier number (0..=3) and an autonomy string (ask, accept-edits/accept or auto)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "decision-point '{\"tier\":2,\"autonomy\":\"auto\"}'",
+                &["model-stamp"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "context-loader",
+                &["context-loader"],
+                "Context loader precedence over files JSON (HA-31): \
+                 files ordered root first by path depth, stable within \
+                 a depth, provenance named per piece; an empty file list \
+                 is an honest empty load",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a files array of {path, content} \
+                     objects (or [path, content] pairs)",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "context-loader '{\"files\":[{\"path\":\"crates/foo/AGENTS.md\",\"content\":\"nested rules\"},{\"path\":\"AGENTS.md\",\"content\":\"root rules\"}]}'",
+                &["settled-evidence"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "settled-evidence",
+                &["settled-evidence"],
+                "Settled evidence over settled/known JSON (HA-34): \
+                 tool, vault and dropped ids captured verbatim at settle \
+                 with derived counts; when known ids are supplied, every \
+                 unresolvable id is flagged by class and position",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with optional tool_ids, vault_ids and \
+                     dropped string arrays, plus an optional known \
+                     string array",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "settled-evidence '{\"tool_ids\":[\"tool-a\"],\"vault_ids\":[\"vault-1\"],\"known\":[\"tool-a\",\"vault-1\"]}'",
+                &["graph-query"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "graph-query",
+                &["graph-query"],
+                "Graph-query precision floor over rows/floor/cap JSON \
+                 (HA-33): only rows at or above the precision floor are \
+                 returned in input order, each naming its witness; a cap \
+                 is labelled in the receipt, never applied silently",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a rows array of {term, precision, \
+                     witness} objects, an optional floor (or \
+                     precision_floor) string, an optional unsigned cap, \
+                     and an optional revision string",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "graph-query '{\"floor\":\"lexical\",\"rows\":[{\"term\":\"alpha\",\"precision\":\"unknown\",\"witness\":\"w-alpha\"},{\"term\":\"beta\",\"precision\":\"precise\",\"witness\":\"w-beta\"}]}'",
+                &["context-loader"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "confidential-gate",
+                &["confidential-gate"],
+                "Confidential-compute measured-cost ship/kill gate over one JSON argument: ships only when enough samples are measured within the baseline, zero samples hold honestly",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with cost_micros (total over n samples), baseline_micros (per-sample baseline) and n (sample count)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "confidential-gate '{\"cost_micros\":3000,\"baseline_micros\":200,\"n\":30}'",
+                &["cross-host-receipts"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cross-host-receipts",
+                &["cross-host-receipts"],
+                "Reconcile per-host namespace receipts: two distinct hosts agreeing on vault key and binding hash are needed to claim one cross-host vault; a single host cannot claim that",
+                vec![ParamSpec::json(
+                    "input",
+                    "An array of {host, vault_key, binding_hash} receipts (or three-string arrays), or an object with a receipts array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cross-host-receipts '[{\"host\":\"host-a\",\"vault_key\":\"acme-main\",\"binding_hash\":\"h1\"},{\"host\":\"host-b\",\"vault_key\":\"acme-main\",\"binding_hash\":\"h1\"}]'",
+                &["confidential-gate", "mcp-diagnostics"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "charter-gate",
+                &["charter-gate"],
+                "Data-trust charter gate over charters JSON: the trust stays live only with two distinct signed organisations and a funded pool; a kill names each failed gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "An array of {org, signed, funded} rows, or an object with a charters array; a blank org never counts as a signer",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "charter-gate '{\"charters\":[{\"org\":\"acme\",\"signed\":true,\"funded\":true},{\"org\":\"globex\",\"signed\":true,\"funded\":false}]}'",
+                &["cross-host-receipts", "confidential-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "toll-refusal",
+                &["toll-refusal"],
+                "Written toll-refusal policy over requests JSON: a written refusal forces every request onto the local lane, and each decision names its reason; no charge amounts are modelled",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a requests array of {lane} rows (local or hosted) and toll_refused_in_writing; an unknown lane fails closed",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "toll-refusal '{\"requests\":[{\"lane\":\"hosted\"}],\"toll_refused_in_writing\":true}'",
+                &["charter-gate", "pack-closings"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pack-closings",
+                &["pack-closings"],
+                "Evidence-pack pilot-closing gate over pilots JSON: the gate is live only when two distinct pilots closed using the pack; a kill names the gap",
+                vec![ParamSpec::json(
+                    "input",
+                    "An array of {id, closed_using_pack} rows, or an object with a pilots array; two distinct non-blank closures are required",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pack-closings '{\"pilots\":[{\"id\":\"p1\",\"closed_using_pack\":true},{\"id\":\"p2\",\"closed_using_pack\":true}]}'",
+                &["toll-refusal", "pilot-receipts"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pilot-receipts",
+                &["pilot-receipts"],
+                "Published-pilot gate over pilots JSON: the gate is live only when three distinct pilots published a receipt; a kill names the gap",
+                vec![ParamSpec::json(
+                    "input",
+                    "An array of {id, kind, published_receipt} rows, or an object with a pilots array; kind is optional and recorded verbatim",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pilot-receipts '{\"pilots\":[{\"id\":\"c1\",\"kind\":\"course\",\"published_receipt\":true},{\"id\":\"c2\",\"kind\":\"lab\",\"published_receipt\":true},{\"id\":\"c3\",\"kind\":\"course\",\"published_receipt\":true}]}'",
+                &["pack-closings", "charter-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "mcp-diagnostics",
+                &["mcp-diagnostics"],
+                "Redacted MCP host-launch diagnostics bundle over one JSON argument: the last 20 tail lines shaped-redacted, env key names only, failing steps keep the bundle not ok",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with optional steps, tail/lines and env_keys/env; env values are never read into the receipt",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "mcp-diagnostics '{\"steps\":[{\"step\":\"spawn\",\"ok\":true}],\"tail\":[\"server ready\"],\"env_keys\":[\"PATH\"]}'",
+                &["cross-host-receipts"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "config-layers",
+                &["config-layers"],
+                "Config profile layering over env/project/user JSON: env wins, a project value counts only when the folder is trusted, and an untrusted project is named as skipped rather than silently ignored",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with optional env, project, user, project_trusted and save_next fields; blank layers count as unset",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "config-layers '{\"env\":\"prod\",\"project\":\"dev\",\"project_trusted\":false,\"user\":\"work\"}'",
+                &["config-migration"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "config-migration",
+                &["config-migration"],
+                "Versioned config migration over old/new JSON: saved user entries are preserved, only named edits override, and each transaction retains a snapshot of the prior intent",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an old intent (or top-level version/entries), optional new_version, edits and prior_snapshots",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "config-migration '{\"old\":{\"version\":1,\"entries\":{\"theme\":\"dark\"}},\"edits\":{\"theme\":\"light\"}}'",
+                &["config-layers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "connect-flow",
+                &["connect-flow"],
+                "MCP connect-flow receipt over steps JSON: a host is green only when previewed, written and probed, and rollback is owed only after a write",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an optional steps array of {host, previewed, written, probed_ok} rows; missing flags default to false",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "connect-flow '{\"steps\":[{\"host\":\"host-a\",\"previewed\":true,\"written\":true,\"probed_ok\":true}]}'",
+                &["config-layers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "failure-recovery",
+                &["failure-recovery"],
+                "Sync failure-recovery idempotency gate over one attempt JSON: a duplicate call id is never re-executed, a connect timeout is retried, and an idle timeout is surfaced rather than recorded as applied",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with call_id, connect_ms, idle_ms, connect_limit_ms, idle_limit_ms and an optional seen array of already-applied ids",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "failure-recovery '{\"call_id\":\"call-1\",\"connect_ms\":10,\"idle_ms\":20,\"connect_limit_ms\":100,\"idle_limit_ms\":100}'",
+                &["host-upgrade-matrix"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "host-e2e-harness",
+                &["host-e2e-harness"],
+                "Per-host e2e harness over fixtures JSON: a host passes only when registered, tools and vault all answer; the receipt states that scoring is hermetic and names every failing host and aspect",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON array of fixtures, or an object with a fixtures array; each fixture has a host and the boolean aspects registered, tools_ok and vault_ok",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "host-e2e-harness '{\"fixtures\":[{\"host\":\"host-a\",\"registered\":true,\"tools_ok\":true,\"vault_ok\":true}]}'",
+                &["failure-recovery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "host-upgrade-matrix",
+                &["host-upgrade-matrix"],
+                "Sync host upgrade matrix over cells JSON: broken cells are named as host@version/feature, features with any break are listed, and an empty matrix is reported empty rather than clean",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON array of cells, or an object with a cells/entries/rows/matrix array; each cell is {host, version, feature, works} or a [host, version, feature, works] array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "host-upgrade-matrix '{\"cells\":[{\"host\":\"host-a\",\"version\":\"1\",\"feature\":\"kg\",\"works\":true}]}'",
+                &["host-e2e-harness"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "labor-marketplace",
+                &["labor-marketplace"],
+                "Agent labor-marketplace escrow settlement over one listing JSON: a delivered, undisputed listing pays out; disputed or undelivered escrow is held, and a zero-funded listing is refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with id (or listing_id) and escrow_micros, flat or under listing, plus boolean delivered and disputed flags",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "labor-marketplace '{\"id\":\"job-1\",\"escrow_micros\":1000,\"delivered\":true,\"disputed\":false}'",
+                &["host-e2e-harness"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "live-host-smoke",
+                &["live-host-smoke"],
+                "Live-host smoke gate over env JSON (MC-55): a live run is permitted only when the named gate variable is set; a skipped receipt never reads as a pass, and an unmeasured guard is never satisfied",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an env object (or [name, value] pairs) and optional before_hash/after_hash strings; exactly one hash is an error",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "live-host-smoke '{\"env\":{\"MN_HOST_SMOKE\":\"1\"}}'",
+                &["org-brain-answers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "org-brain-answers",
+                &["org-brain-answers"],
+                "Org-brain cited answers over question/sources JSON (F41): only a matching source with a citation id may become a claim; an uncited or unmatched source is trimmed, never copied into the answer",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a question string and a sources array of {id, text} objects; a blank question is refused",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "org-brain-answers '{\"question\":\"reset policy\",\"sources\":[{\"id\":\"s1\",\"text\":\"reset needs approval\"}]}'",
+                &["orphan-reaper"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "orphan-reaper",
+                &["orphan-reaper"],
+                "Orphan reaper over procs/live_hosts JSON (MC-56): names the pids to tree-kill — alive processes whose owner host is not among the live hosts; a live-host or dead process is never named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a procs array of {pid, owner_host, alive} rows and a live_hosts array of host names",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "orphan-reaper '{\"procs\":[{\"pid\":100,\"owner_host\":\"host-a\",\"alive\":true}],\"live_hosts\":[\"host-b\"]}'",
+                &["permissions-drill"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "permissions-drill",
+                &["permissions-drill"],
+                "MCP permissions drill-down over tools JSON (MC-17): effective allow/ask/deny per tool with floor locks; a mutating tool reachable via a floor allow is flagged by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tools (or rows) array of {tool, decision, floor} objects, or a top-level tools array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "permissions-drill '{\"tools\":[{\"tool\":\"mem_add_fact\",\"decision\":\"allow\",\"floor\":\"deny\"}]}'",
+                &["live-host-smoke"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "profile-intent",
+                &["profile-intent"],
+                "MCP profile intent precedence over layers JSON (MC-19): an explicit deny at any level vetoes every allow, then the most-specific present layer decides; silence fails closed to disabled",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an optional layers array of {scope, enabled} rows; scope is default, project, host or host-project; enabled defaults to false",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "profile-intent '{\"layers\":[{\"scope\":\"default\",\"enabled\":true},{\"scope\":\"host\",\"enabled\":false}]}'",
+                &["sandbox-perms"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sandbox-perms",
+                &["sandbox-perms"],
+                "Host sandbox permission translation over one kind/tier JSON (MC-35): tier 0-3 map to deny/allow/ask/prompt-each-time through one table; an unknown kind or out-of-range tier fails closed to deny",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with a kind (or host) string and an unsigned tier integer",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sandbox-perms '{\"kind\":\"claude\",\"tier\":2}'",
+                &["profile-intent"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "skill-discovery",
+                &["skill-discovery"],
+                "Skill discovery preview/loader parity over one manifest JSON (HA-53): a file loads only when valid and trusted, and preview and loader use the same selector so they cannot drift",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a files array of {path, valid, trusted} rows, or a bare array of the same rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "skill-discovery '{\"files\":[{\"path\":\"SKILL.md\",\"valid\":true,\"trusted\":true}]}'",
+                &["support-bundle"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "support-bundle",
+                &["support-bundle"],
+                "Sync support-bundle receipt over steps/tail/env JSON (MC-58): the tail is capped at 20 lines and shape-redacted, env is listed by name only, and no submitted value is echoed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with steps, tail and env_keys (or env); steps are {name, ok} rows or [name, ok] pairs, tail is strings, env values are discarded",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "support-bundle '{\"steps\":[{\"name\":\"spawn\",\"ok\":true}],\"tail\":[\"server ready\"],\"env_keys\":[\"PATH\"]}'",
+                &["skill-discovery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "airgapped-vault",
+                &["airgapped-vault"],
+                "Air-gapped team vault audit over one JSON argument: outbound attempts are named verbatim, an empty pilot fails closed (F70)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an attempts array of {dest, kind} objects (or plain destination strings), or a pilot array of destination strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "airgapped-vault '{\"attempts\":[{\"dest\":\"/tmp/vault.db\",\"kind\":\"file\"}]}'",
+                &["docs-mcp"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "docs-mcp",
+                &["docs-mcp"],
+                "Docs-as-MCP surface over one JSON argument: public pages are served, a private page behaves exactly as an unregistered path (F75)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pages array of {path, public, body} objects plus a path to serve, or action list to enumerate public paths",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "docs-mcp '{\"action\":\"list\",\"pages\":[{\"path\":\"pricing.md\",\"public\":true,\"body\":\"Pricing\"}]}'",
+                &["template-gallery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "template-gallery",
+                &["template-gallery"],
+                "Template gallery over one JSON argument: instantiate {{name}} placeholders or list forked templates; unknown ids are refused (F77)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with action instantiate or forks, a template object or template_id, a templates gallery, vars and used",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "template-gallery '{\"template\":{\"id\":\"welcome\",\"body\":\"Hello {{name}}\"},\"vars\":{\"name\":\"Ada\"}}'",
+                &["integration-directory"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "integration-directory",
+                &["integration-directory"],
+                "Integration directory presence over one JSON argument: origin-tagged activations counted against all activations, untagged rows named (F78)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a listings array of {name, origin, activations} objects; a missing or null array is an empty directory",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "integration-directory '{\"listings\":[{\"name\":\"GitHub\",\"origin\":\"github\",\"activations\":3}]}'",
+                &["airgapped-vault"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "memory-dividends",
+                &["memory-dividends"],
+                "Team memory dividends over one JSON argument: a dividend is earned only when a deposit later changed behaviour, and raw counts travel with the rate (F50)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a contributors array of {contributor, receipts, behaviour_changes} rows, or a bare array of the same",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "memory-dividends '{\"contributors\":[{\"contributor\":\"Ada\",\"receipts\":3,\"behaviour_changes\":2}]}'",
+                &["outcome-settlements"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "outcome-settlements",
+                &["outcome-settlements"],
+                "Outcome-based settlement gate over one JSON argument: live only on a voluntary settlement at or below the caller's dispute-rate bar (F51)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a caller-supplied bar_permille and a settlements array of {reference, settled, disputed} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "outcome-settlements '{\"bar_permille\":100,\"settlements\":[{\"reference\":\"s1\",\"settled\":true,\"disputed\":false}]}'",
+                &["memory-api-pilots"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "memory-api-pilots",
+                &["memory-api-pilots"],
+                "Memory API pilot verdict over one JSON argument: volume and duration must both hold for the same pilot (F52)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pilots array of {harness, calls_per_week, days} rows, or a bare array of the same",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "memory-api-pilots '{\"pilots\":[{\"harness\":\"h1\",\"calls_per_week\":12000,\"days\":90}]}'",
+                &["white-label"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "white-label",
+                &["white-label"],
+                "White-label bundle gate over one JSON argument: positive spread and a bounded support load, with no amount embedded in the code (F53)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with caller-supplied revenue_micros, cost_micros, support_hours and baseline_hours; an empty object kills by name",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "white-label '{\"revenue_micros\":100,\"cost_micros\":50,\"support_hours\":1,\"baseline_hours\":2}'",
+                &["cliff-concierge"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cliff-concierge",
+                &["cliff-concierge"],
+                "Cliff concierge over one JSON argument: every wave must complete at or before its own cliff deadline (F73)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a now_ms non-negative integer and a waves array of {id, deadline_ms, completed_at_ms} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cliff-concierge '{\"now_ms\":100,\"waves\":[{\"id\":\"w1\",\"deadline_ms\":200,\"completed_at_ms\":150}]}'",
+                &["backup-drills"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "backup-drills",
+                &["backup-drills"],
+                "Backup/DR drill over one JSON argument: tombstones and later deletions are replayed, never resurrected by a restore (F120)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an optional op (restore by default), a backup of {id, subjects, tombstones} and a deleted string array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "backup-drills '{\"backup\":{\"id\":\"b1\",\"subjects\":[\"a\",\"b\"],\"tombstones\":[\"b\"]},\"deleted\":[]}'",
+                &["eval-ops"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "eval-ops",
+                &["eval-ops"],
+                "Eval-ops bundle gate over one JSON argument: a rerun lands only on the exact bundle that was published (F157)",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a frozen array of [id, content] pairs, an optional judge_grid of [name, weight] pairs, a hash and expected_hash",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "eval-ops '{\"frozen\":[[\"case-1\",\"first frozen prompt\"]],\"judge_grid\":[[\"helpfulness\",0.5]]}'",
+                &["memory-dividends"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "routing-consent",
+                &["routing-consent"],
+                "Routing consent loop over one proposals JSON argument (F42): accept, decline and pending decisions are recorded in a receipt and no leaderboard is emitted",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a proposals array of {id, candidate, consent} objects, or a bare array of the same rows; mode must be route",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "routing-consent '{\"proposals\":[{\"id\":\"p1\",\"candidate\":\"c1\",\"consent\":\"accept\"}]}'",
+                &["lineage-timeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "lineage-timeline",
+                &["lineage-timeline"],
+                "Decision lineage timeline over one decisions JSON argument (F43): outcomes close decisions and a named reopen reopens a decision, counted in a receipt",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a decisions array of {id, at_ms, outcome, reopened} rows and an optional reopen_id to reopen one decision",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "lineage-timeline '{\"decisions\":[{\"id\":\"d1\",\"at_ms\":1,\"outcome\":\"done\"}]}'",
+                &["routing-consent"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "onboarding-ladder",
+                &["onboarding-ladder"],
+                "Onboarding mission ladder over one missions JSON argument (F44): a day-1 PR receipt is minted only when every supplied mission is done and force is refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a missions array of {id, done} objects, or a bare array of the same rows; force is always refused",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "onboarding-ladder '{\"missions\":[{\"id\":\"m1\",\"done\":true}]}'",
+                &["capsule-seal"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "disclosure-proof",
+                &["disclosure-proof"],
+                "Selective-disclosure proof over one claims JSON argument (Wave-6 F63): revealed claims carry values, withheld claims carry binding digests, and a denied claim is refused by name so no secret identity enters a bundle",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a claims array of {name, value, disclosure} objects (reveal/withhold/denied) or the bare array; action present or verify",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "disclosure-proof '{\"claims\":[{\"name\":\"email\",\"value\":\"a@b\",\"disclosure\":\"withhold\"}]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "poison-quarantine",
+                &["poison-quarantine"],
+                "Poisoned-memory quarantine gate over one scores JSON argument (Wave-6 F65): a higher score is better and propagation ships only on a strictly positive gain over keys present in both the local and hosted slices",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with local and hosted score pairs, each an array of [key, score] rows or a key-to-score map; scores may be integers or fractions",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "poison-quarantine '{\"local\":[[\"k\",0.5]],\"hosted\":[[\"k\",0.9]]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "evidence-pack",
+                &["evidence-pack"],
+                "Regulatory evidence pack over one items JSON argument (Wave-6 F68): one manifest names every item, a total, per-kind counts and an integrity digest that a later verify call can re-check",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an items array of {id, kind, at_ms} rows or the bare array; action pack or verify with a pack to re-check",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "evidence-pack '{\"items\":[{\"id\":\"e1\",\"kind\":\"proof\",\"at_ms\":1}]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "deadman-switch",
+                &["deadman-switch"],
+                "Dead-man switch over one switch JSON argument (Wave-6 F69): release needs a reached deadline, an heir who acted and at least one named heir; the timer alone never releases a key",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a switch (deadline_ms, heirs, heartbeats) and op check or heartbeat; now_ms and released_by_heir gate any release",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "deadman-switch '{\"switch\":{\"deadline_ms\":1,\"heirs\":[\"h1\"]},\"now_ms\":2,\"released_by_heir\":true}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "capsule-seal",
+                &["capsule-seal"],
+                "Offboarding time capsule over one items/canary JSON argument (F45): items are sealed, canary leaks counted, and a sealed item revived only when named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an items array of names, an optional canary token, an optional scan of strings and an optional revive name",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "capsule-seal '{\"items\":[\"a\"],\"canary\":\"tok\",\"scan\":[\"clean\"],\"revive\":\"a\"}'",
+                &["onboarding-ladder"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "annotations-hints-trust",
+                &["annotations-hints-trust"],
+                "Honest tool annotations and hints trust over one JSON argument (MC-26): the four hints are carried through, named claims are corrected, and a destructive tool is excluded from both admission paths",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a tools array of {name, annotations} rows; each annotations object carries the four boolean hint keys",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "annotations-hints-trust '{\"tools\":[{\"name\":\"vault.search\",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}]}'",
+                &["capsule-seal"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "resumability",
+                &["resumability"],
+                "Notifications resumability over one JSON argument (MC-27): bounded cursor replay after after_seq, with list_changed subscription and listening state echoed, never a claimed delivery",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an events array of {seq, kind} rows, after_seq, cap, and the caller's list_changed_subscribed and listening flags",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "resumability '{\"events\":[{\"seq\":1,\"kind\":\"tools\"}],\"after_seq\":0,\"cap\":10}'",
+                &["annotations-hints-trust"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "jsonrpc-validate",
+                &["jsonrpc-validate"],
+                "JSON-RPC pre-dispatch validation over one JSON argument (MC-29): an id-less or unknown call is refused with a structured code instead of being dispatched",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with method, has_id (or an id field), tool and known_tool; a refusal carries its JSON-RPC code and message",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "jsonrpc-validate '{\"method\":\"tools/call\",\"id\":1,\"tool\":\"vault.search\",\"known_tool\":true}'",
+                &["resumability"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "pagination-follower",
+                &["pagination-follower"],
+                "Bounded cursor-pagination follower over one JSON argument (MC-30): repeated and non-string cursors stop the walk and are named, budgets always bound it",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pages array of {cursor, items, next} rows and optional budgets of max_pages, max_items, max_bytes and max_time_ms",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "pagination-follower '{\"pages\":[{\"cursor\":null,\"items\":[\"a\"],\"next\":null}]}'",
+                &["jsonrpc-validate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "memory-forensics",
+                &["memory-forensics"],
+                "Memory forensics replay over one ops/expected JSON argument (Wave-6 F05): replay an ordered fact log, require exact re-derivation of the clean fixture and closed redaction",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an ops array of {op, key, value} rows and an expected object of key/value strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "memory-forensics '{\"ops\":[{\"op\":\"set\",\"key\":\"a\",\"value\":\"b\"}],\"expected\":{\"a\":\"b\"}}'",
+                &["epistemic-calibration"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "epistemic-calibration",
+                &["epistemic-calibration"],
+                "Epistemic calibration over one samples JSON argument (Wave-6 F07): Brier-score asserted vs calibrated confidence on held-out outcomes; a strictly lower calibrated mean beats, otherwise report-only",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a samples array of {asserted, calibrated, outcome} rows; confidences are finite numbers in [0, 1] and outcome is a boolean",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "epistemic-calibration '{\"samples\":[{\"asserted\":0.2,\"calibrated\":0.1,\"outcome\":false}]}'",
+                &["meeting-to-memory"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "meeting-to-memory",
+                &["meeting-to-memory"],
+                "Meeting-to-memory over one records JSON argument (Wave-6 F47): a fixture meets the gate only when speaker misattribution is at or below the ceiling and reviewer acceptance at or above the floor",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a records array of {attributed, actual, accepted} rows; the two speakers are non-blank strings and accepted is a boolean",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "meeting-to-memory '{\"records\":[{\"attributed\":\"a\",\"actual\":\"a\",\"accepted\":true}]}'",
+                &["customer-isolation"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "customer-isolation",
+                &["customer-isolation"],
+                "Customer context-bundle isolation over one JSON argument (Wave-6 F48): zero cross-customer leakage, checked conservatively against a roster; any foreign name is a leak and is refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a bundle (customer plus records of {owner, content}) and a roster array of customer names",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "customer-isolation '{\"bundle\":{\"customer\":\"acme\",\"records\":[{\"owner\":\"acme\",\"content\":\"note\"}]},\"roster\":[\"acme\"]}'",
+                &["partner-federation-core"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "partner-federation-core",
+                &["partner-federation-core"],
+                "Partner-federated memory over one events/certs JSON argument (Wave-6 F49): replay bilateral sign/revoke into an effective grant state, requiring a disclosure certificate for every sign",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an events array of {partner, action} rows and an optional certs object mapping partners to disclosure certificate ids",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "partner-federation-core '{\"events\":[{\"partner\":\"acme\",\"action\":\"sign\"}],\"certs\":{\"acme\":\"cert-1\"}}'",
+                &["memory-forensics"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "graph-sync-roundtrip",
+                &["graph-sync-roundtrip"],
+                "Team graph-sync round trip over one JSON argument (Wave-6 F153): canonical encode/decode must reproduce the supplied operations exactly, and duplicate or empty identities are refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an operations array of {id, kind} rows; a missing or null array is an honest unverified receipt",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "graph-sync-roundtrip '{\"operations\":[{\"id\":\"op-1\",\"kind\":\"upsert\"},{\"id\":\"op-2\",\"kind\":\"delete\"}]}'",
+                &["lineage-timeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "transcript-visibility",
+                &["transcript-visibility"],
+                "Transcript visibility narrowing over one JSON argument (Wave-6 F154): a named viewer sees only transcripts whose allowed_viewers names it, with every decision recorded in an audit row",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a viewer string and a transcripts array of {id, allowed_viewers} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "transcript-visibility '{\"viewer\":\"alice\",\"transcripts\":[{\"id\":\"t1\",\"allowed_viewers\":[\"alice\"]}]}'",
+                &["customer-isolation"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "cost-grounding",
+                &["cost-grounding"],
+                "Per-call figure grounding over one JSON argument (Wave-6 F155): only counter-sourced figures with a non-zero call denominator are grounded, and the per-call value is derived from supplied totals",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a figures array of {id, source, calls, total_units} rows; source must be a real counter",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "cost-grounding '{\"figures\":[{\"id\":\"hosted-mcp\",\"source\":\"counter\",\"calls\":10,\"total_units\":100}]}'",
+                &["lineage-timeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "claim-revision",
+                &["claim-revision"],
+                "Claim-revision alignment over one JSON argument (Wave-6 F156): a document claim is current only when a lane receipt at the same revision backs it, and every mismatch is named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with claims and receipts arrays of {lane, revision, shipped} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "claim-revision '{\"claims\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}],\"receipts\":[{\"lane\":\"mcp\",\"revision\":1,\"shipped\":true}]}'",
+                &["lineage-timeline"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "claim-gate",
+                &["claim-gate"],
+                "CLI-side claim-gate receipt checker over supplied evidence (Wave-6 P0-01): names each ungated claim by lane and claim; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an optional claims array of {lane, claim, gated} rows; every ungated claim is named in the receipt",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "claim-gate '{\"claims\":[{\"lane\":\"mcp\",\"claim\":\"shipped\",\"gated\":true}]}'",
+                &["claim-revision"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "identity-denial",
+                &["identity-denial"],
+                "CLI-side identity-denial receipt checker over supplied evidence (Wave-6 P0-02): grades a supplied principal by named deny rule; performs no authentication",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an optional principal object carrying db_role, state, grant_present and an optional claimed_roles array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "identity-denial '{\"principal\":{\"db_role\":\"member\",\"state\":\"active\",\"grant_present\":false}}'",
+                &["claim-revision"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "billing-authority",
+                &["billing-authority"],
+                "CLI-side billing-authority receipt checker over supplied evidence (Wave-6 P0-03): grades a supplied actor/action pair by named money rule; moves no money and provisions nothing",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an actor object (role, key_scope, key_bound) and an action string",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "billing-authority '{\"actor\":{\"role\":\"owner\",\"key_scope\":\"write\",\"key_bound\":false},\"action\":\"money_write\"}'",
+                &["claim-revision"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "mcp-audience",
+                &["mcp-audience"],
+                "CLI-side MCP-audience receipt checker over supplied evidence (Wave-6 P0-04): grades supplied mode and scope against a target surface by named rule; verifies no token",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a credential object (mode, scopes) and a surface string; the mint surface also needs requested_scope and approver_scope",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "mcp-audience '{\"credential\":{\"mode\":\"rs256_session\",\"scopes\":[\"mcp:read\"]},\"surface\":\"cloud_api\"}'",
+                &["claim-revision"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "device-approval-receipt",
+                &["device-approval-receipt"],
+                "CLI-side device-approval receipt checker over supplied evidence (Wave-6 P0-05): grades a supplied approver description and scope caps by named rule; approves no device and mints no credential; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an approver object (guest, key_project, key_scope, mcp_scope), requested_scope, approver_scope and an echoed expires_at string",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "device-approval-receipt '{\"approver\":{\"guest\":false,\"key_project\":null,\"key_scope\":\"write\",\"mcp_scope\":false},\"requested_scope\":\"write\",\"approver_scope\":\"write\",\"expires_at\":\"2030-01-01T00:00:00Z\"}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "credential-confinement-receipt",
+                &["credential-confinement-receipt"],
+                "CLI-side credential-confinement receipt checker over supplied evidence (Wave-6 P0-06): grades caller-supplied lanes against one credential by named reason; resolves no principal and serves no request; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with key_project and key_scope (each string or null) and a lanes array of {id, project_id, write} objects",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "credential-confinement-receipt '{\"key_project\":null,\"key_scope\":\"write\",\"lanes\":[{\"id\":\"lane-1\",\"project_id\":\"p1\",\"write\":true}]}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "scim-org-scope-receipt",
+                &["scim-org-scope-receipt"],
+                "CLI-side SCIM org-scope receipt checker over supplied evidence (Wave-6 P0-07): grades supplied token rows and org ids for one operation by named reason; verifies no token and reads no directory; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with presented_digest, token_rows, deployment_digest, deployment_org, org_ids, operation and target_org",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "scim-org-scope-receipt '{\"presented_digest\":\"d\",\"token_rows\":[{\"org\":\"org-1\",\"digest\":\"d\",\"revoked\":false}],\"deployment_digest\":null,\"deployment_org\":null,\"org_ids\":[\"org-1\"],\"operation\":\"list\",\"target_org\":\"org-1\"}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "session-pk-receipt",
+                &["session-pk-receipt"],
+                "CLI-side session primary-key receipt checker over supplied evidence (Wave-6 P0-08): grades supplied stored rows and one report by named outcome; writes no database and runs no migration; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a rows array of {org, id, owner} objects and a report object with the same three fields",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "session-pk-receipt '{\"rows\":[{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":null}],\"report\":{\"org\":\"org-1\",\"id\":\"s1\",\"owner\":\"u1\"}}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "paid-window-receipt",
+                &["paid-window-receipt"],
+                "CLI-side paid-window receipt checker over supplied evidence (Wave-6 P0-10): grades one caller-supplied mandate and action against the paid-window rule; freezes unpaid writes and floors seats in the receipt; moves no money, not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a mandate object (status, window_open, date_present) and an action string (read, write, sync_bytes or seat), plus seats_claimed and free_seat_floor for a seat action",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "paid-window-receipt '{\"mandate\":{\"status\":\"active\",\"window_open\":true,\"date_present\":true},\"action\":\"write\"}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "audit-dual-write-receipt",
+                &["audit-dual-write-receipt"],
+                "CLI-side audit dual-write receipt checker over supplied evidence (Wave-6 P0-11): grades caller-supplied mutation lanes against the single-writer rule; writes no audit row and reaches no sink; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a mutations array of {lane, db_row_written, in_tx, export_queued, actor_is_caller, rows_affected, sink_enabled, drops_counted, hand_rolled, metadata_has_secret} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "audit-dual-write-receipt '{\"mutations\":[{\"lane\":\"mcp\",\"db_row_written\":true,\"in_tx\":true,\"export_queued\":true,\"actor_is_caller\":true,\"rows_affected\":1,\"sink_enabled\":true,\"drops_counted\":false,\"hand_rolled\":false,\"metadata_has_secret\":false}]}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "money-leak-receipt",
+                &["money-leak-receipt"],
+                "CLI-side money-leak receipt checker over supplied evidence (Wave-6 P0-12): grades caller-supplied ledger events by idempotency and floor; grants no balance and debits no wallet; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with applied_period_keys and applied_event_refs string arrays and an events array of {kind, key} rows with optional payment_id, welcome flags, amount fields and state",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "money-leak-receipt '{\"events\":[{\"kind\":\"activate\",\"key\":\"period-1\",\"payment_id\":\"pay-1\"}]}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "erasure-receipt",
+                &["erasure-receipt"],
+                "CLI-side erasure receipt checker over supplied evidence (Wave-6 P0-16): grades a caller-supplied purge plan against the erasure-honesty rule; erases and retains nothing; not cloud enforcement and not proof a gate passed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a plan object (subject_hash, certificate_digest, backup_boundary, has_raw_identifier, has_reason_text, tombstone_present) and a lanes array of {lane, action, records_estimate, measured, label_claims_purged} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "erasure-receipt '{\"plan\":{\"subject_hash\":\"h\",\"certificate_digest\":\"d\",\"backup_boundary\":\"b\",\"has_raw_identifier\":false,\"has_reason_text\":false,\"tombstone_present\":true,\"lanes\":[{\"lane\":\"db\",\"action\":\"purge_now\",\"records_estimate\":2,\"measured\":true,\"label_claims_purged\":true},{\"lane\":\"backups\",\"action\":\"expire_by_retention\",\"records_estimate\":3,\"measured\":true,\"label_claims_purged\":false}]}}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "host-fixture-gate",
+                &["host-fixture-gate"],
+                "CLI-side bounded host-fixture gate over supplied evidence (Wave-6 F171): grades caller-supplied host fixtures by distinct-host, dated-evidence and count rules; runs no host, opens no socket and reads no repository; an admissibility checker, NOT the full multi-host pilot proof",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a fixtures array of {host, evidence_date, result} rows, or a bare array of such rows or of [host, evidence_date, result] triples",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "host-fixture-gate '{\"fixtures\":[{\"host\":\"host-a\",\"evidence_date\":\"2026-12-01\",\"result\":\"fail_closed\"},{\"host\":\"host-b\",\"evidence_date\":\"2026-12-02\",\"result\":\"fail_closed\"},{\"host\":\"host-c\",\"evidence_date\":\"2026-12-03\",\"result\":\"fail_closed\"}]}'",
+                &["claim-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "metering-liability",
+                &["metering-liability"],
+                "Credits ledger liability fold over one JSON argument (Wave-6 F118): replay is inert, a void restores only its named spend and liability never goes negative",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a granted signed integer and an allocations array of {ref_id, amount, state} rows (committed or voided)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "metering-liability '{\"granted\":10,\"allocations\":[{\"ref_id\":\"call-1\",\"amount\":4,\"state\":\"committed\"}]}'",
+                &["palette-honesty"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "palette-honesty",
+                &["palette-honesty"],
+                "Palette honesty over one JSON argument (Wave-6 F123): every command the palette offers must have a runnable counterpart; an unrunable offer is named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with offered and runnable arrays of command names; every offered name must have a runnable counterpart",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "palette-honesty '{\"offered\":[\"alpha\"],\"runnable\":[\"alpha\"]}'",
+                &["metering-liability"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "evidence-change-expiry",
+                &["evidence-change-expiry"],
+                "Evidence-change expiry over one JSON argument (Wave-6 F132): the first differing observation expires a fact; no observations leave expiry undecided",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an evidence_hash string and an observed array of hashes; the first differing observation expires the fact",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "evidence-change-expiry '{\"evidence_hash\":\"h0\",\"observed\":[\"h0\",\"h1\"]}'",
+                &["task-context-manifest"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "task-context-manifest",
+                &["task-context-manifest"],
+                "Task context load manifest over one JSON argument (Wave-6 F138): each recorded load states loaded_from, as_of and its trim reasons",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a non-empty task string and an items array of {loaded_from, as_of, trim_reasons} context-load records",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "task-context-manifest '{\"task\":\"task-1\",\"items\":[{\"loaded_from\":\"vault/note-7\",\"as_of\":\"rev-3\"}]}'",
+                &["evidence-change-expiry"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "skills-library",
+                &["skills-library"],
+                "Shared skills/playbooks library over one JSON argument (Wave-6 F142): export a pinned manifest with provenance, or import one that refuses a tampered body",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a skills array of {id, body, pinned?} rows to export, or a manifest object carrying skills rows and their hashes to import",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "skills-library '{\"skills\":[{\"id\":\"review-loop\",\"body\":\"read the diff\",\"pinned\":true}]}'",
+                &["team-context-api"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "team-context-api",
+                &["team-context-api"],
+                "Team context API over one JSON argument (Wave-6 F144): an external scope is admitted only when listed; the eval suite names every mismatch with its denominator",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a scope string, a policy object holding allowed_scopes (or allowed_scopes at the top level), and an optional evals array of {id, expected, actual} cases",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "team-context-api '{\"policy\":{\"allowed_scopes\":[\"context:read\"]},\"scope\":\"context:read\"}'",
+                &["shared-sessions"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "shared-sessions",
+                &["shared-sessions"],
+                "Shared sessions over one JSON argument (Wave-6 F148): a provenance packet enters shared memory only when a distinct approver reviews it; refusals stay named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a packets array of {author, approver?, claim} rows (or one packet object); author and claim are required strings and approver must differ from author",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "shared-sessions '{\"packets\":[{\"author\":\"alice\",\"approver\":\"bob\",\"claim\":\"the window moved\"}]}'",
+                &["community-governance"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "community-governance",
+                &["community-governance"],
+                "Community/supply governance over one JSON argument (Wave-6 F158): policies are counted against their total and audits past their cadence are named overdue",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a policies array of {id, published, cadence_days, last_audit_ms} rows and an optional now_ms clock reading",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "community-governance '{\"policies\":[{\"id\":\"oss-policy\",\"published\":true,\"cadence_days\":30,\"last_audit_ms\":0}]}'",
+                &["skills-library"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "summary-proof",
+                &["summary-proof"],
+                "Proof-carrying summaries over one claims JSON argument (Wave-6 F86): each line binds a source span and ledger id into a proof; a tampered span, ledger id or descendant is refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a claims array of leaf {text, span, ledger_id} or composite {text, children} rows, or a bare array of the same; empty is an honest empty receipt",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "summary-proof '{\"claims\":[{\"text\":\"a\",\"span\":\"s1\",\"ledger_id\":\"L1\"}]}'",
+                &["teammate-persona"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "teammate-persona",
+                &["teammate-persona"],
+                "Synthetic teammate personas over one cards JSON argument (Wave-6 F87): a card ships only with an explicit synthetic flag and a non-empty label and role; anything else halts the run",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a cards array of {label, role, synthetic} rows, or a bare array; synthetic must be exactly true or the whole run halts",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "teammate-persona '{\"cards\":[{\"label\":\"scout\",\"role\":\"recon\",\"synthetic\":true}]}'",
+                &["sandbox-red-team"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sandbox-red-team",
+                &["sandbox-red-team"],
+                "Autonomous red-team campaign board over one probes JSON argument (Wave-6 F88): an escaped probe is a stop-ship refusal and an unknown verdict fails closed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a probes array of {id, verdict} rows where verdict is contained or escaped, or a bare array of the same",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sandbox-red-team '{\"probes\":[{\"id\":\"p1\",\"verdict\":\"contained\"}]}'",
+                &["memory-compile"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "memory-compile",
+                &["memory-compile"],
+                "Memory compiler over one slots/budget JSON argument (Wave-6 F89): retarget diff of added and removed names, with a verified diet fallback when a required slot does not fit",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a slots array of {name, weight, required} rows and a budget, plus optional previous names and a verify flag",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "memory-compile '{\"slots\":[{\"name\":\"core\",\"weight\":2,\"required\":true}],\"budget\":4,\"verify\":true}'",
+                &["summary-proof"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "watchdog-proposals",
+                &["watchdog-proposals"],
+                "Propose-only watchdog proposals feed (Wave-6 F90): signals and decisions fold into a precision/futility receipt; suspension is only suggested, never performed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with signals and decisions arrays and a policy object carrying min_confidence, min_precision and futility_streak",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "watchdog-proposals '{\"signals\":[{\"id\":\"s1\",\"kind\":\"k\",\"confidence\":900}],\"decisions\":[],\"policy\":{\"min_confidence\":500,\"min_precision\":700,\"futility_streak\":3}}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "twin-receipt-parity",
+                &["twin-receipt-parity"],
+                "Cross-editor twin parity (Wave-6 F94): receipts must be byte-identical across at least two distinct editors",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a receipts array of [editor, receipt] pairs (or {editor, receipt} rows), or a bare array of the same",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "twin-receipt-parity '{\"receipts\":[[\"editor-a\",\"same\"],[\"editor-b\",\"same\"]]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "index-exit-receipt",
+                &["index-exit-receipt"],
+                "Exit-ramp dry run (Wave-6 F96): a resolved index counts a bounded import plan, with no runtime import performed",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an index object (tier, symbols, edges) and an optional baseline_symbols integer for comparison",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "index-exit-receipt '{\"index\":{\"tier\":\"resolved\",\"symbols\":[\"s1\"],\"edges\":[]},\"baseline_symbols\":0}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "wiki-citation-gate",
+                &["wiki-citation-gate"],
+                "Local wiki citation gate (Wave-6 F97): a page enters the wiki only when every citation resolves to a committed file",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pages array of {path, citations} rows and a committed_files array; citations must resolve to committed files",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "wiki-citation-gate '{\"pages\":[{\"path\":\"docs/a.md\",\"citations\":[\"docs/b.md\"]}],\"committed_files\":[\"docs/b.md\"]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "custody-grants",
+                &["custody-grants"],
+                "Local custody drift board over one grants JSON argument (Wave-6 F98): a grant is suspended when its pinned digest differs from the observed one and no secret value is ever reported",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a grants array of {name, secret, pinned, observed} rows, or a single grant object, or a bare grant; a literal secret field is refused by name",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "custody-grants '{\"grants\":[{\"name\":\"g1\",\"secret\":\"slot-a\",\"pinned\":\"d1\",\"observed\":\"d1\"}]}'",
+                &["scope-subscriptions"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "scope-subscriptions",
+                &["scope-subscriptions"],
+                "Scope transitions and subscriptions over one JSON argument (Wave-6 F104): promotions, demotions and unchanged facts are receipted and a subscription fires only on change",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an ordered scopes array (low to high), a facts array of {id, from, to, verified, contradicted} rows and a subscriptions array of {id, watch} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "scope-subscriptions '{\"scopes\":[\"private\",\"team\"],\"facts\":[{\"id\":\"f1\",\"from\":\"private\",\"to\":\"team\",\"verified\":true,\"contradicted\":false}],\"subscriptions\":[{\"id\":\"s1\",\"watch\":\"f1\"}]}'",
+                &["query-verb-unifier"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "query-verb-unifier",
+                &["query-verb-unifier"],
+                "Single query admission surface over one aliases JSON argument (Wave-6 F105): aliases are admitted only at the declared precision; label drift and ambiguous names are refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a declared_precision string, an aliases array of {name, target, precision} rows and an optional fixtures array of {alias, expected_target} parity rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "query-verb-unifier '{\"declared_precision\":\"symbol\",\"aliases\":[{\"name\":\"sym\",\"target\":\"kg.symbol\",\"precision\":\"symbol\"}],\"fixtures\":[{\"alias\":\"sym\",\"expected_target\":\"kg.symbol\"}]}'",
+                &["scip-separation"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "scip-separation",
+                &["scip-separation"],
+                "Precise-import tier separation over one occurrences JSON argument (Wave-6 F107): compiler and lexical tiers stay apart and a mismatched source is refused, never relabelled",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an occurrences array of {symbol, tier, source} rows; tier is scip or lexical and source is compiler or lexical",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "scip-separation '{\"occurrences\":[{\"symbol\":\"kg.status\",\"tier\":\"scip\",\"source\":\"compiler\"}]}'",
+                &["coverage-envelope"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "coverage-envelope",
+                &["coverage-envelope"],
+                "Coverage envelopes over one shards JSON argument (Wave-6 F108): per-language and per-shard ratios travel with their denominators and an overstating shard is refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a shards array of {name, repo, language, files, covered_files} rows; covered_files must not exceed files",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "coverage-envelope '{\"shards\":[{\"name\":\"core\",\"repo\":\"cli\",\"language\":\"rust\",\"files\":10,\"covered_files\":8}]}'",
+                &["custody-grants"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "neural-symbolic-promotion",
+                &["neural-symbolic-promotion"],
+                "Neural-symbolic promotion gate over one claims JSON argument (Wave-6 F82): a claim is promoted only on a named verifier's PROVEN verdict at that verifier's tier, never on its score; conflicting verdicts abstain",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a claims array of {claim_id, score, tombstoned, verdicts} rows; each verdict names a verifier, verdict (PROVEN, REFUTED or ABSTAIN), tier and resolution",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "neural-symbolic-promotion '{\"claims\":[{\"claim_id\":\"c1\",\"score\":0.9,\"verdicts\":[{\"verifier\":\"v1\",\"verdict\":\"PROVEN\",\"tier\":\"T2\",\"resolution\":\"settled\"}]}]}'",
+                &["causal-tier-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "twin-reconcile-gate",
+                &["twin-reconcile-gate"],
+                "Codebase digital-twin missed-event gate over one JSON argument (Wave-6 F83): a swept hash snapshot decides whether the twin may claim verified, naming every missed path on a downgrade",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a pinned_root string, a root_match boolean, observed and swept path-to-hash objects and an optional truncated flag",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "twin-reconcile-gate '{\"pinned_root\":\"h1\",\"root_match\":true,\"observed\":{\"a\":\"p1\"},\"swept\":{\"a\":\"p1\"}}'",
+                &["neural-symbolic-promotion"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "skill-evolution-gate",
+                &["skill-evolution-gate"],
+                "Skill-evolution promote/rollback gate over one JSON argument (Wave-6 F84): a named human promotes, automation may only demote, and a rollback keeps the bad version in history",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a proposals array of {id, risk_class, shadow, replay_nonempty, counterevidence_open, proposer, promoter, attempted} rows and a rollbacks array of {from_digest, to_digest, actor, reason} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "skill-evolution-gate '{\"proposals\":[{\"id\":\"p1\",\"risk_class\":\"evidence-repair\",\"shadow\":\"trialled\",\"replay_nonempty\":true,\"counterevidence_open\":false,\"proposer\":\"alice\"}],\"rollbacks\":[]}'",
+                &["twin-reconcile-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "scip-tiers",
+                &["scip-tiers"],
+                "SCIP precision tiers over one JSON argument (F107): only a compiler-grade import is labelled precise; a lexical source stays lexical and an unrecognised source is reported unknown",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a sources array of strings, a single source string, or a bare array of source strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "scip-tiers '{\"sources\":[\"scip-index\",\"lexical-fallback\"]}'",
+                &["neural-symbolic"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "skill-evolution",
+                &["skill-evolution"],
+                "Skill-evolution precision core over one JSON argument (F84): per-skill precision carries its denominator, low-precision skills are named, and a rollback keeps the prior version",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a uses array of {skill, correct} rows and an optional history array of version strings",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "skill-evolution '{\"uses\":[{\"skill\":\"review\",\"correct\":true}],\"history\":[\"v1\",\"v2\"]}'",
+                &["skill-evolution-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "synthetic-personas",
+                &["synthetic-personas"],
+                "Synthetic personas over one JSON argument (F87): a labelled persona renders text with a synthetic marker and a real person id is refused",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a persona id and label (flat or nested under persona) plus an optional text, message or body to render",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "synthetic-personas '{\"id\":\"reviewer\",\"label\":\"Synthetic reviewer\"}'",
+                &["console-correctness"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "console-correctness",
+                &["console-correctness"],
+                "Console correctness over one JSON argument (F154): transcript visibility and the switch-org decision are recorded in an audit read with an explicit allow or deny",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with route_responds, cli_responds, role and target_private_to_role fields",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "console-correctness '{\"route_responds\":true,\"cli_responds\":true,\"role\":\"viewer\",\"target_private_to_role\":false}'",
+                &["synthetic-personas"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "neural-symbolic",
+                &["neural-symbolic"],
+                "Neural-symbolic promotion core over one JSON argument (F82): only a verified edge is promoted; an unverified score alone is blocked with its reason",
+                vec![
+                    ParamSpec::json(
+                        "input",
+                        "JSON object with an edges array of {from, to, score, verified} rows",
+                    )
+                    .positional(0),
+                ],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "neural-symbolic '{\"edges\":[{\"from\":\"a\",\"to\":\"b\",\"score\":0.9,\"verified\":true}]}'",
+                &["scip-tiers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "offboarding-capsule",
+                &["offboarding-capsule"],
+                "Offboarding capsule over one JSON argument (F45): a seal names its owner and items, and a revival restores only for the matching reviver",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an op of seal (owner and items string array) or revive (reviver and a capsule object)",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "offboarding-capsule '{\"op\":\"seal\",\"owner\":\"alice\",\"items\":[\"doc\"]}'",
+                &["quarantine-service"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "quarantine-service",
+                &["quarantine-service"],
+                "Quarantine service over one JSON argument (F65): local scores gate hosted scores before they propagate, with a verdict per key",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with local and hosted arrays of [key, score] pairs and an optional action of evaluate",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "quarantine-service '{\"local\":[[\"a\",0.1]],\"hosted\":[[\"a\",0.9]]}'",
+                &["offboarding-capsule"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "reference-architecture",
+                &["reference-architecture"],
+                "Reference architecture drift over one JSON argument (F156): documented claims are checked against shipped lanes and every gap is named",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with claims and lanes matrices of {name, shipped} rows or [name, boolean] pairs",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "reference-architecture '{\"claims\":[[\"docs\",true]],\"lanes\":[[\"docs\",true]]}'",
+                &["neural-symbolic"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "causal-tier-gate",
+                &["causal-tier-gate"],
+                "Causal tier-and-backtest gate over one JSON argument (Wave-6 F85): tiers come from evidence flags, never a fused confidence value, and blind backtest agreement travels with its denominator",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a candidates array of {id, in_window, cochange, typed_path, confounders_run, open_confounders, intervention_run, flipped, placebo_nonflip, confidence} rows and a backtest array of {case, top_path, accepted_fix} rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "causal-tier-gate '{\"candidates\":[{\"id\":\"c1\",\"in_window\":true,\"cochange\":true,\"typed_path\":true,\"confounders_run\":true,\"open_confounders\":0,\"intervention_run\":true,\"flipped\":true,\"placebo_nonflip\":true,\"confidence\":0.9}],\"backtest\":[{\"case\":\"b1\",\"top_path\":\"c1\",\"accepted_fix\":\"c1\"}]}'",
+                &["skill-evolution-gate"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "install-gate",
+                &["install-gate"],
+                "Install-onboarding gate over one artifacts JSON argument (Wave-6 HA-05): every artifact must be signed; one unsigned name refuses the whole set and an empty set stays empty",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an artifacts array of {name, signed} rows; a missing or malformed field is named on refusal",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "install-gate '{\"artifacts\":[{\"name\":\"binary\",\"signed\":true}]}'",
+                &["update-policy"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "help-dedupe",
+                &["help-dedupe"],
+                "Help build-once dedupe over one rows JSON argument (Wave-6 HA-12): one row per id, repeated identical text folded, conflicting text refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a rows array of {id, text} rows; an empty input builds nothing and claims no duplicates",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "help-dedupe '{\"rows\":[{\"id\":\"session\",\"text\":\"open a session\"}]}'",
+                &["help-discovery"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "key-source",
+                &["key-source"],
+                "Key-source precedence over one sources JSON argument (Wave-6 HA-29): the first present source with a non-empty value is selected; presence without a value is refused by name",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a sources array of {name, present, value} rows in read order; value is a string or null",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "key-source '{\"sources\":[{\"name\":\"env\",\"present\":true,\"value\":\"example\"}]}'",
+                &["config-layers"],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "semantic-diff",
+                &["semantic-diff"],
+                "Offline semantic-diff kernel over one snapshots JSON argument (Wave-6 F16): a bounded, I/O-free recomputation over two caller-supplied snapshots; not the full diff subsystem or a pilot gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with base and head snapshot objects, each carrying a symbols array and an optional precision label",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "semantic-diff '{\"base\":{\"symbols\":[]},\"head\":{\"symbols\":[]}}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "receipt-artifacts",
+                &["receipt-artifacts"],
+                "Shareable receipt-artefact kernel over one JSON argument (Wave-6 F71): bounded mint/verify of a labelled packet with a recomputable digest; not the full receipt subsystem or a pilot gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an action of mint or verify, a body value, an optional label, and packet_digest when verifying",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "receipt-artifacts '{\"action\":\"mint\",\"label\":\"change-1\",\"body\":{\"commit\":\"abc123\"}}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "sync-v2",
+                &["sync-v2"],
+                "Sync-v2 decision kernel over one replay JSON argument (Wave-6 F117): bounded, I/O-free replay of reservations and commits; not the full sync transport or a pilot gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a state object of head, quota_remaining and reservations, plus an ordered events array",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "sync-v2 '{\"state\":{\"head\":0,\"quota_remaining\":10,\"reservations\":[]},\"events\":[]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "blast-radius-v2",
+                &["blast-radius-v2"],
+                "Blast-radius v2 kernel over one edges JSON argument (Wave-6 F152): bounded reverse reachability over caller-supplied evidenced edges; not the full index-backed subsystem or a pilot gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with a target, an optional depth, and an edges array of id/source/target/kind/evidence rows",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "blast-radius-v2 '{\"target\":\"sym\",\"depth\":1,\"edges\":[]}'",
+                &[],
+            );
+            spec.slash.hidden = true;
+            spec
+        },
+        {
+            let mut spec = cloud_spec(
+                "release-signature",
+                &["release-signature"],
+                "Release-verification kernel over one attestations JSON argument (Wave-6 F161): bounded, I/O-free fail-closed decisions; not the full release gate or a pilot gate",
+                vec![ParamSpec::json(
+                    "input",
+                    "JSON object with an artifacts array of name/digest/signature_valid/digest_matches rows, plus optional previous_versions and rollback_to",
+                )
+                .positional(0)],
+                DangerLevel::Safe,
+                AuthLevel::None,
+                "release-signature '{\"artifacts\":[],\"previous_versions\":[],\"rollback_to\":\"\"}'",
+                &[],
             );
             spec.slash.hidden = true;
             spec
