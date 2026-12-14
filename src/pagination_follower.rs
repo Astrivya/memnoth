@@ -1,4 +1,4 @@
-//! MC-30 — a bounded follower for cursor-paginated lists.
+//! Wave-6 MC-30 — a bounded follower for cursor-paginated lists.
 //!
 //! A remote list is walked one page at a time: each page names the cursor it
 //! was fetched with and the cursor for the next page. A hostile or broken

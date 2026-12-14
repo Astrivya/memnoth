@@ -1,4 +1,4 @@
-//! F19 — parcel shipping: content-hashed shards with an integrity check.
+//! Wave-6 F19 — parcel shipping: content-hashed shards with an integrity check.
 //!
 //! A *parcel* is one sharded unit of a shipped snapshot: the shard it came
 //! from, a content hash of its bytes, and an id that binds the two. Shipping a

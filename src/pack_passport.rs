@@ -1,4 +1,4 @@
-//! F95 — the pack passport exit drill.
+//! Wave-6 F95 — the pack passport exit drill.
 //!
 //! A context pack issues a passport: the name of the pack plus the grants that
 //! travel with it. When a session ends, the caller runs an **exit drill** with
