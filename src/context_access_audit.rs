@@ -1,4 +1,4 @@
-//! F130 — context access audit: who read which context, and whether it was allowed.
+//! Wave-6 F130 — context access audit: who read which context, and whether it was allowed.
 //!
 //! A session can read a context without leaving any record of the decision.
 //! This module keeps that decision as a receipt: one row per access, with the

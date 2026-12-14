@@ -1,4 +1,4 @@
-//! F03 — consolidation scheduler: a deterministic proposal order for
+//! Wave-6 F03 — consolidation scheduler: a deterministic proposal order for
 //! consolidation work, with a hard propose-only boundary.
 //!
 //! A scheduler proposes *what to look at next*; it never decides what becomes

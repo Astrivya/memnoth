@@ -1,4 +1,4 @@
-//! F126 — cost autopilot receipt: savings measured on pilot tasks.
+//! Wave-6 F126 — cost autopilot receipt: savings measured on pilot tasks.
 //!
 //! The autopilot diets a turn (trimming context, choosing a cheaper model for
 //! low-value work) by task value. What it may claim back is only what was
