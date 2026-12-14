@@ -89,16 +89,8 @@ pub fn compute(c: &Cohort) -> Value {
     }
 
     let divisor = gcd(c.ltv_micros, c.cac_micros);
-    let numerator = if divisor == 0 {
-        c.ltv_micros
-    } else {
-        c.ltv_micros / divisor
-    };
-    let denominator = if divisor == 0 {
-        c.cac_micros
-    } else {
-        c.cac_micros / divisor
-    };
+    let numerator = c.ltv_micros.checked_div(divisor).unwrap_or(c.ltv_micros);
+    let denominator = c.cac_micros.checked_div(divisor).unwrap_or(c.cac_micros);
     let multiple = c.ltv_micros as f64 / c.cac_micros as f64;
 
     json!({

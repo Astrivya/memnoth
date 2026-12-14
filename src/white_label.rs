@@ -91,11 +91,7 @@ pub fn verdict(bundle: &Bundle) -> Value {
     let support_ok = support_load_ok(bundle);
     let spread = (bundle.revenue_micros as i128) - (bundle.cost_micros as i128);
     let spread_micros = spread.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-    let support_multiple = if bundle.baseline_hours == 0 {
-        None
-    } else {
-        Some(bundle.support_hours / bundle.baseline_hours)
-    };
+    let support_multiple = bundle.support_hours.checked_div(bundle.baseline_hours);
 
     let reason = match (spread_ok, support_ok) {
         (true, true) => None,

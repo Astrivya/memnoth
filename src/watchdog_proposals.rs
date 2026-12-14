@@ -298,11 +298,7 @@ pub fn run(input: &Value) -> Result<Value> {
     let dismissed = decisions.len() as u64 - accepted;
     let total_decisions = decisions.len() as u64;
 
-    let precision = if total_decisions == 0 {
-        None
-    } else {
-        Some(accepted * 1000 / total_decisions)
-    };
+    let precision = (accepted * 1000).checked_div(total_decisions);
     let precision_met = precision.map(|value| value >= policy.min_precision);
 
     let mut trailing_dismissals = 0u64;
