@@ -1,4 +1,4 @@
-//! F68 — regulatory evidence packs: one manifest that names exactly what
+//! Wave-6 F68 — regulatory evidence packs: one manifest that names exactly what
 //! was handed over, and can be re-checked later.
 //!
 //! A pack is built from [`Evidence`] rows. [`pack`] returns a manifest

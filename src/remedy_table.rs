@@ -1,4 +1,4 @@
-//! HA-55 error-recovery remedy table core.
+//! Wave-6 HA-55 error-recovery remedy table core.
 //!
 //! Every failure the product surfaces carries the same three things: what
 //! caused it, how to fix it, and the command to run. This module is the pure

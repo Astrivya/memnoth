@@ -1,4 +1,4 @@
-//! F35 — simulated rehearsals.
+//! Wave-6 F35 — simulated rehearsals.
 //!
 //! A rehearsal replays an incident bundle before the live incident does. This
 //! module keeps the two halves apart on purpose: [`predict`] reads the bundle
