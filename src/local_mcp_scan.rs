@@ -1,4 +1,4 @@
-//! F135 local MCP scan: the offline, deterministic core (scoring, shadowing,
+//! Wave-6 F135 local MCP scan: the offline, deterministic core (scoring, shadowing,
 //! canary honesty).
 //!
 //! This module does no I/O. It spawns no process, opens no socket, reads no

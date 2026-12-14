@@ -1,4 +1,4 @@
-//! F98 local custody: secrets stay local, reports carry names only.
+//! Wave-6 F98 local custody: secrets stay local, reports carry names only.
 //!
 //! [`Custody`] is the local inventory. A secret entry is `NAME=value` (or
 //! `NAME:value`); a bare `NAME` carries no value. A grant names the secret

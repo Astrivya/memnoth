@@ -1,4 +1,4 @@
-//! F97 — local wiki publish gate: only cited, accepted pages enter the wiki.
+//! Wave-6 F97 — local wiki publish gate: only cited, accepted pages enter the wiki.
 //!
 //! Draft pages accumulate locally, but a page joins the published wiki only
 //! when it carries citations *and* has been accepted (its file is committed).
