@@ -1,4 +1,4 @@
-//! F76 — registry listing presence.
+//! Wave-6 F76 — registry listing presence.
 //!
 //! A registry *shelf* is a namespace: a listing name of the form
 //! `shelf/listing`. [`verify`] counts the *live* listings on each shelf — a

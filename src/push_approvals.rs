@@ -1,4 +1,4 @@
-//! F127 voice/push approvals: an out-of-band approval is bound to the exact
+//! Wave-6 F127 voice/push approvals: an out-of-band approval is bound to the exact
 //! packet it approves, and it expires.
 //!
 //! A voice or push approval arrives away from the session that produced the

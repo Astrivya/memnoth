@@ -1,4 +1,4 @@
-//! F88 — autonomous red team: a campaign of sandbox probes where any single
+//! Wave-6 F88 — autonomous red team: a campaign of sandbox probes where any single
 //! sandbox escape is a stop-ship (K0) event.
 //!
 //! The gate is deliberately three-valued, because "no probe escaped" and
