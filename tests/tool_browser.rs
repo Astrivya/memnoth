@@ -9,7 +9,7 @@
 mod tool_browser;
 
 use serde_json::json;
-use tool_browser::{inspect, run, ToolMeta, MIN_HINTS, RECEIPT_SCHEMA};
+use tool_browser::{MIN_HINTS, RECEIPT_SCHEMA, ToolMeta, inspect, run};
 
 fn hints() -> Vec<String> {
     ["read_only", "non_destructive", "idempotent", "closed_world"]

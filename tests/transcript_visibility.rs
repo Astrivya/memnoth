@@ -11,7 +11,7 @@ mod transcript_visibility;
 
 use std::collections::BTreeMap;
 
-use transcript_visibility::{check, run, Error, Transcript, Value, AUDIT_ACTION, SCHEMA};
+use transcript_visibility::{AUDIT_ACTION, Error, SCHEMA, Transcript, Value, check, run};
 
 fn transcripts(entries: &[(&str, &[&str])]) -> Vec<Transcript> {
     entries
@@ -143,9 +143,11 @@ fn duplicate_id_and_empty_viewer_are_named_refusals() {
         field(&no_viewer, "status"),
         &Value::Str("refused".to_string())
     );
-    assert!(field(&no_viewer, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("viewer is empty")));
+    assert!(
+        field(&no_viewer, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("viewer is empty"))
+    );
 
     let malformed = Value::Obj(BTreeMap::from([
         ("viewer".to_string(), Value::Str("alice".to_string())),
@@ -192,13 +194,17 @@ fn empty_transcripts_are_honest_unverified() {
     assert_eq!(audit.get("recorded"), Some(&Value::Bool(true)));
     assert_eq!(audit.get("decisions"), Some(&Value::Arr(Vec::new())));
     assert_eq!(audit.get("decision"), Some(&Value::Str("none".to_string())));
-    assert!(field(&receipt, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("unverified")));
+    assert!(
+        field(&receipt, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("unverified"))
+    );
 
     let missing_viewer = Value::Obj(BTreeMap::new());
-    assert!(run(&missing_viewer)
-        .expect_err("a viewer is required")
-        .message()
-        .contains("viewer"));
+    assert!(
+        run(&missing_viewer)
+            .expect_err("a viewer is required")
+            .message()
+            .contains("viewer")
+    );
 }
