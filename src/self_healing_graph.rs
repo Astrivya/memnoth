@@ -1,4 +1,4 @@
-//! F11 — self-healing graph: remove fabricated placeholder edges.
+//! Wave-6 F11 — self-healing graph: remove fabricated placeholder edges.
 //!
 //! A healer must never make a graph *more* certain than the evidence allows.
 //! This module is the single, pure, std-only source of truth for the one safe

@@ -1,4 +1,4 @@
-//! F111 — per-MCP-server token budgets.
+//! Wave-6 F111 — per-MCP-server token budgets.
 //!
 //! An MCP call costs tokens. A single global cap cannot answer the question a
 //! person actually has: *which* server spent them? This module keeps one

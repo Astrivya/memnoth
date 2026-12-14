@@ -1,4 +1,4 @@
-//! MC-52 session-lease core: atomic fenced claims for a synced session.
+//! Wave-6 MC-52 session-lease core: atomic fenced claims for a synced session.
 //!
 //! A session lease names one holder (`session`) at one `generation`,
 //! claimed under one idempotency key (`idem_key`). [`claim`] is the
