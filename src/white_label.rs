@@ -15,8 +15,8 @@
 //! change. Empty input kills naming `no_bundle` instead of inventing zeros.
 //! There is no file, network, clock or model access.
 
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 
 /// Receipt schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-white-label/1";

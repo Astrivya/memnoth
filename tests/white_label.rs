@@ -14,7 +14,7 @@
 mod white_label;
 
 use serde_json::json;
-use white_label::{run, verdict, Bundle, KillReason, MAX_SUPPORT_MULTIPLE, SCHEMA};
+use white_label::{Bundle, KillReason, MAX_SUPPORT_MULTIPLE, SCHEMA, run, verdict};
 
 fn bundle(revenue: u64, cost: u64, support: u64, baseline: u64) -> Bundle {
     Bundle {
