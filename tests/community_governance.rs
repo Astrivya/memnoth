@@ -99,7 +99,7 @@ fn published_policies_are_counted_against_the_total() {
         }}"#,
         NOW - 10 * DAY_MS,
         NOW - 5 * DAY_MS,
-        NOW - 1 * DAY_MS,
+        NOW - DAY_MS,
     ))
     .expect("a well-formed batch must be accepted");
     assert_eq!(from_run, receipt);

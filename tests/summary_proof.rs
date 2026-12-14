@@ -89,12 +89,12 @@ fn pass_drills_and_detects_tampering_and_inheritance() {
     // Tamper with a descendant span: the leaf no longer drills, and neither
     // does the composite that inherits from it (recursive inheritance).
     fn tamper_span(line: &mut Value, target: &str, new_span: &str) {
-        if line.get("text").and_then(Value::as_str) == Some(target) {
-            if let Value::Obj(fields) = line {
-                for (key, value) in fields.iter_mut() {
-                    if key == "span" {
-                        *value = Value::Str(new_span.to_owned());
-                    }
+        if line.get("text").and_then(Value::as_str) == Some(target)
+            && let Value::Obj(fields) = line
+        {
+            for (key, value) in fields.iter_mut() {
+                if key == "span" {
+                    *value = Value::Str(new_span.to_owned());
                 }
             }
         }
