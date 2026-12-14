@@ -1,4 +1,4 @@
-//! HA-47 signed catalogue feed probe decision core.
+//! Wave-6 HA-47 signed catalogue feed probe decision core.
 //!
 //! The caller probes the catalogue feed (over loopback in tests and local
 //! runs) and supplies the outcome as a [`Feed`]: whether the feed was

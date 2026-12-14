@@ -1,4 +1,4 @@
-//! F85 — causal discovery engine (report-only candidate ranking).
+//! Wave-6 F85 — causal discovery engine (report-only candidate ranking).
 //!
 //! This module answers one narrow question: which directed pairs were
 //! repeatedly recorded with `cause` preceding `effect`, and how often? An

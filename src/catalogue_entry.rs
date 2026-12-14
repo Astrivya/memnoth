@@ -1,4 +1,4 @@
-//! MC-20 catalogue entry translation core.
+//! Wave-6 MC-20 catalogue entry translation core.
 //!
 //! A catalogue entry is translated to a receipt without any I/O: the entry
 //! is pure data (`name`, `transport`, `pinned`) supplied by the caller, and
