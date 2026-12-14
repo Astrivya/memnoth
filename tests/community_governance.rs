@@ -1,4 +1,4 @@
-//! F158 receipts: published policies are counted against their total, an
+//! Wave-6 F158 receipts: published policies are counted against their total, an
 //! unpublished policy is a named gap, and an audit past its cadence is
 //! flagged overdue at the clock reading given.
 //!

@@ -1,4 +1,4 @@
-//! F158 — community and supply governance readiness.
+//! Wave-6 F158 — community and supply governance readiness.
 //!
 //! A governance claim is only as good as its denominators. [`readiness`]
 //! takes the policies a project says it keeps — contributor governance, the
