@@ -13,7 +13,7 @@
 #[path = "../src/custody_grants.rs"]
 mod custody_grants;
 
-use custody_grants::{run, SCHEMA};
+use custody_grants::{SCHEMA, run};
 use serde_json::json;
 
 #[test]
