@@ -1,4 +1,4 @@
-//! F66 consent receipts: who consented to a retrieval, and the rule that a
+//! Wave-6 F66 consent receipts: who consented to a retrieval, and the rule that a
 //! revocation can never be undone by time.
 //!
 //! A retrieval needs a positive answer from a receipt it can name. An absent

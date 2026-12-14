@@ -1,4 +1,4 @@
-//! MC-15 mcps connect-flow state machine core: pick hosts, dry-run
+//! Wave-6 MC-15 mcps connect-flow state machine core: pick hosts, dry-run
 //! preview, write, probe, then a per-host receipt.
 //!
 //! This module does no I/O. It spawns no process, opens no socket, reads no

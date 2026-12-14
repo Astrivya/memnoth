@@ -1,4 +1,4 @@
-//! MC-57 — sync-config-migration core: versioned intent with
+//! Wave-6 MC-57 — sync-config-migration core: versioned intent with
 //! per-transaction snapshots.
 //!
 //! The saved configuration is a versioned [`Intent`]: a version number
