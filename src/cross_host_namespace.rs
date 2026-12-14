@@ -1,4 +1,4 @@
-//! F150 — cross-host namespace: one committed binding, one vault in every host.
+//! Wave-6 HA-36 — cross-host namespace (F150): one committed binding, one vault in every host.
 //!
 //! A repository commits `.memnoth/namespace.toml`. Every host's resolver reads
 //! that binding from its trusted workspace and resolves the one local vault the
