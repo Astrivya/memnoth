@@ -1,4 +1,4 @@
-//! F147 — guest / contractor scoped sharing with real expiry.
+//! Wave-6 F147 — guest / contractor scoped sharing with real expiry.
 //!
 //! A guest (or contractor) is not a member: their access is a scoped grant with
 //! a wall-clock deadline, and it stops being valid when that deadline passes.

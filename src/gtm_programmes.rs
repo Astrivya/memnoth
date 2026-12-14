@@ -1,4 +1,4 @@
-//! F168 — GTM programmes pack: cadence from shipped proof artefacts only.
+//! Wave-6 F168 — GTM programmes pack: cadence from shipped proof artefacts only.
 //!
 //! A programme is only claimed when it names the shipped proof artefact
 //! that backs it. [`readiness`] takes the programmes a pack says it runs,

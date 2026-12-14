@@ -1,4 +1,4 @@
-//! F17 — graph time machine: as-of snapshot lookup.
+//! Wave-6 F17 — graph time machine: as-of snapshot lookup.
 //!
 //! A time machine answers one question: what did the graph look like at a
 //! given moment? Given a set of timestamped snapshots, [`query`] returns the
