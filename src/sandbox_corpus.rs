@@ -233,10 +233,10 @@ fn is_prefixed_secret(token: &str) -> bool {
         "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "sk_", "xoxb-", "xoxp-", "xoxa-",
     ];
     for prefix in PREFIXES {
-        if let Some(tail) = token.strip_prefix(prefix) {
-            if tail.bytes().take_while(|b| is_token_byte(*b)).count() >= MIN_PREFIXED_TAIL_LEN {
-                return true;
-            }
+        if let Some(tail) = token.strip_prefix(prefix)
+            && tail.bytes().take_while(|b| is_token_byte(*b)).count() >= MIN_PREFIXED_TAIL_LEN
+        {
+            return true;
         }
     }
     if let Some(tail) = token.strip_prefix("AKIA") {

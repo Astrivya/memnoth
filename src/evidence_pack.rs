@@ -207,19 +207,18 @@ fn verify_receipt(manifest: &Value) -> Value {
         verified = false;
         reason = "unrecognised hash algorithm";
     }
-    if let Some(recorded) = get(manifest, "counts_by_kind").and_then(as_obj) {
-        if recorded.len() != counts.len()
+    if let Some(recorded) = get(manifest, "counts_by_kind").and_then(as_obj)
+        && (recorded.len() != counts.len()
             || counts.iter().any(|(kind, count)| {
                 recorded
                     .iter()
                     .find(|(name, _)| name == kind)
                     .and_then(|(_, value)| as_num(value))
                     != Some(*count as u64)
-            })
-        {
-            verified = false;
-            reason = "recorded counts do not match the items";
-        }
+            }))
+    {
+        verified = false;
+        reason = "recorded counts do not match the items";
     }
     if verified {
         match get(manifest, "hash").and_then(as_str) {

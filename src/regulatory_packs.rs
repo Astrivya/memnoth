@@ -158,13 +158,13 @@ pub fn pack(items: &[Evidence]) -> Value {
         "hash": pack_hash(items, &counts),
         "hash_alg": "sha256",
     });
-    if items.is_empty() {
-        if let Some(object) = manifest.as_object_mut() {
-            object.insert(
-                "note".to_string(),
-                json!("empty pack: no evidence items were supplied"),
-            );
-        }
+    if items.is_empty()
+        && let Some(object) = manifest.as_object_mut()
+    {
+        object.insert(
+            "note".to_string(),
+            json!("empty pack: no evidence items were supplied"),
+        );
     }
     manifest
 }
