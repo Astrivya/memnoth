@@ -1,4 +1,4 @@
-//! HA-28 — streaming-resilience retry core (pre-first-delta retry only).
+//! Wave-6 HA-28 — streaming-resilience retry core (pre-first-delta retry only).
 //!
 //! A streaming turn can fail in two places with very different retry
 //! safety. Before the first delta is emitted, nothing has reached the

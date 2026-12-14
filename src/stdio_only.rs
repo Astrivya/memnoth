@@ -1,4 +1,4 @@
-//! MC-06 — stdio-only refusal core.
+//! Wave-6 MC-06 — stdio-only refusal core.
 //!
 //! Only the `stdio` transport is admitted. Any other transport is refused
 //! with a named reason instead of being silently accepted or dropped:

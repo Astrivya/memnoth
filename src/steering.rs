@@ -1,4 +1,4 @@
-//! HA-18 steering interrupts: a steer raised while work is running is
+//! Wave-6 HA-18 steering interrupts: a steer raised while work is running is
 //! applied at the next tool boundary, never by discarding the running
 //! work now.
 //!
