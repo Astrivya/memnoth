@@ -1280,9 +1280,15 @@ fn consume_profile(value: &Value, path: &str, state: &mut ParseState) {
 fn push_element(value: &Value, hint: Option<Kind>, _path: &str, state: &mut ParseState) -> bool {
     match value {
         Value::String(text) => {
-            state
-                .items
-                .push(item_from_text(hint.unwrap_or(Kind::Memory), text));
+            // API page rows arrive as serialized JSON objects. Parse them so
+            // fields such as namespace survive the walk; plain text rows stay
+            // text.
+            match serde_json::from_str::<Value>(text) {
+                Ok(Value::Object(obj)) => state.items.push(item_from_object(&obj, hint)),
+                _ => state
+                    .items
+                    .push(item_from_text(hint.unwrap_or(Kind::Memory), text)),
+            }
             true
         }
         Value::Object(obj) => {
