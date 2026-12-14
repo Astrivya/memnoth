@@ -1,16 +1,20 @@
-//! F50 receipt tests: an honest dividend is reported as earned, deposits with
-//! no behaviour change trip the gaming tripwire, and every report carries its
-//! denominators — including an empty one.
+//! Wave-6 F50 - receipt tests for team memory dividends.
 //!
-//! The module is included by path so these tests run without any change to the
-//! library's module list. Integrating it into the binary only adds a `pub mod`
-//! line in `src/lib.rs`; the tests keep compiling either way.
+//! The module is included by path because another change owns the `pub mod`
+//! line in `src/lib.rs`. Each test inspects the receipt returned by `report`
+//! or `run`, since the receipt is the contract a caller actually sees.
+//!
+//! Three cases pin the contract: behaviour change earns a dividend, deposits
+//! without behaviour change name the gaming tripwire, and an empty report
+//! names `no_receipts` while keeping its denominators visible.
+
+#![allow(dead_code)]
 
 #[path = "../src/memory_dividends.rs"]
 mod memory_dividends;
 
-use memory_dividends::{Dividend, GAMING_TRIPWIRE, SCHEMA, is_gaming_tripwire, report, run};
-use serde_json::json;
+use memory_dividends::{report, run, run_json, Dividend, GAMING_TRIPWIRE, NO_RECEIPTS, SCHEMA};
+use serde_json::{json, Value};
 
 fn dividend(contributor: &str, receipts: u64, behaviour_changes: u64) -> Dividend {
     Dividend {
@@ -20,84 +24,84 @@ fn dividend(contributor: &str, receipts: u64, behaviour_changes: u64) -> Dividen
     }
 }
 
-#[test]
-fn honest_dividend_is_reported() {
-    let ds = [dividend("alice", 10, 3)];
-    assert!(!is_gaming_tripwire(&ds[0]));
-
-    let doc = report(&ds);
-    assert_eq!(doc["schema"], SCHEMA);
-    assert_eq!(doc["dividends"].as_array().unwrap().len(), 1);
-    let row = &doc["dividends"][0];
-    assert_eq!(row["contributor"], "alice");
-    assert_eq!(row["receipts"], 10);
-    assert_eq!(row["behaviour_changes"], 3);
-    assert_eq!(row["gaming_tripwire"], false);
-    assert_eq!(row["flags"], json!([]));
-    assert_eq!(doc["gaming_tripwire_count"], 0);
-    assert_eq!(doc["gaming_tripwires"], json!([]));
-    assert_eq!(doc["total_receipts"], 10);
-    assert_eq!(doc["total_behaviour_changes"], 3);
-
-    // The CLI-shaped entry point reports the same earned dividend from JSON.
-    let via_run = run(&json!({
-        "dividends": [
-            { "contributor": "alice", "receipts": 10, "behaviour_changes": 3 }
-        ]
-    }))
-    .expect("well-formed dividends parse");
-    assert_eq!(via_run["dividends"][0]["behaviour_changes"], 3);
-    assert_eq!(via_run["dividends"][0]["gaming_tripwire"], false);
-    assert_eq!(via_run["total_behaviour_changes"], 3);
+fn wire(row: &Dividend) -> Value {
+    json!({
+        "contributor": row.contributor,
+        "receipts": row.receipts,
+        "behaviour_changes": row.behaviour_changes,
+    })
 }
 
 #[test]
-fn gaming_tripwire_fires_on_deposits_without_behaviour_change() {
-    let ds = [dividend("bob", 12, 0), dividend("alice", 10, 3)];
-    assert!(is_gaming_tripwire(&ds[0]));
-    assert!(!is_gaming_tripwire(&ds[1]));
+fn behaviour_change_earns_a_dividend() {
+    let rows = vec![dividend("alpha", 4, 2), dividend("beta", 2, 1)];
 
-    let doc = report(&ds);
-    let row = &doc["dividends"][0];
-    assert_eq!(row["contributor"], "bob");
-    assert_eq!(row["receipts"], 12);
-    assert_eq!(row["behaviour_changes"], 0);
-    assert_eq!(row["gaming_tripwire"], true);
-    assert_eq!(row["flags"], json!([GAMING_TRIPWIRE]));
-    assert_eq!(doc["dividends"][1]["gaming_tripwire"], false);
-    assert_eq!(doc["gaming_tripwire_count"], 1);
-    assert_eq!(doc["gaming_tripwires"], json!(["bob"]));
+    let receipt = report(&rows);
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "earned");
+    assert_eq!(receipt["earned"], true);
+    assert!(receipt["reason"].is_null());
+    assert_eq!(receipt["gaming_tripwire"], false);
+    assert_eq!(receipt["flagged_contributors"], json!([]));
+    assert_eq!(receipt["contributors"], 2);
+    assert_eq!(receipt["total_receipts"], 6);
+    assert_eq!(receipt["total_behaviour_changes"], 3);
+    assert_eq!(receipt["rows"][0]["earned"], true);
+    assert_eq!(receipt["rows"][0]["gaming_tripwire"], false);
 
-    // A bare JSON array through `run` trips the same flag.
-    let via_run = run(&json!([
-        { "contributor": "bob", "receipts": 12, "behaviour_changes": 0 }
-    ]))
-    .expect("a bare array of dividends parses");
-    assert_eq!(via_run["dividends"][0]["flags"], json!([GAMING_TRIPWIRE]));
-    assert_eq!(via_run["gaming_tripwires"], json!(["bob"]));
+    // The CLI-facing entry point returns the same receipt from a wrapped
+    // array, a bare array and a JSON string.
+    let rendered: Vec<Value> = rows.iter().map(wire).collect();
+    let from_run = run(&json!({ "contributors": &rendered })).expect("a well-formed report passes");
+    assert_eq!(from_run, receipt);
+    let from_array = run(&json!(&rendered)).expect("a bare array passes");
+    assert_eq!(from_array, receipt);
+    let from_json =
+        run_json(&json!({ "contributors": &rendered }).to_string()).expect("a JSON string passes");
+    assert_eq!(from_json, receipt);
 }
 
 #[test]
-fn denominators_are_present_even_when_empty() {
-    let empty = report(&[]);
-    assert_eq!(empty["dividends"], json!([]));
-    assert_eq!(empty["contributors"], 0);
-    assert_eq!(empty["total_receipts"], 0);
-    assert_eq!(empty["total_behaviour_changes"], 0);
-    assert_eq!(empty["gaming_tripwire_count"], 0);
-    let denominators = &empty["denominators"];
-    assert_eq!(denominators["contributors"], 0);
-    assert_eq!(denominators["receipts"], 0);
-    assert_eq!(denominators["behaviour_changes"], 0);
+fn deposits_without_behaviour_change_name_the_gaming_tripwire() {
+    let rows = vec![dividend("alpha", 5, 0), dividend("beta", 2, 1)];
 
-    let doc = report(&[dividend("alice", 10, 3), dividend("bob", 12, 0)]);
-    let denominators = &doc["denominators"];
-    assert_eq!(denominators["contributors"], 2);
-    assert_eq!(denominators["receipts"], 22);
-    assert_eq!(denominators["behaviour_changes"], 3);
-    assert_eq!(denominators["receipts"], doc["total_receipts"]);
-    assert_eq!(
-        denominators["behaviour_changes"],
-        doc["total_behaviour_changes"]
-    );
+    let receipt = report(&rows);
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "flagged");
+    assert_eq!(receipt["earned"], false);
+    assert_eq!(receipt["reason"], GAMING_TRIPWIRE);
+    assert_eq!(receipt["gaming_tripwire"], true);
+    assert_eq!(receipt["flagged_contributors"], json!(["alpha"]));
+    assert_eq!(receipt["rows"][0]["earned"], false);
+    assert_eq!(receipt["rows"][0]["gaming_tripwire"], true);
+    assert_eq!(receipt["rows"][1]["gaming_tripwire"], false);
+
+    let rendered: Vec<Value> = rows.iter().map(wire).collect();
+    let from_run = run(&json!({ "contributors": &rendered })).expect("a flagged report is valid");
+    assert_eq!(from_run, receipt);
+
+    // A row claiming more changes than deposits is refused, never averaged.
+    let impossible = json!({ "contributors": [{
+        "contributor": "alpha", "receipts": 1, "behaviour_changes": 2
+    }]});
+    assert!(run(&impossible).is_err());
+    assert!(run(&json!({ "contributors": [{ "receipts": 1 }] })).is_err());
+}
+
+#[test]
+fn empty_report_names_no_receipts_and_keeps_denominators() {
+    let receipt = run(&json!({})).expect("an empty report is a valid receipt");
+
+    assert_eq!(receipt["schema"], SCHEMA);
+    assert_eq!(receipt["verdict"], "empty");
+    assert_eq!(receipt["earned"], false);
+    assert_eq!(receipt["reason"], NO_RECEIPTS);
+    assert_eq!(receipt["gaming_tripwire"], false);
+    assert_eq!(receipt["flagged_contributors"], json!([]));
+    assert_eq!(receipt["contributors"], 0);
+    assert_eq!(receipt["total_receipts"], 0);
+    assert_eq!(receipt["total_behaviour_changes"], 0);
+    assert_eq!(receipt["rows"], json!([]));
+    assert_eq!(report(&[]), receipt);
+    assert_eq!(run(&json!([])).expect("a bare empty array passes"), receipt);
 }

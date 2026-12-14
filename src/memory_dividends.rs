@@ -1,141 +1,168 @@
-//! F50 — team memory dividends: credit follows behaviour change, not deposits.
+//! Wave-6 F50 - team memory dividends: credit follows behaviour change, not
+//! deposits.
 //!
-//! A contributor deposits memory and collects a receipt for each deposit; a
-//! dividend is only earned when stored memory later changes behaviour. [`report`]
-//! therefore carries both numbers per contributor — `receipts` (deposits made)
-//! and `behaviour_changes` (deposits that actually changed something) — so a
-//! dividend can never be read without the denominator it was earned against.
+//! A contributor files deposit receipts for shared memory. A dividend is only
+//! earned when stored memory later changes behaviour, so [`report`] carries both
+//! numbers per contributor - `receipts` (deposits filed) and
+//! `behaviour_changes` (deposits that changed something) - and a rate can never
+//! be read without the denominator it was earned against.
 //!
 //! The gaming tripwire fires on the deposit-without-effect pattern: receipts
-//! were deposited but no behaviour changed (`receipts > 0` and
-//! `behaviour_changes == 0`). The flag is a prompt to look closer, not a verdict
-//! on intent — a contributor whose memory has simply not been reused yet trips
-//! it too, which is why the raw counts travel beside the flag.
+//! were filed but no behaviour changed. The flag is a prompt to look closer,
+//! not a verdict on intent; a contributor whose memory has simply not been
+//! reused yet trips it too, which is why the raw counts travel beside it.
 //!
-//! Denominators are always present, including for an empty report, so a rate
-//! computed downstream names its denominator instead of hiding a zero.
+//! Empty input is an honest `empty` verdict naming `no_receipts`, never a
+//! zero dressed as an achievement. Denominators are present on every receipt.
+//!
+//! This module is pure: no files, no network, no clock and no model. A caller
+//! supplies the rows as JSON and reads the receipt from [`run`].
 
-use anyhow::{Result, anyhow};
-use serde_json::{Value, json};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
 
-/// Declared schema of the report document.
+/// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-memory-dividends/1";
 
-/// Flag name recorded when deposits produced no behaviour change.
+/// Flag and reason named when deposits produced no behaviour change.
 pub const GAMING_TRIPWIRE: &str = "gaming_tripwire";
 
+/// Reason named when no deposit receipts were filed at all.
+pub const NO_RECEIPTS: &str = "no_receipts";
+
 /// One contributor's deposits and the behaviour changes they earned.
-///
-/// `receipts` counts memory deposits filed; `behaviour_changes` counts the
-/// later, recorded changes in behaviour attributed to that stored memory. Both
-/// are measured counts supplied by the caller — an absent measurement is an
-/// error in [`run`], never a silently assumed zero.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dividend {
-    /// Name of the contributor the deposits and changes are attributed to.
+    /// Contributor identity. Compared trimmed; a blank name never counts.
     pub contributor: String,
-    /// Memory deposits filed by this contributor.
+    /// Number of deposit receipts filed.
     pub receipts: u64,
-    /// Recorded behaviour changes attributed to this contributor's memory.
+    /// Number of those deposits later recorded as changing behaviour.
     pub behaviour_changes: u64,
 }
 
-/// True when deposits were made but nothing changed: the gaming tripwire.
-pub fn is_gaming_tripwire(d: &Dividend) -> bool {
-    d.receipts > 0 && d.behaviour_changes == 0
+/// Whether this row earned a dividend.
+pub fn earned(row: &Dividend) -> bool {
+    row.behaviour_changes > 0
 }
 
-/// Build the dividend report for `ds`, in input order.
-///
-/// Rows are reported as supplied — contributors with the same name are not
-/// merged — and each row carries its `gaming_tripwire` flag plus a `flags` list
-/// containing [`GAMING_TRIPWIRE`] when the tripwire fires. The document totals
-/// the deposits and changes and repeats them under `denominators`, always
-/// present even when `ds` is empty, so a downstream rate has an explicit
-/// denominator. Totals saturate rather than overflow.
-pub fn report(ds: &[Dividend]) -> Value {
-    let mut total_receipts: u64 = 0;
-    let mut total_behaviour_changes: u64 = 0;
-    let mut gaming_tripwires: Vec<String> = Vec::new();
-    let mut rows: Vec<Value> = Vec::with_capacity(ds.len());
+/// Whether this row matches the deposit-without-effect pattern.
+pub fn is_gaming_tripwire(row: &Dividend) -> bool {
+    row.receipts > 0 && row.behaviour_changes == 0
+}
 
-    for d in ds {
-        total_receipts = total_receipts.saturating_add(d.receipts);
-        total_behaviour_changes = total_behaviour_changes.saturating_add(d.behaviour_changes);
-        let tripped = is_gaming_tripwire(d);
-        if tripped {
-            gaming_tripwires.push(d.contributor.clone());
+/// Build the dividend receipt for `rows`.
+///
+/// The verdict is `empty` when no receipts were filed at all, `flagged` when
+/// any row trips the gaming tripwire, and `earned` otherwise. `reason` is
+/// non-null exactly when the verdict is not `earned`. Rows are echoed in input
+/// order, so a flag can be traced to the contributor that caused it.
+pub fn report(rows: &[Dividend]) -> Value {
+    let mut rendered = Vec::with_capacity(rows.len());
+    let mut flagged = Vec::new();
+    let mut total_receipts = 0u64;
+    let mut total_behaviour_changes = 0u64;
+
+    for row in rows {
+        let gaming = is_gaming_tripwire(row);
+        if gaming {
+            flagged.push(row.contributor.trim().to_string());
         }
-        let flags: Vec<&str> = if tripped {
-            vec![GAMING_TRIPWIRE]
-        } else {
-            Vec::new()
-        };
-        rows.push(json!({
-            "contributor": d.contributor,
-            "receipts": d.receipts,
-            "behaviour_changes": d.behaviour_changes,
-            "gaming_tripwire": tripped,
-            "flags": flags,
+        total_receipts = total_receipts.saturating_add(row.receipts);
+        total_behaviour_changes = total_behaviour_changes.saturating_add(row.behaviour_changes);
+        rendered.push(json!({
+            "contributor": row.contributor,
+            "receipts": row.receipts,
+            "behaviour_changes": row.behaviour_changes,
+            "earned": earned(row),
+            "gaming_tripwire": gaming,
         }));
     }
 
+    let (verdict, reason) = if total_receipts == 0 {
+        ("empty", Some(NO_RECEIPTS))
+    } else if !flagged.is_empty() {
+        ("flagged", Some(GAMING_TRIPWIRE))
+    } else {
+        ("earned", None)
+    };
+
     json!({
         "schema": SCHEMA,
-        "dividends": rows,
-        "contributors": ds.len(),
+        "verdict": verdict,
+        "reason": reason,
+        "earned": verdict == "earned",
+        "gaming_tripwire": !flagged.is_empty(),
+        "flagged_contributors": flagged,
+        "contributors": rows.len(),
         "total_receipts": total_receipts,
         "total_behaviour_changes": total_behaviour_changes,
-        "gaming_tripwire_count": gaming_tripwires.len(),
-        "gaming_tripwires": gaming_tripwires,
-        "denominators": {
-            "contributors": ds.len(),
-            "receipts": total_receipts,
-            "behaviour_changes": total_behaviour_changes,
-        },
+        "rows": rendered,
     })
 }
 
-/// CLI-shaped entry point: read dividends from JSON and return the report.
+/// CLI-shaped entry point: read a `contributors` array (or pass the array
+/// directly) and return the [`report`] receipt.
 ///
-/// Accepts `{"dividends": [...]}` or a bare array of dividend objects. Each
-/// object must name a non-empty `contributor` and carry `receipts` and
-/// `behaviour_changes` as non-negative integers; a missing or malformed field
-/// is an error rather than an assumed zero.
+/// Missing or null contributors is an empty report, which names `no_receipts`.
+/// A blank contributor, a non-integer count, or more behaviour changes than
+/// receipts is an error rather than a silently accepted row: a row that cannot
+/// be true must never produce a clean dividend.
 pub fn run(args: &Value) -> Result<Value> {
-    Ok(report(&dividends_from(args)?))
-}
-
-fn dividends_from(args: &Value) -> Result<Vec<Dividend>> {
-    let array = match args {
-        Value::Array(rows) => rows,
-        _ => args
-            .get("dividends")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("missing 'dividends' array"))?,
+    let raw = if args.is_array() {
+        args
+    } else if args.is_object() {
+        args.get("contributors").unwrap_or(&Value::Null)
+    } else {
+        bail!("dividend input must be a JSON object or array");
     };
-    array
-        .iter()
-        .enumerate()
-        .map(|(index, row)| dividend_from(row, index))
-        .collect()
+    let rows = match raw {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items.iter().map(parse_row).collect::<Result<Vec<_>>>()?,
+        _ => bail!("`contributors` must be an array"),
+    };
+    Ok(report(&rows))
 }
 
-fn dividend_from(row: &Value, index: usize) -> Result<Dividend> {
-    let contributor = row
+/// Convenience wrapper for callers holding a JSON string instead of a [`Value`].
+pub fn run_json(args_json: &str) -> Result<Value> {
+    let args: Value = serde_json::from_str(args_json).context("invalid dividend arguments")?;
+    run(&args)
+}
+
+/// Decode one `{contributor, receipts, behaviour_changes}` row. Counts default
+/// to zero when absent; the contributor is required and must not be blank.
+fn parse_row(value: &Value) -> Result<Dividend> {
+    if !value.is_object() {
+        bail!("each contributor row must be an object");
+    }
+    let contributor = value
         .get("contributor")
         .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
-        .ok_or_else(|| anyhow!("dividends[{index}] missing 'contributor' string"))?;
+        .ok_or_else(|| anyhow!("row.contributor must be a string"))?;
+    if contributor.trim().is_empty() {
+        bail!("row.contributor must not be blank");
+    }
+    let receipts = count_field(value, "receipts")?;
+    let behaviour_changes = count_field(value, "behaviour_changes")?;
+    if behaviour_changes > receipts {
+        bail!("row.behaviour_changes cannot exceed row.receipts");
+    }
     Ok(Dividend {
         contributor: contributor.to_string(),
-        receipts: count(row, index, "receipts")?,
-        behaviour_changes: count(row, index, "behaviour_changes")?,
+        receipts,
+        behaviour_changes,
     })
 }
 
-fn count(row: &Value, index: usize, key: &str) -> Result<u64> {
-    row.get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("dividends[{index}] missing '{key}' non-negative integer count"))
+/// An unsigned count defaulting to zero when absent or null; any other type is
+/// an error naming the field.
+fn count_field(obj: &Value, key: &str) -> Result<u64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| anyhow!("`{key}` must be an unsigned integer")),
+        Some(_) => bail!("`{key}` must be an unsigned integer"),
+    }
 }
