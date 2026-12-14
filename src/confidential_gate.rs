@@ -59,10 +59,12 @@ pub fn verdict(m: &Measurement) -> Value {
     } else {
         Some((m.cost_micros as u128) <= (m.baseline_micros as u128) * (m.n as u128))
     };
-    let (mean_cost_micros, mean_remainder_micros) = if m.n == 0 {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(m.cost_micros / m.n), json!(m.cost_micros % m.n))
+    let (mean_cost_micros, mean_remainder_micros) = match (
+        m.cost_micros.checked_div(m.n),
+        m.cost_micros.checked_rem(m.n),
+    ) {
+        (Some(mean), Some(remainder)) => (json!(mean), json!(remainder)),
+        _ => (Value::Null, Value::Null),
     };
 
     let (verdict, reason) = if m.n == 0 {

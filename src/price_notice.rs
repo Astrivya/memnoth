@@ -71,7 +71,7 @@ fn clamp_u64(value: i128) -> u64 {
 pub fn check(c: &Change) -> Value {
     let gap_ms = i128::from(c.effective_at_ms) - i128::from(c.announced_at_ms);
     let notice_days = gap_ms.div_euclid(DAY_MS);
-    let shortfall_ms = (i128::try_from(REQUIRED_NOTICE_MS).unwrap_or(i128::MAX) - gap_ms).max(0);
+    let shortfall_ms = (i128::from(REQUIRED_NOTICE_MS) - gap_ms).max(0);
     let shortfall_days = if shortfall_ms == 0 {
         0
     } else {
@@ -80,7 +80,7 @@ pub fn check(c: &Change) -> Value {
 
     let mut violation_codes: Vec<&str> = Vec::new();
     let mut violations: Vec<String> = Vec::new();
-    if gap_ms < i128::try_from(REQUIRED_NOTICE_MS).unwrap_or(i128::MAX) {
+    if gap_ms < i128::from(REQUIRED_NOTICE_MS) {
         violation_codes.push(VIOLATION_SHORT_NOTICE);
         violations.push(format!(
             "short_notice: notice period is {notice_days} days, below the required \

@@ -75,11 +75,9 @@ pub fn plan(tools: &[ToolMeta], query: &str) -> Value {
 
     let total_bytes = loaded_bytes.saturating_add(deferred_bytes);
     let saved_bytes = total_bytes.saturating_sub(loaded_bytes);
-    let saved_percent = if total_bytes > 0 {
-        (saved_bytes.saturating_mul(100)) / total_bytes
-    } else {
-        0
-    };
+    let saved_percent = (saved_bytes.saturating_mul(100))
+        .checked_div(total_bytes)
+        .unwrap_or(0);
     let loaded_count = loaded.len();
     let deferred_count = deferred.len();
 
