@@ -4941,6 +4941,26 @@ fn chunk_chars(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// Heads of CLI verbs the session has no inline implementation for.
+///
+/// The registry is the single source of truth: every documented verb must
+/// resolve to something the session can say, and a hidden verb's honest answer
+/// is a pointer to a terminal rather than `Unknown`. `/session` is the one
+/// deliberate exception — `/sessions` is the single surface for conversations.
+fn terminal_only_verb(head: &str) -> bool {
+    static VERBS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    VERBS
+        .get_or_init(|| {
+            memnoth_command::build_p0_registry()
+                .build()
+                .all()
+                .filter_map(|spec| spec.cli_path.first().cloned())
+                .filter(|name| name != "session")
+                .collect()
+        })
+        .contains(head)
+}
+
 /// Parse one submitted line.
 pub fn parse_line(raw: &str) -> Parsed {
     parse_line_inner(raw, true)
@@ -5534,6 +5554,14 @@ fn parse_line_inner(raw: &str, suggest: bool) -> Parsed {
                 json: false,
             }),
         })),
+        // Hidden registry verbs have no inline session implementation, but the
+        // command list, completions and `/help` still name them. Answer with an
+        // honest pointer to the terminal instead of `Unknown`, so a documented
+        // command is never a dead end. `/session` is excluded above because
+        // `/sessions` is the one surface for conversations.
+        other if terminal_only_verb(other) => Parsed::Info(format!(
+            "`mn {other}` runs in a terminal — type /help for the commands this session runs"
+        )),
         other => Parsed::Unknown(if suggest {
             unknown_command(other)
         } else {
