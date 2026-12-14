@@ -1,4 +1,4 @@
-//! HA-22 permission-approvals classification core: one table classifies every
+//! Wave-6 HA-22 permission-approvals classification core: one table classifies every
 //! tool, and the audit screen is checked against that same table.
 //!
 //! The bug this guards against is a screen that says one thing and behaviour

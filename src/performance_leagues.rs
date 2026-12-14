@@ -1,4 +1,4 @@
-//! F34 — agent performance leagues: a bundle schema and admission gate.
+//! Wave-6 F34 — agent performance leagues: a bundle schema and admission gate.
 //!
 //! A league is worth running only when enough external entrants have
 //! submitted and a report hash binds the bundle to the report it describes.

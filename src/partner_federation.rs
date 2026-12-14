@@ -1,4 +1,4 @@
-//! F49 partner-federated memory: bilateral disclosure under a signed agreement.
+//! Wave-6 F49 partner-federated memory: bilateral disclosure under a signed agreement.
 //!
 //! Memory crosses to a partner only under an [`Agreement`] both sides can name:
 //! a signed, unrevoked agreement admits exactly the scopes it lists, and nothing
