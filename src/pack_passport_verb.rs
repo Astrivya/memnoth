@@ -18,13 +18,14 @@ use crate::pack_passport;
 pub struct PackPassportArgs {
     /// Passport JSON: `{"pack":"…","grants":[…]}` plus an optional
     /// `"cancelled":true|false` flag, nested under `"passport"` or flat.
+    /// Named `input`, not `json`: the global `--json` flag owns that id.
     #[arg(value_name = "JSON")]
-    pub json: String,
+    pub input: String,
 }
 
 /// Run the exit drill for the passport named by the JSON argument.
 pub fn run(args: &PackPassportArgs) -> Result<Value> {
     let value: Value =
-        serde_json::from_str(&args.json).map_err(|error| anyhow!("passport JSON: {error}"))?;
+        serde_json::from_str(&args.input).map_err(|error| anyhow!("passport JSON: {error}"))?;
     pack_passport::run(&value)
 }

@@ -17,8 +17,9 @@ use crate::bitemporal_proof::{Assertion, Value, from_json, pack, verify};
 #[derive(Debug, Clone, Args)]
 pub struct BitemporalProofArgs {
     /// Assertion JSON to seal, or proof-pack JSON (with `tag`) to verify.
+    /// Named `input`, not `json`: the global `--json` flag owns that id.
     #[arg(value_name = "JSON")]
-    pub json: String,
+    pub input: String,
 
     /// Shared secret for HMAC-SHA256. Falls back to `$MEMNOTH_PROOF_SECRET`.
     #[arg(long, value_name = "SECRET")]
@@ -42,7 +43,7 @@ pub fn run(args: &BitemporalProofArgs) -> Result<JsonValue> {
             anyhow!("--secret or $MEMNOTH_PROOF_SECRET is required to seal or verify a proof pack")
         })?;
 
-    let received = from_json(&args.json)
+    let received = from_json(&args.input)
         .ok_or_else(|| anyhow!("assertion JSON must be a single JSON object"))?;
 
     let Value::Obj(fields) = &received else {
