@@ -1,4 +1,4 @@
-//! Standalone YAML block core: render one server entry as a self-contained
+//! Wave-6 MC-11 — Standalone YAML block core: render one server entry as a self-contained
 //! block, with a per-server working directory.
 //!
 //! The caller supplies one [`Server`] and gets back only that server's block.

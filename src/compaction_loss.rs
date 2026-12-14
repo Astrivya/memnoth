@@ -1,4 +1,4 @@
-//! Compaction loss accounting: one record per compaction event (F101 slice 1).
+//! Wave-6 HA-16 — Compaction loss accounting: one record per compaction event (F101 slice 1).
 //!
 //! Compaction partitions a history into kept-verbatim / tail-kept /
 //! summarised / dropped. Until now the in-turn selection path discarded its

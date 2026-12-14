@@ -1,4 +1,4 @@
-//! Declared `mn-handoff/1` session bundles and their reconciliation.
+//! Wave-6 F115 — Declared `mn-handoff/1` session bundles and their reconciliation.
 //!
 //! P22-049 defines a versioned handoff shape that carries the state a second
 //! machine needs to continue a task: goals, constraints, the repository
