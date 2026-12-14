@@ -7,8 +7,8 @@
 #[path = "../src/capability_receipt.rs"]
 mod capability_receipt;
 
-use capability_receipt::{receipt, run, MeterDef, SCHEMA};
-use serde_json::{json, Value};
+use capability_receipt::{MeterDef, SCHEMA, receipt, run};
+use serde_json::{Value, json};
 
 fn meter() -> MeterDef {
     MeterDef {

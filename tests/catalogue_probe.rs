@@ -10,7 +10,7 @@
 #[path = "../src/catalogue_probe.rs"]
 mod catalogue_probe;
 
-use catalogue_probe::{probe, run, Feed, KILL_UNSIGNED_FEED, SCHEMA};
+use catalogue_probe::{Feed, KILL_UNSIGNED_FEED, SCHEMA, probe, run};
 use serde_json::json;
 
 fn feed(signed: bool, reachable: bool, entries: usize) -> Feed {

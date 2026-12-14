@@ -11,7 +11,7 @@ mod claim_revision;
 
 use std::collections::BTreeMap;
 
-use claim_revision::{check, run, Claim, Error, LaneReceipt, Value, SCHEMA};
+use claim_revision::{Claim, Error, LaneReceipt, SCHEMA, Value, check, run};
 
 fn entries(rows: &[(&str, u64, bool)]) -> Value {
     Value::Arr(
@@ -73,9 +73,11 @@ fn aligned_claims_pass() {
     assert_eq!(field(&receipt, "passed"), &Value::Bool(true));
     assert_eq!(field(&receipt, "verified"), &Value::Bool(true));
     assert_eq!(field(&receipt, "status"), &Value::Str("pass".to_string()));
-    assert!(field(&receipt, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("2 of 2")));
+    assert!(
+        field(&receipt, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("2 of 2"))
+    );
 }
 
 /// Stale, unbacked, mismatched, and repeated claims are named refusals;
@@ -120,10 +122,12 @@ fn misaligned_claims_are_named_refusals() {
         .iter()
         .find(|row| row.get("lane") == Some(&Value::Str("stale".to_string())))
         .expect("stale lane is named");
-    assert!(stale
-        .get("reason")
-        .and_then(Value::as_str)
-        .is_some_and(|reason| reason.contains("revision")));
+    assert!(
+        stale
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason.contains("revision"))
+    );
 
     let duplicated = run(&args(
         &[("lane-a", 2, true), ("lane-a", 2, true)],
@@ -181,9 +185,11 @@ fn empty_claims_are_honest_unverified() {
         field(&receipt, "status"),
         &Value::Str("unverified".to_string())
     );
-    assert!(field(&receipt, "reason")
-        .as_str()
-        .is_some_and(|reason| reason.contains("unverified")));
+    assert!(
+        field(&receipt, "reason")
+            .as_str()
+            .is_some_and(|reason| reason.contains("unverified"))
+    );
 
     let unbacked = run(&args(&[("lane-a", 2, true)], &[])).expect("missing receipts are named");
     assert_eq!(
