@@ -2075,7 +2075,7 @@ mod tests {
             let from_order: Vec<&str> = order
                 .iter()
                 .copied()
-                .filter(|label| tier_allows(*label, minimum) == Ok(true))
+                .filter(|label| tier_allows(label, minimum) == Ok(true))
                 .collect();
             assert_eq!(admitted, from_order, "minimum={minimum} via tier_order");
         }
@@ -2755,10 +2755,13 @@ mod tests {
         assert_eq!(rendered, render_outcome_batch(&tiers));
     }
 
+    type TierCase = (&'static [&'static str], (usize, usize, usize));
+    type ConsentCase<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+
     #[test]
     fn outcome_counts_empty_and_each_single_tier() {
         // Tuple order is (deny, ask, allow): T0 denies, T1/T2 ask, T3 allows.
-        let cases: [(&[&str], (usize, usize, usize)); 5] = [
+        let cases: [TierCase; 5] = [
             (&[], (0, 0, 0)),
             (&["T0"], (1, 0, 0)),
             (&["T1"], (0, 1, 0)),
@@ -2773,7 +2776,7 @@ mod tests {
     #[test]
     fn outcome_counts_mixed_tiers_tallies_each_bucket_exactly() {
         // The sum of the three buckets is exactly the number of input tiers.
-        let cases: [(&[&str], (usize, usize, usize)); 4] = [
+        let cases: [TierCase; 4] = [
             (&["T0", "T1", "T2", "T3"], (1, 2, 1)),
             (&["T3", "T0", "T3", "T2"], (1, 1, 2)),
             (&["T2", "T2", "T0", "T1", "T3"], (1, 3, 1)),
@@ -2793,7 +2796,7 @@ mod tests {
     #[test]
     fn outcome_counts_keeps_duplicates_counts_per_occurrence() {
         // One tally per input occurrence, regardless of where it came from.
-        let cases: [(&[&str], (usize, usize, usize)); 3] = [
+        let cases: [TierCase; 3] = [
             (&["T1", "T1", "T1"], (0, 3, 0)),
             (&["T3", "T3"], (0, 0, 2)),
             (&["T4", "T4", "T4"], (3, 0, 0)),
@@ -3275,7 +3278,7 @@ mod tests {
         // Duplicates are kept, case variants respect the exact match, and an
         // empty slice yields an empty vector.
         let deny = (Tier::T0.as_str(), DecisionOutcome::Deny.as_str());
-        let cases: [(&[&str], &[(&str, &str)]); 7] = [
+        let cases: [ConsentCase; 7] = [
             (&[], &[]),
             (
                 &["T0", "T1", "T2", "T3"],
@@ -3517,7 +3520,7 @@ mod tests {
         let ask_t1 = (Tier::T1.as_str(), DecisionOutcome::Ask.as_str());
         let ask_t2 = (Tier::T2.as_str(), DecisionOutcome::Ask.as_str());
         let allow_t3 = (Tier::T3.as_str(), DecisionOutcome::Allow.as_str());
-        let cases: [(&[&str], &[(&str, &str)]); 11] = [
+        let cases: [ConsentCase; 11] = [
             (&[], &[]),
             (&["T0"], &[deny_pair]),
             (&["T1"], &[ask_t1]),

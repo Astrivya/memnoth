@@ -3013,7 +3013,7 @@ pub fn build_p0_registry() -> RegistryBuilder {
                     ParamSpec::string_opt("channel", "Release channel to check/use", ""),
                     ParamSpec::string_opt(
                         "version",
-                        "Specific version to install (e.g. 0.2.0)",
+                        "Specific version to install (e.g. 0.2.8)",
                         "",
                     ),
                     ParamSpec::bool(
