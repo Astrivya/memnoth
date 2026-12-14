@@ -1,4 +1,4 @@
-//! F32 — agent labor marketplace kernel: escrow and dispute core only.
+//! Wave-6 F32 — agent labor marketplace kernel: escrow and dispute core only.
 //!
 //! This is the kernel, not a marketplace. It holds no listings beyond the one
 //! handed to [`settle`], discovers no workers, matches no offers, keeps no

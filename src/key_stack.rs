@@ -1,4 +1,4 @@
-//! HA-14 — keyboard stack: every Esc / Ctrl+C peels exactly one layer.
+//! Wave-6 HA-14 — keyboard stack: every Esc / Ctrl+C peels exactly one layer.
 //!
 //! Nested surfaces (a modal over a palette over the session, for example)
 //! pile up in a stack. The invariant of this module is deliberately small:

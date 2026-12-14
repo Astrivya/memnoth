@@ -1,4 +1,4 @@
-//! HA-01 — leaf parity between the clap command surface and the registry.
+//! Wave-6 HA-01 — leaf parity between the clap command surface and the registry.
 //!
 //! This is a pure core. It answers one narrow question in both directions:
 //! does every leaf command clap parses have a registry row, and does every
