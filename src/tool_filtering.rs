@@ -1,4 +1,4 @@
-//! Host tool filtering by intersection only (MC-37).
+//! Wave-6 MC-37 — host tool filtering by intersection only.
 //!
 //! A host admits a fixed set of tools. A profile may only narrow that set
 //! further, and a deny list may only remove from it. Filtering is therefore

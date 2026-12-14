@@ -1,4 +1,4 @@
-//! Host workspace root / cwd resolution (MC-34).
+//! Wave-6 MC-34 — host workspace root / cwd resolution.
 //!
 //! One root decides where a host session reads from, so the choice must be
 //! deterministic however many hosts report one. [`resolve`] applies a fixed

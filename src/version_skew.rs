@@ -1,4 +1,4 @@
-//! MC-38 — version-skew re-verification after an update.
+//! Wave-6 MC-38 — version-skew re-verification after an update.
 //!
 //! This is a pure core. It answers one narrow question: after the binary is
 //! replaced, does every host registration still describe the build that is
