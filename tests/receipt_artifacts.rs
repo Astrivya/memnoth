@@ -8,7 +8,7 @@
 #[path = "../src/receipt_artifacts.rs"]
 mod receipt_artifacts;
 
-use receipt_artifacts::{run, Value};
+use receipt_artifacts::{Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -102,11 +102,13 @@ fn tampered_body_is_a_named_refusal_never_a_reproduction() {
         "refused_never_reproduces"
     )));
     // Missing digest is a hard refusal, not a guess.
-    assert!(run(&Value::Obj(vec![
-        ("action".to_owned(), Value::Str("verify".to_owned())),
-        ("body".to_owned(), body()),
-    ]))
-    .is_err());
+    assert!(
+        run(&Value::Obj(vec![
+            ("action".to_owned(), Value::Str("verify".to_owned())),
+            ("body".to_owned(), body()),
+        ]))
+        .is_err()
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@
 #[path = "../src/sync_v2.rs"]
 mod sync_v2;
 
-use sync_v2::{run, Value};
+use sync_v2::{Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -148,11 +148,13 @@ fn stale_head_and_concurrent_reservation_are_atomic_refusals() {
         field(&result, "invariant"),
         "counts_reconcile"
     )));
-    assert!(run(&Value::Obj(vec![(
-        "events".to_owned(),
-        Value::Arr(Vec::new())
-    )]))
-    .is_err());
+    assert!(
+        run(&Value::Obj(vec![(
+            "events".to_owned(),
+            Value::Arr(Vec::new())
+        )]))
+        .is_err()
+    );
 }
 
 #[test]

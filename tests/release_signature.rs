@@ -8,7 +8,7 @@
 #[path = "../src/release_signature.rs"]
 mod release_signature;
 
-use release_signature::{run, Value};
+use release_signature::{Value, run};
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value
@@ -123,15 +123,17 @@ fn unsigned_or_mismatched_artifacts_and_absent_rollback_are_refused() {
     );
     assert!(as_bool(field(field(&result, "invariant"), "fail_closed")));
     // Duplicate artifact names are a hard refusal rather than a silent merge.
-    assert!(run(&input(
-        vec![
-            artifact("dup", "aa", true, true),
-            artifact("dup", "bb", true, true),
-        ],
-        &[],
-        "",
-    ))
-    .is_err());
+    assert!(
+        run(&input(
+            vec![
+                artifact("dup", "aa", true, true),
+                artifact("dup", "bb", true, true),
+            ],
+            &[],
+            "",
+        ))
+        .is_err()
+    );
 }
 
 #[test]
