@@ -102,7 +102,7 @@ fn env_ref(name: &str) -> String {
 fn scrub(text: &str, env: &[(String, String)]) -> String {
     let mut out = text.to_string();
     let mut pairs: Vec<&(String, String)> = env.iter().filter(|(_, v)| !v.is_empty()).collect();
-    pairs.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
     for (name, value) in pairs {
         out = out.replace(value, &env_ref(name));
     }

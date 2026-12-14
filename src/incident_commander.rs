@@ -60,7 +60,7 @@ pub fn bind_hash(bytes: &[u8]) -> String {
         0x5be0cd19,
     ];
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut words = [0_u32; 64];
         for (index, word) in words[..16].iter_mut().enumerate() {
             let offset = index * 4;

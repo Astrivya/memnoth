@@ -175,15 +175,16 @@ pub fn shadow(names: &[String]) -> Vec<Finding> {
                 continue;
             }
 
-            if let Some(remainder) = candidate_folded.strip_prefix(base_folded.as_str()) {
-                if !remainder.is_empty() && remainder.chars().next().is_some_and(is_separator) {
-                    findings.push(Finding {
-                        name: candidate.clone(),
-                        shadowed: base.clone(),
-                        kind: ShadowKind::PrefixImpersonation,
-                    });
-                    continue;
-                }
+            if let Some(remainder) = candidate_folded.strip_prefix(base_folded.as_str())
+                && !remainder.is_empty()
+                && remainder.chars().next().is_some_and(is_separator)
+            {
+                findings.push(Finding {
+                    name: candidate.clone(),
+                    shadowed: base.clone(),
+                    kind: ShadowKind::PrefixImpersonation,
+                });
+                continue;
             }
 
             if let Some(pos) = candidate_folded.find(base_folded.as_str()) {
