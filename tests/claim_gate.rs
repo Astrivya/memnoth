@@ -9,7 +9,7 @@
 mod claim_gate;
 
 use claim_gate::{EMPTY_NOTE, SCHEMA, UNGATED, run};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// Conforming evidence: every lane carries the caller's gate flag.
 #[test]

@@ -107,8 +107,8 @@ fn receipt_artefact_backed_programmes_are_counted() {
             ]
         }}"#,
         NOW - 2 * DAY_MS,
-        NOW - 1 * DAY_MS,
-        NOW - 1 * DAY_MS,
+        NOW - DAY_MS,
+        NOW - DAY_MS,
     ))
     .expect("a well-formed batch must be accepted");
     assert_eq!(from_run, receipt);
@@ -170,7 +170,7 @@ fn receipt_missing_artefact_is_a_gap() {
     // The same gap is reported through `run`, not dropped from the count.
     let from_run = run_json(&format!(
         r#"{{"now_ms": {NOW}, "programmes": [{{"id": "pricing-review", "artefact": null, "cadence_days": 14, "last_run_ms": {}}}]}}"#,
-        NOW - 1 * DAY_MS,
+        NOW - DAY_MS,
     ))
     .expect("a batch with a missing artefact still receipts");
     assert_eq!(num(&from_run, "total"), 1);

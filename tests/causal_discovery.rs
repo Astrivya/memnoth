@@ -54,7 +54,7 @@ fn field_str<'a>(receipt: &'a Value, key: &str) -> &'a str {
     }
 }
 
-fn edges<'a>(receipt: &'a Value) -> &'a [Value] {
+fn edges(receipt: &Value) -> &[Value] {
     match field(receipt, "edges") {
         Some(Value::Arr(rows)) => rows,
         other => panic!("receipt field edges is not an array: {other:?}"),
