@@ -1,4 +1,4 @@
-//! F13 — the CLI receipt for the offline retrieval experiments.
+//! Wave-6 F13 — the CLI receipt for the offline retrieval experiments.
 //!
 //! [`crate::retrieval_experiments`] is a pure core: it replays four arms over a
 //! committed fixture, but nothing dispatches to it. This file is the thin verb

@@ -1,4 +1,4 @@
-//! F102 — review inbox: approve, decline and undo inferred memories.
+//! Wave-6 F102 — review inbox: approve, decline and undo inferred memories.
 //!
 //! An inferred memory is a claim nobody stated: a reflection, a consolidation
 //! derive, a child-agent proposal, or a low-confidence extraction. It lands in

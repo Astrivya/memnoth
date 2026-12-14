@@ -1,4 +1,4 @@
-//! F129 — CI/review context bots: pre-merge governed checks.
+//! Wave-6 F129 — CI/review context bots: pre-merge governed checks.
 //!
 //! A bot suggestion is a claim about a changed file, made before merge. The
 //! governance rule here is receipt-carrying: a suggestion exists only when it
