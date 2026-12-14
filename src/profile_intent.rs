@@ -1,4 +1,4 @@
-//! MC-19 mcps profile intent precedence: the core that decides whether a
+//! Wave-6 MC-19 mcps profile intent precedence: the core that decides whether a
 //! profile is enabled from what each layer said.
 //!
 //! Intent for one profile can arrive from four layers, ordered here from

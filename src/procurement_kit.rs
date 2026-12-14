@@ -1,4 +1,4 @@
-//! F170 procurement kit: security-questionnaire answers resolve only to
+//! Wave-6 F170 procurement kit: security-questionnaire answers resolve only to
 //! dated evidence artefacts.
 //!
 //! A questionnaire answer is not resolved because somebody typed an answer

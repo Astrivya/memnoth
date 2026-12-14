@@ -1,4 +1,4 @@
-//! MC-05 — project-scope template core: one stdio entry per scope.
+//! Wave-6 MC-05 — project-scope template core: one stdio entry per scope.
 //!
 //! [`template`] builds the settings entry for a named server under the
 //! `mcpServers` key. The first element of `argv` is the command and the
