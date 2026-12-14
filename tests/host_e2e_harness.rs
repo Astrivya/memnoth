@@ -37,7 +37,7 @@ fn args_for(fixtures: &[Fixture]) -> Value {
     Value::Obj(BTreeMap::from([("fixtures".to_owned(), Value::Arr(rows))]))
 }
 
-fn hosts<'a>(receipt: &'a Value) -> &'a [Value] {
+fn hosts(receipt: &Value) -> &[Value] {
     receipt
         .get("hosts")
         .and_then(Value::as_array)

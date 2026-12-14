@@ -146,8 +146,8 @@ fn receipt_tiers_follow_evidence_not_confidence() {
     assert_eq!(as_num(field(&received, "correlated")), 1);
     assert_eq!(as_num(field(&received, "refuted_by_intervention")), 1);
     assert_eq!(as_num(field(&received, "insufficient")), 1);
-    assert_eq!(as_bool(field(&received, "confidence_fused")), false);
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
+    assert!(!as_bool(field(&received, "confidence_fused")));
+    assert!(as_bool(field(&received, "reconciled")));
     assert_eq!(as_num(field(&received, "top_path_num")), 1);
     assert_eq!(as_num(field(&received, "top_path_den")), 2);
 
@@ -168,7 +168,7 @@ fn receipt_tiers_follow_evidence_not_confidence() {
 /// named reason instead of being given a tier.
 #[test]
 fn receipt_malformed_and_unsupported_candidates_are_refused() {
-    let cases = vec![
+    let cases = [
         Value::Obj(vec![("in_window".to_owned(), Value::Bool(true))]),
         Value::Obj(vec![
             ("id".to_owned(), Value::Str("c".to_owned())),
@@ -237,7 +237,7 @@ fn receipt_malformed_and_unsupported_candidates_are_refused() {
 fn receipt_empty_inputs_are_honest() {
     let received = receipt(vec![], vec![]);
     assert_eq!(as_str(field(&received, "schema")), SCHEMA);
-    assert_eq!(as_bool(field(&received, "empty")), true);
+    assert!(as_bool(field(&received, "empty")));
     for key in [
         "count",
         "correlated",
@@ -251,5 +251,5 @@ fn receipt_empty_inputs_are_honest() {
     assert!(matches!(field(&received, "top_path_num"), Value::Null));
     assert!(matches!(field(&received, "top_path_den"), Value::Null));
     assert!(as_arr(field(&received, "candidates")).is_empty());
-    assert_eq!(as_bool(field(&received, "reconciled")), true);
+    assert!(as_bool(field(&received, "reconciled")));
 }
