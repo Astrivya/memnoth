@@ -69,7 +69,7 @@ pub fn propose(drafts: &mut Vec<Draft>, content: &str) {
 /// An unknown id is refused with an error naming that id, and the vector is
 /// left untouched. Approving an already approved draft is a harmless no-op —
 /// the gate is open, not stacked.
-pub fn approve(drafts: &mut Vec<Draft>, id: &str) -> Result<()> {
+pub fn approve(drafts: &mut [Draft], id: &str) -> Result<()> {
     let Some(draft) = drafts.iter_mut().find(|draft| draft.id == id) else {
         return Err(anyhow!("dreaming approval refused: no draft with id {id}"));
     };

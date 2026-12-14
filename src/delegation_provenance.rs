@@ -102,7 +102,8 @@ pub fn orphans(links: &[Link]) -> Vec<String> {
     chain_membership(links, &chain)
         .into_iter()
         .zip(links)
-        .filter_map(|(on_chain, link)| (!on_chain).then(|| link.child.clone()))
+        .filter(|&(on_chain, _link)| !on_chain)
+        .map(|(_on_chain, link)| link.child.clone())
         .collect()
 }
 

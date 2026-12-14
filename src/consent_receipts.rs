@@ -101,12 +101,12 @@ pub fn may_retrieve(consents: &[Consent], subject: &str, now_ms: u64) -> bool {
 /// timestamp. Unknown subjects are a no-op. The receipts stay in the vector —
 /// a revoked receipt is the evidence that a subject must not be resurrected —
 /// so nothing is removed here.
-pub fn revoke(consents: &mut Vec<Consent>, subject: &str, now_ms: u64) {
+pub fn revoke(consents: &mut [Consent], subject: &str, now_ms: u64) {
     let _ = revoke_counted(consents, subject, now_ms);
 }
 
 /// [`revoke`] with the count of receipts newly revoked by this call.
-fn revoke_counted(consents: &mut Vec<Consent>, subject: &str, now_ms: u64) -> usize {
+fn revoke_counted(consents: &mut [Consent], subject: &str, now_ms: u64) -> usize {
     if subject.trim().is_empty() {
         return 0;
     }
