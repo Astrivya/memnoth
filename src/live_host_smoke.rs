@@ -1,4 +1,4 @@
-//! MC-55 — live-host smoke harness, core only.
+//! Wave-6 MC-55 — live-host smoke harness, core only.
 //!
 //! This module is the decision core of the smoke harness and nothing more:
 //! it decides whether a live run is permitted, and it checks whether the

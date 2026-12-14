@@ -1,4 +1,4 @@
-//! F118 — hosted metering credits ledger v2.
+//! Wave-6 F118 — hosted metering credits ledger v2.
 //!
 //! The balance held by this ledger is a liability: credits granted to a
 //! wallet and not yet spent. Two replays and refunds are the operations that

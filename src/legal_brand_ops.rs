@@ -1,4 +1,4 @@
-//! F159 — legal / brand operations: review cadence for legal and brand assets.
+//! Wave-6 F159 — legal / brand operations: review cadence for legal and brand assets.
 //!
 //! A legal or brand asset (a trademark registration, a brand guideline, a
 //! policy page) stays current only until its next scheduled review. This
