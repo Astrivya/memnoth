@@ -33,7 +33,7 @@ pub const REASON_ORG_KEYED_NO_TEAM_ID: &str = "org-keyed-routing-no-team-id";
 fn embedded_team_id(key: &str) -> Option<String> {
     let segment = |rest: &str| -> Option<String> {
         let id = rest
-            .split(|c| c == '+' || c == ':' || c == '/')
+            .split(['+', ':', '/'])
             .next()
             .unwrap_or_default()
             .trim();
@@ -43,22 +43,20 @@ fn embedded_team_id(key: &str) -> Option<String> {
             Some(id.to_string())
         }
     };
-    if let Some((_, rest)) = key.split_once("+team") {
-        if let Some(id) = rest
+    if let Some((_, rest)) = key.split_once("+team")
+        && let Some(id) = rest
             .strip_prefix(':')
             .or_else(|| rest.strip_prefix('/'))
             .or_else(|| rest.strip_prefix('-'))
-        {
-            if let Some(id) = segment(id) {
-                return Some(id);
-            }
-        }
+        && let Some(id) = segment(id)
+    {
+        return Some(id);
     }
     for marker in [":team:", ":team/"] {
-        if let Some((_, rest)) = key.rsplit_once(marker) {
-            if let Some(id) = segment(rest) {
-                return Some(id);
-            }
+        if let Some((_, rest)) = key.rsplit_once(marker)
+            && let Some(id) = segment(rest)
+        {
+            return Some(id);
         }
     }
     None

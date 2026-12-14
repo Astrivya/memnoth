@@ -224,8 +224,6 @@ pub fn reachable(class: &str, elevated: bool) -> bool {
     let normalised = class.trim().to_ascii_lowercase();
     if normalised == READ || normalised == WRITE {
         true
-    } else if normalised == DESTRUCTIVE {
-        elevated
     } else {
         elevated
     }

@@ -145,10 +145,9 @@ fn ref_var(v: &str) -> Option<String> {
         rest.strip_suffix('}')
     } else if let Some(rest) = v.strip_prefix("${") {
         rest.strip_suffix('}')
-    } else if let Some(rest) = v.strip_prefix('$') {
-        Some(rest)
     } else {
-        return None;
+        let rest = v.strip_prefix('$')?;
+        Some(rest)
     };
     inner.filter(|name| is_valid_name(name)).map(str::to_string)
 }
