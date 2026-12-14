@@ -1,4 +1,4 @@
-//! Dead-code resurrection: stage, owner-accept, revive (F20).
+//! Wave-6 F20 — Dead-code resurrection: stage, owner-accept, revive.
 //!
 //! A dead symbol is never brought back to life by discovery or by staging.
 //! Staging only records an owner-labelled *proposal*; the symbol stays dead and

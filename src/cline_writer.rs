@@ -1,4 +1,4 @@
-//! Direct-file merge core for one host's MCP settings (MC-08).
+//! Wave-6 MC-08 — Direct-file merge core for one host's MCP settings.
 //!
 //! This module is the merge-logic core only. It takes the text already in
 //! the host's settings file, inserts or replaces one server entry in the

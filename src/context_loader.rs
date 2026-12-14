@@ -1,4 +1,4 @@
-//! Context-injection loader precedence core (HA-31).
+//! Wave-6 HA-31 — Context-injection loader precedence core.
 //!
 //! One loader feeds both the prompt and `doctor`: the prompt injects what
 //! [`load`] returns, and `doctor` reports that same list, so what a person is
