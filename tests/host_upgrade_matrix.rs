@@ -10,7 +10,7 @@
 #[path = "../src/host_upgrade_matrix.rs"]
 mod host_upgrade_matrix;
 
-use host_upgrade_matrix::{matrix, run, Cell, SCHEMA};
+use host_upgrade_matrix::{Cell, SCHEMA, matrix, run};
 use serde_json::json;
 
 /// When every cell works, the receipt is clean: no feature has a break,

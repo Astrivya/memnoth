@@ -28,8 +28,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
 
 /// Schema tag written into every receipt this module emits.
 pub const SCHEMA: &str = "mn-host-upgrade-matrix/1";
