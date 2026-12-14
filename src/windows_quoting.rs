@@ -1,4 +1,4 @@
-//! Windows command-line quoting (MC-40).
+//! Wave-6 MC-40 — Windows command-line quoting.
 //!
 //! Paths with spaces must survive being placed on a command line and read
 //! back by the positional splitter a Windows process applies. [`quote_arg`]

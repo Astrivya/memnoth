@@ -1,4 +1,4 @@
-//! Zero-charge metering for hosted calls (F99).
+//! Wave-6 F99 — Zero-charge metering for hosted calls.
 //!
 //! A hosted call is metered only when it is admitted. A call that is refused
 //! (denied) or that is only a discovery/read-only probe performs no metered
