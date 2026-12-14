@@ -13,8 +13,8 @@
 #[path = "../src/outcome_settlements.rs"]
 mod outcome_settlements;
 
-use outcome_settlements::{run, run_json, verdict, KillReason, Settlement, SCHEMA};
-use serde_json::{json, Value};
+use outcome_settlements::{KillReason, SCHEMA, Settlement, run, run_json, verdict};
+use serde_json::{Value, json};
 
 fn settlement(reference: &str, settled: bool, disputed: bool) -> Settlement {
     Settlement {
