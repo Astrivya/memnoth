@@ -1,4 +1,4 @@
-//! MC-31 — canonical host-client config type matrix: per-kind type emission.
+//! Wave-6 MC-31 — canonical host-client config type matrix: per-kind type emission.
 //!
 //! One supported kind identifier maps to the transport type emitted for a
 //! local server and for a remote server. [`template`] returns that mapping

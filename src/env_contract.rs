@@ -1,4 +1,4 @@
-//! MC-33 — host env contract (`mn-env-contract/1`).
+//! Wave-6 MC-33 — host env contract (`mn-env-contract/1`).
 //!
 //! Two rules govern how a host's environment may be changed:
 //!

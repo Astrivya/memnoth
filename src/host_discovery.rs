@@ -1,4 +1,4 @@
-//! MC-32 — host discovery: classify candidates into confidence tiers.
+//! Wave-6 MC-32 — host discovery: classify candidates into confidence tiers.
 //!
 //! A [`Candidate`] is one place a host might be, together with the evidence
 //! already gathered for it: whether the path exists, whether its version
