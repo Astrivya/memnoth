@@ -1,4 +1,4 @@
-//! F63 selective-disclosure proofs: reveal named claims, commit to the rest.
+//! Wave-6 F63 selective-disclosure proofs: reveal named claims, commit to the rest.
 //!
 //! [`present`] takes the full claim set and the names the holder chooses to
 //! reveal. A revealed claim appears with its value; every other claim appears

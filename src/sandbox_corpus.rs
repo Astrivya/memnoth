@@ -1,4 +1,4 @@
-//! HA-37 — sandboxing corpus checker core.
+//! Wave-6 HA-37 — sandboxing corpus checker core.
 //!
 //! The claim "zero unconfined spawn paths" is only worth making when
 //! something checks it. [`audit`] is that check, kept pure: given a corpus

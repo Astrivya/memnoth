@@ -1,4 +1,4 @@
-//! MC-36 host-token-costs schema tax core: quantify the schema tax from
+//! Wave-6 MC-36 host-token-costs schema tax core: quantify the schema tax from
 //! real bytes inputs, with discovery-first deferral labelled.
 //!
 //! The caller supplies one [`ToolBytes`] per tool: the host it belongs to,
